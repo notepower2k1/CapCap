@@ -1,29 +1,28 @@
 # RELEASE NOTES — V9.1.1
 Ngày cập nhật: 29/11/2026
+Thay đổi sau bản 9.1.0 ngày 24/11/2026.
 
 ## Tính năng mới
 
-- **Tab Ngữ cảnh:** Nhận diện người nói bằng Nemotron-3, phân tích nhân vật và xưng hô. Popup riêng cho phép xem câu gốc/bản dịch, nghe đoạn video, sửa hồ sơ và quan hệ, chọn giọng, chuyển lời thoại giữa các nhân vật và dịch lại toàn bộ hoặc những câu đã chọn. Lựa chọn và kết quả lưu theo project; mặc định hai bước phân tích đều OFF.
-- **Cập nhật ngữ cảnh khi dịch:** AI có thể trả thêm thông tin mới cùng bản dịch. CapCap kiểm tra bằng chứng từ câu gốc và bổ sung theo thứ tự batch. Thông tin mâu thuẫn hoặc hồ sơ đã sửa thủ công được đưa vào danh sách cần duyệt; những câu có thể bị ảnh hưởng được đánh dấu để kiểm tra.
-- **Ưu tiên nhịp đọc:** Thêm lựa chọn đồng bộ giọng theo nhịp đọc tự nhiên và tùy chọn tự động kéo dài video để phù hợp với giọng đọc.
-- **MCP cho AI agent:** Cho phép gọi các chức năng chính như chép lời, OCR, dịch, tạo giọng và lấy tài nguyên theo job mà không cần mở editor trước.
+- **Ngữ cảnh & nhân vật:** Nâng nhận diện người nói lên Nemotron-3. Có popup sửa hồ sơ, xưng hô, chọn giọng, chuyển lời thoại giữa nhân vật và dịch lại các câu đã chọn. Lưu theo project.
+- **Cập nhật xưng hô khi dịch:** Bổ sung thông tin mới có bằng chứng; các thay đổi mâu thuẫn hoặc đụng tới hồ sơ đã sửa thủ công được đưa vào danh sách cần duyệt.
+- **Ưu tiên nhịp đọc:** Thêm chế độ đồng bộ giọng tự nhiên, tùy chọn tự kéo dài video cho khớp lời đọc.
+- **MCP:** Cho AI agent gọi chép lời, OCR, dịch, tạo giọng và lấy tài nguyên mà không cần mở editor.
 
 ## Cải tiến
 
-- **GPT/Gemini Web:** Mỗi cửa sổ giữ hội thoại riêng trong lượt dịch; prompt và quy tắc chung gửi một lần, các phiên bản bổ sung chỉ gửi khi cửa sổ chưa nhận. Retry hoặc mất hội thoại sẽ gửi lại đầy đủ. Hỗ trợ cả tuần tự và tối đa bốn batch song song. **Reload extension sau khi cập nhật.**
-- **OmniVoice:** Nâng audio.cpp từ v0.9.3 lên v0.9.6 cho CPU, CUDA và Vulkan. Giữ model Q8 và giọng clone; tiếp tục dùng CUDA 12.4 và bộ DLL có sẵn. Quản lý tài nguyên nhận biết runtime cũ cần tải lại.
-- **Benchmark OmniVoice trên RTX 2060:** Tổng thời gian 9 lượt tạo giọng sau khi làm nóng giảm khoảng 26% với CUDA và 16% với Vulkan, cùng model Q8 và 32 steps. Xem [phương pháp đo và giới hạn](docs/omnivoice-runtime-benchmark-2026-11-29.md).
-- **ElevenLabs:** Cải thiện lọc giọng theo ngôn ngữ và lưu danh sách model để dùng lại khi mở app.
-- **Giao diện:** Rút gọn các khung thu gọn bên ngoài tab thiết lập. Ngữ cảnh và Tóm tắt yêu cầu có phụ đề gốc trước khi thực thi; phụ đề nhập SRT hoặc OCR cũng được chấp nhận.
-- Tối ưu Fit Voice và giảm cập nhật timeline không cần thiết; chia nhỏ các phần code lớn để dễ bảo trì.
+- **GPT/Gemini Web:** Giữ hội thoại trong từng cửa sổ, giảm gửi lặp prompt; chỉ bổ sung ngữ cảnh khi có thay đổi.
+- **OmniVoice:** Nâng audio.cpp lên v0.9.6, giữ model Q8 và CUDA 12. [Benchmark trên RTX 2060](docs/omnivoice-runtime-benchmark-2026-11-29.md) giảm thời gian khoảng 26% với CUDA, 16% với Vulkan.
+- **ElevenLabs:** Lọc giọng theo ngôn ngữ và ghi nhớ danh sách model.
+- Tối ưu Fit Voice, giảm vẽ lại timeline, gọn giao diện cài đặt và bỏ tự động tô từ khóa.
 
 ## Sửa lỗi
 
-- Sửa crash khi chuyển toàn bộ lời thoại, chuyển câu hoặc gộp nhân vật trong popup Ngữ cảnh; cập nhật đúng vùng chọn và bộ lọc của bảng.
-- Giữ lựa chọn nhận diện người nói khi UI làm mới hoặc khôi phục cấu hình project; hiển thị số câu ở Tất cả nhân vật và Chưa xác định.
-- Cải thiện căn thời gian chép lời theo vùng có tiếng nói, sửa việc dùng nhầm audio khi chuyển video và giữ metadata speaker khi chỉnh phụ đề.
-- Đồng bộ lại dữ liệu giọng đọc khi đổi engine/chế độ đồng bộ, hạn chế dùng nhầm cache của lần tạo trước.
-- Xử lý kết nối heartbeat/poll bị đóng giữa chừng; lỗi riêng phần cập nhật ngữ cảnh không làm mất bản dịch hợp lệ.
+- Sửa crash khi chuyển/gộp lời thoại; giữ lựa chọn nhận diện người nói và hiển thị đủ số câu trong popup Ngữ cảnh.
+- Cải thiện mốc thời gian chép lời, sửa dùng nhầm audio khi chuyển video và dùng nhầm cache khi đổi engine/chế độ giọng đọc.
+- Giữ bản dịch hợp lệ khi riêng phần cập nhật ngữ cảnh bị lỗi.
+
+**Sau cập nhật:** Reload extension; tải lại runtime OmniVoice đang dùng trong Quản lý tài nguyên.
 
 # RELEASE NOTES — V9.1.0
 
