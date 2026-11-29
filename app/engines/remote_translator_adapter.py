@@ -42,6 +42,7 @@ class RemoteTranslatorAdapter:
         status_callback=None,
         custom_system_prompt=None,
         is_canceled=None,
+        dialogue_context_callback=None,
         **translation_options,
     ):
         if is_canceled and is_canceled():
@@ -58,11 +59,15 @@ class RemoteTranslatorAdapter:
                 "style_instruction": style_instruction,
                 "custom_system_prompt": custom_system_prompt,
                 "translation_preset_id": active_translation_preset(),
+                **({"include_dialogue_context": True} if dialogue_context_callback else {}),
                 **{key: translation_options[key] for key in ("override_provider", "polish_batch_size", "context_guidance") if key in translation_options},
             },
         )
         if is_canceled and is_canceled():
             raise InterruptedError("canceled")
+        context = response.get("dialogue_context")
+        if dialogue_context_callback and isinstance(context, str) and context.strip():
+            dialogue_context_callback(context)
         if status_callback:
             for update in response.get("translation_status", []) or []:
                 if not isinstance(update, (list, tuple)) or len(update) != 2:

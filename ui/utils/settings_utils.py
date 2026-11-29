@@ -315,10 +315,6 @@ def load_user_settings(gui):
         gui.speaker_diarization_cb.setChecked(False)
         if hasattr(gui, "update_speaker_diarization_availability"):
             gui.update_speaker_diarization_availability()
-    if hasattr(gui, "speaker_diarization_speakers_combo"):
-        index = gui.speaker_diarization_speakers_combo.findData(-1)
-        if index >= 0:
-            gui.speaker_diarization_speakers_combo.setCurrentIndex(index)
     if hasattr(gui, "timeline"):
         gui.timeline.set_voice_sync_mode(current_source_text(gui.voice_timing_sync_combo))
     

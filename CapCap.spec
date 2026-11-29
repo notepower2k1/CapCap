@@ -18,6 +18,8 @@ for _p in (str(project_root), str(ui_root), str(app_root)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from app.services.speaker_diarization_service import MODEL_DIR, MODEL_NAME, RUNTIME_DIR, RUNTIME_FILES
+
 datas = [
     (str(project_root / "assets"), "assets"),
     (str(project_root / "bin" / "ffmpeg"), "bin/ffmpeg"),
@@ -34,9 +36,9 @@ datas = [
     # models; PiperVoice receives this config explicitly at runtime.
     (str(project_root / "models" / "piper" / "config.json"), "models/piper"),
     (str(project_root / "models" / "piper" / "voices.json"), "models/piper"),
-    (str(project_root / "models" / "pyannote" / "model.int8.onnx"), "models/pyannote"),
-    (str(project_root / "models" / "pyannote" / "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"), "models/pyannote"),
-    (str(project_root / "models" / "pyannote" / "LICENSE"), "models/pyannote"),
+    (str(project_root / "models" / MODEL_DIR / MODEL_NAME), f"models/{MODEL_DIR}"),
+    (str(project_root / "installer" / "licenses" / "OpenMDW-1.1.txt"), f"models/{MODEL_DIR}"),
+    (str(project_root / "bin" / RUNTIME_DIR / "licenses"), f"bin/{RUNTIME_DIR}/licenses"),
     # Ship one ready-to-use offline transcription engine. Keep only the
     # quantized model and vocabulary; test audio, caches, and export docs stay
     # out of the installer and Whisper/OCR remain optional downloads.
@@ -59,6 +61,12 @@ datas = [
     (str(project_root / "models" / "vieneu" / "README.txt"), "models/vieneu"),
     (str(project_root / "ui" / "views" / "editor"), "views/editor"),
 ]
+for device in ("cpu", "cuda"):
+    runtime_files = (*RUNTIME_FILES, "ggml-cuda.dll") if device == "cuda" else RUNTIME_FILES
+    for filename in runtime_files:
+        relative_folder = f"bin/{RUNTIME_DIR}/{device}"
+        datas.append((str(project_root / relative_folder / filename), relative_folder))
+
 from app.utils.browser_extension_utils import collect_browser_extension_data
 datas += collect_browser_extension_data(project_root)
 datas += collect_data_files("piper")
@@ -334,6 +342,6 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_dir=str(project_root / "upx"),
-    upx_exclude=["onnxruntime*", "ffmpeg*", "ffprobe*", "mpv*", "cudnn*", "cublas*", "cudart*", "libomp*"],
+    upx_exclude=["onnxruntime*", "ffmpeg*", "ffprobe*", "mpv*", "cudnn*", "cublas*", "cudart*", "libomp*", "ggml*", "nemo*"],
     name="CapCap",
 )

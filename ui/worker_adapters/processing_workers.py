@@ -149,7 +149,9 @@ class TranscriptionWorker(QThread):
                     on_progress=_on_progress,
                     asr_options=asr_options,
                 )
-            self.finished.emit(segments if segments else [], "")
+            from services.speech_timing import SpeechTiming
+
+            self.finished.emit(SpeechTiming(self.audio_path).align(segments), "")
         except Exception as exc:
             details = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
             print(f"Transcription Thread Error:\n{details}")
@@ -211,9 +213,6 @@ class AlternateRangeTranscriptionWorker(QThread):
                 from runtime_paths import models_path
                 sensevoice_model_dir = models_path("sensevoice")
                 segments = engine.transcribe_audio_sensevoice(temp_audio, sensevoice_model_dir, language=self.language)
-                for segment in segments or []:
-                    segment["start"] = float(segment.get("start", 0.0)) + self.start_time
-                    segment["end"] = float(segment.get("end", 0.0)) + self.start_time
             elif self.engine_name == "capcut":
                 import tempfile
                 temp_audio = os.path.join(tempfile.gettempdir(), f"capcap_range_{int(self.start_time * 1000)}_{int(self.end_time * 1000)}.wav")
@@ -224,12 +223,6 @@ class AlternateRangeTranscriptionWorker(QThread):
                     "-vn", "-ac", "1", "-ar", "16000", temp_audio,
                 ], check=True, **subprocess_hidden_kwargs())
                 segments = engine.transcribe_audio_capcut(temp_audio, language=self.language)
-                for segment in segments or []:
-                    segment["start"] = float(segment.get("start", 0.0)) + self.start_time
-                    segment["end"] = float(segment.get("end", 0.0)) + self.start_time
-                    for word in segment.get("words", []) or []:
-                        word["start"] = float(word.get("start", 0.0)) + self.start_time
-                        word["end"] = float(word.get("end", 0.0)) + self.start_time
             else:
                 try:
                     from asr_options import normalize_asr_options
@@ -250,9 +243,14 @@ class AlternateRangeTranscriptionWorker(QThread):
                     language=self.language,
                     asr_options=asr_options,
                 )
-                for segment in segments or []:
-                    segment["start"] = float(segment.get("start", 0.0)) + self.start_time
-                    segment["end"] = float(segment.get("end", 0.0)) + self.start_time
+            if temp_audio:
+                from services.speech_timing import SpeechTiming
+
+                segments = SpeechTiming(temp_audio).align(segments)
+                for segment in segments:
+                    for item in (segment, *(segment.get("words") or [])):
+                        item["start"] = float(item.get("start", 0.0)) + self.start_time
+                        item["end"] = float(item.get("end", 0.0)) + self.start_time
             self.completed.emit(list(segments or []), "")
         except Exception as exc:
             self.completed.emit([], str(exc))
@@ -267,6 +265,7 @@ class TranslationWorker(QThread):
     batch_ready = Signal(int, list)
     progress = Signal(int, int)
     status_changed = Signal(str, str)
+    dialogue_context_saved = Signal()
 
     def __init__(
         self,
@@ -281,6 +280,8 @@ class TranslationWorker(QThread):
         segments=None,
         context_guidance: str = "",
         parent=None,
+        *,
+        project_root: str = "",
     ):
         super().__init__(parent)
         self.srt_text = srt_text
@@ -293,6 +294,7 @@ class TranslationWorker(QThread):
         self.custom_prompt = str(custom_prompt or "").strip()
         self.segments = segments
         self.context_guidance = str(context_guidance or "").strip()
+        self.project_root = project_root
         self._is_canceled = False
 
     def cancel(self):
@@ -319,6 +321,14 @@ class TranslationWorker(QThread):
                     translate_kwargs["custom_system_prompt"] = self.custom_prompt
                 if self.context_guidance:
                     translate_kwargs["context_guidance"] = self.context_guidance
+                if self.project_root:
+                    from services.project_service import ProjectService
+
+                    def save_context(context):
+                        if ProjectService.save_dialogue_context(self.project_root, context):
+                            self.dialogue_context_saved.emit()
+
+                    translate_kwargs["dialogue_context_callback"] = save_context
 
                 total_cues = len(self.segments) if self.segments else 0
                 if not total_cues and self.srt_text:

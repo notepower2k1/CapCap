@@ -3094,6 +3094,8 @@ class VideoTranslatorGUI(QMainWindow):
         return "original"
 
     def sync_preview_audio_track_to_output(self, *, apply_to_player: bool = True, force: bool = False):
+        if getattr(self, "_project_audio_switching", False) is True:
+            return
         target_mode = self._preferred_preview_audio_track_mode()
         self._preview_audio_track_mode = target_mode
 
@@ -3118,6 +3120,7 @@ class VideoTranslatorGUI(QMainWindow):
     def _apply_preview_audio_track_selection(self):
         if (
             getattr(self, "_preview_audio_track_switching", False)
+            or getattr(self, "_project_audio_switching", False) is True
             or not hasattr(self, "media_player")
             or not getattr(self, "media_player", None)
         ):
@@ -5752,21 +5755,10 @@ class VideoTranslatorGUI(QMainWindow):
             and self.speaker_diarization_cb.isChecked()
         )
 
-    def get_speaker_diarization_num_speakers(self) -> int:
-        combo = getattr(self, "speaker_diarization_speakers_combo", None)
-        if combo is None:
-            return -1
-        try:
-            value = int(combo.currentData())
-            return value if value >= 2 else -1
-        except (TypeError, ValueError):
-            return -1
-
     def update_speaker_diarization_availability(self) -> None:
         checkbox = getattr(self, "speaker_diarization_cb", None)
         hint = getattr(self, "speaker_diarization_hint_label", None)
         card = getattr(self, "speaker_diarization_card", None)
-        speakers_combo = getattr(self, "speaker_diarization_speakers_combo", None)
         if checkbox is None:
             return
         engine = self.get_transcription_engine()
@@ -5777,12 +5769,10 @@ class VideoTranslatorGUI(QMainWindow):
         checkbox.setVisible(available)
         if card is not None:
             card.setVisible(available)
-        if speakers_combo is not None:
-            speakers_combo.setEnabled(available)
         if hint is not None:
             hint.setVisible(available)
         checkbox.setToolTip(
-            t("Detect speakers offline with Sherpa-ONNX and color TS1 segments.")
+            t("Automatically detect speakers offline with Nemotron-3. Available for audio transcription only.")
             if available else t("Speaker diarization is unavailable when Video (OCR) is selected.")
         )
 
@@ -15283,6 +15273,13 @@ class VideoTranslatorGUI(QMainWindow):
             pass
         self.update_playback_subtitle_highlight(position)
 
+    def refresh_saved_dialogue_context_button(self):
+        button = getattr(self, "view_dialogue_context_btn", None)
+        if button is not None:
+            state = getattr(self, "current_project_state", None)
+            path = ProjectService.dialogue_context_path(getattr(state, "project_root", ""))
+            button.setVisible(os.path.isfile(path))
+
     def refresh_ui_state(self):
         """Basic enable/disable rules to guide user flow."""
         summary = getattr(self, "video_summary_controller", None)
@@ -15322,6 +15319,8 @@ class VideoTranslatorGUI(QMainWindow):
 
         self.transcribe_btn.setEnabled(a_ok)
         self.translate_btn.setEnabled(bool(self.transcript_text.toPlainText().strip()))
+        if hasattr(self, "view_dialogue_context_btn"):
+            self.refresh_saved_dialogue_context_button()
         self.apply_translated_btn.setEnabled(translation_ready and has_translated_text)
         if hasattr(self, "rewrite_translation_btn"):
             self.rewrite_translation_btn.setVisible(translation_ready)
@@ -16756,6 +16755,11 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _reset_project_runtime_state(self) -> None:
         self._is_cleaning_or_resetting = True
+        self._project_media_request = None
+        self._project_audio_switching = True
+        refresh_timer = getattr(self, "_music_preview_refresh_timer", None)
+        if refresh_timer is not None:
+            refresh_timer.stop()
         persist_timer = getattr(self, "_timeline_persist_timer", None)
         if persist_timer is not None:
             persist_timer.stop()
@@ -16873,6 +16877,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._pending_blur_state_persist = False
         from PySide6.QtWidgets import QApplication
         QApplication.processEvents()
+        if self._project_media_request is None:
+            self._project_audio_switching = False
 
     def _has_cleanable_project_data(self) -> bool:
         project_root = str(getattr(getattr(self, "current_project_state", None), "project_root", "") or "").strip()
@@ -17493,27 +17499,55 @@ class VideoTranslatorGUI(QMainWindow):
         summary = getattr(self, "video_summary_controller", None)
         if summary is not None:
             summary.clear_project()
-        candidate = os.path.join(self.project_service.projects_root,self.project_service._build_project_id(video_path),"project.json")
-        if os.path.isfile(candidate):
-            saved_state = self.project_service.load_project(candidate)
-            profile = saved_state.settings.get("processing_profile")
-            if profile:
-                self._run_deferred_startup_stage1()
-                self._run_deferred_startup_stage2()
-                from utils.performance_config import restore
-                self._is_cleaning_or_resetting = True
-                restore(self,profile,refresh=False)
+        media_request = object()
+        self._project_media_request = media_request
+        self._project_audio_switching = True
+        source_path = os.path.abspath(video_path)
 
-        LauncherWindow.add_recent(getattr(self, "settings", None), video_path)
-        self.show_loading_overlay(video_path)
+        def is_current_media_request():
+            return self._project_media_request is media_request and self._current_video_path == source_path
 
         try:
-            self._current_video_path = os.path.abspath(video_path)
+            self._is_cleaning_or_resetting = True
+            refresh_timer = getattr(self, "_music_preview_refresh_timer", None)
+            if refresh_timer is not None:
+                refresh_timer.stop()
+            self.current_project_state = None
+            self.processed_artifacts = {}
+            self.last_extracted_audio = ""
+            self.last_vocals_path = ""
+            self.last_music_path = ""
+            self.last_voice_vi_path = ""
+            self.last_mixed_vi_path = ""
+            self.last_preview_video_path = ""
+            for name in ("audio_source_edit", "mixed_audio_edit", "bg_music_edit"):
+                editor = getattr(self, name, None)
+                if editor is not None:
+                    editor.clear()
+            if self.media_player is not None:
+                self.media_player.setSource(QUrl())
+
+            candidate = os.path.join(self.project_service.projects_root,
+                self.project_service._build_project_id(video_path), "project.json")
+            if os.path.isfile(candidate):
+                saved_state = self.project_service.load_project(candidate)
+                profile = saved_state.settings.get("processing_profile")
+                if profile:
+                    self._run_deferred_startup_stage1()
+                    self._run_deferred_startup_stage2()
+                    from utils.performance_config import restore
+                    restore(self, profile, refresh=False)
+            if self._project_media_request is not media_request:
+                return
+            LauncherWindow.add_recent(getattr(self, "settings", None), video_path)
+            self.show_loading_overlay(video_path)
+            if self._project_media_request is not media_request:
+                return
+            self._current_video_path = source_path
             self.video_path_edit.setText(video_path)
             self.update_project_header()
 
             # 1. Reset state, editor texts, caches, and timeline state
-            self._is_cleaning_or_resetting = True
             persist_timer = getattr(self, "_timeline_persist_timer", None)
             if persist_timer is not None:
                 persist_timer.stop()
@@ -17599,6 +17633,8 @@ class VideoTranslatorGUI(QMainWindow):
             self.current_project_state.set_setting("ui_work_mode","performance" if getattr(self,"performance_mode",False) else "quality")
             self.project_service.save_project(self.current_project_state)
             self.load_project_context(self.current_project_state)
+            if not is_current_media_request():
+                return
             if self.current_project_state.settings.get("processing_profile"):
                 from utils.performance_config import restore
                 restore(self,self.current_project_state.settings["processing_profile"])
@@ -17643,6 +17679,7 @@ class VideoTranslatorGUI(QMainWindow):
             self.prepare_initial_editor_layout()
 
             if getattr(self,"performance_mode",False):
+                self._project_audio_switching = False
                 self.show()
                 self.raise_()
                 self.hide_loading_overlay(fade=False)
@@ -17677,12 +17714,17 @@ class VideoTranslatorGUI(QMainWindow):
             # 6. Defer media backend loading slightly so the entire UI paints first on screen
             # before MPV initializes and renders into the settled video canvas
             def _deferred_load_media():
+                if not is_current_media_request():
+                    return
                 try:
                     if hasattr(self, "_set_default_preview_timeline_sizes"):
                         self._set_default_preview_timeline_sizes()
                     if not getattr(self, '_media_backend_ready', False):
                         self.ensure_media_backend_ready()
+                    if not is_current_media_request():
+                        return
                     self.media_player.setSource(QUrl.fromLocalFile(video_path))
+                    self._project_audio_switching = False
                     if hasattr(self, "refresh_video_dimensions"):
                         self.refresh_video_dimensions(video_path)
                     if hasattr(self, "sync_preview_audio_track_to_output"):
@@ -17691,41 +17733,50 @@ class VideoTranslatorGUI(QMainWindow):
                         self._sync_preview_framing_to_player()
                 except Exception as exc:
                     print(f"[Preview] Deferred media load error: {exc}")
-                finally:
-                    def _show_loaded_preview():
-                        if (
-                            getattr(self, "_project_loading_in_progress", False)
-                            or not self.isVisible()
-                            or self._current_video_path != os.path.abspath(video_path)
-                        ):
-                            return
-                        if hasattr(self, "video_view") and hasattr(self.video_view, "video_surface") and self.video_view.video_surface is not None:
-                            try:
-                                self.video_view.video_surface.show()
-                            except Exception:
-                                pass
-                        layout = getattr(self, 'video_layout_controller', None)
-                        if layout is not None and layout.current():
-                            layout.refresh()
-                        if hasattr(self, "sync_live_subtitle_preview"):
-                            self.sync_live_subtitle_preview()
-                        if hasattr(self, "media_player") and not self.media_player.is_playing():
-                            self._show_subtitle_drag_layer()
-                        self._timed_layer_preview_signature = None
-                        if hasattr(self, "refresh_timed_layer_preview"):
-                            self.refresh_timed_layer_preview()
-                        self._select_video_layer_for_inspector()
-                    def _on_overlay_dismissed():
-                        if not self.isVisible() or self._current_video_path != os.path.abspath(video_path):
-                            return
-                        self.hide_loading_overlay(fade=False)
-                        # Let Qt repaint the editor before revealing MPV's native child window.
-                        QTimer.singleShot(100, _show_loaded_preview)
-                    QTimer.singleShot(150, _on_overlay_dismissed)
+
+                if not is_current_media_request():
+                    return
+                self._project_audio_switching = False
+
+                def _show_loaded_preview():
+                    if (
+                        getattr(self, "_project_loading_in_progress", False)
+                        or not self.isVisible()
+                        or not is_current_media_request()
+                    ):
+                        return
+                    if hasattr(self, "video_view") and hasattr(self.video_view, "video_surface") and self.video_view.video_surface is not None:
+                        try:
+                            self.video_view.video_surface.show()
+                        except Exception:
+                            pass
+                    layout = getattr(self, 'video_layout_controller', None)
+                    if layout is not None and layout.current():
+                        layout.refresh()
+                    if hasattr(self, "sync_live_subtitle_preview"):
+                        self.sync_live_subtitle_preview()
+                    if hasattr(self, "media_player") and not self.media_player.is_playing():
+                        self._show_subtitle_drag_layer()
+                    self._timed_layer_preview_signature = None
+                    if hasattr(self, "refresh_timed_layer_preview"):
+                        self.refresh_timed_layer_preview()
+                    self._select_video_layer_for_inspector()
+
+                def _on_overlay_dismissed():
+                    if not self.isVisible() or not is_current_media_request():
+                        return
+                    self.hide_loading_overlay(fade=False)
+                    # Let Qt repaint the editor before revealing MPV's native child window.
+                    QTimer.singleShot(100, _show_loaded_preview)
+
+                QTimer.singleShot(150, _on_overlay_dismissed)
 
             QTimer.singleShot(50, _deferred_load_media)
         except Exception as _load_err:
-            self.hide_loading_overlay(fade=False)
+            if self._project_media_request is media_request:
+                self._project_audio_switching = False
+                self._is_cleaning_or_resetting = False
+                self.hide_loading_overlay(fade=False)
             raise
 
 

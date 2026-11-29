@@ -12,6 +12,7 @@ CapCap includes or can distribute third-party libraries, binaries, models, fonts
 - [OpenCV](https://github.com/opencv/opencv/blob/4.x/LICENSE)
 - [RapidOCR](https://github.com/RapidAI/RapidOCR/blob/main/LICENSE)
 - [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx/blob/master/LICENSE)
+- [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp/blob/v0.3.0/LICENSE) for speaker diarization. The runtime ships with its notices and dependency licenses.
 - [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper/blob/master/LICENSE)
 - [CTranslate2](https://github.com/OpenNMT/CTranslate2/blob/master/LICENSE)
 - [Piper](https://github.com/rhasspy/piper/blob/master/LICENSE.md)
@@ -26,5 +27,7 @@ CapCap includes or can distribute third-party libraries, binaries, models, fonts
 ## Models, voices, and fonts
 
 Model, voice, and font files may have licenses different from the software that loads them. Their original license files should be retained in their respective resource folders. This includes SenseVoice, Faster-Whisper, RapidOCR, Piper voices, speaker-detection models, and bundled fonts.
+
+[NVIDIA Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) is bundled under [OpenMDW 1.1](https://openmdw.ai/license/1-1/). A copy of the agreement ships with the model.
 
 When redistributing a build with downloaded optional resources, verify and include the license supplied by the resource's original publisher.

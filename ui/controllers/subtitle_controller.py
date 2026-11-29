@@ -1,7 +1,7 @@
 import os
 import time
 
-from PySide6.QtCore import Qt, QTimer, QSettings, QEventLoop
+from PySide6.QtCore import Qt, QTimer, QSettings, QEventLoop, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from worker_adapters import ContextExtractionWorker, RewriteTranslationWorker, TranscriptionWorker, TranslationWorker
 from services.gui_project_bridge import uses_original_subtitles
+from services.project_service import ProjectService
 from translation import (
     TranslationOrchestrator,
     clean_dialogue_context,
@@ -449,6 +450,8 @@ class TranslationPromptDialog(QDialog):
 class DialogueContextReviewDialog(QDialog):
     """Modal dialog allowing the user to review, edit, re-analyze, or skip character address rules."""
 
+    context_updated = Signal(str)
+
     def __init__(
         self,
         parent=None,
@@ -615,6 +618,7 @@ class DialogueContextReviewDialog(QDialog):
             cleaned = clean_dialogue_context(ctx) if ctx else ""
             self.text_edit.setPlainText(cleaned)
             if cleaned and cleaned.strip():
+                self.context_updated.emit(cleaned)
                 self.status_label.setText(t("✓ Re-analysis complete."))
             else:
                 self.status_label.setText(t("⚠️ AI returned empty character rules."))
@@ -1109,11 +1113,13 @@ class SubtitleController:
             segments=source_segments,
             context_guidance=confirmed_context,
             parent=self.gui,
+            project_root=getattr(state, "project_root", ""),
         )
         self.gui.translation_thread.finished.connect(self.gui.on_translation_finished)
         self.gui.translation_thread.progress.connect(self.on_translation_progress)
         self.gui.translation_thread.batch_ready.connect(self.on_translation_batch_ready)
         self.gui.translation_thread.status_changed.connect(self.on_translation_status_changed)
+        self.gui.translation_thread.dialogue_context_saved.connect(self.gui.refresh_saved_dialogue_context_button)
         self._translation_on_success = on_success
         self.gui.translation_thread.start()
 
@@ -1132,6 +1138,13 @@ class SubtitleController:
         """
         if not source_segments:
             return ""
+
+        state = getattr(self.gui, "current_project_state", None)
+        project_root = getattr(state, "project_root", "")
+
+        def save_context(context: str):
+            if ProjectService.save_dialogue_context(project_root, context):
+                self.gui.refresh_saved_dialogue_context_button()
 
         progress = QProgressDialog(
             t("Analyzing dialogue & establishing pronoun rules..."),
@@ -1162,6 +1175,7 @@ class SubtitleController:
         def on_ready(ctx: str):
             extracted["text"] = ctx
             extracted["done"] = True
+            save_context(clean_dialogue_context(ctx))
             try:
                 progress.canceled.disconnect(on_canceled)
             except Exception:
@@ -1212,6 +1226,7 @@ class SubtitleController:
             provider=provider,
             error_hint=extracted.get("error", ""),
         )
+        review_dialog.context_updated.connect(save_context)
         if review_dialog.exec() != QDialog.Accepted:
             self.gui.log("[Translation] Translation canceled during pronoun rules review.")
             return None
@@ -1221,8 +1236,32 @@ class SubtitleController:
             return "__SKIP__"
 
         result = review_dialog.result_context or ""
+        save_context(result)
         self.gui.log(f"[Translation] Confirmed pronoun rules ({len(result.splitlines())} lines).")
         return result
+
+    def show_saved_dialogue_context(self):
+        state = getattr(self.gui, "current_project_state", None)
+        text = ProjectService.load_dialogue_context(getattr(state, "project_root", ""))
+        if not text:
+            QMessageBox.information(
+                self.gui, t("Dialogue context & addressing rules"), t("No saved dialogue context for this project.")
+            )
+            return
+
+        dialog = QDialog(self.gui)
+        dialog.setWindowTitle(t("Dialogue context & addressing rules"))
+        dialog.resize(700, 520)
+        layout = QVBoxLayout(dialog)
+        context = QPlainTextEdit(dialog)
+        context.setReadOnly(True)
+        context.setPlainText(text)
+        layout.addWidget(context)
+        close = QPushButton(t("Close"), dialog)
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignRight)
+        dialog.exec()
+        dialog.deleteLater()
 
     def on_translation_status_changed(self, provider: str, message: str = ""):
         dialog = getattr(self.gui, "_translation_progress_dialog", None)

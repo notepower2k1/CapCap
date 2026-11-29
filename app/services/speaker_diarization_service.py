@@ -1,160 +1,148 @@
 from __future__ import annotations
 
+import math
 import os
+from pathlib import Path
+import subprocess
 
-import numpy as np
+from runtime_paths import bin_path, bundle_root, models_path, subprocess_text_kwargs
 
-from runtime_paths import models_path
+
+MODEL_DIR = "nemotron_diarization"
+MODEL_NAME = "Nemotron-3-Diarization.q8_0.gguf"
+MODEL_REPO = "https://huggingface.co/nvidia/Nemotron-3-Diarization"
+MODEL_REVISION = "f667ed73aee57d40cc39428eb768b4fd87a0a29e"
+MODEL_URL = f"{MODEL_REPO}/resolve/{MODEL_REVISION}/{MODEL_NAME}"
+MODEL_SHA256 = "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
+MODEL_SIZE = 107_012_128
+RUNTIME_DIR = "nemo_diarization"
+RUNTIME_FILES = (
+    "nemo-speech.exe",
+    "nemo_speech_asr.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cpu.dll",
+)
+PRESET = "v3-offline"
 
 
 class SpeakerDiarizationService:
-    """Offline speaker-turn extraction using Sherpa-ONNX only.
-
-    The service intentionally uses the CPU provider by default.  Diarization
-    is an optional timeline aid, so reserving the GPU for ASR/playback keeps
-    the editor responsive.  A compatible Sherpa CUDA build can be selected
-    explicitly through SPEAKER_DIARIZATION_PROVIDER=cuda.
-    """
-
-    # Keep compatibility with the model bundle already distributed as
-    # models/pyannote. The ONNX files are used by Sherpa directly; this does
-    # not import pyannote.audio or PyTorch.
-    DEFAULT_MODEL_DIR = "pyannote"
-    DEFAULT_EMBEDDING_MODEL = "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
-
-    @classmethod
-    def _model_path(cls, env_name: str, filename: str) -> str:
-        configured = str(os.getenv(env_name, "") or "").strip()
-        return os.path.abspath(configured) if configured else models_path(cls.DEFAULT_MODEL_DIR, filename)
-
-    @classmethod
-    def model_paths(cls) -> tuple[str, str]:
-        return (
-            cls._model_path("SPEAKER_DIARIZATION_SEGMENTATION_MODEL", "model.int8.onnx"),
-            cls._model_path("SPEAKER_DIARIZATION_EMBEDDING_MODEL", cls.DEFAULT_EMBEDDING_MODEL),
-        )
+    """Detect speaker turns locally with the bundled Nemotron model."""
 
     @staticmethod
-    def _provider() -> str:
-        # The installed sherpa-onnx wheel is CPU-only. Keep CPU as a safe
-        # default even in GPU mode; CUDA is opt-in for a matching Sherpa build.
-        return str(os.getenv("SPEAKER_DIARIZATION_PROVIDER", "cpu") or "cpu").strip().lower()
-
-    @staticmethod
-    def _num_threads() -> int:
-        try:
-            return max(1, min(4, int(os.getenv("SPEAKER_DIARIZATION_THREADS", "2"))))
-        except (TypeError, ValueError):
-            return 2
-
-    @classmethod
-    def cache_key(cls, *, num_speakers: int = -1) -> str:
-        segmentation, embedding = cls.model_paths()
-        try:
-            num_speakers = int(num_speakers)
-        except (TypeError, ValueError):
-            num_speakers = -1
-        values = [
-            cls._provider(),
-            str(cls._num_threads()),
-            os.getenv("SPEAKER_DIARIZATION_CLUSTER_THRESHOLD", "0.9"),
-            str(num_speakers if num_speakers >= 2 else -1),
-        ]
-        for path in (segmentation, embedding):
+    def model_path() -> Path:
+        path = Path(models_path(MODEL_DIR, MODEL_NAME))
+        bundled = Path(bundle_root(), "models", MODEL_DIR, MODEL_NAME)
+        for candidate in (path, bundled):
             try:
-                stat = os.stat(path)
-                values.append(f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}")
+                if candidate.stat().st_size == MODEL_SIZE:
+                    return candidate
             except OSError:
-                values.append(os.path.abspath(path))
+                continue
+        return path
+
+    @classmethod
+    def has_model(cls) -> bool:
+        try:
+            return cls.model_path().stat().st_size == MODEL_SIZE
+        except OSError:
+            return False
+
+    @staticmethod
+    def _executable(device: str) -> Path:
+        return Path(bin_path(RUNTIME_DIR, device, "nemo-speech.exe"))
+
+    @staticmethod
+    def _cuda_directory() -> Path | None:
+        for folder in ("cuda12_fw", "cuda12_fw_new"):
+            directory = Path(bin_path(folder, "cublas64_12.dll")).parent
+            if all(
+                (directory / dll).is_file()
+                for dll in ("cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll")
+            ):
+                return directory
+        return None
+
+    @classmethod
+    def cache_key(cls) -> str:
+        values = ["nemotron-3", PRESET, os.getenv("CAPCAP_DEVICE", "cuda").lower(), str(cls._cuda_directory())]
+        for path in (cls.model_path(), cls._executable("cpu"), cls._executable("cuda")):
+            try:
+                stat = path.stat()
+                values.append(f"{path}|{stat.st_size}|{stat.st_mtime_ns}")
+            except OSError:
+                values.append(str(path))
         return "|".join(values)
 
-    def diarize(self, audio_path: str, *, num_speakers: int = -1, progress_callback=None) -> list[dict]:
-        if not audio_path or not os.path.isfile(audio_path):
+    def diarize(self, audio_path: str, *, progress_callback=None) -> list[dict]:
+        if not audio_path or not Path(audio_path).is_file():
             raise RuntimeError("Speaker diarization needs an extracted audio file.")
-        try:
-            import sherpa_onnx
-        except ImportError as exc:
-            raise RuntimeError("sherpa-onnx is not installed. Run: pip install sherpa-onnx") from exc
+        if not self.has_model():
+            raise RuntimeError(f"Nemotron model is missing or incomplete: {self.model_path()}")
 
-        segmentation_model, embedding_model = self.model_paths()
-        missing = [path for path in (segmentation_model, embedding_model) if not os.path.isfile(path)]
-        if missing:
-            raise RuntimeError(
-                "Speaker diarization models are missing. Install the Sherpa-ONNX segmentation "
-                "and speaker-embedding models under models/pyannote. Missing: "
-                + ", ".join(missing)
-            )
+        if progress_callback:
+            progress_callback(0, 1)
 
-        try:
-            threshold = float(os.getenv("SPEAKER_DIARIZATION_CLUSTER_THRESHOLD", "0.9"))
-        except (TypeError, ValueError):
-            threshold = 0.9
-        provider = self._provider()
-        threads = self._num_threads()
-        try:
-            num_speakers = int(num_speakers)
-        except (TypeError, ValueError):
-            num_speakers = -1
+        cuda_directory = self._cuda_directory()
+        if os.getenv("CAPCAP_DEVICE", "cuda").strip().lower() != "cpu" and cuda_directory:
+            try:
+                turns = self._run(audio_path, "cuda", cuda_directory)
+            except RuntimeError as error:
+                print(f"[Diarization] {error} Retrying Nemotron on CPU.")
+            else:
+                if progress_callback:
+                    progress_callback(1, 1)
+                return turns
 
-        segmentation = sherpa_onnx.OfflineSpeakerSegmentationModelConfig()
-        segmentation.pyannote.model = segmentation_model
-        segmentation.provider = provider
-        segmentation.num_threads = threads
+        turns = self._run(audio_path, "cpu")
+        if progress_callback:
+            progress_callback(1, 1)
+        return turns
 
-        embedding = sherpa_onnx.SpeakerEmbeddingExtractorConfig()
-        embedding.model = embedding_model
-        embedding.provider = provider
-        embedding.num_threads = threads
+    def _run(self, audio_path: str, device: str, cuda_directory: Path | None = None) -> list[dict]:
+        executable = self._executable(device)
+        if not executable.is_file():
+            raise RuntimeError(f"Nemotron {device.upper()} runtime is missing: {executable}")
 
-        clustering = sherpa_onnx.FastClusteringConfig(
-            num_clusters=num_speakers if num_speakers >= 2 else -1,
-            threshold=threshold,
-        )
-        config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
-            segmentation=segmentation,
-            embedding=embedding,
-            clustering=clustering,
-            min_duration_on=0.3,
-            min_duration_off=0.5,
-        )
-        if not config.validate():
-            raise RuntimeError(
-                "Invalid Sherpa-ONNX diarization configuration. "
-                "If CUDA was selected, install a matching CUDA-enabled sherpa-onnx build."
-            )
-
-        audio, sample_rate = self._load_audio(audio_path)
-        diarizer = sherpa_onnx.OfflineSpeakerDiarization(config)
-        if sample_rate != diarizer.sample_rate:
-            audio = self._resample(audio, sample_rate, diarizer.sample_rate)
-        if not len(audio):
-            return []
-
-        def _progress(done: int, total: int) -> int:
-            if progress_callback and total:
-                progress_callback(done, total)
-            return 0
-
-        result = diarizer.process(audio, callback=_progress).sort_by_start_time()
-        turns = [
-            {"start": max(0.0, float(item.start)), "end": max(0.0, float(item.end)), "speaker": f"SPEAKER_{int(item.speaker):02d}"}
-            for item in result
-            if float(item.end) - float(item.start) >= 0.05
+        env = os.environ.copy()
+        if cuda_directory is not None:
+            env["PATH"] = os.pathsep.join((str(cuda_directory), env.get("PATH", "")))
+        command = [
+            str(executable), "--quiet", "diarize", os.path.abspath(audio_path),
+            "--model", str(self.model_path()), "--device", "cuda:0" if device == "cuda" else "cpu",
+            "--preset", PRESET, "--format", "rttm", "--recording-id", "capcap",
         ]
+        try:
+            result = subprocess.run(command, env=env, capture_output=True, **subprocess_text_kwargs())
+        except OSError as error:
+            raise RuntimeError(f"Could not start Nemotron {device.upper()}: {error}") from error
+        if result.returncode != 0:
+            details = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(f"Nemotron {device.upper()} failed ({result.returncode}): {details[-1500:]}")
+        turns = self._parse_rttm(result.stdout)
+        print(f"[Diarization] Nemotron {PRESET} on {device.upper()}: {len(turns)} speaker turn(s).")
         return turns
 
     @staticmethod
-    def _load_audio(audio_path: str) -> tuple[np.ndarray, int]:
-        import soundfile as sf
-
-        audio, sample_rate = sf.read(audio_path, dtype="float32", always_2d=True)
-        return np.ascontiguousarray(audio[:, 0], dtype=np.float32), int(sample_rate)
-
-    @staticmethod
-    def _resample(audio: np.ndarray, sample_rate: int, target_sample_rate: int) -> np.ndarray:
-        from scipy.signal import resample_poly
-
-        divisor = int(np.gcd(sample_rate, target_sample_rate))
-        return np.ascontiguousarray(
-            resample_poly(audio, target_sample_rate // divisor, sample_rate // divisor), dtype=np.float32
-        )
+    def _parse_rttm(output: str) -> list[dict]:
+        turns = []
+        for line in output.splitlines():
+            fields = line.split()
+            if not fields or fields[0] != "SPEAKER":
+                continue
+            try:
+                start = float(fields[3])
+                duration = float(fields[4])
+                prefix, index = fields[7].rsplit("_", 1)
+                speaker = int(index) - 1
+                if prefix != "speaker" or speaker < 0 or start < 0 or duration < 0 or not math.isfinite(start + duration):
+                    raise ValueError
+            except (IndexError, ValueError) as error:
+                raise RuntimeError(f"Invalid Nemotron RTTM turn: {line}") from error
+            if duration >= 0.05:
+                turns.append({
+                    "start": start,
+                    "end": start + duration,
+                    "speaker": f"SPEAKER_{speaker:02d}",
+                })
+        return sorted(turns, key=lambda turn: turn["start"])

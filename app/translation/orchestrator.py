@@ -57,6 +57,7 @@ class TranslationOrchestrator:
         batch_callback=None,
         status_callback=None,
         is_canceled=None,
+        dialogue_context_callback=None,
     ) -> TranslationResult:
         if not segments:
             return TranslationResult(success=False, errors=["No segments to translate."], stage="input")
@@ -164,6 +165,8 @@ class TranslationOrchestrator:
                                 max_cues=300,
                             )
                             if context_guidance:
+                                if dialogue_context_callback:
+                                    dialogue_context_callback(context_guidance)
                                 print(f"[AI Translation] Learned dialogue context ({len(context_guidance.splitlines())} lines):")
                                 for line in context_guidance.splitlines():
                                     if line.strip():

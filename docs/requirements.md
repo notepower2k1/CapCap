@@ -40,8 +40,10 @@ Open **Manage Resources** from the launcher or Settings. It reports each resourc
 | VieNeu-TTS models (v3 Turbo ONNX & MOSS tokenizer) | `models/vieneu/` | Vietnamese TTS and voice cloning |
 | Vietnamese Piper voices (`piper-new`, shared config) | `models/piper/` | Offline local Vietnamese speech synthesis |
 | English Piper voices | `models/piper-en/` | Offline local English speech synthesis |
-| Speaker diarization models | `models/pyannote/` | Multi-speaker segmentation models |
+| Nemotron-3 speaker diarization | `models/nemotron_diarization/` | Bundled offline model that estimates the number of speakers automatically |
 | Voice samples and voice catalogs | `assets/voices/`, `assets/capcut/` | Reference voice audio and presets |
+
+Nemotron uses the existing GPU Acceleration Pack in GPU mode and runs on CPU when CUDA is unavailable. To prepare its bundled files for a Windows installer build, run `python scripts/build_nemotron_runtime.py` from an x64 Visual Studio Developer Prompt with CUDA Toolkit 12.8, CMake 3.26 or later, and Ninja.
 
 ## Environment configuration
 

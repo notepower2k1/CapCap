@@ -2705,6 +2705,57 @@ class TestRuntimeBugfixes(unittest.TestCase):
         self.assertEqual(ed_ls.minimumHeight(), 96)
         self.assertEqual(ed_ls.maximumHeight(), 96)
 
+    def test_switch_project_unloads_preview_and_discards_previous_media_callback(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from PySide6.QtCore import QTimer
+        from ui.main_window import VideoTranslatorGUI
+
+        gui = MagicMock()
+        gui.performance_mode = False
+        gui._media_backend_ready = True
+        gui._loading_overlay.isVisible.return_value = False
+        gui.video_view.video_source_width = 1920
+        gui.video_view.video_source_height = 1080
+        gui.project_service.projects_root = "."
+        gui.project_service._build_project_id.return_value = "not-a-saved-project"
+        gui.ensure_current_project.return_value = SimpleNamespace(
+            settings={}, set_setting=MagicMock(),
+        )
+        callbacks = []
+        with patch.object(QTimer, "singleShot", side_effect=lambda delay, cb: callbacks.append((delay, cb))), \
+                patch("views.launcher.LauncherWindow.add_recent"):
+            VideoTranslatorGUI.load_video_project(gui, "first.mp4")
+            gui.last_extracted_audio = "first.wav"
+            gui.last_voice_vi_path = "first_dub.wav"
+            gui.processed_artifacts = {"extracted_audio": "first.wav"}
+            VideoTranslatorGUI.load_video_project(gui, "second.mp4")
+            self.assertEqual(gui.processed_artifacts, {})
+            self.assertEqual(gui.last_extracted_audio, "")
+            self.assertEqual(gui.last_voice_vi_path, "")
+            self.assertTrue(gui._project_audio_switching)
+            self.assertTrue(all(call.args[0].isEmpty() for call in gui.media_player.setSource.call_args_list))
+            previous, current = [cb for delay, cb in callbacks if delay == 50]
+            previous()
+            gui.sync_preview_audio_track_to_output.assert_not_called()
+            current()
+        self.assertEqual(gui.media_player.setSource.call_args.args[0].toLocalFile(), "second.mp4")
+        gui.sync_preview_audio_track_to_output.assert_called_once_with(apply_to_player=True, force=True)
+        self.assertFalse(gui._project_audio_switching)
+
+    def test_unloading_mpv_source_clears_audio_players_and_native_tracks(self):
+        from unittest.mock import MagicMock
+        from PySide6.QtCore import QUrl
+        from ui.utils.media_backend import MpvMediaPlayerBackend
+
+        backend = MagicMock()
+        backend._is_closed = False
+        backend._normalize_source.return_value = ""
+        MpvMediaPlayerBackend.setSource(backend, QUrl())
+        backend._clear_original_audio.assert_called_once_with()
+        backend.clear_audio.assert_called_once_with()
+        backend._native_audio_engine.set_tracks.assert_called_once_with([])
+
     def test_load_video_project_defaults_portrait_for_tall_video(self):
         from unittest.mock import MagicMock
         from ui.main_window import VideoTranslatorGUI

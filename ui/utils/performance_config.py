@@ -53,7 +53,7 @@ def _capture(gui):
             source_language=gui.get_source_language_code(), target_language=gui.get_target_language_code(),
             translator_ai=gui.is_ai_polish_enabled(), translator_style=gui.get_ai_style_instruction(),
             whisper_model_name=gui.get_whisper_model_name(), transcription_engine=gui.get_transcription_engine(),
-            speaker_diarization=gui.is_speaker_diarization_enabled(), speaker_diarization_num_speakers=gui.get_speaker_diarization_num_speakers(),
+            speaker_diarization=gui.is_speaker_diarization_enabled(),
             skip_translation=gui.is_skip_translation(), asr_options=get_asr_filter_settings(gui.settings),
             subtitle_presentation=gui.subtitle_presentation_controller.export_settings() if hasattr(gui, "subtitle_presentation_controller") else None),
         voice=dict(voice_name=gui.get_active_voice_name(), voice_speed=gui._parse_voice_speed_value(),

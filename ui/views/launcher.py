@@ -1445,7 +1445,7 @@ class LauncherWindow(QDialog):
         <tr><td><b>{t("SenseVoice")}</b></td><td>{t("Bundled by default in")} <code>CapCap\\models\\sensevoice</code></td></tr>
         <tr><td><b>{t("RapidOCR models")}</b></td><td>{t("Bundled by default; optional files use")} <code>CapCap\\rapidocr\\models</code></td></tr>
         <tr><td><b>{t("Piper voices")}</b></td><td><code>CapCap\\models\\piper</code> ({t("Vietnamese")}: shared <code>config.json</code>) {t("or")} <code>CapCap\\models\\piper-en</code> ({t("English")})</td></tr>
-        <tr><td><b>{t("Speaker Detection")}</b></td><td><code>CapCap\\models\\pyannote</code></td></tr>
+        <tr><td><b>{t("Speaker Detection")}</b></td><td><code>CapCap\\models\\nemotron_diarization</code></td></tr>
         </table>
         <p>{t("Resource Manager provides download links for supported optional resources. Extract downloaded archives into the folder shown above.")}</p>
 

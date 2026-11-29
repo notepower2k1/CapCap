@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ from pathlib import Path
 import requests
 
 from runtime_paths import app_path, bin_path, bundle_root, join_root, models_path, subprocess_hidden_kwargs, subprocess_text_kwargs
+from .speaker_diarization_service import MODEL_DIR, MODEL_NAME, MODEL_REPO, MODEL_SHA256, MODEL_URL, SpeakerDiarizationService
 try:
     from services.model_utils import matches_whisper_model_dir
 except ModuleNotFoundError:
@@ -73,8 +75,7 @@ class ResourceDownloadService:
         "sensevoice:model",
         "ocr:engine",
         "cuda:whisper",
-        "diarization:segmentation",
-        "diarization:embedding",
+        "diarization:model",
         "voice:pack",
         "voice:pack-en",
         "voice:vieneu",
@@ -402,21 +403,6 @@ class ResourceDownloadService:
 
     def _whisper_cache_root(self) -> str:
         return models_path("faster_whisper")
-
-    def _speaker_diarization_root(self) -> str:
-        return models_path("pyannote")
-
-    def _speaker_diarization_segmentation_path(self) -> str:
-        return os.path.join(
-            self._speaker_diarization_root(),
-            "model.int8.onnx",
-        )
-
-    def _speaker_diarization_embedding_path(self) -> str:
-        return os.path.join(
-            self._speaker_diarization_root(),
-            "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
-        )
 
     def _sensevoice_model_dir(self) -> str:
         """Return a SenseVoice directory that contains a complete model.
@@ -858,26 +844,16 @@ class ResourceDownloadService:
                 ),
             },
             {
-                "id": "diarization:segmentation",
-                "name": "Speaker Diarization Segmentation (Sherpa-ONNX)",
+                "id": "diarization:model",
+                "name": "Nemotron-3 Speaker Diarization",
                 "kind": "diarization",
-                "status": "installed" if self.is_resource_installed("diarization:segmentation") else "missing",
-                "target_dir": join_root("models", "pyannote"),
-                "download_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
-                "expected_filename": "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
+                "status": "installed" if self.is_resource_installed("diarization:model") else "missing",
+                "target_dir": str(SpeakerDiarizationService.model_path().parent),
+                "open_url": MODEL_REPO,
+                "download_url": MODEL_URL,
+                "expected_filename": MODEL_NAME,
                 "auto_download_supported": True,
-                "description": "ONNX model that detects potential speaker changes.",
-            },
-            {
-                "id": "diarization:embedding",
-                "name": "Speaker Diarization Embedding (3D-Speaker)",
-                "kind": "diarization",
-                "status": "installed" if self.is_resource_installed("diarization:embedding") else "missing",
-                "target_dir": join_root("models", "pyannote"),
-                "download_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
-                "expected_filename": "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
-                "auto_download_supported": True,
-                "description": "ONNX model that identifies and groups speaker voices.",
+                "description": "Bundled model for automatic offline speaker detection.",
             },
         ]
 
@@ -961,10 +937,8 @@ class ResourceDownloadService:
         if resource_id == "sensevoice:model":
             model_dir = self._sensevoice_model_dir()
             return all(os.path.isfile(os.path.join(model_dir, name)) for name in ("model.int8.onnx", "tokens.txt"))
-        if resource_id == "diarization:segmentation":
-            return os.path.isfile(self._speaker_diarization_segmentation_path())
-        if resource_id == "diarization:embedding":
-            return os.path.isfile(self._speaker_diarization_embedding_path())
+        if resource_id == "diarization:model":
+            return SpeakerDiarizationService.has_model()
         if resource_id.startswith("whisper:"):
             model_name = resource_id.split(":", 1)[1].strip().lower()
             return self._is_whisper_installed(model_name)
@@ -1124,22 +1098,10 @@ class ResourceDownloadService:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    @staticmethod
-    def _flatten_resource_file(target_dir: str, filename: str) -> str:
-        """Move a named file from a nested archive layout to its target root."""
-        destination = os.path.join(target_dir, filename)
-        if os.path.isfile(destination):
-            return destination
-        for source in Path(target_dir).rglob(filename):
-            if source.is_file() and os.path.normcase(str(source)) != os.path.normcase(destination):
-                os.makedirs(os.path.dirname(destination), exist_ok=True)
-                if os.path.exists(destination):
-                    os.remove(destination)
-                shutil.move(str(source), destination)
-                return destination
-        return destination
-
-    def _download_file(self, file_url: str, destination: str, progress_cb=None, label: str = "Downloading file...") -> str:
+    def _download_file(
+        self, file_url: str, destination: str, progress_cb=None, label: str = "Downloading file...",
+        *, sha256: str | None = None,
+    ) -> str:
         """Download one resource atomically so interrupted files are ignored."""
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         temporary = f"{destination}.part"
@@ -1174,6 +1136,10 @@ class ResourceDownloadService:
                                         mb_total = total_size / (1024 * 1024)
                                         progress_cb(percent, f"{label} {percent}% ({mb_done:.1f}/{mb_total:.1f} MB)")
 
+                    if sha256:
+                        with open(temporary, "rb") as downloaded_file:
+                            if hashlib.file_digest(downloaded_file, "sha256").hexdigest() != sha256:
+                                raise RuntimeError("The downloaded resource failed its SHA-256 check.")
                     download_succeeded = True
                     break
                 except Exception as exc:
@@ -1475,37 +1441,13 @@ class ResourceDownloadService:
                 progress_cb(100, "RapidOCR models are ready.")
             return
 
-        if resource_id == "diarization:segmentation":
-            archive_url = (
-                "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
-                "speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+        if resource_id == "diarization:model":
+            self._download_file(
+                MODEL_URL, join_root("models", MODEL_DIR, MODEL_NAME), progress_cb,
+                "Downloading Nemotron-3 speaker model...", sha256=MODEL_SHA256,
             )
-            target_dir = join_root("models", "pyannote")
-            self._download_and_extract_tar(archive_url, target_dir, progress_cb)
-            self._flatten_resource_file(target_dir, "model.int8.onnx")
-            if not self.is_resource_installed(resource_id):
-                raise RuntimeError(
-                    "Speaker segmentation download completed, but model.int8.onnx was not found."
-                )
             if progress_cb:
-                progress_cb(100, "Speaker segmentation model is ready.")
-            return
-
-        if resource_id == "diarization:embedding":
-            file_url = (
-                "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
-                "speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
-            )
-            target_dir = join_root("models", "pyannote")
-            destination = os.path.join(
-                target_dir,
-                "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
-            )
-            self._download_file(file_url, destination, progress_cb, "Downloading speaker embedding model...")
-            if not self.is_resource_installed(resource_id):
-                raise RuntimeError("Speaker embedding download completed, but the ONNX model was not found.")
-            if progress_cb:
-                progress_cb(100, "Speaker embedding model is ready.")
+                progress_cb(100, "Nemotron-3 speaker model is ready.")
             return
 
         if resource_id == "cuda:whisper":

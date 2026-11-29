@@ -1,5 +1,5 @@
 ; Script Inno Setup cho CapCap
-; Ho tro: Chon thu muc cai dat, tao Desktop icon, tu dong cai Microsoft Visual C++ Redistributable x64 (kiem tra phien ban >= 14.20)
+; Ho tro: Chon thu muc cai dat, tao Desktop icon, tu dong cai Microsoft Visual C++ Redistributable x64 (kiem tra phien ban >= 14.43)
 
 #define MyAppName "CapCap"
 #define MyAppVersion "9.1.0"
@@ -102,8 +102,7 @@ begin
   Result := CheckCapCapProcesses;
 end;
 
-// Check VC++ 2015-2022 Redistributable x64 is installed AND at minimum version 14.20
-// libmpv-2.dll requires VC++ runtime >= 14.20 (VS 2019+)
+// The bundled NeMo runtime is built with the VS 2022 14.43 toolset.
 function IsVCRedistSufficient: Boolean;
 var
   Installed: Cardinal;
@@ -122,13 +121,11 @@ begin
   if Installed <> 1 then
     Exit; // Marked as not installed
 
-  // Check minor version: require >= 20 (VS 2019 = 14.20, VS 2022 = 14.30+)
   if RegQueryDWordValue(HKLM64, RegPath, 'Minor', Minor) or
      RegQueryDWordValue(HKLM, RegPath, 'Minor', Minor) then
   begin
-    if Minor >= 20 then
+    if Minor >= 43 then
       Result := True;
-    // else: installed but too old (14.0.x from VS 2015) - return False to trigger re-install
   end;
   // If Minor key missing, assume it's old enough to need upgrade
 end;

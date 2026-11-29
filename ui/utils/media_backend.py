@@ -879,11 +879,8 @@ class MpvMediaPlayerBackend(QObject):
                 self._player.command("stop")
             except Exception:
                 pass
-            try:
-                self._original_player.stop()
-                self._dubbed_player.stop()
-            except Exception:
-                pass
+            self._clear_original_audio()
+            self.clear_audio()
             self._last_tracks_snapshot = None
             if self._native_audio_engine is not None:
                 try:

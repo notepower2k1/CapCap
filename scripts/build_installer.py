@@ -11,6 +11,11 @@ import sys
 import urllib.request
 from pathlib import Path
 
+if __package__:
+    from .build_nemotron_runtime import payload_present
+else:
+    from build_nemotron_runtime import payload_present
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
@@ -68,6 +73,10 @@ def find_iscc() -> Path | None:
 
 
 def build_app(windowed: bool = True) -> bool:
+    if not payload_present(ROOT_DIR):
+        prepare = subprocess.run([sys.executable, str(ROOT_DIR / "scripts" / "build_nemotron_runtime.py")], cwd=ROOT_DIR)
+        if prepare.returncode:
+            return False
     spec_file = "CapCap_gui.spec" if windowed else "CapCap.spec"
     print(f"\n[*] Đang đóng gói ứng dụng bằng PyInstaller ({spec_file})...")
     python_exe = sys.executable
@@ -90,7 +99,7 @@ def build_installer() -> None:
 
     # 1. Kiểm tra hoặc đóng gói dist/CapCap
     app_exe = DIST_APP_DIR / "CapCap.exe"
-    if should_build_app or not app_exe.exists():
+    if should_build_app or not app_exe.exists() or not payload_present(DIST_APP_DIR / "_internal"):
         if not app_exe.exists():
             print(f"[*] Thư mục ứng dụng {DIST_APP_DIR} chưa có file CapCap.exe. Tự động đóng gói...")
         if not build_app(windowed=is_windowed):

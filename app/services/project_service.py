@@ -111,6 +111,37 @@ class ProjectService:
             [segment.to_dict() for segment in coerce_segments(segments)],
         )
 
+    @staticmethod
+    def dialogue_context_path(project_root: str) -> str:
+        if not isinstance(project_root, str) or not project_root:
+            return ""
+        return os.path.join(project_root, "analysis", "dialogue_context.json")
+
+    @classmethod
+    def save_dialogue_context(cls, project_root: str, context: str) -> bool:
+        path = cls.dialogue_context_path(project_root)
+        text = context.strip()
+        if not path or not text or text == "__SKIP__":
+            return False
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            cls._write_json_atomically(path, {"text": text})
+        except OSError as exc:
+            print(f"[Translation] Could not save dialogue context: {exc}")
+            return False
+        return True
+
+    @classmethod
+    def load_dialogue_context(cls, project_root: str) -> str:
+        path = cls.dialogue_context_path(project_root)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
+            return ""
+        text = payload.get("text") if isinstance(payload, dict) else None
+        return text.strip() if isinstance(text, str) else ""
+
     def load_json_artifact(self, state: ProjectState, artifact_name: str, default=None):
         path = state.artifacts.get(artifact_name, "")
         if not path or not os.path.exists(path):

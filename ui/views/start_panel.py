@@ -444,24 +444,11 @@ def build_start_group(gui, left_layout):
     # should never add work to a new project unless the user enables it.
     gui.speaker_diarization_cb.setChecked(False)
     gui.speaker_diarization_cb.setToolTip(
-        "Detect speakers offline with Sherpa-ONNX and color TS1 segments. Available for audio transcription only."
+        t("Automatically detect speakers offline with Nemotron-3. Available for audio transcription only.")
     )
     diarization_layout.addWidget(gui.speaker_diarization_cb)
-    expected_speakers_row = QVBoxLayout()
-    expected_speakers_row.addWidget(QLabel("Expected speakers"))
-    gui.speaker_diarization_speakers_combo = QComboBox()
-    gui.speaker_diarization_speakers_combo.addItem("Auto detect", -1)
-    for count in range(2, 9):
-        gui.speaker_diarization_speakers_combo.addItem(f"{count} speakers", count)
-    gui.speaker_diarization_speakers_combo.setToolTip(
-        "Choose a count when you know the number of people speaking. "
-        "Auto detect uses similarity-based clustering."
-    )
-    expected_speakers_row.addWidget(gui.speaker_diarization_speakers_combo)
-    diarization_layout.addLayout(expected_speakers_row)
     gui.speaker_diarization_hint_label = QLabel(
-        "Optional: detects speaker turns after extraction and colors TS1 segments. "
-        "Requires local Sherpa-ONNX diarization models."
+        t("Nemotron-3 automatically estimates the number of speakers and labels the transcript.")
     )
     gui.speaker_diarization_hint_label.setObjectName("helperLabel")
     gui.speaker_diarization_hint_label.setWordWrap(True)
@@ -500,6 +487,10 @@ def build_start_group(gui, left_layout):
     target_row.addWidget(gui.lang_target_combo)
     language_pair_layout.addLayout(source_row)
     language_pair_layout.addLayout(target_row)
+    gui.view_dialogue_context_btn = QPushButton(t("View dialogue context & addressing rules"))
+    gui.view_dialogue_context_btn.clicked.connect(gui.subtitle_controller.show_saved_dialogue_context)
+    gui.view_dialogue_context_btn.hide()
+    language_pair_layout.addWidget(gui.view_dialogue_context_btn)
 
     language_layout.addWidget(language_pair_card)
     gui.lang_target_combo.currentIndexChanged.connect(gui.on_target_language_changed)

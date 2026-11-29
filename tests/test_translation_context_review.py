@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -25,6 +26,7 @@ from ui.controllers.subtitle_controller import (
     TranslationPromptDialog,
 )
 from app.translation.orchestrator import TranslationOrchestrator
+from services.project_service import ProjectService
 
 
 class TestTranslationPromptDialogContextOption(unittest.TestCase):
@@ -163,6 +165,32 @@ class TestDialogueContextReviewDialog(unittest.TestCase):
 
 
 class TestOrchestratorContextGuidanceHandling(unittest.TestCase):
+    def test_automatic_context_is_available_before_translate_batches(self):
+        orch = TranslationOrchestrator()
+        polisher = MagicMock()
+        polisher.is_configured.return_value = True
+        context = "A calls B em."
+        callback = MagicMock()
+
+        def polish(*args, **kwargs):
+            callback.assert_called_once_with(context)
+            return ["Xin chào"], [], "test_model"
+
+        polisher.polish_batch.side_effect = polish
+
+        with patch.dict(os.environ, {"CAPCAP_AUTO_TRANSLATION_CONTEXT": "1"}), \
+             patch.object(orch, "_resolve_ai_provider", return_value=("google_ai_studio", polisher)), \
+             patch("app.translation.orchestrator.learn_dialogue_context", return_value=context):
+            result = orch.translate_segments(
+                segments=[{"start": 0.0, "end": 1.0, "text": "你好"}],
+                src_lang="zh",
+                target_lang="vi",
+                dialogue_context_callback=callback,
+            )
+
+        self.assertTrue(result.success)
+        callback.assert_called_once_with(context)
+
     def test_skip_sentinel_bypasses_learning(self):
         orch = TranslationOrchestrator()
         # Mock _resolve_ai_provider
@@ -200,6 +228,58 @@ class TestSubtitleControllerIntegration(unittest.TestCase):
 
         self.controller = SubtitleController(self.gui)
         self.controller._show_translation_progress = MagicMock()
+
+    @patch("ui.controllers.subtitle_controller.DialogueContextReviewDialog")
+    @patch("ui.controllers.subtitle_controller.QProgressDialog")
+    @patch("ui.controllers.subtitle_controller.ContextExtractionWorker")
+    def test_closing_review_keeps_result_for_the_project(self, worker_class, _progress_class, review_class):
+        worker = worker_class.return_value
+        context = "Nhân vật A gọi B là em."
+        worker.start.side_effect = lambda: worker.context_ready.connect.call_args.args[0](context)
+        review_class.return_value.exec.return_value = QDialog.Rejected
+
+        with TemporaryDirectory() as project_root, TemporaryDirectory() as another_project:
+            self.gui.current_project_state.project_root = project_root
+            result = self.controller._extract_and_review_context(self.gui.current_segments, "zh", "vi", "chatgpt")
+            self.assertIsNone(result)
+            self.assertEqual(ProjectService.load_dialogue_context(project_root), context)
+            self.assertEqual(ProjectService.load_dialogue_context(another_project), "")
+
+    def test_saved_context_view_reopens_without_requesting_ai(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from PySide6.QtWidgets import QWidget, QPlainTextEdit
+        from ui.main_window import VideoTranslatorGUI
+
+        parent = QWidget()
+        controller = SubtitleController(parent)
+        context = "Bối cảnh học đường. A gọi B là em."
+        with TemporaryDirectory() as project_root, TemporaryDirectory() as other_project:
+            self.assertTrue(ProjectService.save_dialogue_context(project_root, context))
+            gui = SimpleNamespace(current_project_state=SimpleNamespace(project_root=project_root))
+            from PySide6.QtWidgets import QPushButton
+            gui.view_dialogue_context_btn = QPushButton()
+            VideoTranslatorGUI.refresh_saved_dialogue_context_button(gui)
+            self.assertFalse(gui.view_dialogue_context_btn.isHidden())
+            parent.current_project_state = gui.current_project_state
+
+            def close_view(dialog):
+                editor = dialog.findChild(QPlainTextEdit)
+                self.assertEqual(editor.toPlainText(), context)
+                self.assertTrue(editor.isReadOnly())
+                return QDialog.Accepted
+
+            with patch.object(QDialog, "exec", new=close_view), \
+                 patch("ui.controllers.subtitle_controller.ContextExtractionWorker") as worker:
+                controller.show_saved_dialogue_context()
+                worker.assert_not_called()
+
+            gui.current_project_state = SimpleNamespace(project_root=other_project)
+            VideoTranslatorGUI.refresh_saved_dialogue_context_button(gui)
+            self.assertTrue(gui.view_dialogue_context_btn.isHidden())
+            self.assertTrue(Path(ProjectService.dialogue_context_path(project_root)).is_file())
+            gui.view_dialogue_context_btn.deleteLater()
+        parent.deleteLater()
 
     @patch("ui.controllers.subtitle_controller.TranslationPromptDialog")
     @patch("ui.controllers.subtitle_controller.TranslationWorker")

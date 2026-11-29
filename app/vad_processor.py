@@ -44,8 +44,6 @@ def _ensure_vad():
 
 
 def get_speech_segments(audio: np.ndarray, sr: int = 16000) -> list[dict]:
-    global _VAD, _VAD_CONFIG, _WINDOW_SIZE
-
     _ensure_vad()
 
     if _VAD is False:
@@ -64,11 +62,12 @@ def get_speech_segments(audio: np.ndarray, sr: int = 16000) -> list[dict]:
     print(f"[VAD] audio stats: min={audio.min():.4f} max={audio.max():.4f} mean_abs={np.abs(audio).mean():.6f}")
 
     try:
+        detector = _VAD
         if _VAD_CONFIG is not None:
             import sherpa_onnx as _sherpa
-            _VAD = _sherpa.VoiceActivityDetector(_VAD_CONFIG, buffer_size_in_seconds=30)
-        elif hasattr(_VAD, "reset"):
-            _VAD.reset()
+            detector = _sherpa.VoiceActivityDetector(_VAD_CONFIG, buffer_size_in_seconds=30)
+        elif hasattr(detector, "reset"):
+            detector.reset()
 
         segments = []
         buffer = np.array([], dtype=np.float32)
@@ -81,11 +80,11 @@ def get_speech_segments(audio: np.ndarray, sr: int = 16000) -> list[dict]:
             offset += remaining
 
             while len(buffer) >= _WINDOW_SIZE:
-                _VAD.accept_waveform(buffer[:_WINDOW_SIZE])
+                detector.accept_waveform(buffer[:_WINDOW_SIZE])
                 buffer = buffer[_WINDOW_SIZE:]
 
-            while not _VAD.empty():
-                seg = _VAD.front
+            while not detector.empty():
+                seg = detector.front
                 start_sample = seg.start
                 samples = seg.samples
 
@@ -103,12 +102,12 @@ def get_speech_segments(audio: np.ndarray, sr: int = 16000) -> list[dict]:
                         "end": round(end, 3),
                     })
 
-                _VAD.pop()
+                detector.pop()
 
-        _VAD.flush()
+        detector.flush()
 
-        while not _VAD.empty():
-            seg = _VAD.front
+        while not detector.empty():
+            seg = detector.front
             start_sample = seg.start
             samples = seg.samples
 
@@ -126,7 +125,7 @@ def get_speech_segments(audio: np.ndarray, sr: int = 16000) -> list[dict]:
                     "end": round(end, 3),
                 })
 
-            _VAD.pop()
+            detector.pop()
 
         print(f"[VAD] raw segments: {len(segments)}")
 

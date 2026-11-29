@@ -503,7 +503,6 @@ class PipelineController:
             self.gui.get_whisper_model_name(),
             transcription_engine=transcription_engine,
             speaker_diarization=self.gui.is_speaker_diarization_enabled(),
-            speaker_diarization_num_speakers=self.gui.get_speaker_diarization_num_speakers(),
             skip_translation=skip_translation,
             prefetch_voice_name=self.gui.get_active_voice_name() if prefetch_tts else "",
             prefetch_voice_speed=self.gui._parse_voice_speed_value() if prefetch_tts else 1.0,
