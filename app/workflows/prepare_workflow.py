@@ -314,6 +314,8 @@ class PrepareWorkflow:
                     best_speaker = str(turn.get("speaker", "") or "").strip()
             if best_speaker:
                 item["speaker"] = best_speaker
+                if isinstance(item.get("metadata"), dict):
+                    item["metadata"] = dict(item["metadata"], speaker=best_speaker)
             labeled.append(item)
         return labeled
 
@@ -332,6 +334,7 @@ class PrepareWorkflow:
         transcription_engine: str = "whisper",
         speaker_diarization: bool = False,
         speaker_diarization_num_speakers: int = -1,
+        analyze_dialogue_context: bool | None = None,
         skip_translation: bool = False,
         prefetch_voice_name: str = "",
         prefetch_voice_speed: float = 1.0,
@@ -433,6 +436,15 @@ class PrepareWorkflow:
 
         def _save_dialogue_context(context: str) -> bool:
             return ProjectService.save_dialogue_context(project_state.project_root, context)
+
+        def _character_translation_context():
+            if analyze_dialogue_context is None:
+                return ""
+            if not analyze_dialogue_context:
+                return "__SKIP__"
+            from services.character_workspace import prepare_guidance
+            _report_step("translation", "Preparing characters and context...", 0)
+            return prepare_guidance(project_state.project_root, raw_segments, source_language, target_language)
 
         def _on_translate_status(provider, message):
             nonlocal translation_fallback_notice
@@ -821,6 +833,7 @@ class PrepareWorkflow:
                     print("[ASR] Using chunked transcription (VAD silence detection).")
                     if (
                         not skip_translation
+                        and analyze_dialogue_context is None
                         and self._should_enable_asr_translate_streaming(translator_ai=translator_ai)
                     ):
                         streamed_translation_enabled = True
@@ -956,6 +969,8 @@ class PrepareWorkflow:
                     diarization_executor.shutdown(wait=True)
             if speaker_turns:
                 raw_segments = self._apply_speaker_labels(raw_segments, speaker_turns)
+                from services.character_workspace import apply_speaker_overrides, load_workspace
+                raw_segments = apply_speaker_overrides(raw_segments, load_workspace(project_state.project_root))
                 segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
                 labeled_count = sum(
                     1 for segment in raw_segments if str(segment.get("speaker", "") or "").strip()
@@ -1108,6 +1123,7 @@ class PrepareWorkflow:
                             streamed_translation_executor = None
 
                 total_trans_cues = max(1, len(raw_segments))
+                character_guidance = _character_translation_context() if translator_ai else "__SKIP__"
 
                 def _on_translate_batch(start_idx: int, batch_segments: list[dict]) -> None:
                     if tts_prefetch_enabled and batch_segments:
@@ -1147,6 +1163,7 @@ class PrepareWorkflow:
                             batch_callback=_on_translate_batch,
                             status_callback=_on_translate_status,
                             dialogue_context_callback=_save_dialogue_context,
+                            context_guidance=character_guidance,
                         )
                         segment_models = self.segment_service.apply_translations(segment_models, translated_segments)
                         self.project_service.save_segment_artifact(
@@ -1169,6 +1186,7 @@ class PrepareWorkflow:
                         batch_callback=_on_translate_batch,
                         status_callback=_on_translate_status,
                         dialogue_context_callback=_save_dialogue_context,
+                        context_guidance=character_guidance,
                     )
                     segment_models = self.segment_service.apply_translations(segment_models, translated_segments)
                     self.project_service.save_segment_artifact(

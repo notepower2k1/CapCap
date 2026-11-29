@@ -13,6 +13,30 @@ from translation.providers.browser_bridge_provider import BrowserBridgePolisherP
 
 
 class TestBrowserFormatRetry(unittest.TestCase):
+    def test_browser_shared_rules_stay_identical_when_batch_size_and_boundary_change(self):
+        provider = BrowserBridgePolisherProvider(bridge_server=MagicMock())
+        with patch.object(provider, "_execute_prompt_on_browser", side_effect=["1. A\n2. B", "1. C"]) as execute:
+            provider.polish_batch(
+                source_texts=["Hello", "Bye"], src_lang="en", target_lang="vi",
+                context_guidance="Approved character rules\nPrevious dialogue A",
+                _base_context_guidance="Approved character rules",
+                _batch_context_guidance="Previous dialogue A",
+            )
+            provider.polish_batch(
+                source_texts=["Again"], src_lang="en", target_lang="vi",
+                context_guidance="Approved character rules\nPrevious dialogue B",
+                _base_context_guidance="Approved character rules",
+                _batch_context_guidance="Previous dialogue B",
+            )
+        first, second = [call.kwargs for call in execute.call_args_list]
+        self.assertEqual(first["system_msg"], second["system_msg"])
+        self.assertIn("Approved character rules", second["system_msg"])
+        self.assertNotIn("Previous dialogue", second["system_msg"])
+        self.assertIn("Previous dialogue B", second["user_msg"])
+        self.assertIn("Return exactly 2 numbered lines", first["user_msg"])
+        self.assertIn("Return exactly 1 numbered lines", second["user_msg"])
+        self.assertNotIn("Return exactly", second["system_msg"])
+
     def run_batch(self, provider, **kwargs):
         return provider.polish_batch(source_texts=["Hello", "Bye"], src_lang="en", target_lang="vi",
                                      context_guidance="A calls B anh; A refers to herself as em.", **kwargs)

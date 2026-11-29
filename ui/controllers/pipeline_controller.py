@@ -419,6 +419,8 @@ class PipelineController:
 
     def run_all_pipeline(self, video_path=None, requires_separation=None, target_stage="full", *, force_transcription=False):
         """Entry point for the full generation process."""
+        if getattr(getattr(self.gui, "character_controller", None), "busy", False) is True:
+            return
         if video_path is None:
             # Fallback to the UI field if not provided
             video_path = getattr(self.gui, "video_path_edit", None)
@@ -503,6 +505,7 @@ class PipelineController:
             self.gui.get_whisper_model_name(),
             transcription_engine=transcription_engine,
             speaker_diarization=self.gui.is_speaker_diarization_enabled(),
+            analyze_dialogue_context=self.gui.character_context_cb.isChecked(),
             skip_translation=skip_translation,
             prefetch_voice_name=self.gui.get_active_voice_name() if prefetch_tts else "",
             prefetch_voice_speed=self.gui._parse_voice_speed_value() if prefetch_tts else 1.0,

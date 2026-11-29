@@ -312,7 +312,6 @@ def load_user_settings(gui):
 
     # Subtitle style controls retain their UI defaults for a new session.
     if hasattr(gui, "speaker_diarization_cb"):
-        gui.speaker_diarization_cb.setChecked(False)
         if hasattr(gui, "update_speaker_diarization_availability"):
             gui.update_speaker_diarization_availability()
     if hasattr(gui, "timeline"):

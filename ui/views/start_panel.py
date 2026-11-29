@@ -295,9 +295,13 @@ def build_start_group(gui, left_layout):
         lock_hint.setVisible(False)
         layout.addWidget(lock_hint)
 
-        content = QWidget()
+        bordered = page_key in {"layout", "summary", "characters"}
+        content = QFrame() if bordered else QWidget()
+        if bordered:
+            content.setObjectName("statusCard")
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, 0, 0)
+        padding = 12 if bordered else 0
+        content_layout.setContentsMargins(padding, padding, padding, padding)
         content_layout.setSpacing(10)
         layout.addWidget(content)
 
@@ -312,13 +316,14 @@ def build_start_group(gui, left_layout):
     # after their shared runtime widgets have been created.
     gui.workflow_audio_layout = audio_layout
     language_page, language_layout = _make_page("language")
+    characters_page, characters_layout = _make_page("characters")
     voice_page, voice_layout = _make_page("voice")
     style_page, style_layout = _make_page("style")
     advanced_page, advanced_layout = _make_page("advanced")
     gui.workflow_advanced_layout = advanced_layout
     layout_page, video_layout = _make_page("layout")
     summary_page, summary_layout = _make_page("summary")
-    pages.extend([media_page, audio_page, language_page, voice_page, style_page, layout_page,
+    pages.extend([media_page, audio_page, language_page, characters_page, voice_page, style_page, layout_page,
                   summary_page, advanced_page])
 
     def _add_tab(label: str, page_index: int, page_key: str, checked: bool = False):
@@ -341,11 +346,12 @@ def build_start_group(gui, left_layout):
     gui.audio_tab_btn = _add_tab("Audio", 1, "audio")
     gui.audio_tab_btn.setEnabled(False)
     _add_tab("Language", 2, "language")
-    _add_tab("Voice", 3, "voice")
-    _add_tab("Style", 4, "style")
-    _add_tab(t("Video Layout"), 5, "layout")
-    _add_tab(t("Summary"), 6, "summary")
-    _add_tab("Advanced", 7, "advanced")
+    _add_tab(t("Context"), 3, "characters")
+    _add_tab("Voice", 4, "voice")
+    _add_tab("Style", 5, "style")
+    _add_tab(t("Video Layout"), 6, "layout")
+    _add_tab(t("Summary"), 7, "summary")
+    _add_tab("Advanced", 8, "advanced")
     gui.show_progress_btn = QPushButton("Show Progress")
     gui.show_progress_btn.clicked.connect(gui.show_active_progress_dialog)
     gui.show_progress_btn.setVisible(False)
@@ -354,13 +360,13 @@ def build_start_group(gui, left_layout):
     gui.show_progress_btn.setMinimumHeight(34)
     gui.show_progress_btn.setMinimumWidth(0)
     gui.show_progress_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-    tab_bar_layout.addWidget(gui.show_progress_btn, 4, 0, 1, 2)
+    tab_bar_layout.addWidget(gui.show_progress_btn, 5, 0, 1, 2)
     workflow_shell_layout.addWidget(tab_bar)
 
     upload_card, upload_layout = _build_collapsible_section("Video")
     upload_card.hide()
 
-    output_card, output_layout = _build_collapsible_section("Output")
+    output_layout = media_layout
     # Output is always subtitles + voice. Keep the hidden compatibility
     # control because older settings/project helpers still read it.
     gui.output_mode_combo = QComboBox(gui)
@@ -434,33 +440,12 @@ def build_start_group(gui, left_layout):
     gui.audio_handling_hint_label.setWordWrap(True)
     audio_cleanup_layout.addWidget(gui.audio_handling_hint_label)
 
-    diarization_card, diarization_layout = _section_card()
-    gui.speaker_diarization_card = diarization_card
-    diarization_title = QLabel("Speaker Diarization")
-    diarization_title.setObjectName("sectionTitle")
-    diarization_layout.addWidget(diarization_title)
-    gui.speaker_diarization_cb = QCheckBox("Enable speaker diarization")
-    # Opt-in by default: diarization is an additional analysis pass and
-    # should never add work to a new project unless the user enables it.
-    gui.speaker_diarization_cb.setChecked(False)
-    gui.speaker_diarization_cb.setToolTip(
-        t("Automatically detect speakers offline with Nemotron-3. Available for audio transcription only.")
-    )
-    diarization_layout.addWidget(gui.speaker_diarization_cb)
-    gui.speaker_diarization_hint_label = QLabel(
-        t("Nemotron-3 automatically estimates the number of speakers and labels the transcript.")
-    )
-    gui.speaker_diarization_hint_label.setObjectName("helperLabel")
-    gui.speaker_diarization_hint_label.setWordWrap(True)
-    diarization_layout.addWidget(gui.speaker_diarization_hint_label)
     output_layout.addWidget(audio_cleanup_card)
-    output_layout.addWidget(diarization_card)
+    characters_layout.addWidget(gui.character_controller.build_panel())
 
-    media_layout.addWidget(output_card)
     if hasattr(gui, "update_speaker_diarization_availability"):
         gui.update_speaker_diarization_availability()
 
-    language_card, language_layout = _build_collapsible_section("Language")
     gui.lang_whisper_combo = QComboBox()
     from language_support import LANGUAGES, SOURCE_LANGUAGES
     for label, code in SOURCE_LANGUAGES:
@@ -487,21 +472,15 @@ def build_start_group(gui, left_layout):
     target_row.addWidget(gui.lang_target_combo)
     language_pair_layout.addLayout(source_row)
     language_pair_layout.addLayout(target_row)
-    gui.view_dialogue_context_btn = QPushButton(t("View dialogue context & addressing rules"))
-    gui.view_dialogue_context_btn.clicked.connect(gui.subtitle_controller.show_saved_dialogue_context)
-    gui.view_dialogue_context_btn.hide()
-    language_pair_layout.addWidget(gui.view_dialogue_context_btn)
-
     language_layout.addWidget(language_pair_card)
     gui.lang_target_combo.currentIndexChanged.connect(gui.on_target_language_changed)
 
-    language_page.layout().addWidget(language_card)
-    presentation_card, presentation_layout = _build_collapsible_section("Subtitles")
+    presentation_card, presentation_layout = _section_card()
+    presentation_layout.addWidget(_section_title("Subtitles"))
     gui.subtitle_presentation_card = presentation_card
-    language_page.layout().addWidget(presentation_card)
+    language_layout.addWidget(presentation_card)
 
-    voice_card, voice_layout = _build_collapsible_section("Voice")
-    gui.voice_section_card = voice_card
+    gui.voice_section_card = gui.workflow_page_containers["voice"]
     gui.voice_engine_combo = QComboBox()
     gui.voice_engine_combo.addItem("Piper Voice", "piper")
     gui.voice_engine_combo.addItem("VieNeu TTS", "vieneu")
@@ -643,28 +622,10 @@ def build_start_group(gui, left_layout):
     voice_timing_layout.addWidget(gui.voice_rhythm_extend_cb)
     voice_layout.addWidget(voice_timing_card)
 
-    gui.detected_speakers_card, detected_speakers_layout = _section_card()
-    detected_speakers_title = QLabel("Detected Speakers")
-    detected_speakers_title.setObjectName("sectionTitle")
-    detected_speakers_layout.addWidget(detected_speakers_title)
-    gui.detected_speakers_hint_label = QLabel(
-        "Run Speaker Diarization to assign a dedicated voice to each detected speaker. "
-        "Unassigned speakers use the default voice above."
-    )
-    gui.detected_speakers_hint_label.setObjectName("helperLabel")
-    gui.detected_speakers_hint_label.setWordWrap(True)
-    detected_speakers_layout.addWidget(gui.detected_speakers_hint_label)
-    gui.detected_speakers_list = QWidget()
-    gui.detected_speakers_list_layout = QVBoxLayout(gui.detected_speakers_list)
-    gui.detected_speakers_list_layout.setContentsMargins(0, 0, 0, 0)
-    gui.detected_speakers_list_layout.setSpacing(8)
-    detected_speakers_layout.addWidget(gui.detected_speakers_list)
-    gui.detected_speakers_card.hide()
-    voice_layout.addWidget(gui.detected_speakers_card)
-
-    voice_page.layout().addWidget(voice_card)
-
-    subtitle_card, subtitle_layout = _build_collapsible_section("Subtitle Style", start_expanded=True)
+    subtitle_card = QWidget()
+    subtitle_layout = QVBoxLayout(subtitle_card)
+    subtitle_layout.setContentsMargins(0, 0, 0, 0)
+    subtitle_layout.setSpacing(10)
     gui.subtitle_style_card = subtitle_card
     base_style_label = QLabel("Presets")
     base_style_label.setObjectName("sectionTitle")
@@ -980,9 +941,9 @@ def build_start_group(gui, left_layout):
         gui.custom_settings_content.setVisible(checked)
 
     gui.custom_settings_toggle_btn.toggled.connect(_toggle_custom_section)
-    style_page.layout().addWidget(subtitle_card)
+    style_layout.addWidget(subtitle_card)
 
-    audio_mix_card, audio_mix_layout = _build_collapsible_section("Audio Mix", start_expanded=True)
+    audio_mix_layout = audio_layout
     audio_mix_inner_card, audio_mix_inner_layout = _section_card()
     audio_mix_title = QLabel("Quick Mix Preset")
     audio_mix_title.setObjectName("sectionTitle")
@@ -1088,8 +1049,6 @@ def build_start_group(gui, left_layout):
     gui.export_audio_quality_combo.currentIndexChanged.connect(gui.save_export_audio_quality)
     from ui.utils.audio_mix_settings import restore_mix
     restore_mix(gui)
-    audio_page.layout().addWidget(audio_mix_card)
-
     from ui.controllers.subtitle_presentation_controller import SubtitlePresentationController
     gui.subtitle_presentation_controller = SubtitlePresentationController(gui, presentation_layout, subtitle_layout)
     from ui.controllers.video_layout_controller import VideoLayoutController

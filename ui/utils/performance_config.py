@@ -54,6 +54,7 @@ def _capture(gui):
             translator_ai=gui.is_ai_polish_enabled(), translator_style=gui.get_ai_style_instruction(),
             whisper_model_name=gui.get_whisper_model_name(), transcription_engine=gui.get_transcription_engine(),
             speaker_diarization=gui.is_speaker_diarization_enabled(),
+            analyze_dialogue_context=gui.character_context_cb.isChecked(),
             skip_translation=gui.is_skip_translation(), asr_options=get_asr_filter_settings(gui.settings),
             subtitle_presentation=gui.subtitle_presentation_controller.export_settings() if hasattr(gui, "subtitle_presentation_controller") else None),
         voice=dict(voice_name=gui.get_active_voice_name(), voice_speed=gui._parse_voice_speed_value(),
@@ -81,6 +82,9 @@ def restore(gui, config, *, refresh=True):
             if isinstance(widget, (QComboBox, QCheckBox, QRadioButton, QSpinBox, QDoubleSpinBox, QSlider, QLineEdit)):
                 blocked.append((widget,widget.blockSignals(True)))
         for name, value in controls.items():
+            if (name in {"speaker_diarization_cb", "character_context_cb"}
+                    and getattr(getattr(gui, "current_project_state", None), "settings", {}).get("character_analysis_options") is not None):
+                continue
             widget = getattr(gui, name, None)
             if widget is None:
                 continue

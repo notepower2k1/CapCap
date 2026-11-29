@@ -12,6 +12,7 @@ def build_translation_messages(
     style_instruction: str = "",
     custom_system_prompt: str = "",
     context_guidance: str = "",
+    contract_in_user: bool = False,
 ) -> tuple[str, str]:
     """Build the system/user message pair from editable Markdown templates or custom prompt."""
     style_value = str(style_instruction or "").strip()
@@ -97,7 +98,7 @@ def build_translation_messages(
 
     # Keep the parser contract outside editable instructions. All AI providers
     # consume this builder, including browser translation and custom prompts.
-    system_message += (
+    output_contract = (
         "\n\n### Required subtitle output contract\n"
         f"Source language: {values['source_lang']} (auto means detect from input). "
         f"Output language: {values['target_lang']}.\n"
@@ -108,6 +109,12 @@ def build_translation_messages(
         "These language and output requirements take precedence over conflicting style instructions."
     )
     user_message = "\n".join(lines)
+    if contract_in_user:
+        # Browser conversations retain the shared instructions. The line count
+        # belongs to this request and must not be inherited from an older batch.
+        user_message = output_contract.strip() + "\n\n" + user_message
+    else:
+        system_message += output_contract
     return system_message, user_message
 
 

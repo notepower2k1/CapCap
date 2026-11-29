@@ -161,7 +161,7 @@ async function sendMessageWithInjection(tabId, message) {
 /**
  * Find or create a matching tab for platform
  */
-async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = true, foreground = false, isolated = false) {
+async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = true, foreground = false, isolated = false, preserveConversation = false) {
   const isChatGPT = platform === "chatgpt";
   const targetDomainPattern = isChatGPT ? ["chatgpt.com", "chat.openai.com"] : ["gemini.google.com"];
   const chatgptTempUrl = "https://chatgpt.com/?temporary-chat=true";
@@ -185,7 +185,7 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
           const matches = targetDomainPattern.some((d) => existingTab.url.includes(d));
           if (matches) {
             // If ChatGPT and requires temporary chat, ensure url has parameter
-            if (isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
+            if (!preserveConversation && isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
               await chrome.tabs.update(existingTab.id, { url: targetUrl, active: true });
               await waitForTabLoad(existingTab.id);
             } else {
@@ -236,7 +236,7 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
         const matches = targetDomainPattern.some((d) => existingTab.url.includes(d));
         if (matches) {
           // If ChatGPT and requires temporary chat, ensure url has parameter
-          if (isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
+          if (!preserveConversation && isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
             await chrome.tabs.update(existingTab.id, { url: targetUrl });
             await waitForTabLoad(existingTab.id);
           }
@@ -634,13 +634,21 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           }
           delete contextSessions[task.platform];
         }
-        const tabId = await getOrCreateTabForPlatform(task.platform, sessionId, temporaryChat, false, !!task.isolated);
+        const tabId = await getOrCreateTabForPlatform(task.platform, sessionId, temporaryChat, false, !!task.isolated, !!task.reuse_chat);
         if (currentTask && currentTask.id === task.id) {
           currentTask.tabId = tabId;
         }
         if (currentTask.canceled || closedSessions.has(sessionId)) throw new Error("Task canceled before submission");
 
-        if (task.new_chat) {
+        let needsFreshChat = !!task.new_chat;
+        if (task.reuse_chat && !needsFreshChat) {
+          const state = await sendMessageWithInjection(tabId, {
+            action: "CAPCAP_CHAT_STATE", platform: task.platform, session_id: sessionId,
+            shared_prompt: task.shared_prompt, prompt_scope: task.prompt_scope, temporary_chat: temporaryChat
+          });
+          needsFreshChat = !state?.can_continue;
+        }
+        if (needsFreshChat) {
           let fresh = await sendMessageWithInjection(tabId, {
             action: "CAPCAP_NEW_CHAT", platform: task.platform, temporary_chat: temporaryChat
           });
@@ -663,6 +671,10 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
         const resp = await sendMessageWithInjection(tabId, {
           action: "CAPCAP_TRANSLATE",
           prompt: task.prompt,
+          reuse_chat: !!task.reuse_chat,
+          shared_prompt: task.shared_prompt,
+          batch_prompt: task.batch_prompt,
+          prompt_scope: task.prompt_scope,
           platform: task.platform,
           temporary_chat: temporaryChat,
           session_id: sessionId,

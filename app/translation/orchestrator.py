@@ -58,6 +58,7 @@ class TranslationOrchestrator:
         status_callback=None,
         is_canceled=None,
         dialogue_context_callback=None,
+        use_speaker_tags: bool = True,
     ) -> TranslationResult:
         if not segments:
             return TranslationResult(success=False, errors=["No segments to translate."], stage="input")
@@ -78,7 +79,7 @@ class TranslationOrchestrator:
                     m = re.match(r"^\[(SPEAKER_\w+|Speaker \w+)\]\s*:?\s*(.*)$", txt, re.IGNORECASE)
                     if m:
                         source_speakers[idx] = m.group(1).strip()
-            has_speakers = any(bool(spk) for spk in source_speakers)
+            has_speakers = use_speaker_tags and any(bool(spk) for spk in source_speakers)
             unique_speakers = sorted(set(spk for spk in source_speakers if spk))
             labeled_count = sum(1 for spk in source_speakers if spk)
             normalized_src = self._normalize_source_language(src_lang)
@@ -885,6 +886,12 @@ class TranslationOrchestrator:
             speaker_batch = batch_item[3] if len(batch_item) > 3 else None
 
             current_guidance = build_rolling_context_guidance(ledger)
+            browser_context = {}
+            if (provider_type or "").strip().lower() in ("browser_ai", "gemini_web", "chatgpt_web"):
+                browser_context = {
+                    "_base_context_guidance": context_guidance,
+                    "_batch_context_guidance": build_rolling_context_guidance(ledger, include_base_context=False),
+                }
 
             batch_result, batch_warnings, provider_name = self._translate_ai_batch(
                 polisher=polisher,
@@ -900,6 +907,7 @@ class TranslationOrchestrator:
                 style_instruction=style_instruction,
                 custom_system_prompt=custom_system_prompt,
                 context_guidance=current_guidance,
+                **browser_context,
                 max_tokens=max_tokens,
                 timeout=batch_timeout,
                 is_canceled=is_canceled,

@@ -70,7 +70,7 @@ def build_advanced_group(gui, left_layout):
     subtitle_card.hide()
     group_layout.addWidget(subtitle_card)
 
-    logs_card, logs_layout = _advanced_block("Logs")
+    logs_layout = group_layout
     logs_layout.addWidget(gui.make_helper_label(
         "Runtime messages are kept here for troubleshooting and bug reports."
     ))
@@ -98,8 +98,6 @@ def build_advanced_group(gui, left_layout):
     logs_actions.addWidget(gui.clear_logs_btn)
     logs_actions.addStretch(1)
     logs_layout.addLayout(logs_actions)
-    group_layout.addWidget(logs_card)
-
     source_card = _build_audio_source_controls(gui)
     audio_layout = getattr(gui, "workflow_audio_layout", None)
     if audio_layout is not None:

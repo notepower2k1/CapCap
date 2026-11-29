@@ -164,6 +164,37 @@ class VideoSummaryUiTests(unittest.TestCase):
             time.sleep(.01)
         self.assertTrue(predicate())
 
+    def test_summary_and_recap_require_original_transcript_even_with_saved_analysis(self):
+        gui = self.host.editor(self.host.source())
+        controller = gui.video_summary_controller
+        controller.refresh()
+        self.assertFalse(controller.generate_btn.isEnabled())
+        self.assertFalse(controller.open_recap_btn.isEnabled())
+        original = [{"start": .42, "end": .8, "text": "Original"}]
+        _, digest = transcript_snapshot(original)
+        controller._show_result({"version": 1, "transcript_digest": digest, "summary": "Saved summary",
+                                 "points": [], "people": []})
+        controller.refresh()
+        self.assertFalse(controller.generate_btn.isEnabled())
+        self.assertFalse(controller.hook_btn.isEnabled())
+        self.assertFalse(controller.open_recap_btn.isEnabled())
+        with patch("ui.controllers.video_summary_controller._SummaryJob") as job, \
+             patch.object(controller.recap_studio.dialog, "show") as show:
+            controller.start()
+            controller.start_hooks()
+            controller.start_recap()
+            controller.recap_studio.open()
+            job.assert_not_called()
+            show.assert_not_called()
+        gui.current_segments = original
+        controller.refresh()
+        self.assertTrue(controller.generate_btn.isEnabled())
+        self.assertTrue(controller.hook_btn.isEnabled())
+        self.assertTrue(controller.open_recap_btn.isEnabled())
+        gui.current_segments = []
+        controller.refresh()
+        self.assertFalse(controller.open_recap_btn.isEnabled())
+
     def test_tab_saves_manual_summary_and_marks_original_edits_stale(self):
         video = self.host.source()
         gui = self.host.editor(video)

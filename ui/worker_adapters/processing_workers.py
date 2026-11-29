@@ -1020,6 +1020,7 @@ class PrepareWorkflowWorker(QThread):
         force_transcription=False,
         asr_options=None,
         subtitle_presentation=None,
+        analyze_dialogue_context=None,
     ):
         super().__init__()
         self.workspace_root = workspace_root
@@ -1043,6 +1044,7 @@ class PrepareWorkflowWorker(QThread):
         self.force_remote_api = bool(force_remote_api)
         self.force_transcription = bool(force_transcription)
         self.subtitle_presentation = subtitle_presentation
+        self.analyze_dialogue_context = analyze_dialogue_context
         self.asr_options = dict(asr_options) if isinstance(asr_options, dict) else asr_options
 
     def run(self):
@@ -1088,6 +1090,7 @@ class PrepareWorkflowWorker(QThread):
                         "whisper_model_name": self.whisper_model_name,
                         "transcription_engine": self.transcription_engine,
                         "speaker_diarization": self.speaker_diarization,
+                        "analyze_dialogue_context": self.analyze_dialogue_context,
                         "speaker_diarization_num_speakers": self.speaker_diarization_num_speakers,
                         "skip_translation": self.skip_translation,
                         "force_transcription": self.force_transcription,
@@ -1130,6 +1133,7 @@ class PrepareWorkflowWorker(QThread):
                     whisper_model_name=self.whisper_model_name,
                     transcription_engine=self.transcription_engine,
                     speaker_diarization=self.speaker_diarization,
+                    analyze_dialogue_context=self.analyze_dialogue_context,
                     speaker_diarization_num_speakers=self.speaker_diarization_num_speakers,
                     skip_translation=self.skip_translation,
                     force_transcription=self.force_transcription,

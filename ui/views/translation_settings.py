@@ -17,7 +17,6 @@ class TranslationSettingsFields:
     model: QLineEdit
     base_url: QLineEdit
     preset: QComboBox
-    auto_context: QCheckBox
     browser_platform: QComboBox
     browser_temp_chat: QCheckBox
     browser_workers: QComboBox
@@ -278,18 +277,6 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
     preset_layout.addWidget(preset_desc_label)
     layout.addLayout(preset_layout)
 
-    auto_context_cb = QCheckBox(t("Auto-detect dialogue context & character pronouns"), content)
-    initial_auto_context = str(
-        settings.value("auto_translation_context", os.getenv("CAPCAP_AUTO_TRANSLATION_CONTEXT", "1"))
-        or os.getenv("CAPCAP_AUTO_TRANSLATION_CONTEXT", "1")
-    ).strip().lower() not in ("0", "false", "no")
-    auto_context_cb.setChecked(initial_auto_context)
-    auto_context_cb.setToolTip(
-        "Analyzes dialogue context and speaker relationships across segments to build character profiles "
-        "and bidirectional pronoun addressing rules (address_rules) for consistent translation."
-    )
-    layout.addWidget(auto_context_cb)
-
     provider_hint = QLabel("Get an API key at https://aistudio.google.com/apikey", content)
     provider_hint.setObjectName("helperLabel")
     provider_hint.setWordWrap(True)
@@ -350,7 +337,6 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
         preset_label.setVisible(is_ai)
         translation_preset_combo.setVisible(is_ai)
         preset_desc_label.setVisible(is_ai)
-        auto_context_cb.setVisible(is_ai)
         test_btn.setVisible(is_ai and not is_browser_ai)
         test_status.setVisible(is_ai and not is_browser_ai)
         model_label.setVisible(is_ai and not is_browser_ai)
@@ -406,7 +392,6 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
         model=model_edit,
         base_url=base_url_edit,
         preset=translation_preset_combo,
-        auto_context=auto_context_cb,
         browser_platform=browser_platform_combo,
         browser_temp_chat=browser_temp_chat_cb,
         browser_workers=browser_workers_combo,

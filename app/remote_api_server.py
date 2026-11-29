@@ -309,7 +309,7 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
                 style_instruction=str(payload.get("style_instruction", "") or ""),
                 status_callback=lambda provider, message: status_updates.append((provider, message)),
                 dialogue_context_callback=dialogue_context.append if payload.get("include_dialogue_context") is True else None,
-                **{key: payload[key] for key in ("custom_system_prompt", "override_provider", "polish_batch_size", "context_guidance") if payload.get(key) is not None},
+                **{key: payload[key] for key in ("custom_system_prompt", "override_provider", "polish_batch_size", "context_guidance", "use_speaker_tags") if payload.get(key) is not None},
             )
         response = {"ok": True, "segments": list(result or []), "translation_status": status_updates}
         if dialogue_context:
@@ -428,6 +428,7 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
                 whisper_model_name=str(payload.get("whisper_model_name", "base") or "base"),
                 transcription_engine=str(payload.get("transcription_engine", "whisper") or "whisper"),
                 speaker_diarization=bool(payload.get("speaker_diarization", False)),
+                analyze_dialogue_context=payload.get("analyze_dialogue_context"),
                 speaker_diarization_num_speakers=int(payload.get("speaker_diarization_num_speakers", -1) or -1),
                 skip_translation=bool(payload.get("skip_translation", False)),
                 force_transcription=bool(payload.get("force_transcription", False)),

@@ -118,12 +118,14 @@ def update_ledger_from_batch(
 def build_rolling_context_guidance(
     ledger: RollingContextLedger,
     preceding_cues: list[tuple[str, str]] | None = None,
+    *,
+    include_base_context: bool = True,
 ) -> str:
     """Format full context injection for batch N, including running ledger and boundary cues."""
     sections: list[str] = []
 
     # 1. Base pre-scan context
-    if ledger.base_context:
+    if include_base_context and ledger.base_context:
         sections.append(ledger.base_context.strip())
 
     # 2. Confirmed address memory from preceding batches

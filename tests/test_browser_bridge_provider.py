@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 import urllib.parse
 import urllib.request
 from unittest.mock import MagicMock, patch
@@ -20,6 +21,7 @@ from app.translation.orchestrator import TranslationOrchestrator
 from app.translation.providers.browser_bridge_provider import (
     BrowserAITimeoutError,
     BrowserBridgePolisherProvider,
+    BrowserBridgeRequestHandler,
     BrowserBridgeServer,
     RemoteBridgeClient,
     ensure_bridge_server_running,
@@ -30,6 +32,24 @@ from app.translation.providers.browser_bridge_provider import (
 
 
 class TestBrowserBridgeServerEndpoints(unittest.TestCase):
+    def test_client_disconnect_during_reply_closes_connection_without_second_response(self):
+        for phase in ("headers", "body"):
+            for error in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                with self.subTest(phase=phase, error=error.__name__):
+                    handler = SimpleNamespace(
+                        command="GET", path="/heartbeat", close_connection=False,
+                        send_response=MagicMock(), send_header=MagicMock(),
+                        _send_cors_headers=MagicMock(), end_headers=MagicMock(),
+                        wfile=MagicMock(), log_message=MagicMock(),
+                    )
+                    target = handler.end_headers if phase == "headers" else handler.wfile.write
+                    target.side_effect = error("Client closed the connection")
+                    BrowserBridgeRequestHandler._send_json(handler, 200, {"ok": True})
+                    handler.send_response.assert_called_once_with(200)
+                    target.assert_called_once()
+                    self.assertTrue(handler.close_connection)
+                    handler.log_message.assert_called_once()
+
     @classmethod
     def setUpClass(cls):
         cls.server = BrowserBridgeServer(port=0)

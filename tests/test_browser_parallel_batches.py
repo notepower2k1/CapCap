@@ -62,7 +62,9 @@ class TestBrowserParallelBatches(unittest.TestCase):
         third_task = self.next_task(third)
         self.assertEqual(third_task["session_id"], second_task["session_id"])
         self.assertTrue(third_task["keep_open"])
-        self.assertTrue(third_task["new_chat"])
+        self.assertFalse(third_task["new_chat"])
+        self.assertTrue(third_task["reuse_chat"])
+        self.assertEqual(third_task["shared_prompt"], second_task["shared_prompt"])
         self.assertEqual(self.server.get_sync_state()["completed_cues"], 1)
         self.server.record_task_result(first_task["id"], True, text="1. first")
         self.assertEqual(first.result(timeout=3)[0], ["first"])
@@ -82,6 +84,46 @@ class TestBrowserParallelBatches(unittest.TestCase):
         self.assertEqual(cleanup["session_id"], task["session_id"])
         self.assertTrue(cleanup["close_owned"])
         self.assertEqual(cleanup["type"], "cleanup_session")
+
+    def test_sequential_batches_keep_shared_rules_separate_from_boundary_updates(self):
+        orchestrator = TranslationOrchestrator()
+        self.provider.parallel_batches = False
+        batches = [(["first source", "second source"], None, 1024, None),
+                   (["third source"], None, 1024, None)]
+        with patch.dict(os.environ, {"CAPCAP_BROWSER_AI_WORKERS": "1"}), patch.object(
+            orchestrator, "_build_ai_batches", return_value=(batches, False)
+        ):
+            future = self.pool.submit(
+                orchestrator._run_ai_batches, polisher=self.provider, provider_type="browser_ai",
+                source_texts=["first source", "second source", "third source"], translated_texts=None,
+                src_lang="en", target_lang="vi", style_instruction="", polish_batch_size=2,
+                context_guidance="Approved character rules",
+            )
+            first = self.next_task(future)
+            self.assertIn("Approved character rules", first["shared_prompt"])
+            self.assertIn("Return exactly 2 numbered lines", first["batch_prompt"])
+            self.server.record_task_result(first["id"], True, text="1. first translation\n2. second translation")
+            second = self.next_task(future)
+            self.assertEqual(first["session_id"], second["session_id"])
+            self.assertEqual(first["shared_prompt"], second["shared_prompt"])
+            self.assertIn("second translation", second["batch_prompt"])
+            self.assertIn("Return exactly 1 numbered lines", second["batch_prompt"])
+            self.assertNotIn("Approved character rules", second["batch_prompt"])
+            self.server.record_task_result(second["id"], True, text="1. third translation")
+            self.assertEqual(future.result(timeout=3)[0], ["first translation", "second translation", "third translation"])
+
+    def test_new_translation_run_resets_prompt_scope_even_when_worker_is_reused(self):
+        first = self.pool.submit(self.batch, 1)
+        first_task = self.next_task(first)
+        self.server.record_task_result(first_task["id"], True, text="1. first")
+        first.result(timeout=3)
+        self.provider.begin_batch_requests()
+        second = self.pool.submit(self.batch, 2)
+        second_task = self.next_task(second)
+        self.assertEqual(first_task["session_id"], second_task["session_id"])
+        self.assertNotEqual(first_task["prompt_scope"], second_task["prompt_scope"])
+        self.server.record_task_result(second_task["id"], True, text="1. second")
+        second.result(timeout=3)
 
     def test_cancel_pending_stops_both_workers_without_retrying(self):
         futures = [self.pool.submit(self.batch, i, max_retries=2) for i in (1, 2)]

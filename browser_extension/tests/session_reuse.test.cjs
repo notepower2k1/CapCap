@@ -8,6 +8,9 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
   rereadText = '1. First\n2. Second' } = {}) {
   const tabs = new Map();
   const sentTo = [];
+  const sentMessages = [];
+  const chatStates = new Map();
+  const updatedTabs = [];
   const closedWindows = [];
   const closedTabs = [];
   const replies = new Map();
@@ -39,7 +42,11 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
         onUpdated: { addListener(fn) { queueMicrotask(() => fn(created, { status: 'complete' }, tabs.get(created))); }, removeListener() {} },
         get: async id => { if (!tabs.has(id)) throw Error('No tab'); return tabs.get(id); },
         query: async () => [...tabs.values()],
-        update: async (id, changes) => { Object.assign(tabs.get(id), changes); return tabs.get(id); },
+        update: async (id, changes) => {
+          updatedTabs.push({ id, changes });
+          Object.assign(tabs.get(id), changes);
+          return tabs.get(id);
+        },
         create: async ({ url }) => {
           const id = ++created;
           const tab = { id, windowId: 100, url, status: 'complete' };
@@ -48,19 +55,29 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
         },
         remove: async id => { closedTabs.push(id); tabs.delete(id); },
         sendMessage: async (id, message) => {
+          if (message.action === 'CAPCAP_CHAT_STATE') {
+            const state = chatStates.get(id);
+            return { can_continue: !!state && state.session_id === message.session_id &&
+              state.shared_prompt === message.shared_prompt && state.prompt_scope === message.prompt_scope };
+          }
           if (message.action === 'CAPCAP_READ_REPLY') {
             rereads.push(message.task_id);
             return { success: true, text: rereadText };
           }
           if (message.action === 'CAPCAP_NEW_CHAT') {
             freshChats.push(id);
+            chatStates.delete(id);
             return { success: !failNewChat, error: failNewChat ? 'Cannot verify fresh chat' : '' };
           }
           if (message.action === 'CAPCAP_ABORT') aborted.push(id);
           if (message.action === 'CAPCAP_TRANSLATE') {
             if (disconnectedFirstTab && id === 1) throw Error('Receiving end does not exist');
             sentTo.push(id);
-            if (holdReplies) return new Promise(resolve => replies.set(id, resolve));
+            sentMessages.push(message);
+            const result = holdReplies ? await new Promise(resolve => replies.set(id, resolve))
+              : { success: true, text: 'AI response' };
+            if (result.success && message.reuse_chat) chatStates.set(id, message);
+            return result;
           }
           return { success: true, text: 'AI response' };
         }
@@ -89,7 +106,7 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
     id, type: 'translate', session_id: id, operation, platform, temporary_chat: true, prompt: 'Test'
   });
   return {
-    task, tabs, sentTo, closedWindows, closedTabs, replies, results, aborted, stored, freshChats, rereads,
+    task, tabs, sentTo, sentMessages, updatedTabs, closedWindows, closedTabs, replies, results, aborted, stored, freshChats, rereads,
     created: () => created, ...context.bridgeTest,
     progress: id => messageListener({ type: 'CAPCAP_PROGRESS', phase: 'generating', chars: 42 }, { tab: { id } }, () => {})
   };
@@ -263,13 +280,13 @@ test('diagnostics inspect assigned tabs and leave unrelated tabs alone', async (
 
 for (const platform of ['chatgpt', 'gemini']) {
   for (const mode of ['window', 'foreground']) {
-    test(`${platform}/${mode}: four workers reuse windows over three waves with fresh chats`, async () => {
+    test(`${platform}/${mode}: four workers retain their conversations across three waves`, async () => {
       const env = setup({ mode, holdReplies: true });
       env.tabs.set(99, { id: 99, url: 'https://chatgpt.com/' });
       for (let wave = 0; wave < 3; wave++) {
         const jobs = Array.from({length: 4}, (_, i) => env.executeTask({
           ...batchTask(`wave-${wave}-${i}`, platform), session_id: `worker-${i}`,
-          keep_open: true, new_chat: true
+          keep_open: true, reuse_chat: true, shared_prompt: 'Approved rules', batch_prompt: `wave-${wave}-${i}`
         }));
         await flush();
         assert.equal(env.created(), 4);
@@ -279,8 +296,10 @@ for (const platform of ['chatgpt', 'gemini']) {
         await Promise.all(jobs);
         assert.equal(env.tabs.size, 5);
       }
-      assert.equal(env.freshChats.length, 12);
+      assert.equal(env.freshChats.length, 4);
       assert.equal(env.sentTo.length, 12);
+      assert.ok(env.sentMessages.every(message => message.shared_prompt === 'Approved rules'));
+      assert.ok(env.sentMessages.every(message => typeof message.batch_prompt === 'string'));
       assert.equal(env.closedWindows.length + env.closedTabs.length, 0);
       for (let i = 0; i < 4; i++) await env.executeTask({
         id: `cleanup-${i}`, type: 'cleanup_session', session_id: `worker-${i}`, close_owned: true
@@ -324,3 +343,36 @@ test('malformed completed output is read again from the same task without resend
   assert.deepEqual(env.rereads, ['first']);
   assert.equal(env.results[0].text, '1. First\n2. Second');
 });
+
+for (const platform of ['chatgpt', 'gemini']) {
+  test(`${platform}: retry, changed rules and a replaced tab reinitialize in the same worker`, async () => {
+    const env = setup();
+    const task = { ...batchTask('first', platform), session_id: 'worker-one',
+      keep_open: true, reuse_chat: true, shared_prompt: 'Rules A', batch_prompt: 'First batch' };
+    await env.executeTask(task);
+    await env.executeTask({ ...task, id: 'second', batch_prompt: 'Second batch' });
+    assert.equal(env.freshChats.length, 1);
+    await env.executeTask({ ...task, id: 'retry', new_chat: true });
+    assert.equal(env.freshChats.length, 2);
+    await env.executeTask({ ...task, id: 'changed', shared_prompt: 'Rules B' });
+    assert.equal(env.freshChats.length, 3);
+    assert.equal(env.created(), 1);
+    env.tabs.clear();
+    await env.executeTask({ ...task, id: 'replacement', shared_prompt: 'Rules B' });
+    assert.equal(env.freshChats.length, 4);
+    assert.equal(env.created(), 2);
+  });
+}
+
+for (const mode of ['window', 'foreground']) {
+  test(`chatgpt/${mode}: a continuation does not navigate away from the assigned conversation URL`, async () => {
+    const env = setup({ mode });
+    const task = { ...batchTask('first'), session_id: 'worker-one',
+      keep_open: true, reuse_chat: true, shared_prompt: 'Rules', batch_prompt: 'Batch' };
+    await env.executeTask(task);
+    env.tabs.get(1).url = 'https://chatgpt.com/c/current-conversation';
+    await env.executeTask({ ...task, id: 'second' });
+    assert.equal(env.freshChats.length, 1);
+    assert.equal(env.updatedTabs.filter(update => update.changes.url).length, 0);
+  });
+}

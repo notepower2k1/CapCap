@@ -535,17 +535,18 @@ class SubtitlePresentationUiTests(unittest.TestCase):
         controller.cfg.update(language="en", secondary_preset_id="general_default", secondary_prompt="Secondary custom")
         dialog = MagicMock(selected_provider="openai", selected_preset_id="general_default",
                            selected_prompt="Revised secondary custom", selected_batch_size=40,
-                           selected_auto_context=True, selected_review_context=True)
+                           selected_use_context=True)
         dialog.exec.return_value = QDialog.Accepted
         with patch("ui.controllers.subtitle_controller.TranslationPromptDialog", return_value=dialog) as factory, \
-                patch.object(gui.subtitle_controller, "_extract_and_review_context", return_value="Confirmed secondary rules") as review:
+                patch("services.project_service.ProjectService.load_dialogue_context", return_value="Confirmed character rules") as review:
             options = controller.review_translation()
         self.assertEqual(factory.call_args.kwargs["target_lang"], "en")
         self.assertEqual(factory.call_args.kwargs["custom_prompt"], "Secondary custom")
         self.assertIs(factory.call_args.kwargs["persist_preset"], False)
-        self.assertEqual(review.call_args.kwargs["target_lang"], "en")
+        review.assert_called_once_with(gui.current_project_state.project_root)
         self.assertEqual(controller.cfg["secondary_prompt"], "Revised secondary custom")
-        self.assertEqual(options, dict(override_provider="openai", polish_batch_size=40, context_guidance="Confirmed secondary rules"))
+        self.assertEqual(options, dict(override_provider="openai", polish_batch_size=40,
+                                      context_guidance="Confirmed character rules", use_speaker_tags=True))
         with patch("ui.controllers.subtitle_controller.TranslationPromptDialog", return_value=dialog):
             dialog.exec.return_value = QDialog.Rejected
             self.assertIsNone(controller.review_translation())
@@ -643,7 +644,7 @@ class SubtitlePresentationUiTests(unittest.TestCase):
         prompt = "Translate to {{target_lang}} for a documentary."
         dialog = MagicMock(selected_provider="openai", selected_preset_id="general_default",
                            selected_prompt=prompt, selected_batch_size=40,
-                           selected_auto_context=False, selected_review_context=False)
+                           selected_use_context=False)
         dialog.exec.return_value = QDialog.Accepted
         with patch("ui.controllers.subtitle_controller.TranslationPromptDialog", return_value=dialog):
             controller.review_translation()
@@ -761,7 +762,7 @@ class SubtitlePresentationUiTests(unittest.TestCase):
             self.assertEqual({dialog.preset_combo.itemData(i) for i in range(dialog.preset_combo.count())},
                              {preset["id"] for preset in load_translation_presets()})
             dialog.preset_combo.setCurrentIndex(dialog.preset_combo.findData("en_movie_casual"))
-            dialog.auto_context_cb.setChecked(False)
+            dialog.use_context_cb.setChecked(False)
             dialog._on_translate()
             return QDialog.Accepted
         with patch.object(TranslationPromptDialog, "exec", new=accept):

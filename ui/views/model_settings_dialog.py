@@ -913,10 +913,6 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 "OPENAI_BASE_URL": new_base_url or "https://api.openai.com/v1/",
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
-        new_auto_context = "1" if translation_fields.auto_context.isChecked() else "0"
-        gui.settings.setValue("auto_translation_context", new_auto_context)
-        os.environ["CAPCAP_AUTO_TRANSLATION_CONTEXT"] = new_auto_context
-        updates["CAPCAP_AUTO_TRANSLATION_CONTEXT"] = new_auto_context
 
     updates.update(_engine_updates)
     updates.update(asr_env_updates)

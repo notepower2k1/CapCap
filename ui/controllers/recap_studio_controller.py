@@ -281,7 +281,7 @@ class RecapStudioController(QObject):
     def open(self):
         self.owner.refresh()
         source = self.gui.video_path_edit.text().strip()
-        if not source or not self.owner.project_root:
+        if not source or not self.owner.project_root or not self.owner.open_recap_btn.isEnabled():
             return
         if not self.dialog.isVisible():
             self._restore_preview_on_open = True

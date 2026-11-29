@@ -47,12 +47,18 @@ class BrowserBridgeRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, status_code: int, data: dict):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self._send_cors_headers()
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self._send_cors_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError as exc:
+            # An extension poll/heartbeat may be aborted while its reply is
+            # being written. The connection cannot carry a second 500 response.
+            self.close_connection = True
+            self.log_message("Client disconnected during %s %s (%s)", self.command, self.path, type(exc).__name__)
 
     def _read_json_body(self) -> dict:
         try:
@@ -619,6 +625,7 @@ class BrowserBridgePolisherProvider:
         self._parallel_completed_cues = 0
         self._parallel_stopping = False
         self._worker_sessions = {}
+        self._prompt_scope = uuid.uuid4().hex
         self._bridge_server = bridge_server
 
     def _get_server(self) -> BrowserBridgeServer | RemoteBridgeClient:
@@ -664,6 +671,7 @@ class BrowserBridgePolisherProvider:
         with self._pending_lock:
             self._parallel_stopping = False
             self._parallel_completed_cues = 0
+            self._prompt_scope = uuid.uuid4().hex
             if self.parallel_batches:
                 self._get_server().update_sync_state(completed_cues=0, progress_percent=0)
 
@@ -719,8 +727,14 @@ class BrowserBridgePolisherProvider:
                     "session_id": session_id,
                     "isolated": isolated,
                     "keep_open": isolated,
-                    "new_chat": pooled or fresh_chat,
+                    "new_chat": bool(fresh_chat),
                     "prompt": prompt,
+                    # Keep the complete prompt for older extensions. Updated
+                    # content scripts omit shared rules only after verifying
+                    # that the same conversation has already received them.
+                    **({"reuse_chat": True, "shared_prompt": s_clean, "batch_prompt": u_clean,
+                        "prompt_scope": self._prompt_scope}
+                       if operation == "batch" else {}),
                     "operation": operation,
                     "expected_cues": expected_cues,
                     **({"json_reply_key": json_reply_key} if json_reply_key else {}),
@@ -729,7 +743,8 @@ class BrowserBridgePolisherProvider:
             )
             self._pending_task_ids.add(task_id)
         print(f"[Browser AI] Dispatch task={task_id} session={session_id} platform={self.platform} "
-              f"operation={operation} fresh_chat={pooled or fresh_chat} expected_cues={expected_cues} timeout={timeout}s", flush=True)
+              f"operation={operation} fresh_chat={bool(fresh_chat)} reuse_chat={operation == 'batch'} "
+              f"expected_cues={expected_cues} timeout={timeout}s", flush=True)
         try:
             task_wait_start = time.monotonic()
             while not event.wait(timeout=0.2):
@@ -882,8 +897,11 @@ class BrowserBridgePolisherProvider:
             target_lang=target_lang,
             style_instruction=style_instruction,
             custom_system_prompt=custom_system_prompt,
-            context_guidance=context_guidance,
+            context_guidance=kwargs.get("_base_context_guidance", context_guidance),
         )
+        batch_context = str(kwargs.get("_batch_context_guidance") or "").strip()
+        if batch_context:
+            user_msg = batch_context + "\n\n" + user_msg
 
         last_error = ""
         last_exc = None
@@ -970,6 +988,7 @@ class BrowserBridgePolisherProvider:
                                 batch_number=batch_number, total_batches=total_batches,
                                 start_offset=start_offset + lo, total_cues=total_cues,
                                 _no_split=True, _fresh_chat=True, _defer_progress=True,
+                                **{key: kwargs[key] for key in ("_base_context_guidance", "_batch_context_guidance") if key in kwargs},
                             )
                             recovered.extend(result)
                         with self._pending_lock:
@@ -1024,4 +1043,5 @@ class BrowserBridgePolisherProvider:
             style_instruction=style_instruction,
             custom_system_prompt=custom_system_prompt,
             context_guidance=context_guidance,
+            contract_in_user=True,
         )

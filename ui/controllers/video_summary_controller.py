@@ -185,9 +185,12 @@ class VideoSummaryController(QObject):
         self.stale = self.result is not None and self.result["transcript_digest"] != digest
         self.generate_btn.setEnabled(bool(rows and self.project_root and not busy))
         self.generate_btn.setText(t("Summarize again") if self.result else t("Create summary"))
-        self.hook_btn.setEnabled(bool(self.result and not self.stale and not busy))
+        self.hook_btn.setEnabled(bool(rows and self.result and not self.stale and not busy))
         draft = self.recap.draft
-        self.open_recap_btn.setEnabled(bool(self.project_root and (self.result or draft)))
+        self.open_recap_btn.setEnabled(bool(rows and self.project_root and (self.result or draft)))
+        prerequisite = "" if rows else t("Create or import a transcript first.")
+        self.generate_btn.setToolTip(prerequisite)
+        self.open_recap_btn.setToolTip(prerequisite)
         evidence_is_current = draft is None or draft["transcript_digest"] == digest
         recap_stale = draft is not None and (
             not evidence_is_current or self.result is None
@@ -234,6 +237,7 @@ class VideoSummaryController(QObject):
         self._load_project()
         rows, digest = transcript_snapshot(self.gui.current_segments or [])
         if not rows or not self.project_root:
+            self._update_status(rows, digest)
             return
         hooks = task == "hooks"
         recap = task == "recap"

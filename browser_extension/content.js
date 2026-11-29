@@ -13,6 +13,9 @@
   // Task abort state
   let abortRequested = false;
   let completedReply = null;
+  // Page-local state deliberately disappears on reload/navigation. A desktop
+  // session ID alone is not proof that the web conversation still has its rules.
+  let translationMemory = null;
 
   // Helper: Report progress back to background service for popup/debugging visibility
   function reportProgress(phase, details = {}) {
@@ -879,7 +882,25 @@
     throw new Error("Cannot verify empty chat. No prompt was sent.");
   }
 
+  function canContinueTranslation(request) {
+    if (!translationMemory || translationMemory.sessionId !== request.session_id ||
+        translationMemory.promptScope !== request.prompt_scope ||
+        translationMemory.platform !== request.platform ||
+        translationMemory.sharedPrompt !== request.shared_prompt ||
+        translationMemory.temporaryChat !== (request.temporary_chat !== false) ||
+        translationMemory.url !== location.href) return false;
+    const api = request.platform === 'chatgpt' ? ChatGPT : Gemini;
+    const node = api.latestReply();
+    return !!node && node.isConnected && node === translationMemory.node &&
+      node.textContent === translationMemory.replyText && !api.isGenerating() &&
+      (request.platform === 'chatgpt' || request.temporary_chat === false || Gemini.isTemporaryChat());
+  }
+
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.action === "CAPCAP_CHAT_STATE") {
+      sendResponse({ can_continue: canContinueTranslation(request) });
+      return false;
+    }
     if (request.action === "CAPCAP_READ_REPLY") {
       const api = request.platform === 'chatgpt' ? ChatGPT : Gemini;
       const node = api.latestReply();
@@ -895,6 +916,8 @@
     }
     if (request.action === "CAPCAP_NEW_CHAT") {
       abortRequested = false;
+      translationMemory = null;
+      completedReply = null;
       (async () => {
         try {
           await startFreshChat(request.platform, request.temporary_chat !== false);
@@ -909,6 +932,7 @@
 
     if (request.action === "CAPCAP_ABORT") {
       abortRequested = true;
+      translationMemory = null;
       sendResponse({ ok: true });
       return false;
     }
@@ -919,6 +943,8 @@
     }
 
     if (request.action === "CAPCAP_CLEANUP_CHAT") {
+      translationMemory = null;
+      completedReply = null;
       (async () => {
         try {
           if (window.location.hostname.includes("gemini.google.com")) {
@@ -935,6 +961,11 @@
     if (request.action === "CAPCAP_TRANSLATE") {
       abortRequested = false;
       completedReply = null;
+      const reuseEnabled = request.reuse_chat && typeof request.shared_prompt === 'string' &&
+        typeof request.batch_prompt === 'string' && !!request.session_id;
+      const continuing = reuseEnabled && canContinueTranslation(request);
+      const prompt = continuing ? request.batch_prompt : request.prompt;
+      translationMemory = null;
       const isChatGPT =
         request.platform === "chatgpt" ||
         window.location.hostname.includes("chatgpt.com") ||
@@ -946,13 +977,22 @@
         try {
           let resultText = "";
           if (isChatGPT) {
-            resultText = await ChatGPT.typeAndSend(request.prompt, platform, jsonReplyKey);
+            resultText = await ChatGPT.typeAndSend(prompt, platform, jsonReplyKey);
           } else {
-            resultText = await Gemini.typeAndSend(request.prompt, platform, request.temporary_chat !== false, jsonReplyKey);
+            resultText = await Gemini.typeAndSend(prompt, platform, request.temporary_chat !== false, jsonReplyKey);
           }
 
+          if (abortRequested) throw new Error("Translation canceled.");
           completedReply = { taskId: request.task_id, node: isChatGPT ? ChatGPT.latestReply() : Gemini.latestReply(), jsonReplyKey };
-          sendResponse({ success: true, text: resultText, diagnostics: `visibility=${document.visibilityState} focused=${document.hasFocus()} generating=false` });
+          if (reuseEnabled && resultText) {
+            translationMemory = {
+              sessionId: request.session_id, platform, sharedPrompt: request.shared_prompt,
+              promptScope: request.prompt_scope,
+              temporaryChat: request.temporary_chat !== false, node: completedReply.node,
+              replyText: completedReply.node?.textContent, url: location.href
+            };
+          }
+          sendResponse({ success: true, text: resultText, diagnostics: `visibility=${document.visibilityState} focused=${document.hasFocus()} generating=false prompt_mode=${continuing ? 'continuation' : 'full'} prompt_chars=${String(prompt || '').length} saved_prompt_chars=${continuing ? request.shared_prompt.length : 0}` });
         } catch (err) {
           console.error("[CapCap Content] Translation error:", err);
           reportProgress("error", {

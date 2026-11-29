@@ -196,6 +196,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.project_bridge = GUIProjectBridge(self.project_service)
         self.voice_catalog_service = VoiceCatalogService(self.workspace_root)
         self.subtitle_controller = SubtitleController(self)
+        from controllers.character_controller import CharacterController
+        self.character_controller = CharacterController(self)
         self.pipeline_controller = PipelineController(self)
         self.preview_controller = PreviewController(self)
         self.current_project_state = None
@@ -1812,9 +1814,10 @@ class VideoTranslatorGUI(QMainWindow):
             key=self._speaker_sort_key,
         )
 
-    @staticmethod
-    def _speaker_display_name(speaker: str, position: int) -> str:
-        """Use stable automatic labels; diarization IDs remain internal."""
+    def _speaker_display_name(self, speaker: str, position: int) -> str:
+        name = self._speaker_voice_assignments().get(speaker, {}).get("name")
+        if name:
+            return str(name)
         if 0 <= position < 26:
             return f"Speaker {chr(ord('A') + position)}"
         return f"Speaker {position + 1}"
@@ -1935,170 +1938,9 @@ class VideoTranslatorGUI(QMainWindow):
         return entries
 
     def refresh_detected_speakers_section(self) -> None:
-        card = getattr(self, "detected_speakers_card", None)
-        layout = getattr(self, "detected_speakers_list_layout", None)
-        if card is None or layout is None:
-            return
-        # Voice catalog initialization happens during UI construction, before
-        # a project (and therefore the segment lists) necessarily exists.
-        segments = list(
-            getattr(self, "current_translated_segments", None)
-            or getattr(self, "current_segments", None)
-            or []
-        )
-        speakers = self._detected_speaker_ids()
-        while layout.count():
-            item = layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-        card.setVisible(bool(speakers))
-        if not speakers:
-            if hasattr(self, "timeline"):
-                self.timeline.set_highlighted_speaker("")
-            return
-        assignments = self._speaker_voice_assignments()
-        for position, speaker in enumerate(speakers):
-            entry = dict(assignments.get(speaker, {}) or {})
-            display_name = self._speaker_display_name(speaker, position)
-            segment_count = sum(
-                1 for segment in segments
-                if str(segment.get("speaker", "") or "").strip() == speaker
-            )
-            row = QFrame()
-            row.setObjectName("statusCard")
-            row_layout = QVBoxLayout(row)
-            row_layout.setContentsMargins(9, 8, 9, 8)
-            row_layout.setSpacing(6)
-            header = QHBoxLayout()
-            indicator = QLabel()
-            indicator.setFixedSize(12, 12)
-            indicator.setStyleSheet(
-                f"background: {self._speaker_timeline_color_hex(speaker)}; border-radius: 6px; border: 1px solid #dcecff;"
-            )
-            header.addWidget(indicator)
-            speaker_label = QLabel(display_name)
-            speaker_label.setObjectName("speakerNameLabel")
-            speaker_label.setToolTip(t("Timeline ID: {speaker}", speaker=speaker))
-            header.addWidget(speaker_label)
-            speaker_id_label = QLabel(f"· {speaker}")
-            speaker_id_label.setObjectName("speakerIdLabel")
-            speaker_id_label.setTextFormat(Qt.PlainText)
-            speaker_id_label.setStyleSheet("color: #9fb3ca; font-size: 11px;")
-            speaker_id_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            header.addWidget(speaker_id_label, 1)
-            header.addWidget(QLabel(t("{count} segment(s)", count=segment_count)))
-            row_layout.addLayout(header)
-            filter_row = QHBoxLayout()
-            filter_row.setSpacing(6)
-
-            engine_box = QVBoxLayout()
-            engine_box.setSpacing(2)
-            engine_box.addWidget(QLabel(t("Engine")))
-            engine_combo = QComboBox()
-            engine_combo.addItems(["All", "Piper", "VieNeu", "OmniVoice", "CapCut", "ElevenLabs"])
-            saved_engine = str(entry.get("voice_engine_filter", "All") or "All").strip()
-            eng_map = {"all": "All", "piper": "Piper", "vieneu": "VieNeu", "capcut": "CapCut", "omnivoice": "OmniVoice", "elevenlabs": "ElevenLabs"}
-            engine_combo.setCurrentText(eng_map.get(saved_engine.lower(), "All"))
-            engine_box.addWidget(engine_combo)
-            filter_row.addLayout(engine_box, 1)
-
-            gender_box = QVBoxLayout()
-            gender_box.setSpacing(2)
-            gender_box.addWidget(QLabel(t("Voice type")))
-            gender_combo = QComboBox()
-            gender_combo.addItems(["Any", "Male", "Female"])
-            saved_gender = str(entry.get("voice_gender_filter", "Any") or "Any").strip().title()
-            gender_combo.setCurrentText(saved_gender if saved_gender in {"Any", "Male", "Female"} else "Any")
-            gender_box.addWidget(gender_combo)
-            filter_row.addLayout(gender_box, 1)
-
-            row_layout.addLayout(filter_row)
-            row_layout.addWidget(QLabel(t("Voice")))
-            voice_combo = QComboBox()
-            watch_capcut_selection(voice_combo)
-            assigned_voice = str(entry.get("voice", "") or "")
-            row_layout.addWidget(voice_combo)
-
-            def _refresh_speaker_voice_combo(
-                *,
-                combo=voice_combo,
-                engine_filter=engine_combo,
-                gender_filter=gender_combo,
-                assigned=assigned_voice,
-            ):
-                # ``"Use default voice"`` intentionally has an empty value;
-                # do not fall back to the original assignment in that case.
-                current_assigned = (
-                    str(combo.currentData() or "")
-                    if combo.count()
-                    else str(assigned or "")
-                )
-                combo.blockSignals(True)
-                combo.clear()
-                combo.addItem("Use default voice", "")
-                for label, value in self._voice_display_entries(
-                    gender=current_source_text(gender_filter),
-                    engine=current_source_text(engine_filter),
-                    include_voice=current_assigned,
-                ):
-                    combo.addItem(label, value)
-                voice_index = combo.findData(current_assigned)
-                combo.setCurrentIndex(voice_index if voice_index >= 0 else 0)
-                combo.blockSignals(False)
-
-            _refresh_speaker_voice_combo()
-            voice_combo.currentIndexChanged.connect(
-                lambda _index, sp=speaker, combo=voice_combo: self._save_speaker_voice_assignment(
-                    sp, voice=str(combo.currentData() or "")
-                )
-            )
-            engine_combo.currentTextChanged.connect(
-                lambda value, sp=speaker, refresh=_refresh_speaker_voice_combo: (
-                    self._save_speaker_voice_assignment(sp, voice_engine_filter=value),
-                    refresh(),
-                )
-            )
-            gender_combo.currentTextChanged.connect(
-                lambda value, sp=speaker, refresh=_refresh_speaker_voice_combo: (
-                    self._save_speaker_voice_assignment(sp, voice_gender_filter=value),
-                    refresh(),
-                )
-            )
-            voice_combo.activated.connect(
-                lambda _index, sp=speaker: self.highlight_timeline_speaker(sp)
-            )
-            reassign_row = QHBoxLayout()
-            reassign_row.setContentsMargins(0, 0, 0, 0)
-            reassign_row.setSpacing(6)
-            reassign_row.addWidget(QLabel(t("Move all to")))
-            reassign_combo = QComboBox()
-            for target_position, target_speaker in enumerate(speakers):
-                if target_speaker != speaker:
-                    reassign_combo.addItem(
-                        f"{self._speaker_display_name(target_speaker, target_position)} · {target_speaker}",
-                        target_speaker,
-                    )
-            reassign_button = QPushButton(t("Apply"))
-            reassign_button.setToolTip(
-                t("Reassign every {name} subtitle segment to the selected speaker.", name=display_name)
-            )
-            has_target = reassign_combo.count() > 0
-            reassign_combo.setEnabled(has_target)
-            reassign_button.setEnabled(has_target)
-            reassign_button.clicked.connect(
-                lambda _checked=False, source=speaker, combo=reassign_combo: self.reassign_all_speaker_segments(
-                    source, str(combo.currentData() or "")
-                )
-            )
-            reassign_row.addWidget(reassign_combo, 1)
-            reassign_row.addWidget(reassign_button)
-            row_layout.addLayout(reassign_row)
-            row.mousePressEvent = lambda event, sp=speaker, original=row.mousePressEvent: (
-                self.toggle_timeline_speaker_highlight(sp), original(event)
-            )[-1]
-            layout.addWidget(row)
-            localize_widget_tree(row)
-        layout.addStretch()
+        controller = getattr(self, "character_controller", None)
+        if controller is not None:
+            controller.refresh()
 
     def highlight_timeline_speaker(self, speaker: str) -> None:
         if hasattr(self, "timeline"):
@@ -2157,6 +1999,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._refresh_speaker_subtitle_colors_if_needed()
         self.refresh_detected_speakers_section()
         self.persist_current_timeline_project_data()
+        if hasattr(self, "character_controller"):
+            self.character_controller.labels_changed()
 
     def reassign_all_speaker_segments(self, source_speaker: str, target_speaker: str) -> None:
         """Move every cue from one diarized speaker to another."""
@@ -2189,6 +2033,8 @@ class VideoTranslatorGUI(QMainWindow):
             f"[Diarization] Reassigned {len(changed_indexes)} segment(s) "
             f"from {source_speaker} to {target_speaker}."
         )
+        if hasattr(self, "character_controller"):
+            self.character_controller.labels_changed()
 
     def on_voice_tier_changed(self):
         mode = self.get_output_mode_key() if hasattr(self, "output_mode_combo") else "both"
@@ -5763,8 +5609,6 @@ class VideoTranslatorGUI(QMainWindow):
             return
         engine = self.get_transcription_engine()
         available = engine != "ocr"
-        if not available:
-            checkbox.setChecked(False)
         checkbox.setEnabled(available)
         checkbox.setVisible(available)
         if card is not None:
@@ -5865,6 +5709,7 @@ class VideoTranslatorGUI(QMainWindow):
         return {
             "media": {"enabled": True, "reason": ""},
             "language": {"enabled": has_video, "reason": "Select a video first to transcribe and translate."},
+            "characters": {"enabled": has_video, "reason": "Select a video first to analyze characters."},
             "voice": {"enabled": has_video, "reason": "Select a video first to configure voice and audio."},
             "style": {"enabled": has_video, "reason": "Select a video first to style subtitle output."},
             "filter": {"enabled": has_video, "reason": "Select a video first to preview and apply filters."},
@@ -5876,7 +5721,7 @@ class VideoTranslatorGUI(QMainWindow):
     def update_workflow_availability(self):
         states = self._workflow_dependency_state()
         current_index = int(self.left_panel_stack.currentIndex()) if hasattr(self, "left_panel_stack") else 0
-        page_order = ["media", "audio", "language", "voice", "style", "layout", "summary", "advanced"]
+        page_order = ["media", "audio", "language", "characters", "voice", "style", "layout", "summary", "advanced"]
 
         for page_key, state in states.items():
             container = getattr(self, "workflow_page_containers", {}).get(page_key) if hasattr(self, "workflow_page_containers") else None
@@ -15279,6 +15124,9 @@ class VideoTranslatorGUI(QMainWindow):
             state = getattr(self, "current_project_state", None)
             path = ProjectService.dialogue_context_path(getattr(state, "project_root", ""))
             button.setVisible(os.path.isfile(path))
+        controller = getattr(self, "character_controller", None)
+        if controller is not None:
+            controller.refresh()
 
     def refresh_ui_state(self):
         """Basic enable/disable rules to guide user flow."""
@@ -15319,7 +15167,7 @@ class VideoTranslatorGUI(QMainWindow):
 
         self.transcribe_btn.setEnabled(a_ok)
         self.translate_btn.setEnabled(bool(self.transcript_text.toPlainText().strip()))
-        if hasattr(self, "view_dialogue_context_btn"):
+        if hasattr(self, "character_controller"):
             self.refresh_saved_dialogue_context_button()
         self.apply_translated_btn.setEnabled(translation_ready and has_translated_text)
         if hasattr(self, "rewrite_translation_btn"):
@@ -16400,6 +16248,8 @@ class VideoTranslatorGUI(QMainWindow):
             self._apply_reading_rhythm_fit(rhythm_fit)
 
         if voice_track and os.path.exists(voice_track):
+            if self.current_project_state is not None:
+                self.current_project_state.set_setting("character_voice_dirty_cues", [])
             self.last_voice_vi_path = voice_track
             self.processed_artifacts["voice_vi"] = voice_track
             self.update_project_artifact("voice_vi", voice_track)
@@ -16513,6 +16363,8 @@ class VideoTranslatorGUI(QMainWindow):
 
     def smart_generate(self):
         if getattr(self, "_pipeline_active", False):
+            return
+        if getattr(getattr(self, "character_controller", None), "busy", False) is True:
             return
         has_subtitles = bool(self.current_segments)
         has_translated = bool(self.current_translated_segments and self.translated_text.toPlainText().strip())
@@ -17251,6 +17103,7 @@ class VideoTranslatorGUI(QMainWindow):
             "_secondary_subtitle_worker",
             "rewrite_translation_thread",
             "prepare_workflow_thread",
+            "character_analysis_thread",
             "export_thread",
             "quick_preview_thread",
             "frame_preview_thread",

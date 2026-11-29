@@ -644,18 +644,15 @@ class SubtitlePresentationController(QObject):
         if dialog.exec() != QDialog.Accepted:
             return None
         provider = dialog.selected_provider
-        guidance = ""
-        if provider not in ("google", "bing") and dialog.selected_auto_context and dialog.selected_review_context:
-            guidance = self.gui.subtitle_controller._extract_and_review_context(
-                source_segments=self.original_rows(), src_lang=self.gui.get_source_language_code(),
-                target_lang=self.cfg["language"], provider=provider)
-            if guidance is None:
-                return None
+        from services.project_service import ProjectService
+        state = getattr(self.gui, "current_project_state", None)
+        guidance = ProjectService.load_dialogue_context(getattr(state, "project_root", "")) if dialog.selected_use_context else ""
         self.cfg["secondary_preset_id"] = dialog.selected_preset_id
         self.cfg["secondary_prompt"] = dialog.selected_prompt
         self.refresh_widgets()
         self.changed()
-        options = dict(override_provider=provider, context_guidance=guidance)
+        options = dict(override_provider=provider, context_guidance=guidance or "__SKIP__",
+                       use_speaker_tags=dialog.selected_use_context)
         if dialog.selected_batch_size:
             options["polish_batch_size"] = dialog.selected_batch_size
         return options
