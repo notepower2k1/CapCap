@@ -83,6 +83,15 @@ def with_speakers(workspace, cues):
     return data
 
 
+def load_context_revisions(project_root, cues):
+    try:
+        data = json.loads((Path(project_root) / 'analysis' / 'translation_context.json').read_text(encoding='utf-8'))
+        same_workspace = data.get('workspace_signature', '') == load_workspace(project_root).get('source_signature', '')
+        return data if same_workspace and data.get('source_digest') == source_signature(cues, '', '') else {}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
 def analyze_characters(cues, source_language, target_language, provider="", progress=None, is_canceled=None):
     from translation import TranslationOrchestrator
     from translation.video_summary import _read_json_reply

@@ -309,7 +309,7 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
                 style_instruction=str(payload.get("style_instruction", "") or ""),
                 status_callback=lambda provider, message: status_updates.append((provider, message)),
                 dialogue_context_callback=dialogue_context.append if payload.get("include_dialogue_context") is True else None,
-                **{key: payload[key] for key in ("custom_system_prompt", "override_provider", "polish_batch_size", "context_guidance", "use_speaker_tags") if payload.get(key) is not None},
+                **{key: payload[key] for key in ("custom_system_prompt", "override_provider", "polish_batch_size", "context_guidance", "use_speaker_tags", "project_root") if payload.get(key) is not None},
             )
         response = {"ok": True, "segments": list(result or []), "translation_status": status_updates}
         if dialogue_context:

@@ -1,7 +1,7 @@
 """OmniVoice through an owned, long-lived audio.cpp loopback server.
 
 No Python OmniVoice/torch dependency. Runtime contract is pinned to audio.cpp
-v0.9.3; models and binaries are installed separately by Manage Resources.
+v0.9.6; models and binaries are installed separately by Manage Resources.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ import wave
 import requests
 from runtime_paths import join_root, models_path, bin_path, temp_path, subprocess_hidden_kwargs
 
-RUNTIME_VERSION = "v0.9.3"
+RUNTIME_VERSION = "v0.9.6"
 MODEL_REVISION = "874fcb41ececda20bcbc0782d6b4ea7f7d069ea8"
 MODEL_FILE = "omnivoice-q8_0.gguf"
 MODEL_SIZE = 1350296096

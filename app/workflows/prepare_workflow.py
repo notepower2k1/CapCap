@@ -1164,6 +1164,7 @@ class PrepareWorkflow:
                             status_callback=_on_translate_status,
                             dialogue_context_callback=_save_dialogue_context,
                             context_guidance=character_guidance,
+                            project_root=project_state.project_root,
                         )
                         segment_models = self.segment_service.apply_translations(segment_models, translated_segments)
                         self.project_service.save_segment_artifact(
@@ -1187,6 +1188,7 @@ class PrepareWorkflow:
                         status_callback=_on_translate_status,
                         dialogue_context_callback=_save_dialogue_context,
                         context_guidance=character_guidance,
+                            project_root=project_state.project_root,
                     )
                     segment_models = self.segment_service.apply_translations(segment_models, translated_segments)
                     self.project_service.save_segment_artifact(

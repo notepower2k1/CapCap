@@ -964,7 +964,10 @@
       const reuseEnabled = request.reuse_chat && typeof request.shared_prompt === 'string' &&
         typeof request.batch_prompt === 'string' && !!request.session_id;
       const continuing = reuseEnabled && canContinueTranslation(request);
-      const prompt = continuing ? request.batch_prompt : request.prompt;
+      const updates = Array.isArray(request.context_updates) ? request.context_updates : [];
+      const missing = updates.filter(item => item.version > (continuing ? translationMemory.contextVersion || 0 : 0));
+      const additions = missing.map(item => item.text).join('\n');
+      const prompt = continuing ? (additions ? `### Approved context additions\n${additions}\n\n${request.batch_prompt}` : request.batch_prompt) : request.prompt;
       translationMemory = null;
       const isChatGPT =
         request.platform === "chatgpt" ||
@@ -988,6 +991,7 @@
             translationMemory = {
               sessionId: request.session_id, platform, sharedPrompt: request.shared_prompt,
               promptScope: request.prompt_scope,
+              contextVersion: updates.reduce((version, item) => Math.max(version, item.version), 0),
               temporaryChat: request.temporary_chat !== false, node: completedReply.node,
               replyText: completedReply.node?.textContent, url: location.href
             };

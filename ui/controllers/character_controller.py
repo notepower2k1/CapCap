@@ -130,6 +130,12 @@ class CharacterController(QObject):
                 for s, p in profiles.items()
             )
         context = data.get("context", "")
+        from services.character_workspace import load_context_revisions
+        revisions = load_context_revisions(root, cues) if root else {}
+        if revisions:
+            text += '\n' + t('Context version: {version}; updates to review: {count}; dialogue to check: {affected}',
+                             version=revisions.get('version', 0), count=len(revisions.get('review', [])),
+                             affected=len(revisions.get('affected_cues', [])))
         text += "\n\n" + (context[:500] if context else t("Context has not been analyzed."))
         if data.get("stale"):
             text += "\n" + t("Context & addressing rules need review after speaker changes.")

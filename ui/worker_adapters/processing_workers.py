@@ -329,6 +329,7 @@ class TranslationWorker(QThread):
                             self.dialogue_context_saved.emit()
 
                     translate_kwargs["dialogue_context_callback"] = save_context
+                    translate_kwargs["project_root"] = self.project_root
 
                 total_cues = len(self.segments) if self.segments else 0
                 if not total_cues and self.srt_text:

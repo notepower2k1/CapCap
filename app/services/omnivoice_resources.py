@@ -4,6 +4,7 @@ import os
 import tempfile
 import zipfile
 import hashlib
+import json
 
 from engines.omnivoice_tts import MODEL_FILE, MODEL_URL, MODEL_SIZE, MODEL_SHA256, RUNTIME_VERSION, CUDA_LIBRARIES, unload_omnivoice
 
@@ -36,6 +37,10 @@ def _target(workspace, resource_id):
 def installed(workspace, resource_id):
     path = _target(workspace, resource_id)
     try:
+        if resource_id != MODEL_ID:
+            receipt = json.loads((path.parent / 'capcap-runtime.json').read_text(encoding='utf-8'))
+            if receipt.get('version') != RUNTIME_VERSION:
+                return False
         if resource_id == CUDA_ID:
             if not (path.parent/"ggml-cuda.dll").is_file():
                 return False
@@ -43,7 +48,7 @@ def installed(workspace, resource_id):
                 return False
         with path.open("rb") as handle:
             return handle.read(4) == b"GGUF" and path.stat().st_size == MODEL_SIZE if resource_id == MODEL_ID else handle.read(2) == b"MZ"
-    except OSError:
+    except (OSError, ValueError, TypeError, AttributeError):
         return False
 
 
@@ -51,9 +56,9 @@ def entries(workspace):
     result = []
     for resource_id, name, description in (
         (MODEL_ID, "OmniVoice original (GGUF Q8, 1.3 GB)", "Original multilingual OmniVoice model for offline speech and voice cloning. Requires an audio.cpp runtime; CUDA is recommended for NVIDIA GPUs."),
-        (CUDA_ID, "OmniVoice audio.cpp CUDA GPU runtime", "Recommended for NVIDIA GPUs. Downloads audio.cpp (444 MB), reuses a complete GPU Acceleration Pack, or downloads CUDA libraries (579 MB) if needed. GPU mode prefers CUDA."),
-        (CPU_ID, "OmniVoice audio.cpp CPU runtime (29 MB)", "Offline CPU runtime. No Python/PyTorch or CUDA installation required."),
-        (GPU_ID, "OmniVoice audio.cpp Vulkan GPU runtime (78 MB)", "Optional GPU runtime using Vulkan. Requires a compatible graphics driver; used when GPU mode is selected."),
+        (CUDA_ID, "OmniVoice audio.cpp CUDA GPU runtime", "Recommended for NVIDIA GPUs. Downloads audio.cpp (450 MB), reuses a complete GPU Acceleration Pack, or downloads CUDA libraries (579 MB) if needed. GPU mode prefers CUDA."),
+        (CPU_ID, "OmniVoice audio.cpp CPU runtime (34 MB)", "Offline CPU runtime. No Python/PyTorch or CUDA installation required."),
+        (GPU_ID, "OmniVoice audio.cpp Vulkan GPU runtime (83 MB)", "Optional GPU runtime using Vulkan. Requires a compatible graphics driver; used when GPU mode is selected."),
     ):
         target = _target(workspace, resource_id)
         backend = _backend(resource_id)
@@ -113,6 +118,7 @@ def download(service, resource_id, progress_cb=None):
             if resource_id == CUDA_ID and (not (staged/"ggml-cuda.dll").is_file() or (not shared_cuda and not all((staged/name).is_file() for name in CUDA_LIBRARIES))):
                 raise RuntimeError("The audio.cpp CUDA runtime libraries are incomplete.")
             # Keep accompanying DLLs and model specs, not only the executable.
+            (staged / 'capcap-runtime.json').write_text(json.dumps({'version': RUNTIME_VERSION, 'backend': _backend(resource_id)}), encoding='utf-8')
             destination = target.parent.resolve()
             if not destination.is_relative_to(Path(service.workspace_root).resolve()):
                 raise RuntimeError("Runtime destination must be inside the workspace.")

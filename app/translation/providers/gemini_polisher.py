@@ -18,6 +18,7 @@ REQUEST_LOG_INTERVAL = 20.0
 
 
 class OpenAICompatiblePolisherProvider:
+    supports_context_updates = True
     """Reusable numbered-subtitle provider for OpenAI-compatible services."""
 
     def __init__(self, *, provider_id: str, display_name: str, env_prefix: str,
@@ -247,6 +248,7 @@ class OpenAICompatiblePolisherProvider:
         max_retries: int = 4,
         max_tokens: int = 4096,
         is_canceled=None,
+        **batch_options,
     ) -> tuple[list[str], list[str], str]:
         if not self.is_configured():
             raise TranslationConfigError(f"{self.display_name} is not configured. Set its API key and model in Settings.")
@@ -262,6 +264,13 @@ class OpenAICompatiblePolisherProvider:
             context_guidance=context_guidance,
         )
 
+        tracker = getattr(self, 'context_revisions', None)
+        if tracker is not None:
+            from ..context_updates import INSTRUCTIONS
+            _record, history = tracker.snapshot(batch_options.get('batch_number', 1), batch_options.get('start_offset', 0), source_texts, source_speakers)
+            system_msg += '\n\n' + INSTRUCTIONS
+            if history:
+                system_msg += '\n\n### Approved context additions\n' + '\n'.join(item['text'] for item in history)
         client = self._get_client()
         last_error = ""
         last_exception = None
@@ -281,6 +290,11 @@ class OpenAICompatiblePolisherProvider:
                 if not text:
                     raise Exception("Empty response text")
 
+                parsed = None
+                if tracker is not None:
+                    from ..context_updates import parse_batch_reply
+                    parsed = parse_batch_reply(text, len(source_texts), tracking=True)
+                    text = '\n'.join(f'{i}. {line}' for i, line in enumerate(parsed, 1))
                 numbered_items = parse_numbered_line_items(text)
                 expected = len(source_texts)
                 expected_ids = list(range(1, expected + 1))
@@ -295,7 +309,7 @@ class OpenAICompatiblePolisherProvider:
                     raise TranslationValidationError(
                         f"Malformed or incomplete numbered output: expected IDs 1..{expected}, got {actual_ids[:8]}..."
                     )
-                lines = [line for _number, line in numbered_items]
+                lines = parsed if parsed is not None else [line for _number, line in numbered_items]
                 if not validate_texts(lines, expected):
                     raise TranslationValidationError(
                         f"Expected {expected} lines, got {len(lines)}"

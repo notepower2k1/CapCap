@@ -322,6 +322,23 @@ function translationHarness(platform) {
 }
 
 for (const platform of ['chatgpt', 'gemini']) {
+  test(`${platform}: context additions are sent only when that window lacks a revision`, async () => {
+    const env = translationHarness(platform);
+    try {
+      await env.send(env.request('first'));
+      const second = { ...env.request('second'), context_updates: [{ version: 1, text: 'Address A as anh' }] };
+      await env.send(second);
+      assert.match(env.sent.at(-1), /Address A as anh/);
+      await env.send({ ...second, task_id: 'third', batch_prompt: 'Third batch' });
+      assert.equal(env.sent.at(-1), 'Third batch');
+      await env.send({ ...second, task_id: 'fourth', context_updates: [
+        { version: 1, text: 'Address A as anh' }, { version: 2, text: 'A is a senior' }
+      ] });
+      assert.match(env.sent.at(-1), /A is a senior/);
+      assert.doesNotMatch(env.sent.at(-1), /Address A as anh/);
+    } finally { env.dom.window.close(); }
+  });
+
   test(`${platform}: shared instructions are sent once while each batch keeps its own contract`, async () => {
     const env = translationHarness(platform);
     try {

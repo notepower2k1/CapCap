@@ -60,7 +60,7 @@ class RemoteTranslatorAdapter:
                 "custom_system_prompt": custom_system_prompt,
                 "translation_preset_id": active_translation_preset(),
                 **({"include_dialogue_context": True} if dialogue_context_callback else {}),
-                **{key: translation_options[key] for key in ("override_provider", "polish_batch_size", "context_guidance", "use_speaker_tags") if key in translation_options},
+                **{key: translation_options[key] for key in ("override_provider", "polish_batch_size", "context_guidance", "use_speaker_tags", "project_root") if key in translation_options},
             },
         )
         if is_canceled and is_canceled():

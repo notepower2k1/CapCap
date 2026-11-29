@@ -161,6 +161,10 @@ class CharacterEditor(QDialog):
         settings = self.gui.current_project_state.settings
         self.model.pending = set(settings.get("character_translation_dirty_cues", [])) | set(settings.get("character_voice_dirty_cues", []))
         self.initial_pending = set(self.model.pending)
+        from services.character_workspace import load_context_revisions
+        self.context_revisions = load_context_revisions(controller.root(), self.cues)
+        self.model.pending.update(self.context_revisions.get('affected_cues', []))
+        self.initial_pending = set(self.model.pending)
         self.proxy = CueFilter(self)
         self.proxy.setSourceModel(self.model)
         self.table = QTableView()
@@ -262,6 +266,49 @@ class CharacterEditor(QDialog):
         reviewed.clicked.connect(self.mark_reviewed)
         context_layout.addWidget(reviewed)
         tabs.addTab(context_page, t("Shared context"))
+        updates_page = QWidget()
+        updates_layout = QVBoxLayout(updates_page)
+        updates_hint = QLabel(t('Review proposed context changes below and edit the character profiles or shared context manually.'))
+        updates_hint.setWordWrap(True)
+        updates_layout.addWidget(updates_hint)
+        updates_view = QPlainTextEdit()
+        updates_view.setReadOnly(True)
+        fields = {'name': 'Name', 'gender': 'Gender', 'role': 'Role', 'description': 'Description',
+                  'self': 'Self pronoun', 'address': 'Address as', 'relationship': 'Relationship', 'context': 'Context'}
+        proposals = []
+        for item in self.context_revisions.get('review', []):
+            who = item.get('speaker', '')
+            other = item.get('other', '')
+            heading = f"Batch {item.get('batch', '')} · {who}" + (f" → {other}" if other else '')
+            text = f"{heading}\n{t(fields.get(item.get('field'), 'Context'))}: {item.get('value', '')}"
+            if item.get('previous'):
+                text += '\n' + t('Previous value: {value}', value=item['previous'])
+            for proof in item.get('evidence', []):
+                text += '\n' + t('Source cue {cue}: {quote}', cue=proof.get('cue'), quote=proof.get('quote', ''))
+            proposals.append(text)
+        updates_view.setPlainText('\n\n'.join(proposals))
+        updates_layout.addWidget(updates_view)
+        reviewed_updates = QPushButton(t('Mark proposals as reviewed'))
+        def dismiss_updates():
+            if not self.save():
+                return
+            from services.project_service import ProjectService
+            from pathlib import Path
+            import json
+            path = Path(controller.root()) / 'analysis' / 'translation_context.json'
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+                data['review'] = []
+                ProjectService._write_json_atomically(str(path), data)
+                self.context_revisions['review'] = []
+                updates_view.clear()
+                reviewed_updates.setEnabled(False)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, t('Context'), str(exc))
+        reviewed_updates.clicked.connect(dismiss_updates)
+        reviewed_updates.setEnabled(bool(proposals))
+        updates_layout.addWidget(reviewed_updates)
+        tabs.addTab(updates_page, t('Context updates to review'))
         splitter.addWidget(tabs)
         splitter.setSizes([220, 670, 430])
 

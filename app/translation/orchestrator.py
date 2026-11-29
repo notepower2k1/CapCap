@@ -59,6 +59,7 @@ class TranslationOrchestrator:
         is_canceled=None,
         dialogue_context_callback=None,
         use_speaker_tags: bool = True,
+        project_root: str = "",
     ) -> TranslationResult:
         if not segments:
             return TranslationResult(success=False, errors=["No segments to translate."], stage="input")
@@ -178,6 +179,12 @@ class TranslationOrchestrator:
                         if is_canceled and is_canceled():
                             raise InterruptedError("Translation canceled by user.")
 
+                        polisher.context_revisions = None
+                        if context_guidance and getattr(polisher, 'supports_context_updates', False) is True:
+                            from .context_updates import ContextRevisions
+                            polisher.context_revisions = ContextRevisions(segments, context_guidance, project_root, dialogue_context_callback)
+                            if not polisher.context_revisions.enabled:
+                                polisher.context_revisions = None
                         translated_texts, providers_used, batch_warnings = self._run_ai_batches(
                             polisher=polisher,
                             provider_type=provider_type,
@@ -913,11 +920,17 @@ class TranslationOrchestrator:
                 is_canceled=is_canceled,
             )
             translated_texts.extend(batch_result)
+            tracker = getattr(polisher, 'context_revisions', None)
+            if tracker is not None and getattr(polisher, 'supports_context_updates', False) is True:
+                tracker.commit(idx + 1, batch_result)
             warnings.extend(batch_warnings)
             if provider_name:
                 providers_used.add(provider_name)
 
-            update_ledger_from_batch(ledger, source_batch, batch_result)
+            if tracker is not None and getattr(polisher, 'supports_context_updates', False) is True:
+                ledger.set_preceding_cues(list(zip(source_batch, batch_result))[-4:])
+            else:
+                update_ledger_from_batch(ledger, source_batch, batch_result)
 
             if batch_callback is not None and base_segments is not None:
                 self._emit_batch_callback(
@@ -1014,7 +1027,9 @@ class TranslationOrchestrator:
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers))
         try:
             future_to_idx = {}
-            for idx, batch_item in enumerate(batches):
+            next_submit, next_commit = 0, 0
+            def submit(idx):
+                batch_item = batches[idx]
                 source_batch = batch_item[0]
                 translated_batch = batch_item[1]
                 max_tokens = batch_item[2]
@@ -1040,8 +1055,10 @@ class TranslationOrchestrator:
                     is_canceled=is_canceled,
                 )
                 future_to_idx[future] = idx
+                return future
 
-            remaining = set(future_to_idx.keys())
+            remaining = {submit(idx) for idx in range(min(max_workers, len(batches)))}
+            next_submit = len(remaining)
             while remaining:
                 if is_canceled and is_canceled():
                     for f in remaining:
@@ -1083,6 +1100,14 @@ class TranslationOrchestrator:
                         translated_texts_map[idx] = batches[idx][1]
                 if batch_error is not None:
                     raise batch_error
+                tracker = getattr(polisher, 'context_revisions', None)
+                while next_commit in translated_texts_map:
+                    if tracker is not None and getattr(polisher, 'supports_context_updates', False) is True:
+                        tracker.commit(next_commit + 1, translated_texts_map[next_commit])
+                    next_commit += 1
+                while len(remaining) < max_workers and next_submit < len(batches):
+                    remaining.add(submit(next_submit))
+                    next_submit += 1
         finally:
             try:
                 if hasattr(polisher, "cancel_pending"):

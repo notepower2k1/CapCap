@@ -379,6 +379,8 @@ class OmniVoiceTests(unittest.TestCase):
             target = Path(folder)/"bin/audio_cpp/cpu"
             target.mkdir(parents=True)
             (target/"old.txt").write_text("old")
+            (target/"audiocpp_server.exe").write_bytes(b"MZold")
+            self.assertFalse(service.is_resource_installed(resources.CPU_ID))
             def archive(url, destination, *args):
                 with zipfile.ZipFile(destination, "w") as package:
                     package.writestr("audiocpp_server.exe", b"MZtest")
@@ -388,6 +390,12 @@ class OmniVoiceTests(unittest.TestCase):
             self.assertTrue(service.is_resource_installed(resources.CPU_ID))
             self.assertTrue((target/"runtime.dll").exists())
             self.assertFalse((target/"old.txt").exists())
+            import json
+            receipt = json.loads((target/"capcap-runtime.json").read_text(encoding='utf-8'))
+            self.assertEqual(receipt['version'], 'v0.9.6')
+            receipt['version'] = 'v0.9.3'
+            (target/'capcap-runtime.json').write_text(json.dumps(receipt), encoding='utf-8')
+            self.assertFalse(service.is_resource_installed(resources.CPU_ID))
 
     def test_resource_model_invalid_download_preserves_installed(self):
         with tempfile.TemporaryDirectory() as folder:

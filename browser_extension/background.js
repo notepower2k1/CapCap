@@ -675,6 +675,7 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           shared_prompt: task.shared_prompt,
           batch_prompt: task.batch_prompt,
           prompt_scope: task.prompt_scope,
+          context_updates: task.context_updates,
           platform: task.platform,
           temporary_chat: temporaryChat,
           session_id: sessionId,

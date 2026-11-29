@@ -594,6 +594,7 @@ class BrowserBridgePolisherProvider:
     """AI translation provider routing prompts to browser web chats via extension bridge."""
 
     CONNECT_WAIT_SECONDS: float = 20.0
+    supports_context_updates = True
     MIN_GENERATE_TIMEOUT_SECONDS: float = 240.0
 
     def __init__(
@@ -686,6 +687,7 @@ class BrowserBridgePolisherProvider:
         fresh_chat=False,
         expected_cues=0,
         json_reply_key="",
+        context_updates=None,
     ) -> str:
         server = self._get_server()
         s_clean = (system_msg or "").strip()
@@ -696,6 +698,9 @@ class BrowserBridgePolisherProvider:
             prompt = u_clean
         else:
             prompt = s_clean
+        if context_updates:
+            additions = '\n'.join(item['text'] for item in context_updates)
+            prompt = f'{s_clean}\n\n### Approved context additions\n{additions}\n\n{u_clean}'
 
         # Check if extension is connected; wait up to CONNECT_WAIT_SECONDS
         wait_start = time.monotonic()
@@ -736,6 +741,7 @@ class BrowserBridgePolisherProvider:
                         "prompt_scope": self._prompt_scope}
                        if operation == "batch" else {}),
                     "operation": operation,
+                    **({'context_updates': context_updates} if context_updates is not None else {}),
                     "expected_cues": expected_cues,
                     **({"json_reply_key": json_reply_key} if json_reply_key else {}),
                 },
@@ -889,6 +895,10 @@ class BrowserBridgePolisherProvider:
             if not kwargs.get("_defer_progress"):
                 server.update_sync_state(**initial_state)
 
+        tracker = getattr(self, 'context_revisions', None) if not kwargs.get('_disable_context_updates') else None
+        context_history = None
+        if tracker is not None:
+            _record, context_history = tracker.snapshot(batch_number, start_offset, source_texts, source_speakers)
         system_msg, user_msg = self._build_messages(
             source_texts=source_texts,
             translated_texts=translated_texts,
@@ -902,6 +912,9 @@ class BrowserBridgePolisherProvider:
         batch_context = str(kwargs.get("_batch_context_guidance") or "").strip()
         if batch_context:
             user_msg = batch_context + "\n\n" + user_msg
+        if tracker is not None:
+            from ..context_updates import INSTRUCTIONS
+            system_msg += '\n\n' + INSTRUCTIONS
 
         last_error = ""
         last_exc = None
@@ -918,10 +931,16 @@ class BrowserBridgePolisherProvider:
                     is_canceled=is_canceled,
                     fresh_chat=attempt > 1 or kwargs.get("_fresh_chat", False),
                     expected_cues=len(source_texts),
+                    **({'context_updates': context_history} if tracker is not None else {}),
                 )
                 if not text:
                     raise Exception("Empty response text")
 
+                parsed = None
+                if tracker is not None:
+                    from ..context_updates import parse_batch_reply
+                    parsed = parse_batch_reply(text, len(source_texts), tracking=True, allow_plain=True)
+                    text = '\n'.join(f'{i}. {line}' for i, line in enumerate(parsed, 1))
                 numbered_items = parse_numbered_line_items(text)
                 if not numbered_items:
                     plain_lines = [ln.strip() for ln in text.replace("\r\n", "\n").splitlines() if ln.strip()]
@@ -945,7 +964,7 @@ class BrowserBridgePolisherProvider:
                         f"parsed={len(actual_ids)}, missing_ids={missing_ids}, unexpected_ids={unexpected_ids}, "
                         f"id_tail={actual_ids[-8:]}"
                     )
-                lines = [line for _number, line in numbered_items]
+                lines = parsed if parsed is not None else [line for _number, line in numbered_items]
                 if not validate_texts(lines, expected):
                     raise TranslationValidationError(
                         f"Expected {expected} lines, got {len(lines)}"
@@ -988,6 +1007,7 @@ class BrowserBridgePolisherProvider:
                                 batch_number=batch_number, total_batches=total_batches,
                                 start_offset=start_offset + lo, total_cues=total_cues,
                                 _no_split=True, _fresh_chat=True, _defer_progress=True,
+                                _disable_context_updates=True,
                                 **{key: kwargs[key] for key in ("_base_context_guidance", "_batch_context_guidance") if key in kwargs},
                             )
                             recovered.extend(result)
