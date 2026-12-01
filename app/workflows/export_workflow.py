@@ -329,6 +329,7 @@ class ExportWorkflow:
                                 # export size so both views match visually.
                                 "font_size": max(1, int(round(float(layer.get("font_size", 60) or 60) * TEXT_LAYER_EXPORT_SCALE))),
                                     "font_color": str(layer.get("font_color", "#FFFFFF") or "#FFFFFF"),
+                                    "opacity": max(0., min(1., float(layer.get("opacity", 1.0)))),
                                     "background_color": str(layer.get("background_color", "") or ""),
                                     "background_opacity": max(0.0, min(1.0, float(layer.get("background_opacity", 0.5) or 0.0))),
                                     "font_bold": bool(layer.get("font_bold", False)),

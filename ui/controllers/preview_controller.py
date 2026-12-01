@@ -343,6 +343,7 @@ class PreviewController:
                                         "font_name": str(getattr(layer, "font_name", "Arial") or "Arial"),
                                         "font_size": float(getattr(layer, "font_size", 60) or 60),
                                         "font_color": str(getattr(layer, "font_color", "#FFFFFF") or "#FFFFFF"),
+                                        "opacity": max(0., min(1., float(getattr(layer, "opacity", 1.0)))),
                                         "background_color": str(getattr(layer, "background_color", "") or ""),
                                         "background_opacity": max(0.0, min(1.0, float(getattr(layer, "background_opacity", 0.5) or 0.0))),
                                         "font_bold": bool(getattr(layer, "font_bold", False)),

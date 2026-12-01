@@ -208,6 +208,55 @@ class SubtitlePresentationUiTests(unittest.TestCase):
         self.assertEqual(TextLayer.from_dict(second.to_dict()).font_size, 22)
         self.assertEqual(gui.subtitle_presentation_controller.primary_controls(), subtitles)
 
+    def test_text_opacity_is_independent_and_reaches_preview_export_and_saved_project(self):
+        from PySide6.QtGui import QImage
+        from app.layers.text import TextLayer
+        from app.layers.base import LayerType
+        from app.layers.sync_bridge import find_or_create_track
+        from app.layers.timeline import Timeline
+        from app.workflows.export_workflow import ExportWorkflow
+        from app.capcut.draft_geometry import visual_clip
+        gui = self.editor()
+        first = TextLayer(text="First", start=0, end=.8, background_color="#123456", background_opacity=.5)
+        second = TextLayer(text="Second", start=0, end=.8, opacity=.8)
+        track = find_or_create_track(gui.timeline._timeline, "T1 Text", LayerType.TEXT, 80)
+        track.layers.extend([first, second])
+        gui.timeline.select_layer(first.id)
+        gui.on_timeline_layer_selected(first.id)
+        self.assertEqual(gui.text_inspector_opacity_slider.value(), 100)
+        gui.text_inspector_opacity_slider.setValue(35)
+        self.assertEqual(first.opacity, .35)
+        self.assertEqual(second.opacity, .8)
+        self.assertEqual(first.background_opacity, .5)
+        with patch.object(gui.video_view, "set_text_layers", wraps=gui.video_view.set_text_layers) as display:
+            gui._refresh_text_layer_preview(first.id)
+            self.assertEqual(next(item for item in display.call_args.args[0] if item["id"] == first.id)["opacity"], .35)
+        gui.persist_current_timeline_project_data()
+        workflow = ExportWorkflow(str(self.host.root))
+        _, _, exported, _ = workflow._extract_overlay_layers(gui.current_project_state)
+        self.assertEqual([row["opacity"] for row in exported], [.35, .8])
+        _, _, fast = gui.preview_controller._extract_overlay_layers()
+        self.assertEqual([row["opacity"] for row in fast], [.35, .8])
+        pngs = workflow._build_text_layer_images(exported, str(self.host.root), 320, 180)
+        image = QImage(pngs[0]["path"]).convertToFormat(QImage.Format_RGBA8888)
+        self.assertLessEqual(max(bytes(image.bits())[3::4]), 90)
+        self.assertGreater(max(bytes(image.bits())[3::4]), 0)
+        fast_pngs = gui.preview_controller._build_fast_preview_text_images(
+            fast, 0, .8, 320, 180, str(self.host.root))
+        self.assertEqual(QImage(fast_pngs[0]["path"]), QImage(pngs[0]["path"]))
+        saved = Timeline.from_dict(gui.timeline._timeline.to_dict())
+        restored = next(row for row in saved.tracks if row.name == "T1 Text").layers
+        self.assertEqual([row.opacity for row in restored], [.35, .8])
+        self.assertEqual(visual_clip(restored[0].to_dict(), (320, 180))["alpha"], .35)
+        gui.text_inspector_opacity_slider.setValue(0)
+        gui.timeline.select_layer(second.id)
+        gui.on_timeline_layer_selected(second.id)
+        self.assertEqual(gui.text_inspector_opacity_slider.value(), 80)
+        gui.timeline.select_layer(first.id)
+        gui.on_timeline_layer_selected(first.id)
+        self.assertEqual(gui.text_inspector_opacity_slider.value(), 0)
+        self.assertEqual(first.opacity, 0.)
+
 
     def test_all_layer_sizes_roundtrip_with_default_canvas_options(self):
         from app.layers.text import TextLayer
@@ -1064,13 +1113,15 @@ class SubtitlePresentationUiTests(unittest.TestCase):
         primary = next(t for t in gui.timeline._timeline.tracks if t.name == "TS1").layers[0]
         primary.metadata["_seg_dict"]["speaker"] = "SPEAKER_09"
         secondary = SubtitleLayer(text="Second", start=0., end=1., metadata={"secondary_subtitle": True, "speaker": "SPEAKER_09"})
-        for layer, fill in ((primary, expected), (secondary, SECONDARY_SUBTITLE_FILL)):
-            image = QImage(240, 60, QImage.Format_ARGB32)
-            image.fill(Qt.transparent)
-            painter = QPainter(image)
-            gui.timeline._draw_standard_layer_bar(painter, layer, 10, 10, 200, 36, 240, False)
-            painter.end()
-            self.assertEqual(image.pixelColor(30, 14).name(), fill)
+        unassigned = SubtitleLayer(text="Unknown", start=0., end=1., metadata={"secondary_subtitle": True})
+        for layer, fill in ((primary, expected), (secondary, expected), (unassigned, SECONDARY_SUBTITLE_FILL)):
+            for width in (4, 200):
+                image = QImage(240, 60, QImage.Format_ARGB32)
+                image.fill(Qt.transparent)
+                painter = QPainter(image)
+                gui.timeline._draw_standard_layer_bar(painter, layer, 10, 10, width, 36, 240, False)
+                painter.end()
+                self.assertEqual(image.pixelColor(12 if width == 4 else 30, 14).name(), fill)
 
     def test_restore_main_timing_uses_completed_run_and_survives_reload_undo_redo(self):
         gui = self.editor()

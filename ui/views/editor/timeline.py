@@ -2170,7 +2170,7 @@ class EditorTimeline(QGraphicsView):
             getattr(layer, "dub_text", None) or getattr(layer, "_seg_dict", None)
         )
         if secondary:
-            fill = QColor(SECONDARY_SUBTITLE_FILL)
+            fill = QColor.fromHsv(speaker_timeline_hue(speaker), 155, 205) if speaker else QColor(SECONDARY_SUBTITLE_FILL)
             border = QColor(SECONDARY_SUBTITLE_BORDER)
         elif speaker:
             fill = QColor.fromHsv(speaker_timeline_hue(speaker), 155, 205)

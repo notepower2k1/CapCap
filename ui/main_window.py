@@ -8258,6 +8258,7 @@ class VideoTranslatorGUI(QMainWindow):
                 "font_name": getattr(layer, "font_name", "Arial"),
                 "font_size": max(1, int(round(float(getattr(layer, "font_size", 60)) * preview_text_scale))),
                 "font_color": getattr(layer, "font_color", "#FFFFFF"),
+                "opacity": max(0., min(1., float(layer.opacity))),
                 "background_color": getattr(layer, "background_color", ""),
                 "background_opacity": max(0.0, min(1.0, float(getattr(layer, "background_opacity", 0.5) or 0.0))),
                 "font_bold": getattr(layer, "font_bold", False),
@@ -8302,6 +8303,11 @@ class VideoTranslatorGUI(QMainWindow):
         color = str(getattr(layer, "font_color", "#FFFFFF"))
         self.text_inspector_color_btn.setText(color)
         self.text_inspector_color_btn.setStyleSheet(f"background-color: {color}; color: #fff;")
+        layer_opacity = max(0, min(100, int(round(float(layer.opacity) * 100))))
+        blocked = self.text_inspector_opacity_slider.blockSignals(True)
+        self.text_inspector_opacity_slider.setValue(layer_opacity)
+        self.text_inspector_opacity_slider.blockSignals(blocked)
+        self.text_inspector_opacity_value.setText(f"{layer_opacity}%")
         bg = str(getattr(layer, "background_color", "") or "")
         self.text_inspector_background_btn.setText(bg or t("None"))
         self.text_inspector_background_btn.setStyleSheet(f"background-color: {bg or '#26364a'}; color: #fff;")
@@ -8379,12 +8385,19 @@ class VideoTranslatorGUI(QMainWindow):
                 layer.background_opacity = value / 100.0
                 self.text_inspector_background_opacity_value.setText(f"{value}%")
                 changed()
+        def opacity_changed(value):
+            layer = selected()
+            if layer is not None:
+                layer.opacity = max(0., min(1., value / 100.))
+                self.text_inspector_opacity_value.setText(f"{value}%")
+                changed()
         self.text_inspector_content.textChanged.connect(content_changed)
         self.text_inspector_size_spin.valueChanged.connect(size_changed)
         self.text_inspector_font_combo.currentTextChanged.connect(font_changed)
         self.text_inspector_color_btn.clicked.connect(color_changed)
         self.text_inspector_background_btn.clicked.connect(background_changed)
         self.text_inspector_background_opacity_slider.valueChanged.connect(background_opacity_changed)
+        self.text_inspector_opacity_slider.valueChanged.connect(opacity_changed)
 
     def _show_logo_inspector_for_track(self, track, layer=None):
         """Show the Logo Track Inspector populated with the selected L1 layer."""

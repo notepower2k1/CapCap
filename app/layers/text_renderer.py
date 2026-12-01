@@ -8,6 +8,7 @@ implementation.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import os
 
@@ -97,6 +98,48 @@ def layout_text_layer(item: dict, canvas_width: int, canvas_height: int) -> Text
 
 def paint_text_layer(painter: QPainter, item: dict, layout: TextLayerLayout, *, origin: QPointF | None = None) -> None:
     """Paint the shared layout directly into an existing Qt painter."""
+    opacity = max(0., min(1., float(item.get("opacity", 1.0))))
+    if opacity <= 0:
+        return
+    if opacity >= 1:
+        _paint_text_contents(painter, item, layout, origin=origin)
+        return
+    # Composite glyphs and their background as one layer. Applying opacity
+    # to each primitive separately makes overlapping glyphs too opaque.
+    # Cache the unattenuated pixels so scrubbing/dragging and opacity sliders
+    # do not rerasterize unchanged text on every preview paint.
+    image = _text_content_image(
+        layout.font.toString(), layout.lines, layout.padding_x, layout.padding_y,
+        int(math.ceil(layout.rect.width())), int(math.ceil(layout.rect.height())),
+        str(item.get("font_color", "#FFFFFF")), str(item.get("background_color", "") or ""),
+        float(item.get("background_opacity", .5) or 0.),
+    )
+    painter.save()
+    try:
+        painter.setOpacity(painter.opacity() * opacity)
+        painter.drawImage(layout.rect.topLeft() + (origin or QPointF()), image)
+    finally:
+        painter.restore()
+
+
+@lru_cache(maxsize=32)
+def _text_content_image(font_description, lines, padding_x, padding_y, width, height,
+                        font_color, background_color, background_opacity):
+    font = QFont()
+    font.fromString(font_description)
+    layout = TextLayerLayout(QRectF(0, 0, width, height), font, QFontMetrics(font), lines, padding_x, padding_y)
+    image = QImage(max(1, width), max(1, height), QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    try:
+        _paint_text_contents(painter, dict(font_color=font_color, background_color=background_color,
+            background_opacity=background_opacity), layout)
+    finally:
+        painter.end()
+    return image
+
+
+def _paint_text_contents(painter, item, layout, *, origin=None):
     origin = origin or QPointF(0.0, 0.0)
     rect = layout.rect.translated(origin)
     painter.setRenderHint(QPainter.TextAntialiasing, True)
