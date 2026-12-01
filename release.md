@@ -1,3 +1,18 @@
+# RELEASE NOTES — V9.1.2
+Ngày cập nhật: 01/12/2026
+
+## Tính năng mới
+
+- **Đánh giá kết quả:** Kiểm tra phụ đề, giọng đọc, layer và tài nguyên; xem chi tiết và đến vị trí cần xem lại. Kết quả mang tính tham khảo và không chặn xuất video.
+- Thêm độ mờ cho chữ và hiển thị màu speaker trên timeline phụ đề phụ.
+- Thêm nút xóa project trên launcher.
+
+## Cải tiến và sửa lỗi
+
+- Giảm giật khi thêm và kéo thả layer, cập nhật timeline.
+- Sửa đường dẫn font khi xuất phụ đề ASS và giữ speaker cho phụ đề phụ.
+- Làm mới danh sách video sau khi xóa dữ liệu.
+
 # RELEASE NOTES — V9.1.1
 Ngày cập nhật: 29/11/2026
 Thay đổi sau bản 9.1.0 ngày 24/11/2026.
