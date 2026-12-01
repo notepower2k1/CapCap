@@ -527,6 +527,9 @@ class SubtitlePresentationController(QObject):
     def changed(self):
         if self.switching:
             return
+        review = getattr(self.gui, "result_review_controller", None)
+        if review is not None:
+            review.changed()
         self._timeline_cache_key = None
         self.capture_style()
         self.gui._subtitle_ass_request_token = int(getattr(self.gui, "_subtitle_ass_request_token", 0)) + 1

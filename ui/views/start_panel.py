@@ -295,7 +295,7 @@ def build_start_group(gui, left_layout):
         lock_hint.setVisible(False)
         layout.addWidget(lock_hint)
 
-        bordered = page_key in {"layout", "summary", "characters"}
+        bordered = page_key in {"layout", "summary", "characters", "review"}
         content = QFrame() if bordered else QWidget()
         if bordered:
             content.setObjectName("statusCard")
@@ -323,8 +323,9 @@ def build_start_group(gui, left_layout):
     gui.workflow_advanced_layout = advanced_layout
     layout_page, video_layout = _make_page("layout")
     summary_page, summary_layout = _make_page("summary")
+    review_page, review_layout = _make_page("review")
     pages.extend([media_page, audio_page, language_page, characters_page, voice_page, style_page, layout_page,
-                  summary_page, advanced_page])
+                  summary_page, review_page, advanced_page])
 
     def _add_tab(label: str, page_index: int, page_key: str, checked: bool = False):
         btn = QPushButton(label)
@@ -351,7 +352,8 @@ def build_start_group(gui, left_layout):
     _add_tab("Style", 5, "style")
     _add_tab(t("Video Layout"), 6, "layout")
     _add_tab(t("Summary"), 7, "summary")
-    _add_tab("Advanced", 8, "advanced")
+    _add_tab(t("Result assessment"), 8, "review")
+    _add_tab("Advanced", 9, "advanced")
     gui.show_progress_btn = QPushButton("Show Progress")
     gui.show_progress_btn.clicked.connect(gui.show_active_progress_dialog)
     gui.show_progress_btn.setVisible(False)
@@ -1055,6 +1057,8 @@ def build_start_group(gui, left_layout):
     gui.video_layout_controller = VideoLayoutController(gui, video_layout)
     from ui.controllers.video_summary_controller import VideoSummaryController
     gui.video_summary_controller = VideoSummaryController(gui, summary_page, summary_layout)
+    from ui.controllers.result_review_controller import ResultReviewController
+    gui.result_review_controller = ResultReviewController(gui, review_layout)
 
     for page in pages:
         if page is not summary_page:

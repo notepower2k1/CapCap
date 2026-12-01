@@ -382,6 +382,7 @@ def _connect_ui_signals(gui):
         gui.subtitle_single_line_cb.toggled.connect(gui.on_subtitle_style_control_edited)
 
     # add_layer_btn uses QMenu (connected via actions in preview_panel.py)
+    gui.result_review_controller.bind()
 
     gui.on_advanced_toggled(bool(getattr(gui, "toggle_advanced_btn", None) and gui.toggle_advanced_btn.isChecked()))
 

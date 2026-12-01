@@ -4409,6 +4409,9 @@ class VideoTranslatorGUI(QMainWindow):
             state.settings.pop("timeline_selection_range", None)
         
         self.project_service.save_project(state)
+        review = getattr(self, "result_review_controller", None)
+        if review is not None:
+            review.changed()
 
     def schedule_timeline_project_persist(self, *, mask_state=False, blur_state=False):
         """Coalesce persistence requested by high-frequency editor events.
@@ -4419,6 +4422,9 @@ class VideoTranslatorGUI(QMainWindow):
         """
         if getattr(self, "_is_cleaning_or_resetting", False):
             return
+        review = getattr(self, "result_review_controller", None)
+        if review is not None:
+            review.changed()
         self._pending_timeline_persist = True
         self._pending_mask_state_persist = self._pending_mask_state_persist or bool(mask_state)
         self._pending_blur_state_persist = self._pending_blur_state_persist or bool(blur_state)
@@ -5721,6 +5727,11 @@ class VideoTranslatorGUI(QMainWindow):
         if int(index) != 4 and getattr(self, "_filter_thumbnail_visible", False):
             self.hide_filter_thumbnail_preview()
         self.video_summary_controller.schedule_refresh()
+        review = getattr(self, "result_review_controller", None)
+        if review is not None:
+            review.refresh_project()
+            if self.workflow_tab_buttons.get("review").isChecked():
+                review.check_stale()
         tab = self.workflow_tab_buttons.get('layout')
         if tab is not None and tab.isChecked():
             self.video_layout_controller.diagram.refresh()
@@ -5738,12 +5749,13 @@ class VideoTranslatorGUI(QMainWindow):
             "advanced": {"enabled": True, "reason": ""},
             "layout": {"enabled": has_video, "reason": "Select a video first to style subtitle output."},
             "summary": {"enabled": has_video, "reason": ""},
+            "review": {"enabled": True, "reason": ""},
         }
 
     def update_workflow_availability(self):
         states = self._workflow_dependency_state()
         current_index = int(self.left_panel_stack.currentIndex()) if hasattr(self, "left_panel_stack") else 0
-        page_order = ["media", "audio", "language", "characters", "voice", "style", "layout", "summary", "advanced"]
+        page_order = ["media", "audio", "language", "characters", "voice", "style", "layout", "summary", "review", "advanced"]
 
         for page_key, state in states.items():
             container = getattr(self, "workflow_page_containers", {}).get(page_key) if hasattr(self, "workflow_page_containers") else None
@@ -15174,6 +15186,9 @@ class VideoTranslatorGUI(QMainWindow):
 
     def refresh_ui_state(self):
         """Basic enable/disable rules to guide user flow."""
+        review = getattr(self, "result_review_controller", None)
+        if review is not None:
+            review.refresh_project()
         summary = getattr(self, "video_summary_controller", None)
         if summary is not None:
             summary.schedule_refresh()
@@ -17077,6 +17092,9 @@ class VideoTranslatorGUI(QMainWindow):
         QTimer.singleShot(50, lambda: _relaunch_launcher(existing_window=self))
 
     def _terminate_workers(self, close_media: bool = True):
+        review = getattr(self, "result_review_controller", None)
+        if review is not None:
+            review.shutdown()
         summary = getattr(self, "video_summary_controller", None)
         if summary is not None:
             summary.clear_project()

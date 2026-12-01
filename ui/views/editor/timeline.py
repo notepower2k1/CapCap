@@ -861,6 +861,53 @@ class EditorTimeline(QGraphicsView):
         )
         self.viewport().update()
 
+    def reveal_position(self, seconds: float, layer_id: str = "") -> None:
+        """Reveal an explicit navigation target without seeking or rebuilding layout."""
+        if self._data_only or not math.isfinite(seconds):
+            return
+        viewport = self.viewport()
+        self._playhead_follow_animation.stop()
+        self._manual_navigation_active = False
+        self._return_to_playhead_button.hide()
+        scroll_x = self.horizontalScrollBar()
+        x = self.CONTENT_LEFT_PAD + max(0., seconds) * self.pixels_per_second
+        margin = min(24, viewport.width() // 4)
+        if not margin <= x - scroll_x.value() <= viewport.width() - margin:
+            scroll_x.setValue(round(x - viewport.width() * .25))
+
+        track, layer = self._find_layer_by_id(layer_id)
+        if layer is None or not layer.visible or not self.is_track_shown_on_timeline(track):
+            return
+        top = self.RULER_HEIGHT
+        for candidate in self._timeline.tracks:
+            if not self.is_track_shown_on_timeline(candidate):
+                continue
+            height = self._track_heights.get(candidate.id, self.TRACK_DEFAULT_H)
+            if candidate.id == track.id:
+                break
+            top += height
+        if self._should_overlap_stack(track):
+            row = self._track_overlap_layout(track)[0].get(str(layer.id), 0)
+            top += 4 + row * self.CHILD_TRACK_H
+            height = self.CHILD_TRACK_H - 8
+        elif self._uses_layer_rows(track):
+            visible = [item for item in track.layers if item.visible]
+            row = next(i for i, item in enumerate(visible) if item.id == layer.id)
+            row_height = (height - 8) / len(visible)
+            top += 4 + row * row_height
+            height = row_height - 2
+        scroll_y = self.verticalScrollBar()
+        visible_top = scroll_y.value() + self.RULER_HEIGHT + 4
+        visible_bottom = scroll_y.value() + viewport.height() - 4
+        if top < visible_top:
+            scroll_y.setValue(round(top - self.RULER_HEIGHT - 4))
+        elif top + height > visible_bottom:
+            available = max(1, viewport.height() - self.RULER_HEIGHT - 8)
+            if height > available:
+                scroll_y.setValue(round(top - self.RULER_HEIGHT - 4))
+            else:
+                scroll_y.setValue(round(top + height - viewport.height() + 4))
+
     @contextmanager
     def batch_update(self):
         """Finish related model updates before calculating layout once."""
