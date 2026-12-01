@@ -32,6 +32,59 @@ class SubtitlePresentationUiTests(unittest.TestCase):
         gui.apply_segments_to_timeline()
         return gui
 
+    def speaker_editor(self):
+        gui = self.editor()
+        gui.current_segments = [dict(start=0., end=.4, text="First", speaker="SPEAKER_00"),
+                                dict(start=.4, end=.8, text="Second", speaker="SPEAKER_01")]
+        gui.current_translated_segments = [dict(row, text="Main " + row["text"]) for row in gui.current_segments]
+        gui.apply_segments_to_timeline()
+        controller = gui.subtitle_presentation_controller
+        controller.cfg["styles"]["secondary"]["speaker_colors"] = True
+        controller.mode.setCurrentIndex(controller.mode.findData("bilingual"))
+        return gui, controller
+
+    def test_secondary_speakers_survive_edits_and_manual_character_corrections(self):
+        gui, controller = self.speaker_editor()
+        self.assertEqual([row["speaker"] for row in controller.secondary_rows()], ["SPEAKER_00", "SPEAKER_01"])
+        controller.select_secondary(1)
+        self.assertEqual(controller.inspector.speaker_badge.text(), "SPEAKER_01")
+        controller.update_secondary(1, text="Secondary edit", start=.5)
+        gui.on_segment_speaker_changed(1, "SPEAKER_00")
+        rows = controller.secondary_rows()
+        self.assertEqual(rows[1]["speaker"], "SPEAKER_00")
+        self.assertEqual(controller.inspector.speaker_badge.text(), "SPEAKER_00")
+        self.assertEqual((rows[1]["text"], rows[1]["start"]), ("Secondary edit", .5))
+        layer = next(track for track in gui.timeline._timeline.tracks if track.name == "TS2").layers[1]
+        self.assertEqual(layer.metadata["speaker"], "SPEAKER_00")
+        controller.persist()
+        saved = gui.current_project_state.settings[KEY]["secondary_segments"]
+        self.assertEqual(saved[1]["speaker"], "SPEAKER_00")
+        gui.on_segment_speaker_changed(1, "")
+        self.assertFalse(controller.secondary_rows()[1].get("speaker"))
+
+    def test_secondary_speaker_colors_in_live_preview_ass_and_capcut_snapshot(self):
+        from pathlib import Path
+        from ui.controllers.capcut_export_controller import capture_snapshot
+        from app.subtitle_speakers import speaker_colors
+        gui, controller = self.speaker_editor()
+        primary = gui.get_active_segments()
+        for seconds, speaker in ((.2, "SPEAKER_00"), (.6, "SPEAKER_01")):
+            controller.fallback_preview(primary, round(seconds * 1000))
+            self.assertEqual(controller.overlays[1].font_color.name(), gui._speaker_color_hex(speaker))
+        style = controller.export_settings()["secondary_render_style"]
+        self.assertTrue(style["use_speaker_colors"])
+        self.assertEqual(style["speaker_colors"], speaker_colors(controller.secondary_rows(), True))
+        script = Path(controller.render_preview(primary)).read_text(encoding="utf-8-sig")
+        for color in style["speaker_colors"]:
+            self.assertIn(r"{\c" + color + "}", script)
+        snapshot = capture_snapshot(gui)
+        secondary = next(track for track in snapshot["timeline"]["tracks"] if track["name"] == "TS2")
+        self.assertEqual([layer["font_color"] for layer in secondary["layers"]],
+                         [gui._speaker_color_hex(speaker) for speaker in ("SPEAKER_00", "SPEAKER_01")])
+        controller.cfg["styles"]["secondary"]["speaker_colors"] = False
+        controller.fallback_preview(primary, 200)
+        self.assertNotEqual(controller.overlays[1].font_color.name(), gui._speaker_color_hex("SPEAKER_00"))
+
     def test_ratio_change_alone_places_text_and_logo_on_letterbox_canvas(self):
         from pathlib import Path
         from app.layers.text import TextLayer

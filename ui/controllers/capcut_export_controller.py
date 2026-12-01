@@ -112,6 +112,10 @@ def _capture_snapshot(gui):
                 if name != "TS2":
                     layer["font_color"] = gui._subtitle_color_for_segment(segment).name()
                 if name == "TS2":
+                    from app.subtitle_speakers import speaker_of
+                    speaker = speaker_of(layer.get("metadata", {}))
+                    if layer_style.get("use_speaker_colors") and speaker:
+                        layer["font_color"] = gui._speaker_color_hex(speaker)
                     layer["position_x"] = layer_style.get("custom_position_x", 50)
                     layer["position_y"] = layer_style.get("custom_position_y", 76)
         all_layers = {l["id"]: l for tr in timeline["tracks"] for l in tr.get("layers", []) if l.get("id")}

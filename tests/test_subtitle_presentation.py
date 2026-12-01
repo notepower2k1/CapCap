@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 for directory in (ROOT, ROOT / "app", ROOT / "ui"):
     sys.path.insert(0, str(directory))
 from app.subtitle_presentation import (config, build_secondary, signature, map_to_timeline,
-    presentation_ass, read_srt, secondary_style)
+    presentation_ass, read_srt, secondary_style, valid_segments, render_ass, style_from_controls)
+from app.subtitle_speakers import inherit_speakers, speaker_colors
 
 
 class SubtitlePresentationTests(unittest.TestCase):
@@ -28,6 +29,57 @@ class SubtitlePresentationTests(unittest.TestCase):
         self.assertEqual(config()["mode"], "single")
         settings = dict(mode="none", secondary_segments=self.rows)
         self.assertEqual(build_secondary(settings, [], engine=MagicMock())["secondary_segments"], self.rows)
+
+    def test_original_and_translated_secondary_keep_source_speakers(self):
+        source = [dict(self.rows[0], speaker="SPEAKER_00"),
+                  dict(self.rows[1], metadata={"speaker": "SPEAKER_01"})]
+        engine = MagicMock()
+        engine.translate_segments.return_value = [dict(row, text="Translated", speaker="wrong") for row in source]
+        for kind in ("original", "translate"):
+            with self.subTest(source=kind):
+                cfg = build_secondary(dict(mode="bilingual", source=kind), source, engine=engine)
+                self.assertEqual([row["speaker"] for row in cfg["secondary_segments"]], ["SPEAKER_00", "SPEAKER_01"])
+                edited = [dict(row, text="User edit") for row in cfg["secondary_segments"]]
+                self.assertEqual([row["speaker"] for row in valid_segments(edited)], ["SPEAKER_00", "SPEAKER_01"])
+        self.assertEqual(signature(source), signature(self.rows), "Speaker changes must not invalidate translation")
+
+    def test_cached_secondary_and_imported_srt_inherit_by_overlap_without_changing_edits(self):
+        source = [dict(row, speaker=f"SPEAKER_0{i}") for i, row in enumerate(self.rows)]
+        cached = [dict(start=.5, end=1., text="User edit"), dict(start=1., end=1.5, text="Split cue"),
+                  dict(start=3.5, end=4., text="Other speaker")]
+        cfg = build_secondary(dict(mode="bilingual", source="translate", secondary_segments=cached), source)
+        self.assertEqual([row["speaker"] for row in cfg["secondary_segments"]], ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01"])
+        self.assertEqual([{k: row[k] for k in ("start", "end", "text")} for row in cfg["secondary_segments"]], cached)
+        self.assertNotIn("speaker", cached[0], "Do not mutate the saved input")
+        path = self.root / "import.srt"
+        path.write_text("1\n00:00:03,500 --> 00:00:04,000\nImported\n", encoding="utf-8")
+        imported = build_secondary(dict(mode="bilingual", source="srt", srt_path=str(path)), source)
+        self.assertEqual(imported["secondary_segments"][0]["speaker"], "SPEAKER_01")
+
+    def test_speaker_inheritance_leaves_gaps_and_equal_overlaps_unassigned(self):
+        source = [dict(start=0., end=1., speaker="A"), dict(start=1., end=2., speaker="B")]
+        rows = [dict(start=0., end=2., text="Ambiguous"), dict(start=3., end=4., text="Gap")]
+        self.assertEqual(inherit_speakers(rows, source), rows)
+        labeled = [dict(start=0., end=1., text="Edited", speaker="B")]
+        self.assertEqual(inherit_speakers(labeled, source), labeled)
+        self.assertEqual(inherit_speakers(labeled, source, overwrite=True)[0]["speaker"], "A")
+        self.assertEqual(inherit_speakers(labeled, [dict(start=0., end=1.)], overwrite=True)[0]["speaker"], "")
+
+    def test_secondary_ass_speaker_colors_are_independent_and_follow_row_identity(self):
+        rows = [dict(row, speaker=f"SPEAKER_0{i}") for i, row in enumerate(self.rows)]
+        style = dict(font_name="Arial", font_size=36, use_speaker_colors=False)
+        controls = dict(speaker_colors=True)
+        cfg = dict(mode="bilingual", styles={"secondary": controls})
+        both = presentation_ass(cfg, rows, list(reversed(rows)), style, 320, 180, self.root / "speakers")
+        lines = Path(both).read_text(encoding="utf-8-sig").splitlines()
+        primary = [line for line in lines if line.startswith("Dialogue:") and "Secondary_" not in line]
+        secondary = [line for line in lines if line.startswith("Dialogue:") and "Secondary_" in line]
+        self.assertTrue(all(r"{\c" not in line for line in primary))
+        for line, color in zip(secondary, speaker_colors(list(reversed(rows)), True)):
+            self.assertIn(r"{\c" + color + "}", line)
+        disabled = style_from_controls(dict(speaker_colors=False), dict(style, use_speaker_colors=True))
+        path = render_ass(rows, disabled, 320, 180, self.root / "disabled.srt")
+        self.assertNotIn(r"{\c", Path(path).read_text(encoding="utf-8-sig"))
 
     def test_runtime_forwards_secondary_job_options_to_local_orchestrator(self):
         from app.services.engine_runtime import EngineRuntime

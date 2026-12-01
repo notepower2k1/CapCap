@@ -521,7 +521,7 @@ def render_subtitle_frame_preview(
         raise FileNotFoundError(f"FFmpeg not found at {ffmpeg}")
     if not os.path.exists(video_path):
         raise FileNotFoundError(f"Video not found: {video_path}")
-    from video_processor import get_video_dimensions, srt_to_ass
+    from video_processor import get_video_dimensions, srt_to_ass, _ass_filter_expression
 
     os.makedirs(os.path.dirname(output_image_path) or ".", exist_ok=True)
     video_w, video_h = get_video_dimensions(video_path)
@@ -543,7 +543,6 @@ def render_subtitle_frame_preview(
     if presentation["mode"] != "single":
         from app.subtitle_presentation import render_ass, read_srt, compose_ass, secondary_style, style_from_controls
         from app.services.time_warp_service import TimeWarpService
-        from video_processor import _ass_filter_expression
         primary = read_srt(srt_path) if presentation["mode"] == "bilingual" and srt_path else []
         primary = TimeWarpService.map_segments_to_media_time(primary, presentation.get("time_warps") or [])
         secondary = presentation.get("secondary_segments") or []
@@ -597,11 +596,7 @@ def render_subtitle_frame_preview(
             single_line=single_line,
         )
 
-        escaped_ass = ass_path.replace("\\", "/")
-        if ":" in escaped_ass:
-            drive, rest = escaped_ass.split(":", 1)
-            escaped_ass = f"{drive}\\:{rest}"
-        vf_parts.append(f"ass='{escaped_ass}'")
+        vf_parts.append(_ass_filter_expression(ass_path))
 
     vf = _merge_video_filter_chain(*vf_parts)
 

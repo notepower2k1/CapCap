@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QCombo
 
 from app.subtitle_presentation import (KEY, config, build_secondary, signature, read_srt, valid_segments,
     map_to_timeline, presentation_ass, secondary_style, text_signature, secondary_signature)
+from app.subtitle_speakers import inherit_speakers, speaker_of, speaker_color_hex
 from i18n import t
 
 
@@ -193,6 +194,8 @@ class SubtitlePresentationController(QObject):
         for role, item, rows in zip(("primary", "secondary"), self.overlays, (primary, self.timeline_rows(copy_rows=False))):
             active = self._fallback_active_rows(role, rows, seconds)
             style = self._fallback_style(role)
+            if active and style.get("use_speaker_colors") and speaker_of(active[-1]):
+                style = dict(style, font_color=speaker_color_hex(speaker_of(active[-1])))
             lines = [row["text"] for row in active]
             appearance = (style, height, view.get_preview_canvas_rect().height())
             if getattr(item, "_fallback_appearance", None) != appearance:
@@ -298,6 +301,8 @@ class SubtitlePresentationController(QObject):
             return
         role, rows, index = target
         style = self.export_style(rows, role)
+        if style.get("use_speaker_colors") and speaker_of(rows[index]):
+            style["font_color"] = speaker_color_hex(speaker_of(rows[index]))
         self.configure_preview_item(item, style)
         item.set_text(rows[index]["text"])
         if hasattr(item, "set_effects"):
@@ -493,6 +498,19 @@ class SubtitlePresentationController(QObject):
             if self.cfg["secondary_segments"]:
                 self.cfg["secondary_initialized"] = True
         return copy.deepcopy(self.cfg.get("secondary_segments") or [])
+
+    def sync_speakers(self, *, overwrite=False):
+        """Migrate cached tracks and apply explicit character corrections once."""
+        rows = self.cfg.get("secondary_segments") or []
+        updated = inherit_speakers(rows, self.original_rows(), overwrite=overwrite)
+        if updated == rows:
+            return False
+        self.cfg["secondary_segments"] = updated
+        self._timeline_cache_key = None
+        self.preview_key = None
+        if hasattr(self, "inspector"):
+            self.inspector.refresh(self.selected_secondary_index)
+        return True
 
     def timeline_rows(self, *, copy_rows=True):
         if self.cfg["mode"] == "bilingual" and self.cfg["source"] == "original" and not self.cfg.get("secondary_initialized"):
@@ -703,10 +721,12 @@ class SubtitlePresentationController(QObject):
         result["styles"] = self.cfg["styles"]
         result["mode"] = self.cfg["mode"]
         self.cfg = result
+        self.sync_speakers(overwrite=True)
         self.cfg["main_signature"] = text_signature(self.gui.get_active_segments())
         self.changed()
 
     def sync_tracks(self):
+        self.sync_speakers()
         self._fallback_row_indices = {}
         timeline = getattr(getattr(self.gui, "timeline", None), "_timeline", None)
         if timeline is None:
@@ -741,15 +761,18 @@ class SubtitlePresentationController(QObject):
         if same_geometry:
             text_changed = False
             for layer, row in zip(track.layers, rows):
-                text_changed |= layer.text != row["text"] or layer.name != row["text"]
+                text_changed |= (layer.text != row["text"] or layer.name != row["text"]
+                    or layer.metadata.get("speaker", "") != speaker_of(row))
                 layer.text = layer.name = row["text"]
+                layer.metadata["speaker"] = speaker_of(row)
             if not was_visible:
                 self.gui.timeline.redraw_track(track)
             elif text_changed:
                 self.gui.timeline.viewport().update()
         else:
             track.layers = [SubtitleLayer(id=f"secondary-{i}", name=row["text"], start=row["start"], end=row["end"],
-                            text=row["text"], metadata={"secondary_subtitle": True, "index": i}) for i, row in enumerate(rows)]
+                            text=row["text"], metadata={"secondary_subtitle": True, "index": i,
+                                "speaker": speaker_of(row)}) for i, row in enumerate(rows)]
             self.gui.timeline.redraw_track(track)
         if self.cfg["source"] == "translate" and self.cfg.get("main_signature") and self.cfg["main_signature"] != text_signature(self.gui.get_active_segments()):
             self.status.setText(t("Main subtitles changed. Review or update secondary subtitles."))

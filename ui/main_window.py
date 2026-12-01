@@ -1763,12 +1763,8 @@ class VideoTranslatorGUI(QMainWindow):
 
     @staticmethod
     def _speaker_color_hex(speaker: str) -> str:
-        value = str(speaker or "").strip()
-        try:
-            index = int(value.rsplit("_", 1)[-1])
-        except (TypeError, ValueError):
-            index = sum(ord(char) for char in value)
-        return QColor.fromHsv((index * 137 + 20) % 360, 155, 205).name()
+        from app.subtitle_speakers import speaker_color_hex
+        return speaker_color_hex(speaker)
 
     @staticmethod
     def _speaker_timeline_color_hex(speaker: str) -> str:
@@ -1796,7 +1792,12 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _refresh_speaker_subtitle_colors_if_needed(self) -> None:
         """Rebuild the ASS preview only when speaker IDs affect its colors."""
-        if self._uses_speaker_subtitle_colors():
+        presentation = getattr(self, "subtitle_presentation_controller", None)
+        if presentation is not None and presentation.sync_speakers(overwrite=True):
+            presentation.sync_tracks()
+            presentation.persist()
+        if self._uses_speaker_subtitle_colors() or (presentation is not None and any(
+                style.get("speaker_colors") for style in presentation.cfg["styles"].values())):
             self.update_subtitle_preview_style()
 
     def _detected_speaker_ids(self) -> list[str]:
@@ -1984,6 +1985,8 @@ class VideoTranslatorGUI(QMainWindow):
                     segments_list[index]["speaker"] = speaker
                 else:
                     segments_list[index].pop("speaker", None)
+                if isinstance(segments_list[index].get("metadata"), dict):
+                    segments_list[index]["metadata"] = dict(segments_list[index]["metadata"], speaker=speaker)
                 updated = True
         if not updated:
             return
@@ -2018,6 +2021,8 @@ class VideoTranslatorGUI(QMainWindow):
             for index, segment in enumerate(segments_list):
                 if str(segment.get("speaker", "") or "").strip() == source_speaker:
                     segment["speaker"] = target_speaker
+                    if isinstance(segment.get("metadata"), dict):
+                        segment["metadata"] = dict(segment["metadata"], speaker=target_speaker)
                     changed_indexes.add(index)
         if not changed_indexes:
             return
@@ -6466,6 +6471,7 @@ class VideoTranslatorGUI(QMainWindow):
             "font_size": export_font_size,
             "font_scale": export_font_scale,
             "font_color": self._hex_to_ass_color(self.subtitle_color_hex),
+            "use_speaker_colors": self._uses_speaker_subtitle_colors(),
             "speaker_colors": (
                 [
                     self._hex_to_ass_color(self._speaker_color_hex(str(segment.get("speaker", "") or "")))

@@ -7,6 +7,7 @@ import inspect
 import json
 import math
 from pathlib import Path
+from app.subtitle_speakers import speaker_of, speaker_colors, inherit_speakers
 
 KEY = "subtitle_presentation"
 
@@ -32,6 +33,8 @@ def valid_segments(rows):
         if not math.isfinite(start + end) or start < 0 or end <= start or not text:
             raise ValueError("Invalid secondary subtitle timing or empty text.")
         cleaned = dict(start=start, end=end, text=text)
+        if speaker_of(row):
+            cleaned["speaker"] = speaker_of(row)
         if row.get("manual_highlights"):
             cleaned["manual_highlights"] = copy.deepcopy(row["manual_highlights"])
         if row.get("source_text"):
@@ -126,11 +129,13 @@ def build_secondary(settings, original, *, engine=None, source_language="auto", 
                         **(translation_options or {}))
                 if len(translated) != len(original):
                     raise RuntimeError("Secondary translation returned an incomplete set of subtitles.")
-                cfg["secondary_segments"] = [dict(start=source["start"], end=source["end"], text=row["text"], source_text=source["text"])
+                cfg["secondary_segments"] = [dict(start=source["start"], end=source["end"], speaker=speaker_of(source),
+                    text=row["text"], source_text=source["text"])
                     for source, row in zip(original, translated)]
                 cfg["source_signature"] = key
                 newly_prepared = True
     cfg["secondary_segments"] = valid_segments(cfg["secondary_segments"])
+    cfg["secondary_segments"] = inherit_speakers(cfg["secondary_segments"], original)
     if not cfg["secondary_segments"]:
         raise ValueError("Bilingual subtitles require a non-empty secondary subtitle track.")
     cfg["status"] = "ready"
@@ -177,6 +182,8 @@ def style_from_controls(controls, base):
         style["outline_width"] = 0
     style.update(controls.get("position") or {})
     style.update(manual_highlights=[], word_timings=[], speaker_colors=[])
+    if "speaker_colors" in controls:
+        style["use_speaker_colors"] = bool(controls["speaker_colors"])
     return style
 
 
@@ -225,6 +232,8 @@ def render_ass(rows, style, width, height, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(to_srt(rows, max_gap_ms=0), encoding="utf-8")
     options = dict(style)
+    if "use_speaker_colors" in options:
+        options["speaker_colors"] = speaker_colors(rows, options["use_speaker_colors"])
     options["animation_style"] = options.pop("animation", "Static")
     options["preset_key"] = options.get("preset_key", "")
     options["log_generation"] = False

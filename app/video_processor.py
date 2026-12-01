@@ -245,18 +245,21 @@ def _preferred_h264_encoder_args(ffmpeg_path: str, fast: bool = False, video_qua
 
 
 def _escape_path_for_filter(path):
-    """Escape a file path for use inside an FFmpeg -vf filter value."""
+    """Escape a path inside a single-quoted FFmpeg filtergraph value.
+
+    FFmpeg parses the graph and then the filter's options. A drive colon
+    needs to survive the graph quotes; a literal apostrophe additionally
+    needs an escaped backslash at the graph level for the option parser.
+    These are FFmpeg escapes, independent of shell/Windows command quoting.
+    """
     clean = str(path or "").replace("\\", "/")
-    if ":" in clean:
-        drive, rest = clean.split(":", 1)
-        return f"{drive}\\:{rest}"
-    return clean
+    return clean.replace(":", "\\:").replace("'", r"'\\\''")
 
 
 def _ass_filter_expression(ass_path: str) -> str:
     """Build an ASS filter that uses the same local font collection as Qt."""
     escaped_ass = _escape_path_for_filter(ass_path)
-    bundled_fonts = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "assets", "fonts"))
+    bundled_fonts = asset_path("fonts")
     if os.path.isdir(bundled_fonts) and any(name.lower().endswith((".ttf", ".otf")) for name in os.listdir(bundled_fonts)):
         escaped_fonts = _escape_path_for_filter(bundled_fonts)
         return f"ass=filename='{escaped_ass}':fontsdir='{escaped_fonts}'"
