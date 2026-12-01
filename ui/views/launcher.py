@@ -143,10 +143,13 @@ MSG_STYLE = """
 
 class ProjectCard(QFrame):
     thumb_ready = Signal(object)
+    delete_requested = Signal(str)
 
     def __init__(self, video_path: str, thumbnail_cache_dir: str, parent=None):
         super().__init__(parent)
         self.video_path = video_path
+        self._open_enabled = True
+        self._mode_open_allowed = True
         self._orig_pixmap = None
         self.thumb_ready.connect(self._on_thumb_ready)
         self.setObjectName("statusCard")
@@ -180,7 +183,16 @@ class ProjectCard(QFrame):
             f"background-color: #142437; color: {stage_color}; border: 1px solid #2e4b68; "
             "border-radius: 7px; padding: 3px 7px; font-size: 10px; font-weight: 700;"
         )
-        layout.addWidget(self.stage_badge)
+        footer = QHBoxLayout()
+        footer.addWidget(self.stage_badge, 1)
+        self.delete_btn = QPushButton(t("Delete"))
+        self.delete_btn.setObjectName("deleteProjectButton")
+        self.delete_btn.setToolTip(t("Delete project"))
+        self.delete_btn.setCursor(Qt.PointingHandCursor)
+        self.delete_btn.setStyleSheet("QPushButton { color:#f4a3a3; background:#241c2a; border:1px solid #68404b; border-radius:6px; padding:4px 8px; } QPushButton:hover { background:#482638; }")
+        self.delete_btn.clicked.connect(lambda: self.delete_requested.emit(self.video_path))
+        footer.addWidget(self.delete_btn)
+        layout.addLayout(footer)
 
         self._load_thumb(thumbnail_cache_dir)
 
@@ -245,11 +257,15 @@ class ProjectCard(QFrame):
         self._update_thumb()
 
     def mousePressEvent(self, event):
-        if not self.isEnabled():
+        if not self.isEnabled() or not self._open_enabled or event.button() != Qt.LeftButton:
             event.ignore()
             return
         self.window().selected_video = self.video_path
         self.window().accept()
+
+    def set_open_enabled(self, enabled):
+        self._open_enabled = bool(enabled)
+        self.setCursor(Qt.PointingHandCursor if enabled else Qt.ArrowCursor)
 
 
 def _extract_waveform_audio(video_path: str, temp_root: str) -> str:
@@ -1240,7 +1256,7 @@ class LauncherWindow(QDialog):
                     continue
                 widget = item.widget()
                 if isinstance(widget, ProjectCard):
-                    widget.setEnabled(is_ok)
+                    widget.set_open_enabled(is_ok and widget._mode_open_allowed)
         except Exception:
             pass
 
@@ -1253,10 +1269,7 @@ class LauncherWindow(QDialog):
         projects = _load_recent_projects()
         os.makedirs(self._thumbnail_dir, exist_ok=True)
 
-        for i in reversed(range(self.grid.count())):
-            widget = self.grid.itemAt(i).widget()
-            if widget:
-                widget.deleteLater()
+        self._clear_project_cards()
 
         existing = [p for p in projects if os.path.exists(p.get("video_path", ""))]
         if existing != projects:
@@ -1270,13 +1283,23 @@ class LauncherWindow(QDialog):
         columns = min(3, max(1, (self.grid_widget.width() - 24) // 242))
         for i, proj in enumerate(existing):
             card = ProjectCard(proj["video_path"], self._thumbnail_dir, self)
+            card.delete_requested.connect(self._on_delete_project)
             from services.project_work_mode import project_work_mode
             if project_work_mode(workspace_root(),proj["video_path"])=="performance":
-                card.setEnabled(False)
+                card._mode_open_allowed = False
+                card.set_open_enabled(False)
                 card.setToolTip(t("This video belongs to Performance. Use Open in Quality in the queue to move it to Quality."))
             row, col = divmod(i, max(1, columns))
             self.grid.addWidget(card, row, col)
             self.grid.setColumnStretch(col, 1)
+
+    def _clear_project_cards(self):
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1368,6 +1391,7 @@ class LauncherWindow(QDialog):
                 item = self.grid.takeAt(index)
                 widget = item.widget() if item is not None else None
                 if widget is not None:
+                    widget.hide()
                     widget.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
             QApplication.processEvents()
@@ -1378,6 +1402,9 @@ class LauncherWindow(QDialog):
                 recents = retain_existing_project_entries(_load_recent_projects(), service,
                     result.remaining_project_ids, video_field="video_path")
                 _save_recent_projects(None, recents)
+                selected = getattr(self, "selected_video", "")
+                if selected and service._build_project_id(selected) not in result.remaining_project_ids:
+                    self.selected_video = ""
                 panel = getattr(self, "_queue_panel", None)
                 if panel is not None:
                     previous = panel.store.jobs
@@ -1407,6 +1434,68 @@ class LauncherWindow(QDialog):
         else:
             message = QMessageBox(QMessageBox.Information, t("Clean Video Data"),
                 t("Generated project data and video caches were cleared."), QMessageBox.Ok, self)
+            message.setStyleSheet(MSG_STYLE)
+            message.exec()
+
+    def _on_delete_project(self, video_path):
+        from services.processing_queue import editor_busy
+        if editor_busy() or getattr(self, "_cleaning_video_data", False):
+            return
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        from services.project_service import ProjectService
+        from services.video_data_cleanup import delete_project_video_data
+        confirm = QMessageBox(QMessageBox.Warning, t("Delete project"),
+            t("Delete this project's generated data and caches?\n\n{video}\n\nThe source video will be kept.",
+              video=os.path.basename(video_path)), QMessageBox.Yes | QMessageBox.No, self)
+        confirm.setDefaultButton(QMessageBox.No)
+        confirm.setStyleSheet(MSG_STYLE)
+        if confirm.exec() != QMessageBox.Yes:
+            return
+        errors = []
+        self._cleaning_video_data = True
+        self.setEnabled(False)
+        try:
+            stop_all_launcher_workers()
+            worker = getattr(self, "_cache_worker", None)
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                if not worker.wait(2000):
+                    raise RuntimeError(t("Wait for the current video or stop the queue before closing."))
+            self._clear_project_cards()
+            result = delete_project_video_data(workspace_root(), video_path, process_events=QApplication.processEvents)
+            errors.extend(result.errors)
+            service = ProjectService(workspace_root())
+            project_id = service._build_project_id(video_path)
+            if result.projects_checked and project_id not in result.remaining_project_ids:
+                recents = [row for row in _load_recent_projects()
+                           if service._build_project_id(row.get("video_path", "")) != project_id]
+                _save_recent_projects(None, recents)
+                panel = getattr(self, "_queue_panel", None)
+                if panel is not None:
+                    previous = panel.store.jobs
+                    panel.store.jobs = [row for row in previous
+                                        if service._build_project_id(row.get("video", "")) != project_id]
+                    try:
+                        panel.store.save()
+                    except Exception:
+                        panel.store.jobs = previous
+                        raise
+                if self.selected_video and service._build_project_id(self.selected_video) == project_id:
+                    self.selected_video = ""
+                print(f"[Launcher] Deleted project: {project_id}")
+        except Exception as exc:
+            errors.append(str(exc))
+        finally:
+            self._cleaning_video_data = False
+            self.setEnabled(True)
+            self._load_recent()
+            panel = getattr(self, "_queue_panel", None)
+            if panel is not None:
+                panel.refresh()
+        if errors:
+            detail = "\n".join(t(error) for error in errors)
+            message = QMessageBox(QMessageBox.Warning, t("Delete project"),
+                t("Some data could not be removed:\n\n{detail}", detail=detail), QMessageBox.Ok, self)
             message.setStyleSheet(MSG_STYLE)
             message.exec()
 
