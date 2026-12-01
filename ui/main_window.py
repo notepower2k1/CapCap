@@ -744,8 +744,7 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _on_text_layer_selected_from_preview(self, layer_id):
         if hasattr(self, "timeline"):
-            self.timeline._selected_layer_id = str(layer_id)
-            self.timeline._redraw()
+            self.timeline.select_layer(str(layer_id))
         self.on_timeline_layer_selected(str(layer_id))
 
     def _on_text_layer_moved(self, layer_id, x, y):
@@ -4342,19 +4341,35 @@ class VideoTranslatorGUI(QMainWindow):
             language_code=effective_language_code,
         )
 
-    def persist_current_timeline_project_data(self):
+    def persist_current_timeline_project_data(self, *, include_segments=True):
         if getattr(self, "_is_cleaning_or_resetting", False):
             return
-        state = self.ensure_current_project()
+        if include_segments:
+            state = self.ensure_current_project()
+        else:
+            # Pipeline workers publish step/artifact updates on disk. Reload
+            # then; ordinary paused visual edits can reuse the UI's state.
+            state = (getattr(self, "current_project_state", None)
+                     if not getattr(self, "_pipeline_active", False) else None)
+            video_path = self.video_path_edit.text().strip()
+            if (state is None or not video_path
+                    or os.path.normcase(os.path.abspath(state.input_video)) != os.path.normcase(os.path.abspath(video_path))):
+                state = self.ensure_current_project(persist_presentation=False)
         if not state:
             return
-        if self.current_segments:
+        if not include_segments:
+            state.mode = self.get_output_mode_key()
+            state.translator_ai = self.is_ai_polish_enabled()
+            state.input_language = self.get_source_language_code()
+            state.target_language = self.get_target_language_code()
+            state.set_setting("audio_handling_mode", self.get_audio_handling_mode())
+        if include_segments and self.current_segments:
             self.current_segment_models = self.project_bridge.persist_transcription(
                 state,
                 self.current_segments,
                 self.last_original_srt_path,
             )
-        if self.current_translated_segments:
+        if include_segments and self.current_translated_segments:
             self.current_translated_segment_models = self.project_bridge.persist_translation(
                 state,
                 self.current_segment_models,
@@ -4374,18 +4389,20 @@ class VideoTranslatorGUI(QMainWindow):
             "M1": bool(getattr(self, "_mask_track_preview_visible", True)),
             "B1": bool(self._blur_effect_enabled()),
         })
-        state.set_setting("subtitle_style_controls", self.subtitle_presentation_controller.primary_controls() if hasattr(self, "subtitle_presentation_controller") else self._current_subtitle_style_controls_state())
+        presentation = getattr(self, "subtitle_presentation_controller", None)
+        if presentation is not None:
+            presentation.capture_style()
+            state.set_setting("subtitle_presentation", copy.deepcopy(presentation.cfg))
+        state.set_setting("subtitle_style_controls", presentation.primary_controls() if presentation is not None else self._current_subtitle_style_controls_state())
         state.set_setting("video_time_warps", list(getattr(self, "video_time_warps", [])))
         
         # Save timeline data (includes mask and logo layers)
         if hasattr(self, "timeline") and self.timeline._timeline:
-            import json
             timeline_data = self.timeline._timeline.to_dict()
             # Save timeline to a file in the project directory
             timeline_path = os.path.join(state.project_root, "timeline", "timeline.json")
             os.makedirs(os.path.dirname(timeline_path), exist_ok=True)
-            with open(timeline_path, "w", encoding="utf-8") as f:
-                json.dump(timeline_data, f, ensure_ascii=False, indent=2)
+            self.project_service._write_json_atomically(timeline_path, timeline_data, compact=True)
             state.set_artifact("timeline", timeline_path)
             # Selection Range is an ephemeral editing aid. Never restore it
             # when reopening a project, where an old range can be confusing.
@@ -4430,7 +4447,7 @@ class VideoTranslatorGUI(QMainWindow):
                 self.persist_project_mask_state()
             if save_blur:
                 self.persist_project_blur_state()
-            self.persist_current_timeline_project_data()
+            self.persist_current_timeline_project_data(include_segments=False)
         except Exception:
             # Preserve existing best-effort persistence behavior: a save
             # failure must not interrupt editing or leave the timer running.
@@ -8210,7 +8227,9 @@ class VideoTranslatorGUI(QMainWindow):
     def _text_layers(self):
         if not hasattr(self, "timeline") or not self.timeline._timeline:
             return []
-        return [layer for track in self.timeline._timeline.tracks for layer in track.layers
+        return [layer for track in self.timeline._timeline.tracks
+                if str(getattr(getattr(track, "type", ""), "value", getattr(track, "type", ""))).lower() == "text"
+                for layer in track.layers
                 if str(getattr(getattr(layer, "type", ""), "value", getattr(layer, "type", ""))).lower() == "text"]
 
     def _refresh_text_layer_preview(self, active_id=""):
@@ -9639,7 +9658,10 @@ class VideoTranslatorGUI(QMainWindow):
             text_track.layers.append(layer)
             if hasattr(self.timeline, "_track_heights"):
                 self.timeline._track_heights[text_track.id] = text_track.height or 80
-            self.timeline._redraw()
+            if tl.overlay_order:
+                self.timeline._redraw()
+            else:
+                self.timeline.redraw_track(text_track)
             self.timeline._selected_layer_id = layer.id
             self._show_text_inspector_for_track(text_track, layer)
             self._refresh_text_layer_preview(layer.id)
@@ -9855,7 +9877,11 @@ class VideoTranslatorGUI(QMainWindow):
             # to mpv while the video is playing, so a freshly added
             # mask does not draw on the paused preview.
             mask_track.layers.append(layer)
-            self.timeline._redraw()
+            self.timeline._selected_layer_id = layer.id
+            if tl.overlay_order:
+                self.timeline._redraw()
+            else:
+                self.timeline.redraw_track(mask_track)
             # Push the new mask into the mpv filter chain and persist
             # it so the export matches the preview.
             try:
@@ -9870,8 +9896,6 @@ class VideoTranslatorGUI(QMainWindow):
             # Select the new mask layer so the inspector opens with
             # the right settings loaded.
             try:
-                self.timeline._selected_layer_id = layer.id
-                self.timeline._redraw()
                 # Use the normal paused-layer selection path so the new M1
                 # layer gets the same deferred effect/edit-handle behavior
                 # as a layer selected after reopening a project.
@@ -9879,9 +9903,10 @@ class VideoTranslatorGUI(QMainWindow):
             except Exception:
                 pass
         
-        # Save timeline data (includes mask and logo layers)
+        # New subtitle cues must also update their transcript/translation
+        # artifacts. Visual layers only need the timeline and editor settings.
         try:
-            self.persist_current_timeline_project_data()
+            self.persist_current_timeline_project_data(include_segments=layer_type == "subtitle")
         except Exception:
             pass
 

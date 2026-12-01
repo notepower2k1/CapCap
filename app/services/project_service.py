@@ -68,14 +68,18 @@ class ProjectService:
         return state_path
 
     @staticmethod
-    def _write_json_atomically(path, payload):
+    def _write_json_atomically(path, payload, *, compact=False):
         # Queue cancellation can terminate a worker between writes. Publish a
         # complete JSON atomically so the previous saved project remains readable.
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=os.path.dirname(path),prefix=".project-",suffix=".tmp",delete=False) as handle:
                 temporary = handle.name
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
+                # Avoid one Python/file-wrapper write per JSON token. Large
+                # timelines and word timestamps otherwise block the UI on
+                # hundreds of thousands of tiny writes during autosave.
+                handle.write(json.dumps(payload, ensure_ascii=False,
+                    indent=None if compact else 2, separators=(",", ":") if compact else None))
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary,path)

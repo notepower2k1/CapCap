@@ -256,8 +256,8 @@ class PerformanceEditor(VideoTranslatorGUI):
             self.on_timeline_layer_selected(added[-1].id)
         self._refresh_layer_choices()
 
-    def persist_current_timeline_project_data(self):
-        super().persist_current_timeline_project_data()
+    def persist_current_timeline_project_data(self, *, include_segments=True):
+        super().persist_current_timeline_project_data(include_segments=include_segments)
         self._refresh_layer_choices()
 
     def sync_segment_editor_rows(self):

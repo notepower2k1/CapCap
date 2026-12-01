@@ -184,9 +184,9 @@ class PerformanceQueueTests(unittest.TestCase):
     def test_project_save_failure_preserves_complete_previous_json(self):
         video=self.source();state=self.service.ensure_project(str(video))
         target=Path(self.service.project_file(state.project_root));before=target.read_bytes()
-        def fail(value,handle,**kwargs):
-            handle.write("{partial");raise OSError("disk full")
-        with patch("services.project_service.json.dump",side_effect=fail),self.assertRaises(OSError):
+        # Fail after writing the temporary file, independent of the JSON
+        # serializer, and verify the previous published project survives.
+        with patch("services.project_service.os.fsync",side_effect=OSError("disk full")),self.assertRaises(OSError):
             self.service.save_project(state)
         self.assertEqual(target.read_bytes(),before)
         self.assertFalse(list(target.parent.glob(".project-*.tmp")))

@@ -257,6 +257,73 @@ class SubtitlePresentationUiTests(unittest.TestCase):
         self.assertEqual(gui.text_inspector_opacity_slider.value(), 0)
         self.assertEqual(first.opacity, 0.)
 
+    def test_visual_edit_save_preserves_subtitle_artifacts_and_workflow_steps(self):
+        from pathlib import Path
+        from app.layers.timeline import Timeline
+        gui = self.editor()
+        gui.persist_current_timeline_project_data()
+        state = gui.current_project_state
+        files = [Path(state.artifacts[name]) for name in ("transcript_raw", "transcript_segments", "translation_final")]
+        before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in files]
+        state.set_step_status("translate_raw", "skipped")
+        state.set_setting("use_original_subtitles", True)
+        gui.project_service.save_project(state)
+        with patch.object(gui.project_bridge, "persist_transcription", wraps=gui.project_bridge.persist_transcription) as transcript, \
+                patch.object(gui.project_bridge, "persist_translation", wraps=gui.project_bridge.persist_translation) as translation:
+            gui.on_add_timeline_layer("text")
+            gui.on_add_timeline_layer("mask")
+            text = gui._text_layers()[-1]
+            gui._on_text_layer_moved(text.id, .7, .3)
+            mask = next(track for track in gui.timeline._timeline.tracks if track.name == "M1").layers[-1]
+            gui._on_mask_moved(mask, .2, .4, .3, .1)
+            gui._flush_pending_timeline_persist()
+            transcript.assert_not_called()
+            translation.assert_not_called()
+        self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in files], before)
+        saved = gui.project_service.load_project(gui.project_service.project_file(state.project_root))
+        self.assertEqual(saved.steps["translate_raw"], "skipped")
+        self.assertTrue(saved.settings["use_original_subtitles"])
+        timeline = Timeline.from_dict(json.loads(Path(saved.artifacts["timeline"]).read_text(encoding="utf-8")))
+        saved_text = next(track for track in timeline.tracks if track.name == "T1 Text").layers[-1]
+        saved_mask = next(track for track in timeline.tracks if track.name == "M1").layers[-1]
+        self.assertAlmostEqual(saved_text.transform.x, text.transform.x)
+        self.assertEqual((saved_mask.position_x, saved_mask.width), (.2, .3))
+        self.assertEqual(saved.settings["mask_state"]["regions"][-1]["x"], .2)
+
+    def test_visual_layer_selection_and_insertion_reuse_subtitle_layout_cache(self):
+        from ui.views.editor.timeline import EditorTimeline
+        gui = self.editor()
+        controller = gui.subtitle_presentation_controller
+        controller.mode.setCurrentIndex(controller.mode.findData("bilingual"))
+        # Performance mode omits the graphics scene; use Quality's widget.
+        timeline = EditorTimeline(gui)
+        timeline._timeline = gui.timeline._timeline
+        timeline._duration = gui.timeline._duration
+        gui.timeline = timeline
+        gui.timeline._redraw()
+        tracks = [track for track in gui.timeline._timeline.tracks if track.name in {"TS1", "TS2"}]
+        cache = {track.id: gui.timeline._overlap_layout_cache[track.id] for track in tracks}
+        gui.on_add_timeline_layer("text")
+        gui.on_add_timeline_layer("mask")
+        text = gui._text_layers()[-1]
+        gui._on_text_layer_selected_from_preview(text.id)
+        for track in tracks:
+            self.assertIs(gui.timeline._overlap_layout_cache[track.id], cache[track.id])
+        self.assertEqual(gui.timeline._selected_layer_id, text.id)
+
+    def test_manual_subtitle_insertion_still_updates_transcript_and_translation(self):
+        gui = self.editor()
+        with patch.object(gui.project_bridge, "persist_transcription", wraps=gui.project_bridge.persist_transcription) as transcript, \
+                patch.object(gui.project_bridge, "persist_translation", wraps=gui.project_bridge.persist_translation) as translation:
+            gui.on_add_timeline_layer("subtitle")
+        transcript.assert_called()
+        translation.assert_called()
+        state = gui.current_project_state
+        original = gui.project_service.load_segment_artifact(state, "transcript_segments")
+        translated = gui.project_service.load_segment_artifact(state, "translation_final")
+        self.assertEqual(len(original), 2)
+        self.assertEqual(len(translated), 2)
+
 
     def test_all_layer_sizes_roundtrip_with_default_canvas_options(self):
         from app.layers.text import TextLayer
