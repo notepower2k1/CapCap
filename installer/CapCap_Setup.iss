@@ -2,7 +2,7 @@
 ; Ho tro: Chon thu muc cai dat, tao Desktop icon, tu dong cai Microsoft Visual C++ Redistributable x64 (kiem tra phien ban >= 14.43)
 
 #define MyAppName "CapCap"
-#define MyAppVersion "9.1.2"
+#define MyAppVersion "9.2.1"
 #define MyAppPublisher "CapCap"
 #define MyAppURL "https://github.com/notepower2k1/CapCap"
 #define MyAppExeName "CapCap.exe"

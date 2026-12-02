@@ -2,7 +2,7 @@
 
 Khi dùng ngữ cảnh đã phân tích, mỗi batch có thể trả thêm phần thông tin nhân vật/xưng hô mới cùng bản dịch. CapCap kiểm tra bằng chứng từ lời thoại gốc và cập nhật theo thứ tự batch. Thông tin còn trống được bổ sung; thay đổi mâu thuẫn hoặc đụng đến hồ sơ đã chỉnh thủ công được đưa vào **Ngữ cảnh → Xem & chỉnh sửa → Cập nhật cần duyệt**. Các cửa sổ chỉ nhận những phiên bản bổ sung còn thiếu trước batch tiếp theo. Câu đã dịch bằng quy tắc cũ được đánh dấu cần kiểm tra, không tự dịch lại toàn bộ. Lỗi riêng phần cập nhật không làm mất bản dịch hợp lệ. Cần reload extension để dùng cơ chế đồng bộ mới.
 
-**Version 9.1.2.** Logo thanh trình duyệt và popup dùng logo app trong `assets/capcap.ico`.
+**Version 9.2.1.** Logo thanh trình duyệt và popup dùng logo app trong `assets/capcap.ico`.
 
 Nếu một batch dịch lỗi, CapCap giữ các batch AI đã hoàn thành hợp lệ và chỉ dùng Google Translate cho những câu chưa có kết quả. Nội dung không đủ/sai số câu của batch lỗi không được ghép vào bản dịch. Hủy tác vụ không tự chuyển provider.
 

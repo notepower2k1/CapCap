@@ -322,6 +322,31 @@ function translationHarness(platform) {
 }
 
 for (const platform of ['chatgpt', 'gemini']) {
+  test(`${platform}: shortening sends approved context once and restores it after the conversation is lost`, async () => {
+    const env = translationHarness(platform);
+    try {
+      const shared = 'Shorten without changing meaning.\n' + JSON.stringify({ approved_context: 'A addresses B as senior.' });
+      const request = id => {
+        const batch = JSON.stringify({ cues: [{ id, text: 'Long subtitle' }], response_schema: { rewrites: [] } });
+        return { ...env.request(id, shared), operation: 'summary', json_reply_key: 'rewrites',
+          batch_prompt: batch, prompt: `${shared}\n\n${batch}` };
+      };
+      const first = request('primary:0');
+      const second = request('primary:20');
+      await env.send(first);
+      await env.send(second);
+      assert.deepEqual(env.sent, [first.prompt, second.batch_prompt]);
+      assert.equal(env.sent.filter(prompt => prompt.includes('approved_context')).length, 1);
+      assert.match(env.sent[1], /primary:20/);
+      assert.match(env.sent[1], /rewrites/);
+      env.dom.window.document.querySelector('main').replaceChildren();
+      const resumed = request('primary:40');
+      await env.send(resumed);
+      assert.equal(env.sent.at(-1), resumed.prompt);
+      assert.match(env.sent.at(-1), /A addresses B as senior/);
+    } finally { env.dom.window.close(); }
+  });
+
   test(`${platform}: context additions are sent only when that window lacks a revision`, async () => {
     const env = translationHarness(platform);
     try {

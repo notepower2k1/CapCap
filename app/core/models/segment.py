@@ -29,7 +29,7 @@ class Segment:
         metadata = dict(data.get("metadata", {}) or {})
         if isinstance(data.get("_completed_timing"), dict):
             metadata["_completed_timing"] = dict(data["_completed_timing"])
-        for key in ("voice_speed", "_auto_fit_applied"):
+        for key in ("voice_speed", "_auto_fit_applied", "_tts_dirty"):
             if key in data:
                 metadata[key] = data[key]
         # Editor and diarization workflows use a flat ``speaker`` field,
@@ -85,6 +85,8 @@ class Segment:
     def from_transcript_dict(cls, data: dict[str, Any], segment_id: int) -> "Segment":
         text = str(data.get("text", "") or "").strip()
         metadata = {"words": list(data.get("words") or [])}
+        if "_tts_dirty" in data:
+            metadata["_tts_dirty"] = bool(data["_tts_dirty"])
         timing = data.get("_completed_timing") or (data.get("metadata") or {}).get("_completed_timing")
         if isinstance(timing, dict):
             metadata["_completed_timing"] = dict(timing)
@@ -158,7 +160,7 @@ class Segment:
         for key in ("tts_group_id", "tts_group_start", "tts_group_end"):
             if key in self.metadata:
                 payload[key] = self.metadata.get(key)
-        for key in ("voice_speed", "_auto_fit_applied"):
+        for key in ("voice_speed", "_auto_fit_applied", "_tts_dirty"):
             if key in self.metadata:
                 payload[key] = self.metadata[key]
         if self.metadata.get("words"):
@@ -198,6 +200,8 @@ class Segment:
             "end": self.end,
             "text": self.original_text,
         }
+        if "_tts_dirty" in self.metadata:
+            payload["_tts_dirty"] = bool(self.metadata["_tts_dirty"])
         if isinstance(self.metadata.get("_completed_timing"), dict):
             payload["_completed_timing"] = dict(self.metadata["_completed_timing"])
         if self.metadata.get("words"):

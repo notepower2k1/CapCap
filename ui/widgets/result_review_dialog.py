@@ -1,10 +1,13 @@
 """Non-modal result review; the main preview remains available for editing."""
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QHeaderView,
     QLabel, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget)
 from i18n import t
+from ui.controllers.subtitle_shortening_controller import can_shorten
 
 CATEGORIES = {"subtitles": "Subtitles", "voice": "Voice", "layers": "Visual layers", "resources": "Resources"}
+LEVELS = {"attention": "Needs review", "suggestion": "Suggestion"}
 
 
 def detail_text(issue):
@@ -12,6 +15,11 @@ def detail_text(issue):
     if params.get("name") in {"Source video", "Voice audio", "Layer"}:
         params["name"] = t(params["name"])
     return t(issue["detail"], **params)
+
+
+def item_details(item):
+    return "\n\n".join(f"{t(LEVELS[issue['severity']])} · {t(issue['title'])}\n{detail_text(issue)}"
+                         for issue in item["findings"])
 
 
 def location(issue):
@@ -42,22 +50,43 @@ class ReviewModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self.issues)
 
     def columnCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else 3
+        return 0 if parent.isValid() else 4
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
-        if orientation == Qt.Horizontal and role == Qt.DisplayRole and 0 <= section < 3:
-            return t(("Category", "Location", "Observation")[section])
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole and 0 <= section < 4:
+            return t(("Priority", "Location", "Category", "Observation")[section])
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid() or not 0 <= index.row() < len(self.issues):
             return None
         issue = self.issues[index.row()]
         if role == Qt.UserRole:
-            return issue["category"]
+            return issue["categories"]
+        if role == Qt.UserRole + 1:
+            return issue["severity"]
         if role == Qt.DisplayRole:
-            return (t(CATEGORIES[issue["category"]]), location(issue), t(issue["title"]))[index.column()]
+            return (t(LEVELS[issue["severity"]]), location(issue),
+                    " / ".join(t(CATEGORIES[key]) for key in issue["categories"]),
+                    " · ".join(dict.fromkeys(t(finding["title"]) for finding in issue["findings"])))[index.column()]
+        if role == Qt.ForegroundRole and index.column() == 0:
+            return QColor("#fbbf24" if issue["severity"] == "attention" else "#92b4d7")
         if role == Qt.ToolTipRole:
-            return detail_text(issue)
+            return item_details(issue)
+
+
+class ReviewFilter(QSortFilterProxyModel):
+    category = ""
+    severity = ""
+
+    def filterAcceptsRow(self, row, parent):
+        index = self.sourceModel().index(row, 0, parent)
+        return ((not self.category or self.category in index.data(Qt.UserRole)) and
+                (not self.severity or self.severity == index.data(Qt.UserRole + 1)))
+
+    def set_filters(self, category, severity):
+        self.beginFilterChange()
+        self.category, self.severity = category, severity
+        self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
 
 
 class ResultReviewDialog(QDialog):
@@ -84,6 +113,11 @@ class ResultReviewDialog(QDialog):
         for key, label in CATEGORIES.items():
             self.filter.addItem(t(label), key)
         actions.addWidget(self.filter)
+        self.level_filter = QComboBox()
+        self.level_filter.addItem(t("Needs review first"), "")
+        self.level_filter.addItem(t("Needs review"), "attention")
+        self.level_filter.addItem(t("Suggestions"), "suggestion")
+        actions.addWidget(self.level_filter)
         actions.addStretch()
         self.run_button = QPushButton(t("Assess again"))
         self.run_button.clicked.connect(controller.start)
@@ -96,18 +130,17 @@ class ResultReviewDialog(QDialog):
         layout.addWidget(self.progress)
         split = QSplitter(Qt.Horizontal)
         self.model = ReviewModel(self)
-        self.proxy = QSortFilterProxyModel(self)
+        self.proxy = ReviewFilter(self)
         self.proxy.setSourceModel(self.model)
-        self.proxy.setFilterRole(Qt.UserRole)
-        self.proxy.setFilterKeyColumn(0)
         self.table = QTableView()
         self.table.setModel(self.proxy)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setToolTip(t("Hold Ctrl or Shift to select multiple subtitle rows."))
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         self.table.setWordWrap(False)
         split.addWidget(self.table)
         detail = QWidget()
@@ -119,6 +152,9 @@ class ResultReviewDialog(QDialog):
         self.go_button = QPushButton(t("Go to position"))
         self.go_button.clicked.connect(self.go_selected)
         detail_layout.addWidget(self.go_button)
+        self.shorten_button = QPushButton(t("Shorten with AI"))
+        self.shorten_button.clicked.connect(lambda: controller.shortening.open(self.selected_items()))
+        detail_layout.addWidget(self.shorten_button)
         split.addWidget(detail)
         split.setSizes([700, 350])
         layout.addWidget(split, 1)
@@ -127,16 +163,18 @@ class ResultReviewDialog(QDialog):
         note.setObjectName("helperLabel")
         layout.addWidget(note)
         self.filter.currentIndexChanged.connect(self.filter_changed)
+        self.level_filter.currentIndexChanged.connect(self.filter_changed)
         self.table.selectionModel().currentChanged.connect(self.selection_changed)
+        self.table.selectionModel().selectionChanged.connect(self.selection_changed)
         self.table.doubleClicked.connect(self.go_selected)
 
     def set_report(self, report):
-        self.model.set_issues(report.get("issues", []) if report else [])
+        self.model.set_issues(report.get("items", []) if report else [])
         self.table.selectRow(0)
         self.selection_changed()
 
     def filter_changed(self):
-        self.proxy.setFilterFixedString(self.filter.currentData() or "")
+        self.proxy.set_filters(self.filter.currentData() or "", self.level_filter.currentData() or "")
         self.table.selectRow(0)
         self.selection_changed()
 
@@ -144,11 +182,18 @@ class ResultReviewDialog(QDialog):
         source = self.proxy.mapToSource(self.table.currentIndex())
         return self.model.issues[source.row()] if source.isValid() and 0 <= source.row() < len(self.model.issues) else None
 
+    def selected_items(self):
+        return [self.model.issues[self.proxy.mapToSource(index).row()]
+                for index in self.table.selectionModel().selectedRows()]
+
     def selection_changed(self, *_):
         issue = self.selected()
         self.detail.setPlainText("" if issue is None else
-            t(issue["title"]) + "\n\n" + location(issue) + "\n\n" + detail_text(issue))
+            location(issue) + "\n\n" + item_details(issue))
         self.go_button.setEnabled(bool(issue and issue.get("target")))
+        count = sum(can_shorten(item) for item in self.selected_items())
+        self.shorten_button.setText(t("Shorten with AI ({count})", count=count))
+        self.shorten_button.setEnabled(count > 0)
 
     def go_selected(self, *_):
         issue = self.selected()

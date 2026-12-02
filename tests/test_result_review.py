@@ -8,6 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.services.result_review import evaluate, fingerprint
+from app.voice_timing_status import voice_timing_status
 
 
 class ResultReviewTests(unittest.TestCase):
@@ -41,7 +42,7 @@ class ResultReviewTests(unittest.TestCase):
             dict(start=4., end=3., text="Backwards")]
         signature = fingerprint(self.snapshot)
         result = evaluate(self.snapshot)
-        for code in ("short_cue", "read_speed", "long_text", "invalid_timing", "past_end", "empty_text"):
+        for code in ("short_cue", "read_speed", "invalid_timing", "past_end", "empty_text"):
             self.assertIn(code, [row["code"] for row in result["issues"]])
         self.assertEqual(fingerprint(self.snapshot), signature)
         self.assertNotIn("can_export", result)
@@ -57,12 +58,94 @@ class ResultReviewTests(unittest.TestCase):
         self.snapshot["voice_timeline_priority"] = True
         self.assertNotIn("voice_overflow", self.codes())
 
-    def test_voice_groups_and_optional_speaker_analysis_do_not_produce_false_warnings(self):
+    def test_timeline_status_overrides_row_audio_cache_and_optional_speaker_analysis(self):
         self.snapshot.update(tts_enabled=True, voice_file=str(self.root / "source.mp4"), speaker_voices=False)
-        self.snapshot["primary"][0].update(end=1., tts_group_end=3., _audio_end=2.)
+        self.snapshot["primary"][0].update(end=1., tts_group_end=3., _audio_end=9.)
+        self.snapshot["voice_status"] = {"0": voice_timing_status(end=3., audio_end=2.)}
         self.assertEqual(self.codes(), [])
         self.snapshot["speaker_voices"] = True
         self.assertIn("unassigned_speaker", self.codes())
+
+    def test_readability_escalates_only_when_well_above_suggested_speed(self):
+        for chars, level in ((25, "suggestion"), (40, "attention")):
+            self.snapshot["primary"] = [dict(start=0., end=1., text="A"*chars)]
+            issue = next(issue for issue in evaluate(self.snapshot)["issues"] if issue["code"] == "read_speed")
+            self.assertEqual(issue["severity"], level)
+
+    def test_voice_overflow_matches_timeline_threshold_fitted_state_and_sync_mode(self):
+        self.snapshot.update(tts_enabled=True, voice_file=str(self.root / "source.mp4"))
+        row = self.snapshot["primary"][0]
+        row.update(end=2., _audio_end=2.07)
+        self.assertIn("voice_overflow", self.codes())
+        row["extended_duration"] = .5
+        self.assertNotIn("voice_overflow", self.codes())
+        row["extended_duration"] = 0.
+        self.snapshot["voice_sync_mode"] = "Timeline Priority"
+        self.assertNotIn("voice_overflow", self.codes())
+
+    def test_grouping_preserves_all_findings_and_orders_attention_before_suggestions(self):
+        self.snapshot.update(tts_enabled=True, voice_file=str(self.root / "source.mp4"))
+        self.snapshot["primary"] = [dict(start=0., end=.2, text="Hello", _audio_end=.3),
+                                    dict(start=2., end=3., text="", _audio_end=4., _tts_dirty=True)]
+        self.snapshot["secondary"] = [dict(start=2., end=3., text="")]
+        self.snapshot["secondary_visible"] = True
+        report = evaluate(self.snapshot)
+        self.assertEqual(len(report["items"]), 3)
+        self.assertEqual(sum(len(item["findings"]) for item in report["items"]), len(report["issues"]))
+        self.assertEqual(report["items"][0]["severity"], "attention")
+        self.assertEqual(report["items"][-1]["severity"], "suggestion")
+        self.assertEqual(report["severity_counts"], dict(attention=2, suggestion=1))
+        main = next(item for item in report["items"] if item["target"].get("index") == 1)
+        self.assertEqual(set(main["categories"]), {"subtitles", "voice"})
+
+    def test_voice_collision_and_past_end_escalate_but_do_not_hide_overflow(self):
+        self.snapshot.update(tts_enabled=True, voice_file=str(self.root / "source.mp4"))
+        self.snapshot["primary"] = [dict(start=0., end=1., text="First", _audio_end=3.),
+                                    dict(start=2., end=3., text="Next", _audio_end=11.)]
+        report = evaluate(self.snapshot)
+        codes = {issue["code"]: issue for issue in report["issues"]}
+        self.assertEqual(codes["voice_overlap"]["params"]["cue"], 2)
+        self.assertEqual(codes["voice_overlap"]["severity"], "attention")
+        self.assertEqual(codes["voice_past_end"]["severity"], "attention")
+        self.assertEqual(codes["voice_overflow"]["severity"], "suggestion")
+        self.snapshot["primary"][1]["start"] = 4.
+        self.assertNotIn("voice_overlap", self.codes())
+        self.assertIn("voice_overflow", self.codes())
+
+    def test_fitted_and_timeline_priority_audio_do_not_report_the_old_raw_tail(self):
+        self.snapshot.update(tts_enabled=True, voice_file=str(self.root / "source.mp4"))
+        self.snapshot["primary"] = [dict(start=0., end=1., text="First", _audio_end=12., extended_duration=.5),
+                                    dict(start=2., end=3., text="Next", _audio_end=3.)]
+        self.assertNotIn("voice_overlap", self.codes())
+        self.assertNotIn("voice_past_end", self.codes())
+        self.snapshot["primary"][0]["extended_duration"] = 0.
+        self.snapshot["voice_sync_mode"] = "Timeline Priority"
+        self.assertNotIn("voice_overlap", self.codes())
+        self.assertNotIn("voice_past_end", self.codes())
+
+    def test_split_subtitles_in_same_voice_group_do_not_collide_with_themselves(self):
+        self.snapshot.update(tts_enabled=True, voice_file=str(self.root / "source.mp4"))
+        self.snapshot["primary"] = [dict(start=0., end=1., text="First", _audio_end=3., tts_group_id="same"),
+                                    dict(start=1., end=2., text="Second", _audio_end=3., tts_group_id="same"),
+                                    dict(start=4., end=5., text="Other", _audio_end=5., tts_group_id="other")]
+        self.assertNotIn("voice_overlap", self.codes())
+
+    def test_text_length_uses_font_and_canvas_metrics_instead_of_character_count(self):
+        sys.path.insert(0, str(ROOT / "app"))
+        from video_processor import measure_subtitle_layout
+        self.snapshot.update(canvas=[1920, 1080], render_styles={"primary": dict(
+            font_name="Montserrat", font_size=30, font_scale=1., bold=False)})
+        self.snapshot["primary"][0].update(end=10., text="A readable subtitle with more than fifty-two characters that fits the frame.")
+        def layout_codes():
+            return {issue["code"] for issue in evaluate(self.snapshot, measure_layout=measure_subtitle_layout)["issues"]}
+        self.assertNotIn("long_text", layout_codes())
+        self.snapshot["canvas"] = [320, 180]
+        self.snapshot["render_styles"]["primary"]["font_size"] = 60
+        self.assertIn("long_text", layout_codes())
+        self.snapshot["render_styles"]["primary"]["single_line"] = True
+        codes = layout_codes()
+        self.assertIn("text_overflow", codes)
+        self.assertNotIn("long_text", codes)
 
     def test_external_voice_audio_is_checked_without_requesting_per_cue_tts(self):
         self.snapshot.update(external_voice_enabled=True, voice_file="missing.wav", tts_enabled=False)

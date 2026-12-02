@@ -19,6 +19,7 @@ from openai import APIStatusError
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from translation.errors import (
+    BrowserBridgeConnectionError, BrowserExtensionDisconnectedError,
     TranslationConfigError, TranslationProviderError, TranslationValidationError, translation_failure_reason,
 )
 from translation.orchestrator import TranslationOrchestrator
@@ -53,6 +54,8 @@ class TestTranslationFallbackUI(unittest.TestCase):
             (TranslationConfigError("Missing secret API key"), "AI API key or model is not configured."),
             (TranslationValidationError("Missing ID 14"), "AI returned incomplete or invalid subtitles."),
             (RuntimeError("secret-key-123"), "AI translation failed for an unknown reason."),
+            (BrowserBridgeConnectionError("Internal connection details"), "Could not connect the translation worker to Browser Bridge."),
+            (BrowserExtensionDisconnectedError("No heartbeat"), "Browser Bridge is running, but the browser extension is not connected."),
         ]
         for error, expected in cases:
             with self.subTest(error=type(error).__name__, expected=expected):

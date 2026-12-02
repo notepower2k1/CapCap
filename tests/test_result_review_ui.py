@@ -81,7 +81,7 @@ class ResultReviewUiTests(unittest.TestCase):
         dialog = review.dialog
         self.assertFalse(dialog.isModal())
         self.assertEqual(dialog.windowModality(), Qt.NonModal)
-        self.assertEqual(dialog.model.rowCount(), len(review.report["issues"]))
+        self.assertEqual(dialog.model.rowCount(), len(review.report["items"]))
         dialog.filter.setCurrentIndex(dialog.filter.findData("subtitles"))
         self.assertTrue(dialog.proxy.rowCount())
         primary = next(row for row in review.report["issues"] if row["target"].get("kind") == "primary")
@@ -109,6 +109,56 @@ class ResultReviewUiTests(unittest.TestCase):
             engine.assert_not_called()
         self.assertTrue(review.stale)
         self.assertEqual(review.report, previous)
+
+    def test_grouped_items_filter_by_each_category_and_priority_and_keep_navigation(self):
+        gui = self.editor()
+        wav = str(self.host.source("voice.wav"))
+        gui.current_translated_segments = [
+            dict(start=0., end=1., text="A long sentence "*8, _audio_end=3., _wav_path=wav),
+            dict(start=2., end=3., text="", _audio_end=3., _wav_path=wav),
+            dict(start=4., end=4.2, text="Hello", _audio_end=4.2, _wav_path=wav),
+        ]
+        gui.apply_segments_to_timeline()
+        review = gui.result_review_controller
+        review.start(); self.finish(review)
+        review.open_details()
+        dialog = review.dialog
+        self.assertLess(dialog.model.rowCount(), len(review.report["issues"]))
+        mixed = next(item for item in review.report["items"] if item["target"].get("index") == 0)
+        self.assertEqual(set(mixed["categories"]), {"subtitles", "voice"})
+        self.assertEqual(dialog.model.issues[0]["severity"], "attention")
+        dialog.filter.setCurrentIndex(dialog.filter.findData("voice"))
+        self.assertEqual(dialog.proxy.rowCount(), 1)
+        self.assertEqual(dialog.selected()["target"]["index"], 0)
+        for finding in mixed["findings"]:
+            from i18n import t
+            self.assertIn(t(finding["title"]), dialog.detail.toPlainText())
+        dialog.level_filter.setCurrentIndex(dialog.level_filter.findData("suggestion"))
+        self.assertEqual(dialog.proxy.rowCount(), 0)
+        self.assertFalse(dialog.go_button.isEnabled())
+        dialog.filter.setCurrentIndex(0)
+        self.assertEqual(dialog.proxy.rowCount(), 1)
+        with patch.object(gui, "set_position") as seek:
+            dialog.go_button.click()
+            seek.assert_called_once_with(4000)
+        self.assertEqual(gui._selected_segment_index, 2)
+
+    def test_style_role_and_settings_survive_assessment_and_style_changes_mark_stale(self):
+        gui = self.editor()
+        presentation = gui.subtitle_presentation_controller
+        presentation.mode.setCurrentIndex(presentation.mode.findData("bilingual"))
+        presentation.replace_timeline_rows([dict(start=0., end=2., text="Secondary")])
+        presentation.style_role.setCurrentIndex(1)
+        presentation.capture_style()
+        before = deepcopy(presentation.cfg["styles"])
+        review = gui.result_review_controller
+        review.start(); self.finish(review)
+        self.assertEqual(presentation.role, "secondary")
+        self.assertEqual(presentation.cfg["styles"], before)
+        self.assertFalse(review.stale)
+        gui.subtitle_font_size_spin.setValue(gui.subtitle_font_size_spin.value() + 10)
+        review.check_stale()
+        self.assertTrue(review.stale)
 
     def test_navigation_reveals_offscreen_cues_and_layer_without_rebuilding_layout(self):
         gui = self.editor()

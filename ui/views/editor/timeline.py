@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView, QPushButton
 from app.layers.base import BaseLayer, LayerType
 from app.layers.timeline import Timeline, Track, Clip
 from app.layers.dub_subtitle import DubSubtitleLayer
+from app.voice_timing_status import layer_voice_timing_status
 from app.runtime_paths import subprocess_hidden_kwargs
 from ui.views.editor.timeline_palette import SECONDARY_SUBTITLE_FILL, SECONDARY_SUBTITLE_BORDER, SECONDARY_SUBTITLE_ACCENT, SELECTED_LAYER_ACCENT, LOCK_ACCENT, speaker_timeline_hue
 try:
@@ -1804,16 +1805,8 @@ class EditorTimeline(QGraphicsView):
                     max_allowed = (next_x - x - 1) if pps < 30.0 else (next_x - x)
                     w = max(1, min(w, max_allowed))
             overflow_w = 0
-            raw_ae = None
-            if isinstance(getattr(layer, "metadata", None), dict):
-                raw_ae = layer.metadata.get("_audio_end")
-            if raw_ae is not None:
-                try:
-                    ex = float(raw_ae) - float(getattr(layer, "end", 0.0) or 0.0)
-                    if ex > 0.05 and float(getattr(layer, "extended_duration", 0.0) or 0.0) <= 0.001:
-                        overflow_w = int(round(ex * pps))
-                except (TypeError, ValueError):
-                    pass
+            voice_status = layer_voice_timing_status(layer, self._voice_sync_mode)
+            overflow_w = int(round(voice_status["overflow"] * pps))
             # Off-screen bars have no visual effect. Skip row assignment,
             # QPainter path creation, labels, and glyph work for them.
             clip_x = max(x, 0)
@@ -2262,25 +2255,8 @@ class EditorTimeline(QGraphicsView):
         if extended_duration <= 0.0:
             extended_duration = float(getattr(layer, "extended_duration", 0.0) or 0.0)
 
-        # Check for voiceover audio overflowing past segment end (needs Khớp Voice)
-        raw_audio_end = None
-        if isinstance(layer_metadata, dict):
-            raw_audio_end = layer_metadata.get("_audio_end")
-            if raw_audio_end is None and isinstance(segment_metadata, dict):
-                raw_audio_end = segment_metadata.get("_audio_end")
-        if raw_audio_end is None:
-            raw_audio_end = getattr(layer, "_audio_end", None)
-
-        excess_voice = 0.0
-        layer_end_val = float(getattr(layer, "end", 0.0) or 0.0)
-        timeline_priority = (self._voice_sync_mode or "").strip().lower() in {"timeline", "timeline priority"}
-        if not timeline_priority and raw_audio_end is not None and extended_duration <= 0.001:
-            try:
-                a_end = float(raw_audio_end)
-                if a_end > layer_end_val + 0.05:
-                    excess_voice = round(a_end - layer_end_val, 2)
-            except (TypeError, ValueError):
-                excess_voice = 0.0
+        # Assessment and timeline must agree on already-fitted/timeline-priority voices.
+        excess_voice = layer_voice_timing_status(layer, self._voice_sync_mode)["overflow"]
 
         rect = QRectF(x, y, w, h)
         path = QPainterPath()

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 import video_processor as vp
 from preview_processor import render_subtitle_frame_preview
+from video_filter_chain import build_video_filter_chain, build_video_lut_chain
 
 FFMPEG = ROOT / "bin/ffmpeg/ffmpeg.exe"
 ASS = """[Script Info]
@@ -100,6 +101,37 @@ class AssFilterPathTests(unittest.TestCase):
             expression = vp._ass_filter_expression(str(ass))
         self.assertNotIn("fontsdir", expression)
         self.assert_rendered(self.render_graph(expression))
+
+    def test_consecutive_apostrophes_in_ass_filename_and_font_directory(self):
+        for name in ("video's", "video''s", "'video'", "''video''"):
+            with self.subTest(name=name):
+                directory = self.root / name
+                ass = self.ass_file(directory)
+                ass = ass.rename(directory / f"{name}.ass")
+                fonts = directory / f"{name} fonts"
+                fonts.mkdir()
+                with patch.object(vp, "asset_path", return_value=str(fonts)), \
+                        patch.dict(os.environ, WINDIR=str(fonts.parent)):
+                    # Also exercise an apostrophe in fontsdir with a real bundled font.
+                    font = next((ROOT / "assets/fonts").glob("*.ttf"))
+                    shutil.copyfile(font, fonts / font.name)
+                    expression = vp._ass_filter_expression(str(ass))
+                self.assert_rendered(self.render_graph(expression))
+
+    def test_lut_paths_with_apostrophes_in_export_and_preview_chains(self):
+        for name in ("plain", "video's", "video''s", "'video', [draft];"):
+            directory = self.root / name
+            directory.mkdir()
+            lut = directory / f"{name}.cube"
+            lut.write_text("LUT_3D_SIZE 2\n" + "\n".join(
+                f"{r} {g} {b}" for b in (0, 1) for g in (0, 1) for r in (0, 1)
+            ) + "\n", encoding="utf-8")
+            state = dict(lut_path=str(lut), lut_strength=1.)
+            for builder in (build_video_filter_chain, build_video_lut_chain):
+                with self.subTest(name=name, builder=builder.__name__):
+                    result = self.render_graph(builder(state))
+                    self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+                    self.assertEqual(len(result.stdout), 320 * 180 * 3)
 
     def test_frozen_top_level_module_uses_internal_bundled_fonts(self):
         internal = self.root / "_internal"

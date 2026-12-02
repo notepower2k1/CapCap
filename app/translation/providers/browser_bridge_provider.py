@@ -10,13 +10,18 @@ from collections import deque
 import http.server
 import json
 import os
+import socket
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 
-from ..errors import TranslationConfigError, TranslationProviderError, TranslationValidationError
+from ..errors import (
+    BrowserBridgeConnectionError, BrowserExtensionDisconnectedError,
+    TranslationConfigError, TranslationProviderError, TranslationValidationError,
+)
 from ..prompt_builder import build_translation_messages
 from ..srt_utils import parse_numbered_line_items, validate_texts
 
@@ -194,7 +199,14 @@ class BrowserBridgeServer(http.server.ThreadingHTTPServer):
     """Thread-safe local HTTP bridge server for browser AI extension."""
 
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR permits a second listening server on the same
+    # port. Its private heartbeat/task state then diverges from the GUI's.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, host: str = "127.0.0.1", port: int | None = None):
         if port is None:
@@ -287,6 +299,8 @@ class BrowserBridgeServer(http.server.ThreadingHTTPServer):
             last_seen = round(now - self._last_heartbeat_time, 2) if self._last_heartbeat_time else None
             return {
                 "ok": True,
+                "service": "CapCap Browser AI Bridge Server",
+                "pid": os.getpid(),
                 "port": self.actual_port,
                 "extension_connected": connected,
                 "last_seen_seconds": last_seen,
@@ -405,6 +419,7 @@ class RemoteBridgeClient:
         self.base_url = f"http://{host}:{port}"
         self._cached_results: dict[str, dict | None] = {}
         self._lock = threading.RLock()
+        self._last_transport_error = ""
 
     @property
     def is_running(self) -> bool:
@@ -414,29 +429,35 @@ class RemoteBridgeClient:
         pass
 
     def _post(self, path: str, data: dict) -> dict:
-        url = f"{self.base_url}{path}"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(data).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        return self._request(path, data)
 
     def _get(self, path: str) -> dict:
-        url = f"{self.base_url}{path}"
-        req = urllib.request.Request(url, method="GET")
+        return self._request(path)
+
+    def _request(self, path: str, data: dict | None = None) -> dict:
         try:
+            req = urllib.request.Request(
+                f"{self.base_url}{path}",
+                data=json.dumps(data).encode("utf-8") if data is not None else None,
+                headers={"Content-Type": "application/json"},
+                method="POST" if data is not None else "GET",
+            )
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
+                result = json.loads(raw) if raw else {}
+                if not isinstance(result, dict):
+                    raise ValueError("Bridge returned a non-object response")
+                if self._last_transport_error:
+                    print(f"[Browser Bridge] IPC recovered pid={os.getpid()} endpoint={self.base_url}", flush=True)
+                self._last_transport_error = ""
+                return result
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            detail = f"{type(exc).__name__}: {exc}"
+            if detail != self._last_transport_error:
+                print(f"[Browser Bridge] IPC failed pid={os.getpid()} endpoint={self.base_url} "
+                      f"path={path.split('?')[0]} error={detail}", flush=True)
+            self._last_transport_error = detail
+            return {"ok": False, "error": detail}
 
     @property
     def extension_connected(self) -> bool:
@@ -465,6 +486,10 @@ class RemoteBridgeClient:
             "timeout": timeout,
         })
         task_id = res.get("task_id", "")
+        if not res.get("ok") or not task_id:
+            raise BrowserBridgeConnectionError(
+                f"Browser Bridge enqueue failed at {self.base_url}: {res.get('error') or 'Missing task ID'}"
+            )
         event = threading.Event()
 
         def _poll_result():
@@ -536,16 +561,32 @@ def ensure_bridge_server_running(port: int | None = None):
             server = BrowserBridgeServer(port=0)
             server.start()
             _global_bridge_server = server
+            print(f"[Browser Bridge] Server started pid={os.getpid()} port={server.actual_port}", flush=True)
             return server
 
         try:
             server = BrowserBridgeServer(port=target_port)
             server.start()
             _global_bridge_server = server
+            print(f"[Browser Bridge] Server started pid={os.getpid()} port={server.actual_port}", flush=True)
             return server
-        except OSError:
-            # Another CapCap process is already running the bridge on target_port!
+        except OSError as exc:
+            # A worker must share the owner's heartbeat and task queue.
+            # Verify this is a CapCap bridge before accepting an occupied port.
             client = RemoteBridgeClient(host="127.0.0.1", port=target_port)
+            status = client.get_status()
+            if not (status.get("ok") is True and status.get("port") == target_port
+                    and isinstance(status.get("sync_state"), dict)
+                    and "extension_connected" in status
+                    and status.get("service", "CapCap Browser AI Bridge Server") == "CapCap Browser AI Bridge Server"):
+                detail = status.get("error") or "Port is not serving a compatible CapCap Browser Bridge"
+                print(f"[Browser Bridge] Attach failed pid={os.getpid()} port={target_port} "
+                      f"bind_error={exc} error={detail}", flush=True)
+                raise BrowserBridgeConnectionError(
+                    f"Browser Bridge connection failed at {client.base_url}: {detail} (bind error: {exc})"
+                ) from exc
+            print(f"[Browser Bridge] Client attached pid={os.getpid()} owner_pid={status.get('pid', 'unknown')} "
+                  f"port={target_port} extension_connected={status['extension_connected']}", flush=True)
             _global_bridge_server = client
             return client
 
@@ -688,8 +729,10 @@ class BrowserBridgePolisherProvider:
         expected_cues=0,
         json_reply_key="",
         context_updates=None,
+        reuse_conversation=False,
     ) -> str:
         server = self._get_server()
+        reuse_prompt = operation == "batch" or reuse_conversation
         s_clean = (system_msg or "").strip()
         u_clean = (user_msg or "").strip()
         if s_clean and u_clean:
@@ -710,7 +753,17 @@ class BrowserBridgePolisherProvider:
             if is_canceled and is_canceled():
                 raise InterruptedError("Translation canceled by user.")
             if time.monotonic() - wait_start >= self.CONNECT_WAIT_SECONDS:
-                raise TranslationProviderError(
+                status = server.get_status()
+                print(f"[Browser Bridge] Connection check failed pid={os.getpid()} "
+                      f"bridge={type(server).__name__} port={server.actual_port} "
+                      f"owner_pid={status.get('pid', 'unknown')} bridge_ok={status.get('ok')} "
+                      f"extension_connected={status.get('extension_connected')} "
+                      f"last_seen_seconds={status.get('last_seen_seconds')} error={status.get('error', '')}", flush=True)
+                if not status.get("ok"):
+                    raise BrowserBridgeConnectionError(
+                        f"Browser Bridge connection failed on port {server.actual_port}: {status.get('error', 'Invalid status response')}"
+                    )
+                raise BrowserExtensionDisconnectedError(
                     "Browser AI Extension is not connected. Make sure Chrome/Edge is open with the CapCap extension enabled (try reloading the extension at chrome://extensions)."
                 )
             time.sleep(0.2)
@@ -739,7 +792,7 @@ class BrowserBridgePolisherProvider:
                     # that the same conversation has already received them.
                     **({"reuse_chat": True, "shared_prompt": s_clean, "batch_prompt": u_clean,
                         "prompt_scope": self._prompt_scope}
-                       if operation == "batch" else {}),
+                       if reuse_prompt else {}),
                     "operation": operation,
                     **({'context_updates': context_updates} if context_updates is not None else {}),
                     "expected_cues": expected_cues,
@@ -749,7 +802,7 @@ class BrowserBridgePolisherProvider:
             )
             self._pending_task_ids.add(task_id)
         print(f"[Browser AI] Dispatch task={task_id} session={session_id} platform={self.platform} "
-              f"operation={operation} fresh_chat={bool(fresh_chat)} reuse_chat={operation == 'batch'} "
+              f"operation={operation} fresh_chat={bool(fresh_chat)} reuse_chat={reuse_prompt} "
               f"expected_cues={expected_cues} timeout={timeout}s", flush=True)
         try:
             task_wait_start = time.monotonic()
@@ -781,15 +834,20 @@ class BrowserBridgePolisherProvider:
               f"elapsed={time.monotonic() - task_wait_start:.2f}s diagnostics={result.get('error', '')}", flush=True)
         return text
 
-    def run_video_analysis(self, generate, source, *, progress, is_canceled, json_reply_key):
+    def run_video_analysis(self, generate, source, *, progress, is_canceled, json_reply_key, reuse_conversation=False):
         server = self._get_server()
+        requests_sent = 0
 
         def request(*, system_msg, user_msg, timeout, **_):
-            return self._execute_prompt_on_browser(
+            nonlocal requests_sent
+            text = self._execute_prompt_on_browser(
                 system_msg=system_msg, user_msg=user_msg, operation="summary",
                 timeout=max(timeout, self.MIN_GENERATE_TIMEOUT_SECONDS),
-                is_canceled=is_canceled, fresh_chat=True, json_reply_key=json_reply_key,
+                is_canceled=is_canceled, fresh_chat=not reuse_conversation or requests_sent == 0,
+                json_reply_key=json_reply_key, reuse_conversation=reuse_conversation,
             )
+            requests_sent += 1
+            return text
 
         try:
             return generate(source, request, progress=progress, is_canceled=is_canceled)

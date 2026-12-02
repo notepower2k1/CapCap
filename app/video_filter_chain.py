@@ -39,9 +39,15 @@ def normalize_video_filter_state(video_filter_state) -> dict:
     return normalized
 
 
-def _escape_ffmpeg_filter_path(path: str) -> str:
-    value = str(path or "").strip().replace("\\", "/")
-    return value.replace(":", "\\:").replace("'", "\\'")
+def escape_quoted_filter_path(path) -> str:
+    """Escape a path inside a single-quoted FFmpeg filtergraph value.
+
+    Both the graph parser and the filter option parser consume escapes.
+    Close the graph quote around an apostrophe and preserve its option-level
+    escape. Shell quoting is separate; callers pass the graph as one argv item.
+    """
+    value = str(path or "").replace("\\", "/")
+    return value.replace(":", "\\:").replace("'", r"'\\\''")
 
 
 def build_video_filter_chain(video_filter_state=None) -> str:
@@ -97,7 +103,7 @@ def build_video_filter_chain(video_filter_state=None) -> str:
             chain = [",".join(chain)]
         chain.append(
             "split=2[base][lutsrc];"
-            f"[lutsrc]lut3d=file='{_escape_ffmpeg_filter_path(lut_path)}'[lutapplied];"
+            f"[lutsrc]lut3d=file='{escape_quoted_filter_path(lut_path)}'[lutapplied];"
             f"[base][lutapplied]blend=all_expr='A*(1-{lut_strength:.4f})+B*{lut_strength:.4f}'"
         )
     return ",".join(part for part in chain if part)
@@ -123,6 +129,6 @@ def build_video_lut_chain(video_filter_state=None) -> str:
     strength = values["lut_strength"]
     return (
         "split=2[base][lutsrc];"
-        f"[lutsrc]lut3d=file='{_escape_ffmpeg_filter_path(lut_path)}'[lutapplied];"
+        f"[lutsrc]lut3d=file='{escape_quoted_filter_path(lut_path)}'[lutapplied];"
         f"[base][lutapplied]blend=all_expr='A*(1-{strength:.4f})+B*{strength:.4f}'"
     )

@@ -11253,6 +11253,12 @@ class VideoTranslatorGUI(QMainWindow):
         if not self._timeline_timing_undo_stack:
             return False
         entry = self._timeline_timing_undo_stack.pop()
+        if entry.get("type") == "review_shorten":
+            if not self.result_review_controller.shortening.apply_history(entry, use_after=False):
+                self._timeline_timing_undo_stack.append(entry)
+                return False
+            self._push_timeline_redo_entry(entry)
+            return True
         if entry.get("type") == "overlay_order":
             self._apply_overlay_track_order(*entry["before"])
             self._push_timeline_redo_entry(entry)
@@ -11324,6 +11330,12 @@ class VideoTranslatorGUI(QMainWindow):
         if not self._timeline_timing_redo_stack:
             return False
         entry = self._timeline_timing_redo_stack.pop()
+        if entry.get("type") == "review_shorten":
+            if not self.result_review_controller.shortening.apply_history(entry, use_after=True):
+                self._timeline_timing_redo_stack.append(entry)
+                return False
+            self._push_timeline_undo_repush(entry)
+            return True
         if entry.get("type") == "overlay_order":
             self._apply_overlay_track_order(*entry["after"])
             self._push_timeline_undo_repush(entry)

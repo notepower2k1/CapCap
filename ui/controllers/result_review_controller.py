@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QHBoxLayo
 
 from i18n import t, current_source_text
 from app.services.result_review import VERSION, GROUPS, cue_key, evaluate, fingerprint
+from app.voice_timing_status import layer_voice_timing_status
 from ui.widgets.result_review_dialog import CATEGORIES, ResultReviewDialog
 
 
@@ -32,7 +33,9 @@ class ReviewJob(QRunnable):
     def run(self):
         result, error = None, ""
         try:
+            from video_processor import measure_subtitle_layout
             result = evaluate(self.snapshot, canceled=self.canceled.is_set,
+                measure_layout=measure_subtitle_layout,
                 progress=lambda group, done, total: self.signals.progress.emit(self.token, group, done, total))
         except InterruptedError:
             error = "canceled"
@@ -45,6 +48,8 @@ class ResultReviewController(QObject):
     def __init__(self, gui, layout):
         super().__init__(gui)
         self.gui = gui
+        from ui.controllers.subtitle_shortening_controller import SubtitleShorteningController
+        self.shortening = SubtitleShorteningController(self)
         self.root = None
         self.report = None
         self.stale = False
@@ -111,11 +116,16 @@ class ResultReviewController(QObject):
                 try:
                     saved = json.loads((Path(root) / "analysis/result_review.json").read_text(encoding="utf-8"))
                     if (saved.get("version") == VERSION and isinstance(saved.get("issues"), list)
+                            and isinstance(saved.get("items"), list) and isinstance(saved.get("severity_counts"), dict)
+                            and all(isinstance(saved["severity_counts"].get(level), int) for level in ("attention", "suggestion"))
                             and isinstance(saved.get("counts"), dict) and isinstance(saved.get("signature"), str)):
                         if all(isinstance(row, dict) and row.get("category") in GROUPS
                                and isinstance(row.get("title"), str) and isinstance(row.get("detail"), str)
                                and isinstance(row.get("params", {}), dict) and isinstance(row.get("target", {}), dict)
-                               for row in saved["issues"]):
+                               for row in saved["issues"]) and all(
+                               isinstance(item, dict) and isinstance(item.get("findings"), list)
+                               and isinstance(item.get("categories"), list) and isinstance(item.get("target"), dict)
+                               and item.get("severity") in {"attention", "suggestion"} for item in saved["items"]):
                             self.report = saved
                             self.timer.start()
                 except (OSError, ValueError, TypeError, AttributeError):
@@ -130,18 +140,26 @@ class ResultReviewController(QObject):
         cfg = presentation.cfg
         model = gui.timeline._timeline
         fields = ("start", "end", "text", "speaker", "_tts_dirty", "_wav_path", "_audio_end",
-                  "voice_speed", "tts_group_end")
+                  "voice_speed", "tts_group_end", "tts_group_id", "extended_duration")
         rows = [dict((key, deepcopy(row[key])) for key in fields if key in row) for row in gui.get_active_segments()]
         secondary = [dict((key, deepcopy(row[key])) for key in fields if key in row)
                      for row in presentation.timeline_rows(copy_rows=False)]
         primary_visible = bool(cfg["mode"] != "none" and getattr(gui, "_subtitle_track_preview_visible", True))
         layers = []
+        voice_status = {}
+        sync_mode = getattr(gui.timeline, "_voice_sync_mode", current_source_text(gui.voice_timing_sync_combo))
         flags = {"text": "_text_track_preview_visible", "image": "_logo_track_preview_visible", "mask": "_mask_track_preview_visible"}
         for track in model.tracks:
             if not track.visible or (track.type.value == "audio" and gui._is_audio_track_muted(track.name)):
                 continue
             for layer in track.layers:
                 kind = layer.type.value
+                if kind in {"subtitle", "dub_subtitle"} and not layer.metadata.get("secondary_subtitle"):
+                    index = layer.metadata.get("_seg_index")
+                    if index is not None:
+                        voice_status[str(index)] = dict(layer_voice_timing_status(layer, sync_mode),
+                            speed=float(getattr(layer, "voice_speed", 1.)),
+                            muted=bool(getattr(layer, "muted", False)))
                 if kind in {"subtitle", "dub_subtitle"} or not layer.visible or layer.opacity <= 0:
                     continue
                 if kind == "audio" and (getattr(layer, "muted", False) or getattr(layer, "volume", 1.) <= 0):
@@ -165,8 +183,10 @@ class ResultReviewController(QObject):
             language=gui.get_target_language_code() if gui.current_translated_segments else gui.get_source_language_code(),
             secondary_language=cfg["language"],
             styles=deepcopy(cfg["styles"]), layers=layers, tts_enabled=tts_enabled,
+            voice_status=voice_status, voice_sync_mode=sync_mode,
+            subtitle_font_scale=float(getattr(gui, "subtitle_export_font_scale", 1.)),
             voice_file=voice_file, external_voice_enabled=external_voice,
-            voice_timeline_priority=current_source_text(gui.voice_timing_sync_combo).lower() in {"timeline priority", "force fit"},
+            voice_timeline_priority=str(sync_mode).strip().lower() in {"timeline", "timeline priority"},
             speaker_voices=any(profile.get("voice") for profile in gui._speaker_voice_assignments().values()),
             output_dir=gui.final_output_folder_edit.text().strip(), bounds={}, fonts=[])
         if full:
@@ -180,6 +200,8 @@ class ResultReviewController(QObject):
                     fonts.add(name)
             data["fonts"] = sorted(fonts)
             data["bounds"] = self.layer_bounds(data)
+            data["render_styles"] = {role: presentation.export_style([], role) for role in ("primary", "secondary")
+                                     if data[role + "_visible"]}
         return data
 
     @staticmethod
@@ -247,6 +269,15 @@ class ResultReviewController(QObject):
         self.gui.log(f"[Result Review] Start primary={len(snapshot['primary'])} secondary={len(snapshot['secondary'])} layers={len(snapshot['layers'])}")
         QThreadPool.globalInstance().start(self.job)
 
+    def restart_after_edit(self):
+        # A report already in flight describes the previous subtitle text.
+        # Retire its token so a late reply cannot replace the new assessment.
+        self.cancel()
+        self.job = None
+        self.timer.stop()
+        self.stale = self.report is not None
+        self.start()
+
     @Slot(str, str, int, int)
     def on_progress(self, token, group, done, total):
         if self.job is None or token != self.job.token:
@@ -292,6 +323,7 @@ class ResultReviewController(QObject):
             self.job.canceled.set()
 
     def shutdown(self):
+        self.shortening.clear()
         self.cancel()
         self.job = None
         self.timer.stop()
@@ -310,8 +342,11 @@ class ResultReviewController(QObject):
         if self.report is None:
             self.summary.setText("")
         else:
-            count = len(self.report["issues"])
-            self.summary.setText(t("{count} observations to review", count=count) if count else t("No issues found under the current assessment criteria."))
+            count = len(self.report["items"])
+            levels = self.report["severity_counts"]
+            self.summary.setText(t("{count} items to review · {attention} need review · {suggestions} suggestions",
+                count=count, attention=levels["attention"], suggestions=levels["suggestion"])
+                if count else t("No issues found under the current assessment criteria."))
             if count:
                 self.summary.setText(self.summary.text()+"\n\n"+"\n".join(f"{t(label)}: {self.report['counts'].get(key, 0)}" for key, label in CATEGORIES.items()))
         if self.dialog is not None:
@@ -374,9 +409,12 @@ class ResultReviewController(QObject):
             else:
                 layer_id = next((lid for lid, cue_index in gui.timeline._segment_indices.items()
                                  if cue_index == index), "")
+                # Opening details can follow the player's previous position
+                # while an asynchronous seek is pending. Apply the explicit
+                # review selection afterwards so that follow cannot replace it.
+                gui.show_subtitle_inspector_details()
                 gui.timeline.select_layer(layer_id)
                 gui.on_timeline_segment_selected(index)
-                gui.show_subtitle_inspector_details()
             gui.timeline.reveal_position(seconds, layer_id)
 
     def navigation_changed(self):

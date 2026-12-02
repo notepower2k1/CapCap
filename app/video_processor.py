@@ -14,6 +14,7 @@ from video_filter_chain import (
     build_video_color_chain,
     build_video_filter_chain,
     build_video_lut_chain,
+    escape_quoted_filter_path,
     normalize_video_filter_state,
 )
 
@@ -245,15 +246,7 @@ def _preferred_h264_encoder_args(ffmpeg_path: str, fast: bool = False, video_qua
 
 
 def _escape_path_for_filter(path):
-    """Escape a path inside a single-quoted FFmpeg filtergraph value.
-
-    FFmpeg parses the graph and then the filter's options. A drive colon
-    needs to survive the graph quotes; a literal apostrophe additionally
-    needs an escaped backslash at the graph level for the option parser.
-    These are FFmpeg escapes, independent of shell/Windows command quoting.
-    """
-    clean = str(path or "").replace("\\", "/")
-    return clean.replace(":", "\\:").replace("'", r"'\\\''")
+    return escape_quoted_filter_path(path)
 
 
 def _ass_filter_expression(ass_path: str) -> str:
@@ -345,6 +338,48 @@ def _calibrated_libass_metric_scale(font_name: str, font_size: int, font_scale: 
 
     _LIBASS_METRIC_CALIBRATIONS[key] = fallback
     return fallback
+
+
+def subtitle_wrapped_lines(text, metric_font, max_width, *, single_line=False):
+    """Measure authored lines with the same wrapping used for ASS backgrounds."""
+    source_lines = [line.strip() for line in str(text or "").splitlines() if line.strip()] or [""]
+    rows = []
+    for line in source_lines:
+        if single_line or metric_font.getlength(line) <= max_width:
+            rows.append(line or " ")
+            continue
+        words = line.split()
+        tokens, separator = (words, " ") if len(words) > 1 else (list(line), "")
+        current = ""
+        for token in tokens:
+            candidate = f"{current}{separator if current else ''}{token}"
+            if current and metric_font.getlength(candidate) > max_width:
+                rows.append(current)
+                current = token
+            else:
+                current = candidate
+        rows.append(current or " ")
+    return rows
+
+
+def measure_subtitle_layout(text, style, canvas):
+    """Estimate wrapping from export font metrics, never a character limit.
+
+    Run in the assessment worker. Calibration is cached per font/style; it
+    uses one tiny libass probe, not a render of the source video per cue.
+    """
+    name = style.get("font_name", "Arial")
+    size, scale = int(style.get("font_size", 60)), float(style.get("font_scale", 1.))
+    bold = bool(style.get("bold", False))
+    metric_scale = _calibrated_libass_metric_scale(name, size, scale, bold)
+    font = _subtitle_metric_font(name, max(1, round(size * scale * metric_scale)), bold)
+    if font is None:
+        return None
+    width = max(1, int(canvas[0]) - 120 - 2 * max(3, int(style.get("background_padding", 6))))
+    single = bool(style.get("single_line", False))
+    lines = subtitle_wrapped_lines(text, font, width, single_line=single)
+    return dict(lines=len(lines), width=round(max(font.getlength(line) for line in lines), 1),
+                available_width=width, max_lines=1 if single else 2)
 
 
 def _measure_libass_cue_bounds(
@@ -1551,27 +1586,7 @@ def srt_to_ass(srt_path: str,
         # bounds; the returned text is deliberately left untouched.
         max_text_width = max(1, usable_width - pad * 2)
 
-        def _estimated_wrapped_lines(line: str) -> list[str]:
-            if metric_font.getlength(line) <= max_text_width:
-                return [line or " "]
-            tokens = line.split() if len(line.split()) > 1 else list(line)
-            separator = " " if len(line.split()) > 1 else ""
-            rows: list[str] = []
-            current = ""
-            for token in tokens:
-                candidate = f"{current}{separator if current else ''}{token}"
-                if current and metric_font.getlength(candidate) > max_text_width:
-                    rows.append(current)
-                    current = token
-                else:
-                    current = candidate
-            if current:
-                rows.append(current)
-            return rows or [" "]
-
-        measured_lines = [
-            row for source_line in source_lines for row in _estimated_wrapped_lines(source_line)
-        ]
+        measured_lines = subtitle_wrapped_lines(text, metric_font, max_text_width)
         bounds = [metric_font.getbbox(line or " ", stroke_width=stroke) for line in measured_lines]
         line_widths = [max(1, right - left) for left, _top, right, _bottom in bounds]
         line_heights = [max(1, bottom - top) for _left, top, _right, bottom in bounds]

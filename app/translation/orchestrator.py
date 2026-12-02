@@ -590,6 +590,14 @@ class TranslationOrchestrator:
         return self._run_video_analysis(generate_video_summary, transcript, override_provider, progress, is_canceled,
                                         json_reply_key="summary")
 
+    def shorten_subtitles(self, source, *, override_provider="", progress, is_canceled, batch_callback=None):
+        from functools import partial
+        from .subtitle_shortening import generate_subtitle_shortening
+
+        generate = partial(generate_subtitle_shortening, batch_callback=batch_callback)
+        return self._run_video_analysis(generate, source, override_provider, progress, is_canceled,
+                                        json_reply_key="rewrites", reuse_conversation=True)
+
     def suggest_video_hooks(self, summary, *, override_provider="", progress, is_canceled):
         from .video_summary import generate_video_hooks
 
@@ -602,7 +610,8 @@ class TranslationOrchestrator:
         return self._run_video_analysis(generate_video_recap, source, override_provider, progress, is_canceled,
                                         json_reply_key="segments")
 
-    def _run_video_analysis(self, generate, source, override_provider, progress, is_canceled, *, json_reply_key):
+    def _run_video_analysis(self, generate, source, override_provider, progress, is_canceled, *, json_reply_key,
+                            reuse_conversation=False):
         if override_provider in {"google", "bing"}:
             raise TranslationConfigError("Select an AI provider in Settings.")
         provider_type, provider = self._resolve_ai_provider(override_provider)
@@ -611,6 +620,7 @@ class TranslationOrchestrator:
         if isinstance(provider, BrowserBridgePolisherProvider):
             return provider.run_video_analysis(
                 generate, source, progress=progress, is_canceled=is_canceled, json_reply_key=json_reply_key,
+                **({"reuse_conversation": True} if reuse_conversation else {}),
             )
         return generate(source, provider.generate_text, progress=progress, is_canceled=is_canceled)
 

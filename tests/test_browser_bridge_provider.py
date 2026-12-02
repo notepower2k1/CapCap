@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import threading
@@ -16,7 +17,10 @@ for directory in (ROOT, ROOT / "app", ROOT / "ui"):
         sys.path.insert(0, str(directory))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app.translation.errors import TranslationProviderError, TranslationValidationError
+from app.translation.errors import (
+    BrowserBridgeConnectionError, BrowserExtensionDisconnectedError,
+    TranslationProviderError, TranslationValidationError,
+)
 from app.translation.orchestrator import TranslationOrchestrator
 from app.translation.providers.browser_bridge_provider import (
     BrowserAITimeoutError,
@@ -257,6 +261,59 @@ class TestBrowserBridgePolisherProvider(unittest.TestCase):
 
     def tearDown(self):
         self.server.stop()
+
+    def test_shortening_batches_reuse_one_verified_temporary_conversation(self):
+        from app.translation.subtitle_shortening import generate_subtitle_shortening
+
+        for platform in ("chatgpt", "gemini"):
+            with self.subTest(platform=platform):
+                provider = BrowserBridgePolisherProvider(platform=platform, temporary_chat=True, bridge_server=self.server)
+                provider.MIN_GENERATE_TIMEOUT_SECONDS = .5
+                self.server.update_heartbeat([platform])
+                tasks = []
+                def extension():
+                    deadline = time.monotonic()+8
+                    while len(tasks) < 2 and time.monotonic() < deadline:
+                        task = self.server.pop_pending_task()
+                        if task:
+                            tasks.append(task)
+                            cues = json.loads(task["batch_prompt"])["cues"]
+                            self.server.record_task_result(task["id"], True, text=json.dumps({
+                                "rewrites": [{"id": cue["id"], "text": "Short"} for cue in cues],
+                            }))
+                        else:
+                            time.sleep(.01)
+                worker = threading.Thread(target=extension, daemon=True)
+                worker.start()
+                source = dict(context="A addresses B as senior.", cues=[
+                    dict(id=f"primary:{i}", text="Long original subtitle", start=i*2, end=i*2+1)
+                    for i in range(25)
+                ])
+                result = provider.run_video_analysis(generate_subtitle_shortening, source,
+                    progress=lambda *_: None, is_canceled=lambda: False,
+                    json_reply_key="rewrites", reuse_conversation=True)
+                worker.join(2)
+                self.assertEqual(result, {cue["id"]: "Short" for cue in source["cues"]})
+                self.assertEqual([task["new_chat"] for task in tasks], [True, False])
+                self.assertEqual(len({task["session_id"] for task in tasks}), 1)
+                self.assertEqual(len({task["prompt_scope"] for task in tasks}), 1)
+                self.assertEqual(len({task["shared_prompt"] for task in tasks}), 1)
+                self.assertTrue(all(source["context"] in task["shared_prompt"] for task in tasks))
+                self.assertTrue(all(source["context"] not in task["batch_prompt"] for task in tasks))
+                self.assertTrue(all(task["reuse_chat"] and task["temporary_chat"] and task["isolated"] for task in tasks))
+                self.assertTrue(all(task["json_reply_key"] == "rewrites" for task in tasks))
+                cleanup = self.server.pop_pending_task()
+                self.assertEqual(cleanup["type"], "cleanup_session")
+
+    def test_other_analysis_requests_keep_their_existing_fresh_chat_behavior(self):
+        provider = BrowserBridgePolisherProvider(bridge_server=self.server)
+        def generate(source, request, **kwargs):
+            return [request(system_msg="Summarize", user_msg=f"Part {i}", timeout=1) for i in range(2)]
+        with patch.object(provider, "_execute_prompt_on_browser", return_value="Summary") as request:
+            provider.run_video_analysis(generate, {}, progress=lambda *_: None,
+                is_canceled=lambda: False, json_reply_key="summary")
+            self.assertEqual([call.kwargs["fresh_chat"] for call in request.call_args_list], [True, True])
+            self.assertFalse(any(call.kwargs["reuse_conversation"] for call in request.call_args_list))
 
     def test_provider_initialization_defaults(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -522,6 +579,15 @@ class TestBrowserBridgePolisherProvider(unittest.TestCase):
 
 class TestOrchestratorBrowserBridgeIntegration(unittest.TestCase):
     def setUp(self):
+        # Do not mutate a running app's bridge or depend on its heartbeat.
+        self.server = BrowserBridgeServer(port=0)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.bridge_patch = patch(
+            "app.translation.providers.browser_bridge_provider._global_bridge_server", self.server,
+        )
+        self.bridge_patch.start()
+        self.addCleanup(self.bridge_patch.stop)
         self.orch = TranslationOrchestrator()
 
     def test_resolve_ai_provider_browser_ai(self):
@@ -643,6 +709,116 @@ class TestRemoteBridgeClient(unittest.TestCase):
         self.client.cancel_task(task_id)
         # Should be removed from pending tasks
         self.assertNotIn(task_id, [t.get("id") for t in self.server._pending_tasks])
+
+    def test_enqueue_failure_does_not_wait_for_an_empty_task_id(self):
+        with patch.object(self.client, "_post", return_value={"ok": False, "error": "Connection refused"}), \
+                patch("app.translation.providers.browser_bridge_provider.threading.Thread") as thread:
+            with self.assertRaisesRegex(BrowserBridgeConnectionError, "enqueue failed.*Connection refused"):
+                self.client.enqueue_task("translate", {"prompt": "test"})
+            thread.assert_not_called()
+
+
+class TestBridgeProcessOwnership(unittest.TestCase):
+    def setUp(self):
+        self.server = BrowserBridgeServer(port=0)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+
+    def test_second_server_cannot_listen_on_the_same_port(self):
+        with self.assertRaises(OSError):
+            duplicate = BrowserBridgeServer(port=self.server.actual_port)
+            self.addCleanup(duplicate.server_close)
+
+    def test_server_can_restart_on_the_same_port_after_shutdown(self):
+        RemoteBridgeClient(port=self.server.actual_port).get_status()
+        self.server.stop()
+        restarted = BrowserBridgeServer(port=self.server.actual_port)
+        self.addCleanup(restarted.stop)
+        restarted.start()
+        self.assertTrue(RemoteBridgeClient(port=restarted.actual_port).get_status()["ok"])
+
+    def test_connection_failures_distinguish_ipc_from_extension_heartbeat(self):
+        client = RemoteBridgeClient(port=self.server.actual_port)
+        provider = BrowserBridgePolisherProvider(bridge_server=client)
+        provider.CONNECT_WAIT_SECONDS = 0
+        for status, error in (
+            ({"ok": False, "error": "Connection refused"}, BrowserBridgeConnectionError),
+            ({"ok": True, "extension_connected": False, "pid": os.getpid()}, BrowserExtensionDisconnectedError),
+        ):
+            with self.subTest(error=error.__name__), patch.object(client, "get_status", return_value=status), \
+                    patch.object(client, "enqueue_task") as enqueue:
+                with self.assertRaises(error):
+                    provider._execute_prompt_on_browser(system_msg="Translate", user_msg="Hello", timeout=1)
+                enqueue.assert_not_called()
+
+    def test_worker_process_shares_owner_connection_and_prompt_results(self):
+        # Use a real child process: an in-process singleton test misses the
+        # Windows SO_REUSEADDR bug that split GUI/worker heartbeat state.
+        code = '''
+import json,sys
+sys.path.insert(0, 'app')
+from translation.providers.browser_bridge_provider import (
+    ensure_bridge_server_running, BrowserBridgePolisherProvider, stop_bridge_server,
+)
+bridge = ensure_bridge_server_running(port=int(sys.argv[1]))
+state = dict(type=type(bridge).__name__, status=bridge.get_status())
+provider = BrowserBridgePolisherProvider(platform=sys.argv[2], bridge_server=bridge)
+try:
+    state['reply'] = provider._execute_prompt_on_browser(
+        system_msg='Translate', user_msg='Hello', expected_cues=1, timeout=8,
+    )
+finally:
+    stop_bridge_server()
+print('RESULT=' + json.dumps(state))
+'''
+        for platform in ("chatgpt", "gemini"):
+            with self.subTest(platform=platform):
+                self.server.update_heartbeat([platform])
+                child = subprocess.Popen(
+                    [sys.executable, "-c", code, str(self.server.actual_port), platform],
+                    cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                tasks = []
+                try:
+                    deadline = time.monotonic() + 15
+                    while child.poll() is None and time.monotonic() < deadline:
+                        # Simulate the extension polling the owner's HTTP server
+                        # and posting a response, rather than touching child state.
+                        base = f"http://127.0.0.1:{self.server.actual_port}"
+                        with urllib.request.urlopen(base + "/poll", timeout=2) as response:
+                            body = json.load(response)
+                        if body.get("has_task"):
+                            task = body["task"]
+                            tasks.append(task)
+                            req = urllib.request.Request(base + "/result", data=json.dumps({
+                                "task_id": task["id"], "success": True, "text": "1. Xin chao",
+                            }).encode(), headers={"Content-Type": "application/json"})
+                            with urllib.request.urlopen(req, timeout=2) as response:
+                                response.read()
+                        time.sleep(.02)
+                    stdout, stderr = child.communicate(timeout=2)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate()
+                self.assertEqual(child.returncode, 0, stdout + stderr)
+                result = json.loads(next(line[7:] for line in stdout.splitlines() if line.startswith("RESULT=")))
+                self.assertEqual(result["type"], "RemoteBridgeClient")
+                self.assertEqual(result["status"]["pid"], os.getpid())
+                self.assertTrue(result["status"]["extension_connected"])
+                self.assertEqual(result["reply"], "1. Xin chao")
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]["platform"], platform)
+                self.assertEqual(tasks[0]["prompt"], "Translate\n\nHello")
+                self.assertTrue(self.server.is_running, "A client must not stop the owner's server")
+
+    def test_occupied_port_with_unrelated_service_is_reported(self):
+        module = "app.translation.providers.browser_bridge_provider"
+        with patch(module + "._global_bridge_server", None), \
+                patch.object(RemoteBridgeClient, "get_status", return_value={"ok": True, "service": "other"}):
+            with self.assertRaisesRegex(BrowserBridgeConnectionError, "not serving a compatible"):
+                ensure_bridge_server_running(port=self.server.actual_port)
 
 
 class TestUiAiPolishEnabled(unittest.TestCase):

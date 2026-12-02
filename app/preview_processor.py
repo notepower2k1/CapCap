@@ -4,7 +4,7 @@ import subprocess
 
 from audio_output import audio_encoding_args
 from runtime_paths import bin_path, subprocess_text_kwargs
-from video_filter_chain import build_video_filter_chain, normalize_video_filter_state
+from video_filter_chain import build_video_filter_chain, normalize_video_filter_state, escape_quoted_filter_path
 
 
 _FFMPEG_ENCODER_CACHE = {}
@@ -158,10 +158,7 @@ def _normalize_video_filter_state(video_filter_state) -> dict:
 
 
 def _escape_ffmpeg_path(path: str) -> str:
-    normalized = str(path or "").strip().replace("\\", "/")
-    normalized = normalized.replace(":", "\\:")
-    normalized = normalized.replace("'", "\\'")
-    return normalized
+    return escape_quoted_filter_path(path)
 
 
 def _build_video_filter_vf(video_filter_state=None) -> str:

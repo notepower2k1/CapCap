@@ -7,16 +7,21 @@ import os
 from pathlib import Path
 import re
 import shutil
+from app.voice_timing_status import voice_timing_status
 
-VERSION = 1
+VERSION = 2
 GROUPS = ("subtitles", "voice", "layers", "resources")
-DEFAULT_LIMITS = dict(min_duration=.6, max_cps=20., max_cjk_cps=12., max_line_chars=52,
-                      max_lines=2, overlap=.05, voice_overflow=.15, voice_speed=1.5,
+DEFAULT_LIMITS = dict(min_duration=.6, max_cps=20., max_cjk_cps=12., critical_cps_factor=1.5,
+                      overlap=.05, voice_speed=1.5,
                       min_free_bytes=512 * 1024 * 1024)
+ATTENTION_CODES = {"invalid_timing", "past_end", "empty_text", "empty_track", "stale_voice",
+                   "missing_voice", "voice_overlap", "voice_past_end", "off_canvas",
+                   "invalid_layer_timing", "unused_layer", "empty_layer", "missing_file",
+                   "output_access", "disk_space", "text_overflow"}
 
 
 def fingerprint(snapshot):
-    data = {key: value for key, value in snapshot.items() if key not in {"fonts", "bounds"}}
+    data = {key: value for key, value in snapshot.items() if key not in {"fonts", "bounds", "render_styles"}}
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
@@ -33,7 +38,34 @@ def _number(value, default=0.):
         return default
 
 
-def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False):
+def group_issues(issues):
+    """One navigable item per cue/layer, with every finding retained."""
+    groups = {}
+    for issue in issues:
+        target = issue.get("target", {})
+        kind = target.get("kind")
+        if kind in {"primary", "secondary"}:
+            key = (kind, target.get("index"))
+        elif kind == "layer":
+            key = (kind, target.get("id"))
+        else:
+            key = (issue["category"], issue["code"], json.dumps(issue.get("params", {}), sort_keys=True))
+        if key not in groups:
+            groups[key] = dict(target=target, category=issue["category"], categories=[],
+                               severity="suggestion", findings=[])
+        group = groups[key]
+        group["findings"].append(issue)
+        if issue["category"] not in group["categories"]:
+            group["categories"].append(issue["category"])
+        if issue["severity"] == "attention":
+            group["severity"] = "attention"
+    for group in groups.values():
+        group["findings"].sort(key=lambda issue: issue["severity"] != "attention")
+    return sorted(groups.values(), key=lambda item: (item["severity"] != "attention",
+                  item["target"].get("start", float("inf"))))
+
+
+def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False, measure_layout=None):
     """Return findings, never repair inputs or make an export decision."""
     issues = []
     limits = dict(DEFAULT_LIMITS, **snapshot.get("limits", {}))
@@ -44,9 +76,10 @@ def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False):
         if canceled():
             raise InterruptedError("canceled")
 
-    def add(group, code, title, detail, target=None, **params):
+    def add(group, code, title, detail, target=None, *, severity=None, **params):
         issues.append(dict(category=group, code=code, title=title, detail=detail,
-                           params=params, target=target or {}))
+                           params=params, target=target or {},
+                           severity=severity or ("attention" if code in ATTENTION_CODES else "suggestion")))
 
     def tick(group, done, total):
         check()
@@ -88,13 +121,22 @@ def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False):
                 speed = len(re.sub(r"\s", "", text)) / (end-start)
                 if speed > cps_limit:
                     add("subtitles", "read_speed", "Reading speed is high",
-                        "About {speed:.1f} characters/s; the suggested threshold is {limit:g}.", target, speed=speed, limit=cps_limit)
+                        "About {speed:.1f} characters/s; the suggested threshold is {limit:g}.", target,
+                        severity="attention" if speed > cps_limit * limits["critical_cps_factor"] else "suggestion",
+                        speed=speed, limit=cps_limit)
             if not text:
                 add("subtitles", "empty_text", "Subtitle text is empty", "Review this cue's content.", target)
-            if any(len(line) > limits["max_line_chars"] for line in text.splitlines()) or len(text.splitlines()) > limits["max_lines"]:
-                add("subtitles", "long_text", "Subtitle text may be too long",
-                    "More than {chars} characters on a line or {lines} explicit lines. Actual wrapping depends on the font and canvas.",
-                    target, chars=limits["max_line_chars"], lines=limits["max_lines"])
+            style = snapshot.get("render_styles", {}).get(role)
+            layout = measure_layout(text, style, snapshot["canvas"]) if text and style and measure_layout else None
+            if layout:
+                if layout["width"] > layout["available_width"] + 2:
+                    add("subtitles", "text_overflow", "Subtitle is wider than its display area",
+                        "Estimated width: {width:g}px; available: {available:g}px with the current font and size.",
+                        target, width=layout["width"], available=layout["available_width"])
+                if layout["lines"] > layout["max_lines"]:
+                    add("subtitles", "long_text", "Subtitle uses many display lines",
+                        "About {lines} display lines with the current font, size and canvas; suggested maximum: {limit}.",
+                        target, lines=layout["lines"], limit=layout["max_lines"])
             done += 1
             if done % max(1, total//100) == 0:
                 tick("subtitles", done, total)
@@ -107,21 +149,54 @@ def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False):
     tick("subtitles", total, total)
 
     rows = snapshot.get("primary", []) if snapshot.get("tts_enabled") else []
+    statuses = snapshot.get("voice_status", {})
+    # Only actual generated voices participate in collision checks. A split
+    # subtitle sharing a TTS group is still the same audio, not a second voice.
+    voices = sorted(((_number(row.get("start")), i) for i, row in enumerate(rows)
+                    if _number(statuses.get(str(i), {}).get("audio_end", row.get("_audio_end"))) > _number(row.get("start"))
+                    and not statuses.get(str(i), {}).get("muted")), key=lambda item: (item[0], item[1]))
+    next_voice = {}
+    next_positions = {}
+    for position in range(len(voices)-1, -1, -1):
+        start, i = voices[position]
+        group = rows[i].get("tts_group_id")
+        next_pos = position + 1
+        if group and next_pos < len(voices) and rows[voices[next_pos][1]].get("tts_group_id") == group:
+            next_pos = next_positions[next_pos]
+        next_positions[position] = next_pos
+        if next_pos < len(voices):
+            next_voice[i] = voices[next_pos]
     for index, row in enumerate(rows):
         check()
         target = target_for(row, "primary", index)
+        status = statuses.get(str(index))
+        if status is None:
+            status = voice_timing_status(end=row.get("end"), audio_end=row.get("_audio_end"),
+                extended_duration=row.get("extended_duration"),
+                sync_mode="Timeline Priority" if snapshot.get("voice_timeline_priority") else snapshot.get("voice_sync_mode", "Smart"))
+        if status.get("muted"):
+            continue
         if row.get("_tts_dirty"):
             add("voice", "stale_voice", "Voice may be out of date",
                 "The dialogue changed after voice generation. Listen again or regenerate this cue.", target)
-        speed = _number(row.get("voice_speed"), 1)
+        speed = _number(status.get("speed", row.get("voice_speed")), 1)
         if speed > limits["voice_speed"]:
             add("voice", "fast_voice", "Voice playback speed is high",
                 "Playback speed is {speed:.2f}x; listen to the result before exporting.", target, speed=speed)
-        end = max(_number(row.get("end")), _number(row.get("tts_group_end")))
-        audio_end = _number(row.get("_audio_end"))
-        if not snapshot.get("voice_timeline_priority") and audio_end - end > limits["voice_overflow"]:
+        if status["overflow"] > .05:
             add("voice", "voice_overflow", "Voice extends beyond its time slot",
-                "Voice extends about {seconds:.2f}s beyond the cue or voice group.", target, seconds=audio_end-end)
+                "Voice extends {seconds:.2f}s beyond this cue, as shown on the timeline. Fit Voice is available for this cue.",
+                target, seconds=status["overflow"])
+        audio_end = status["playback_end"]
+        if index in next_voice:
+            next_start, next_index = next_voice[index]
+            if audio_end - next_start > .05:
+                add("voice", "voice_overlap", "Voice overlaps the next cue",
+                    "Voice continues {seconds:.2f}s into cue #{cue}, which starts at {start:.2f}s.",
+                    target, seconds=audio_end-next_start, cue=next_index+1, start=next_start)
+        if duration and audio_end - duration > .05:
+            add("voice", "voice_past_end", "Voice extends beyond the timeline",
+                "Voice ends at {end:.2f}s; the current timeline ends at {duration:.2f}s.", target, end=audio_end, duration=duration)
         if not row.get("_wav_path") and not snapshot.get("voice_file"):
             add("voice", "missing_voice", "Voice audio is missing",
                 "No generated cue audio or complete voice track is available.", target)
@@ -209,6 +284,9 @@ def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False):
             pass
     check()
     progress("resources", 1, 1)
+    items = group_issues(issues)
     return dict(version=VERSION, signature=fingerprint(snapshot), created_at=datetime.now(timezone.utc).isoformat(),
-                issues=issues, counts={group: sum(issue["category"] == group for issue in issues) for group in GROUPS},
+                issues=issues, items=items,
+                counts={group: sum(group in item["categories"] for item in items) for group in GROUPS},
+                severity_counts={level: sum(item["severity"] == level for item in items) for level in ("attention", "suggestion")},
                 limits=limits)

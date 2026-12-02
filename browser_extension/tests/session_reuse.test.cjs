@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedFirstTab = false, failNewChat = false,
-  rereadText = '1. First\n2. Second' } = {}) {
+  rereadText = '1. First\n2. Second', responseText = 'AI response' } = {}) {
   const tabs = new Map();
   const sentTo = [];
   const sentMessages = [];
@@ -75,7 +75,7 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
             sentTo.push(id);
             sentMessages.push(message);
             const result = holdReplies ? await new Promise(resolve => replies.set(id, resolve))
-              : { success: true, text: 'AI response' };
+              : { success: true, text: responseText };
             if (result.success && message.reuse_chat) chatStates.set(id, message);
             return result;
           }
@@ -134,6 +134,31 @@ test('structured analysis re-reads the same turn once before a format retry', as
   assert.equal(env.sentTo.length, 1);
   assert.equal(env.results[0].text, rereadText);
 });
+
+for (const platform of ['chatgpt', 'gemini']) {
+  for (const mode of ['window', 'foreground']) {
+    test(`${platform}/${mode}: shortening keeps the temporary conversation when the chat URL changes`, async () => {
+      const env = setup({ mode, responseText: '{"rewrites":[{"id":"primary:0","text":"Short"}]}' });
+      const task = { type: 'translate', session_id: 'shorten-session', operation: 'summary', platform,
+        isolated: true, keep_open: true, temporary_chat: true, reuse_chat: true,
+        shared_prompt: 'Shorten in the same language; preserve names and address rules.',
+        batch_prompt: 'First batch', prompt_scope: 'shorten-scope', prompt: 'Full first prompt', json_reply_key: 'rewrites' };
+      await env.executeTask({ ...task, id: 'shorten-1', new_chat: true });
+      env.tabs.get(1).url = platform === 'chatgpt' ? 'https://chatgpt.com/c/temporary-thread' : 'https://gemini.google.com/app/temporary-thread';
+      await env.executeTask({ ...task, id: 'shorten-2', new_chat: false, batch_prompt: 'Second batch' });
+      assert.equal(env.created(), 1);
+      assert.deepEqual(env.sentTo, [1, 1]);
+      assert.equal(env.freshChats.length, 1);
+      assert.ok(env.updatedTabs.every(update => !update.changes.url), 'must not refresh the page between shortening batches');
+      assert.ok(env.results.every(result => result.success));
+      assert.equal(env.closedWindows.length, 0);
+      assert.equal(env.closedTabs.length, 0);
+      await env.handleTask({ id: 'shorten-cleanup', type: 'cleanup_session', session_id: 'shorten-session',
+        platform, close_owned: true });
+      assert.deepEqual(mode === 'window' ? env.closedWindows : env.closedTabs, [1]);
+    });
+  }
+}
 
 test('a closed analysis tab is replaced', async () => {
   const env = setup();

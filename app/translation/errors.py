@@ -10,6 +10,14 @@ class TranslationProviderError(TranslationError):
     pass
 
 
+class BrowserBridgeConnectionError(TranslationProviderError):
+    pass
+
+
+class BrowserExtensionDisconnectedError(TranslationProviderError):
+    pass
+
+
 class TranslationValidationError(TranslationError):
     pass
 
@@ -17,6 +25,10 @@ class TranslationValidationError(TranslationError):
 def translation_failure_reason(error: Exception) -> str:
     message = ""
     while error is not None:
+        if isinstance(error, BrowserBridgeConnectionError):
+            return "Could not connect the translation worker to Browser Bridge."
+        if isinstance(error, BrowserExtensionDisconnectedError):
+            return "Browser Bridge is running, but the browser extension is not connected."
         if isinstance(error, TranslationConfigError):
             return "AI API key or model is not configured."
         if isinstance(error, TranslationValidationError):
