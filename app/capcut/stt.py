@@ -80,7 +80,7 @@ def _probe_duration_seconds(media_path: str) -> float:
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(media_path),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, **subprocess_hidden_kwargs())
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **subprocess_hidden_kwargs())
         val = float(result.stdout.strip())
         if val > 0:
             return val
@@ -434,7 +434,7 @@ def _plan_silence_aware_chunks(
                     "-f", "null", "-",
                 ],
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=45,
                 **subprocess_hidden_kwargs(),
             )

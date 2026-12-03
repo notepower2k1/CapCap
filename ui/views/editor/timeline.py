@@ -616,7 +616,7 @@ class EditorTimeline(QGraphicsView):
             result = subprocess.run(
                 [ffprobe, "-v", "error", "-show_entries", "format=duration",
                  "-of", "csv=p=0", path],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                 **subprocess_hidden_kwargs(),
             )
             if result.returncode == 0:

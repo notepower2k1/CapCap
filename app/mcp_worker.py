@@ -220,6 +220,8 @@ def run_job(operation, options, directory, report):
 
 
 def main():
+    from worker_stdio import configure_worker_text_streams
+    configure_worker_text_streams()
     from contextlib import redirect_stdout
     from dotenv import load_dotenv
 

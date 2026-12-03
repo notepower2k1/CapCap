@@ -1633,7 +1633,7 @@ class VoiceSamplePreviewWorker(QThread):
                     normalized_path,
                 ]
                 proc = subprocess.run(
-                    cmd, capture_output=True, text=True,
+                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                     **subprocess_hidden_kwargs(),
                 )
                 if proc.returncode == 0 and self._is_preview_audio_usable(normalized_path):
@@ -1655,7 +1655,7 @@ class VoiceSamplePreviewWorker(QThread):
             proc = subprocess.run(
                 [str(ffprobe_path), "-v", "error", "-show_streams", candidate],
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 **subprocess_hidden_kwargs(),
             )
             return proc.returncode == 0 and bool((proc.stdout or "").strip())

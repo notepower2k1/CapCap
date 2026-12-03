@@ -23,28 +23,7 @@ import threading
 os.environ.setdefault("CAPCAP_RUNTIME_PROFILE", "local")
 
 
-def _configure_worker_text_streams() -> None:
-    """Keep Unicode paths in worker logs from aborting a Windows workflow.
-
-    A PyInstaller worker launched from a console can inherit a legacy Windows
-    code page such as CP1252.  The workflow logs full FFmpeg commands, which
-    include the source path; ``print()`` would then raise ``UnicodeEncodeError``
-    for Chinese, Vietnamese, and other non-ANSI path characters.  Configure
-    the process streams before importing workflow modules so every existing
-    diagnostic print is safe.  If a custom stream cannot be reconfigured, its
-    replacement policy still prevents logging from becoming a job failure.
-    """
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if not callable(reconfigure):
-            continue
-        try:
-            reconfigure(encoding="utf-8", errors="backslashreplace")
-        except (OSError, ValueError, TypeError):
-            try:
-                reconfigure(errors="backslashreplace")
-            except (OSError, ValueError, TypeError):
-                pass
+from worker_stdio import configure_worker_text_streams as _configure_worker_text_streams
 
 
 _configure_worker_text_streams()

@@ -230,7 +230,7 @@ def _ffprobe_video_duration(video_path: str) -> float:
         result = subprocess.run(
             [ffprobe, "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", video_path],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             **subprocess_hidden_kwargs(),
         )
         if result.returncode == 0 and result.stdout.strip():

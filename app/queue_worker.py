@@ -188,6 +188,8 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
 
 
 def main():
+    from worker_stdio import configure_worker_text_streams
+    configure_worker_text_streams()
     spec = json.loads(Path(os.environ["CAPCAP_QUEUE_JOB_FILE"]).read_text(encoding="utf-8"))
     from services.processing_queue import ENV_KEYS
     os.environ.update({str(k): str(v) for k,v in spec["config"].get("environment", {}).items() if k in ENV_KEYS})
