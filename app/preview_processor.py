@@ -7,7 +7,10 @@ from runtime_paths import bin_path, subprocess_text_kwargs
 from video_filter_chain import build_video_filter_chain, normalize_video_filter_state, escape_quoted_filter_path
 
 
-_FFMPEG_ENCODER_CACHE = {}
+from h264_encoding import (
+    ENCODER_CACHE as _FFMPEG_ENCODER_CACHE, supports_encoder as _ffmpeg_supports_encoder,
+    quality_levels as _resolve_quality_levels, preferred_args, cpu_fallback_command,
+)
 
 
 def _ffmpeg_path():
@@ -24,67 +27,8 @@ def _subprocess_run_kwargs() -> dict:
     return kwargs
 
 
-def _ffmpeg_supports_encoder(ffmpeg_path: str, encoder_name: str) -> bool:
-    cache_key = (os.path.abspath(ffmpeg_path), encoder_name)
-    cached = _FFMPEG_ENCODER_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    try:
-        result = subprocess.run(
-            [ffmpeg_path, "-hide_banner", "-encoders"],
-            capture_output=True,
-            check=True,
-            **subprocess_text_kwargs(),
-        )
-        supported = encoder_name in (result.stdout or "")
-        if supported and encoder_name in ("h264_nvenc", "hevc_nvenc", "h264_qsv", "h264_amf") and os.path.exists(ffmpeg_path):
-            probe = subprocess.run(
-                [
-                    ffmpeg_path, "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "color=c=black:s=256x256:r=1:d=0.04",
-                    "-frames:v", "1", "-c:v", encoder_name, "-f", "null", "-",
-                ],
-                capture_output=True,
-                timeout=5,
-                **subprocess_text_kwargs(),
-            )
-            supported = (probe.returncode == 0)
-    except Exception:
-        supported = False
-    _FFMPEG_ENCODER_CACHE[cache_key] = supported
-    return supported
-
-
-def _resolve_quality_levels(video_quality: str = "medium") -> dict[str, str]:
-    key = str(video_quality or "medium").strip().lower().replace(" ", "_").replace("-", "_")
-    if key in ("low", "fast", "economic"):
-        return {"crf": "26", "cq": "28", "nvenc_preset": "p2", "x264_preset": "veryfast"}
-    return {"crf": "22", "cq": "25", "nvenc_preset": "p3", "x264_preset": "fast"}
-
-
-def _preferred_h264_encoder_args(ffmpeg_path: str, *, fast: bool = False, video_quality: str = "medium") -> list[str]:
-    levels = _resolve_quality_levels(video_quality)
-    if _ffmpeg_supports_encoder(ffmpeg_path, "h264_nvenc"):
-        return [
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p2" if fast else levels["nvenc_preset"],
-            "-cq",
-            levels["cq"],
-            "-pix_fmt",
-            "yuv420p",
-        ]
-    return [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast" if fast else levels["x264_preset"],
-        "-crf",
-        levels["crf"],
-        "-pix_fmt",
-        "yuv420p",
-    ]
+def _preferred_h264_encoder_args(ffmpeg_path: str, fast: bool = False, video_quality: str = "medium") -> list[str]:
+    return preferred_args(ffmpeg_path, fast=fast, video_quality=video_quality, probe=_ffmpeg_supports_encoder)
 
 
 def _run_ffmpeg_with_h264_fallback(
@@ -109,7 +53,7 @@ def _run_ffmpeg_with_h264_fallback(
         encoder_name = encoder_args[1] if len(encoder_args) > 1 else ""
         if encoder_name == "libx264":
             raise RuntimeError(exc.stderr or exc.output or error_message) from exc
-        print(f"[FFmpeg] NVENC failed; retrying on CPU: {exc.stderr or exc.output or error_message}")
+        print(f"[FFmpeg] {encoder_name} failed; retrying on CPU: {exc.stderr or exc.output or error_message}")
         if callable(on_progress):
             on_progress(0, "GPU encoding failed; retrying on CPU...")
         fallback_cmd = [
