@@ -79,6 +79,15 @@ class ContextRevisions:
                         and saved.get('workspace_signature', '') == self.workspace.get('source_signature', '')):
                     self.review = saved.get('review', [])
                     self.affected = set(saved.get('affected_cues', []))
+                    if (saved.get('base_context') == self.base and not self.workspace.get('edited')
+                            and saved.get('version') == self.version):
+                        history = saved.get('history', [])
+                        if isinstance(history, list) and all(
+                            isinstance(item, dict) and type(item.get('version')) is int
+                            and 0 < item['version'] <= self.version and isinstance(item.get('text'), str)
+                            for item in history
+                        ):
+                            self.history = history
             except (OSError, ValueError, TypeError):
                 pass
         self.known = {str(c.get('speaker') or c.get('metadata', {}).get('speaker') or '') for c in self.cues} - {''}
@@ -153,6 +162,7 @@ class ContextRevisions:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
                     ProjectService._write_json_atomically(str(self.path), {
                         'source_digest': self.digest, 'version': self.version, 'history': self.history,
+                        'base_context': self.base,
                         'workspace_signature': self.workspace.get('source_signature', ''),
                         'review': self.review, 'affected_cues': sorted(self.affected), 'reports': self.reports,
                     })

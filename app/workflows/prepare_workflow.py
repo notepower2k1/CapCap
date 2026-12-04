@@ -871,6 +871,7 @@ class PrepareWorkflow:
                                 style_instruction=project_state.translator_style,
                                 status_callback=_on_translate_status,
                                 dialogue_context_callback=_save_streamed_dialogue_context,
+                                cache_root=project_state.project_root,
                             )
                             streamed_translation_futures.append((int(batch_start), future))
 
@@ -1123,19 +1124,34 @@ class PrepareWorkflow:
                             streamed_translation_executor = None
 
                 total_trans_cues = max(1, len(raw_segments))
+                completed_translation_cues = set()
                 character_guidance = _character_translation_context() if translator_ai else "__SKIP__"
+                from translation.batch_cache import digest, translation_settings
+                try:
+                    translation_request_signature = digest({
+                        "settings": translation_settings() if translator_ai else {},
+                        "context": character_guidance,
+                        "speakers": [seg.get("speaker") or seg.get("metadata", {}).get("speaker", "") for seg in raw_segments],
+                    })
+                except (OSError, ValueError, TypeError) as cache_exc:
+                    translation_request_signature = None
+                    print(f"[Translation Cache] Final cache validation disabled: {type(cache_exc).__name__}", flush=True)
 
                 def _on_translate_batch(start_idx: int, batch_segments: list[dict]) -> None:
                     if tts_prefetch_enabled and batch_segments:
                         _prefetch_batch(start_idx, batch_segments)
-                    completed_cues = min(total_trans_cues, int(start_idx) + len(batch_segments or []))
+                    completed_translation_cues.update(range(max(0, int(start_idx)),
+                        min(total_trans_cues, int(start_idx) + len(batch_segments or []))))
+                    completed_cues = len(completed_translation_cues)
                     pct = min(100, max(0, int((completed_cues / total_trans_cues) * 100)))
                     msg = f"Translating subtitles: {completed_cues}/{total_trans_cues} cues ({pct}%)"
                     if translation_fallback_notice:
                         msg = f"{translation_fallback_notice}\n{msg}"
                     _report_step("translation", msg, pct)
 
-                if cached_translation_signature == translation_signature and cached_translation_path and os.path.exists(cached_translation_path):
+                if (translation_request_signature is not None and cached_translation_signature == translation_signature
+                        and project_state.settings.get("translation_request_signature") == translation_request_signature
+                        and cached_translation_path and os.path.exists(cached_translation_path)):
                     cached_models = self.project_service.load_segment_artifact(project_state, "translation_final")
                     if cached_models:
                         # A cached translation can predate diarization. Keep
@@ -1188,7 +1204,7 @@ class PrepareWorkflow:
                         status_callback=_on_translate_status,
                         dialogue_context_callback=_save_dialogue_context,
                         context_guidance=character_guidance,
-                            project_root=project_state.project_root,
+                        project_root=project_state.project_root,
                     )
                     segment_models = self.segment_service.apply_translations(segment_models, translated_segments)
                     self.project_service.save_segment_artifact(
@@ -1200,6 +1216,7 @@ class PrepareWorkflow:
                 completed_message = f"{translation_fallback_notice}\nTranslation complete" if translation_fallback_notice else "Translation complete"
                 _report_step("translation", completed_message, 100)
                 project_state.set_setting("translation_signature", translation_signature)
+                project_state.set_setting("translation_request_signature", translation_request_signature)
                 provider_counts = {}
                 for sm in segment_models:
                     p = str(sm.metadata.get("translation_provider", "") or "").strip().lower()

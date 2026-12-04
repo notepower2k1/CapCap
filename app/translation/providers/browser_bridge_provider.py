@@ -717,6 +717,24 @@ class BrowserBridgePolisherProvider:
             if self.parallel_batches:
                 self._get_server().update_sync_state(completed_cues=0, progress_percent=0)
 
+    def record_cached_batch(self, *, batch_number, total_batches, start_offset, count, total_cues):
+        """Include resumed batches in the existing bridge progress counter."""
+        with self._pending_lock:
+            if self._parallel_stopping:
+                return
+            if self.parallel_batches:
+                self._parallel_completed_cues += count
+                completed = self._parallel_completed_cues
+            else:
+                completed = start_offset + count
+            self._get_server().update_sync_state(
+                selected_provider="browser_ai", platform=self.platform,
+                current_batch=batch_number, total_batches=total_batches,
+                completed_cues=completed, total_cues=total_cues,
+                progress_percent=int(completed / max(1, total_cues) * 100),
+                status_message=f"Đã dùng lại batch {batch_number}/{total_batches} từ cache.",
+            )
+
     def _execute_prompt_on_browser(
         self,
         *,

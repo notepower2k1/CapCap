@@ -335,14 +335,16 @@ class TranslationWorker(QThread):
                 if not total_cues and self.srt_text:
                     from translation.srt_utils import parse_srt
                     total_cues = len(parse_srt(self.srt_text))
+                completed_cues = set()
 
                 def on_batch(start_idx, batch_segments):
                     if self._is_canceled:
                         return
                     self.batch_ready.emit(int(start_idx), list(batch_segments or []))
                     if total_cues > 0:
-                        completed = min(total_cues, int(start_idx) + len(batch_segments or []))
-                        self.progress.emit(completed, total_cues)
+                        completed_cues.update(range(max(0, int(start_idx)),
+                            min(total_cues, int(start_idx) + len(batch_segments or []))))
+                        self.progress.emit(len(completed_cues), total_cues)
 
                 translate_kwargs["batch_callback"] = on_batch
                 translate_kwargs["status_callback"] = lambda prov, msg: self.status_changed.emit(str(prov or ""), str(msg or ""))

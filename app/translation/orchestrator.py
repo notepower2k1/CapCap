@@ -18,6 +18,7 @@ from .context_analyzer import (
     learn_dialogue_context,
     update_ledger_from_batch,
 )
+from .batch_cache import TranslationBatchCache
 from .errors import TranslationConfigError, TranslationValidationError, translation_failure_reason
 from .models import TranslationResult
 from .prompt_loader import render_prompt
@@ -60,6 +61,7 @@ class TranslationOrchestrator:
         dialogue_context_callback=None,
         use_speaker_tags: bool = True,
         project_root: str = "",
+        cache_root: str = "",
     ) -> TranslationResult:
         if not segments:
             return TranslationResult(success=False, errors=["No segments to translate."], stage="input")
@@ -130,6 +132,19 @@ class TranslationOrchestrator:
                             preset_info = f"'{active_preset}'{label} (Customized - {len(custom_system_prompt)} chars)"
 
                         auto_context_enabled = str(os.getenv("CAPCAP_AUTO_TRANSLATION_CONTEXT", "1")).strip().lower() not in ("0", "false", "no")
+                        batch_cache = None
+                        if cache_root or project_root:
+                            try:
+                                batch_cache = TranslationBatchCache(
+                                    cache_root or project_root, source_texts=source_texts,
+                                    source_speakers=source_speakers if has_speakers else None,
+                                    provider_type=provider_type, polisher=polisher,
+                                    src_lang=normalized_src, target_lang=target_lang,
+                                    style_instruction=merged_style, custom_system_prompt=custom_system_prompt,
+                                    context_guidance=context_guidance,
+                                )
+                            except (OSError, ValueError, TypeError) as cache_exc:
+                                print(f"[Translation Cache] Disabled: {type(cache_exc).__name__}", flush=True)
 
                         print("=" * 60)
                         print(f"[AI Translation] Starting translation: cues={len(segments)}, language={normalized_src}->{target_lang}")
@@ -159,13 +174,19 @@ class TranslationOrchestrator:
                             if is_canceled and is_canceled():
                                 raise InterruptedError("Translation canceled by user.")
                             print("[AI Translation] Learning dialogue context & address rules from transcript...")
-                            context_guidance = learn_dialogue_context(
-                                source_segments=segments,
-                                polisher=polisher,
-                                src_lang=normalized_src,
-                                target_lang=target_lang,
-                                max_cues=300,
-                            )
+                            context_guidance = batch_cache.load_context() if batch_cache else None
+                            if context_guidance:
+                                print("[Translation Cache] Reusing saved dialogue context.", flush=True)
+                            else:
+                                context_guidance = learn_dialogue_context(
+                                    source_segments=segments,
+                                    polisher=polisher,
+                                    src_lang=normalized_src,
+                                    target_lang=target_lang,
+                                    max_cues=300,
+                                )
+                                if batch_cache:
+                                    batch_cache.save_context(context_guidance)
                             if context_guidance:
                                 if dialogue_context_callback:
                                     dialogue_context_callback(context_guidance)
@@ -200,6 +221,7 @@ class TranslationOrchestrator:
                             batch_callback=remember_ai_batch,
                             base_segments=segments,
                             is_canceled=is_canceled,
+                            batch_cache=batch_cache,
                         )
                         warnings.extend(batch_warnings)
 
@@ -730,6 +752,7 @@ class TranslationOrchestrator:
         batch_callback=None,
         base_segments: list[dict] | None = None,
         is_canceled=None,
+        batch_cache=None,
     ) -> tuple[list[str], list[str], list[str]]:
         warnings = []
         providers_used = set()
@@ -745,6 +768,7 @@ class TranslationOrchestrator:
             source_speakers=source_speakers,
             requested_max_segments=polish_batch_size,
             provider_type=provider_type,
+            **({"force_ordered": True} if batch_cache and batch_cache.uses_ordered_plan(polish_batch_size) else {}),
         )
         if not full_context_request:
             print(
@@ -781,6 +805,7 @@ class TranslationOrchestrator:
                     base_segments=base_segments,
                     provider_type=provider_type,
                     is_canceled=is_canceled,
+                    batch_cache=batch_cache,
                 )
             else:
                 return self._run_ai_batches_sequential(
@@ -795,6 +820,7 @@ class TranslationOrchestrator:
                     base_segments=base_segments,
                     provider_type=provider_type,
                     is_canceled=is_canceled,
+                    batch_cache=batch_cache,
                 )
         except InterruptedError:
             raise
@@ -802,6 +828,8 @@ class TranslationOrchestrator:
             if not full_context_request or (provider_type or "").strip().lower() in ("browser_ai", "gemini_web", "chatgpt_web"):
                 raise
             print("[AI Translation] Full-context response incomplete. Retrying with ordered batches.")
+            if batch_cache:
+                batch_cache.save_ordered_plan(polish_batch_size)
             fallback_batches, _unused_full_context = self._build_ai_batches(
                 source_texts=source_texts,
                 translated_texts=translated_texts,
@@ -830,6 +858,7 @@ class TranslationOrchestrator:
                         base_segments=base_segments,
                         provider_type=provider_type,
                         is_canceled=is_canceled,
+                        batch_cache=batch_cache,
                     )
                 else:
                     recovered = self._run_ai_batches_sequential(
@@ -844,6 +873,7 @@ class TranslationOrchestrator:
                         base_segments=base_segments,
                         provider_type=provider_type,
                         is_canceled=is_canceled,
+                        batch_cache=batch_cache,
                     )
                 print("[AI Translation] Batch translation completed successfully.")
                 return recovered
@@ -873,6 +903,7 @@ class TranslationOrchestrator:
         base_segments: list[dict] | None = None,
         provider_type: str = "",
         is_canceled=None,
+        batch_cache=None,
     ) -> tuple[list[str], list[str], list[str]]:
         """Execute batches sequentially, carrying forward confirmed pronouns and dialogue boundary cues."""
         warnings: list[str] = []
@@ -928,6 +959,7 @@ class TranslationOrchestrator:
                 max_tokens=max_tokens,
                 timeout=batch_timeout,
                 is_canceled=is_canceled,
+                batch_cache=batch_cache,
             )
             translated_texts.extend(batch_result)
             tracker = getattr(polisher, 'context_revisions', None)
@@ -967,10 +999,30 @@ class TranslationOrchestrator:
         return translated_texts, sorted(providers_used), warnings
 
     @staticmethod
-    def _translate_ai_batch(*, polisher, batch_number, total_batches, start_offset, total_cues=0, **kwargs):
+    def _translate_ai_batch(*, polisher, batch_number, total_batches, start_offset, total_cues=0,
+                            batch_cache=None, **kwargs):
         trace = f"{os.getpid()}:{threading.get_ident()}"
         label = f"batch={batch_number}/{total_batches} cues={start_offset + 1}-{start_offset + len(kwargs['source_texts'])}"
         started = time.monotonic()
+        is_canceled = kwargs.get("is_canceled")
+        if is_canceled and is_canceled():
+            raise InterruptedError("Translation canceled by user.")
+        tracker = getattr(polisher, "context_revisions", None)
+        cache_key = batch_cache.batch_key(batch_number, start_offset,
+                                         dict(kwargs, context_tracking=tracker is not None)) if batch_cache else None
+        if batch_cache:
+            cached = batch_cache.load_batch(cache_key, count=len(kwargs["source_texts"]),
+                                             tracker=tracker, number=batch_number)
+            if cached is not None:
+                print(f"[Translation Cache] HIT {label} returned_cues={len(cached[0])}", flush=True)
+                record_cached = getattr(polisher, "record_cached_batch", None)
+                if callable(record_cached):
+                    try:
+                        record_cached(batch_number=batch_number, total_batches=total_batches, start_offset=start_offset,
+                                      count=len(cached[0]), total_cues=total_cues)
+                    except Exception as progress_exc:
+                        print(f"[Translation Cache] Progress update skipped: {type(progress_exc).__name__}", flush=True)
+                return cached
         print(
             f"[AI Translation] Batch START trace={trace} {label} "
             f"context_chars={len(kwargs.get('context_guidance') or '')}\n", end="", flush=True,
@@ -992,6 +1044,8 @@ class TranslationOrchestrator:
             result = polisher.polish_batch(**polish_kwargs)
             if not validate_texts(result[0], len(kwargs["source_texts"])):
                 raise TranslationValidationError("AI batch returned incomplete or invalid subtitles.")
+            if batch_cache:
+                batch_cache.save_batch(cache_key, result, tracker=tracker, number=batch_number)
         except Exception as exc:
             print(
                 f"[AI Translation] Batch ERROR trace={trace} {label} "
@@ -1021,6 +1075,7 @@ class TranslationOrchestrator:
         base_segments: list[dict] | None = None,
         provider_type: str = "",
         is_canceled=None,
+        batch_cache=None,
     ):
         """Submit validated ordered batches and merge their results by index."""
         warnings = []
@@ -1063,6 +1118,7 @@ class TranslationOrchestrator:
                     max_tokens=max_tokens,
                     timeout=batch_timeout,
                     is_canceled=is_canceled,
+                    batch_cache=batch_cache,
                 )
                 future_to_idx[future] = idx
                 return future

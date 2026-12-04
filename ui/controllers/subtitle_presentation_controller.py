@@ -640,6 +640,9 @@ class SubtitlePresentationController(QObject):
             ai = options.get("override_provider") not in ("google", "bing")
         self.job_identity = (getattr(getattr(self.gui, "current_project_state", None), "project_id", ""),
                              self.cfg["source"], self.cfg["language"], self.cfg["secondary_preset_id"], self.cfg["secondary_prompt"])
+        # Share checkpoint storage, while keeping secondary context revisions
+        # independent of the primary character workspace.
+        options["cache_root"] = str(getattr(getattr(self.gui, "current_project_state", None), "project_root", "") or "")
         self.worker = _BuildWorker(copy.deepcopy(self.cfg), self.original_rows(), self.gui.get_source_language_code(),
             ai, self.gui.get_ai_style_instruction(), self, translation_options=options)
         self._build_canceled = False
