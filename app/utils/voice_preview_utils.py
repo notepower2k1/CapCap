@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import wave
+import tempfile
 
 from runtime_paths import app_path
 
@@ -18,8 +19,11 @@ def load_manifest(tmp_dir: str) -> dict:
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
         if isinstance(payload, dict):
-            payload.setdefault("segments", {})
-            payload.setdefault("by_cache_key", {})
+            for key in ("segments", "by_cache_key"):
+                entries = payload.get(key)
+                payload[key] = {
+                    name: entry for name, entry in entries.items() if isinstance(entry, dict)
+                } if isinstance(entries, dict) else {}
             return payload
     except Exception as exc:
         print(f"[VoicePreviewUtils] load_manifest failed: {exc}")
@@ -28,8 +32,18 @@ def load_manifest(tmp_dir: str) -> dict:
 
 def save_manifest(tmp_dir: str, manifest: dict) -> None:
     path = manifest_path(tmp_dir)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(manifest, handle, ensure_ascii=False, indent=2)
+    os.makedirs(tmp_dir, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=tmp_dir, prefix=".tts_manifest_", suffix=".tmp", delete=False) as handle:
+            temporary = handle.name
+            json.dump(manifest, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.remove(temporary)
 
 
 def segment_cache_key(
@@ -63,9 +77,12 @@ def is_valid_non_silent_wav(wav_path: str) -> bool:
     try:
         if os.path.getsize(wav_path) <= 44:
             return False
-        with wave.open(wav_path, "rb") as handle:
+        with open(wav_path, "rb") as raw, wave.open(raw, "rb") as handle:
             sample_width = int(handle.getsampwidth())
             if handle.getnframes() <= 0 or sample_width <= 0:
+                return False
+            expected = handle.getnframes() * handle.getnchannels() * sample_width
+            if os.fstat(raw.fileno()).st_size - raw.tell() < expected:
                 return False
             silence_byte = 128 if sample_width == 1 else 0
             while True:

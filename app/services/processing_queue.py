@@ -128,5 +128,6 @@ class ProcessingQueue:
 
     def retry(self, job):
         if job.get("status") != "running":
-            job.update(status="pending",task="process", message="", output="")
+            task = "export" if job.get("task") == "export" else "process"
+            job.update(status="pending",task=task, message="", output="")
             self.save()

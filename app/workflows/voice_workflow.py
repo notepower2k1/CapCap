@@ -3,7 +3,7 @@ import os
 import re
 import time
 import wave
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from threading import Event, Lock
 
 from services import EngineRuntime, ProjectService
@@ -253,7 +253,7 @@ class VoiceWorkflow:
                 continue
             segment_voice_name = str((seg or {}).get("voice_name") or voice_name).strip() or voice_name
             segment_provider = self._voice_provider(segment_voice_name)
-            if segment_provider == "elevenlabs" and not self._is_valid_elevenlabs_audio(wav_path):
+            if not is_valid_non_silent_wav(wav_path):
                 continue
             segment_model_id = model_id if segment_provider == "elevenlabs" else None
             segment_language_code = language_code if segment_provider in {"elevenlabs", "omnivoice"} else None
@@ -1401,18 +1401,28 @@ class VoiceWorkflow:
             cache_entry = manifest_segments.get(str(global_idx), {})
             cached_wav = str(cache_entry.get("wav_path", "")).strip()
             cached_key = str(cache_entry.get("cache_key", "")).strip()
-            cached_usable = cached_key == cache_key and cached_wav.endswith(cache_suffix) and os.path.isfile(cached_wav)
-            if cached_usable and segment_provider == "elevenlabs":
-                cached_usable = self._is_valid_elevenlabs_audio(cached_wav)
+            cached_usable = (
+                cached_key == cache_key
+                and cache_entry.get("synthesis_succeeded") is not False
+                and cached_wav.endswith(cache_suffix)
+                and os.path.isfile(cached_wav)
+            )
+            if cached_usable:
+                cached_usable = is_valid_non_silent_wav(cached_wav)
                 if not cached_usable:
                     manifest_segments.pop(str(global_idx), None)
             if not cached_usable:
                 cache_entry = dict(manifest_by_cache_key.get(cache_key, {}) or {})
                 cached_wav = str(cache_entry.get("wav_path", "")).strip()
                 cached_key = str(cache_entry.get("cache_key", "")).strip()
-                cached_usable = cached_key == cache_key and cached_wav.endswith(cache_suffix) and os.path.isfile(cached_wav)
-                if cached_usable and segment_provider == "elevenlabs":
-                    cached_usable = self._is_valid_elevenlabs_audio(cached_wav)
+                cached_usable = (
+                    cached_key == cache_key
+                    and cache_entry.get("synthesis_succeeded") is not False
+                    and cached_wav.endswith(cache_suffix)
+                    and os.path.isfile(cached_wav)
+                )
+                if cached_usable:
+                    cached_usable = is_valid_non_silent_wav(cached_wav)
                     if not cached_usable:
                         manifest_by_cache_key.pop(cache_key, None)
             if cached_usable:
@@ -1424,9 +1434,9 @@ class VoiceWorkflow:
                     "voice_name": segment_voice_name,
                     "provider_speed": provider_speed,
                     "normalizer_signature": normalizer_signature,
+                    "synthesis_succeeded": True,
                 }
                 if segment_provider == "elevenlabs":
-                    manifest_entry["synthesis_succeeded"] = True
                     manifest_entry["model_id"] = segment_model_id
                     manifest_entry["language_code"] = segment_language_code
                 manifest_segments[str(global_idx)] = manifest_entry
@@ -1473,6 +1483,8 @@ class VoiceWorkflow:
                         on_progress=on_progress,
                         normalizer_dictionary=normalizer_dictionary,
                     )
+                    if not is_valid_non_silent_wav(pending_jobs[0]["wav_path"]):
+                        raise RuntimeError("Piper returned invalid or silent audio.")
                     manifest_segments[str(pending_jobs[0]["global_idx"])] = {
                         "cache_key": str(pending_jobs[0]["cache_key"]),
                         "wav_path": str(pending_jobs[0]["wav_path"]),
@@ -1480,6 +1492,7 @@ class VoiceWorkflow:
                         "voice_name": pending_jobs[0]["voice_name"],
                         "provider_speed": provider_speed,
                         "normalizer_signature": normalizer_signature,
+                        "synthesis_succeeded": True,
                     }
                     manifest_by_cache_key[str(pending_jobs[0]["cache_key"])] = dict(manifest_segments[str(pending_jobs[0]["global_idx"])])
                     wavs[int(pending_jobs[0]["idx"])] = str(pending_jobs[0]["wav_path"])
@@ -1520,6 +1533,17 @@ class VoiceWorkflow:
         def _is_stopped():
             return bool(self._cancelled or (is_cancelled and is_cancelled()))
 
+        checkpoint_time = [0.0]
+
+        def _checkpoint(force=False):
+            if force or time.monotonic() - checkpoint_time[0] >= 1.0:
+                manifest["segments"] = manifest_segments
+                manifest["by_cache_key"] = manifest_by_cache_key
+                self._save_manifest(tmp_dir, manifest)
+                checkpoint_time[0] = time.monotonic()
+
+        _checkpoint(force=True)
+
         if _is_stopped():
             return wavs
 
@@ -1556,6 +1580,8 @@ class VoiceWorkflow:
         elevenlabs_first_failure = {"error": None}
 
         def _run_synthesis_job(job):
+            if _is_stopped():
+                raise CancelledError("TTS synthesis was stopped.")
             if job["provider"] == "omnivoice" and (omnivoice_failure_event.is_set() or _is_stopped()):
                 raise RuntimeError("OmniVoice synthesis was stopped.")
             output_path = str(job["wav_path"])
@@ -1601,7 +1627,8 @@ class VoiceWorkflow:
                     raise
             return self.engine_runtime.synthesize_segment(**kwargs)
 
-        def _record_successful_job(job):
+        def _record_job_result(job):
+            succeeded = is_valid_non_silent_wav(str(job["wav_path"]))
             entry = {
                 "cache_key": str(job["cache_key"]),
                 "wav_path": str(job["wav_path"]),
@@ -1609,14 +1636,29 @@ class VoiceWorkflow:
                 "voice_name": str(job["voice_name"]),
                 "provider_speed": provider_speed,
                 "normalizer_signature": normalizer_signature,
+                "synthesis_succeeded": succeeded,
             }
             if job["provider"] == "elevenlabs":
                 entry["synthesis_succeeded"] = True
                 entry["model_id"] = job["model_id"]
                 entry["language_code"] = job["language_code"]
             manifest_segments[str(job["global_idx"])] = entry
-            manifest_by_cache_key[str(job["cache_key"])] = dict(entry)
+            if succeeded:
+                manifest_by_cache_key[str(job["cache_key"])] = dict(entry)
+            else:
+                manifest_by_cache_key.pop(str(job["cache_key"]), None)
             wavs[int(job["idx"])] = str(job["wav_path"])
+            _checkpoint()
+
+        def _retain_completed_audio(job):
+            # A cancellation can arrive after the provider has saved its audio
+            # but before as_completed delivers the result to the coordinator.
+            completed_path = str(job.get("work_wav_path") or job["wav_path"])
+            if not is_valid_non_silent_wav(completed_path):
+                return
+            if completed_path != str(job["wav_path"]):
+                os.replace(completed_path, str(job["wav_path"]))
+            _record_job_result(job)
 
         if pending_providers == {"capcut"} and capcut_batch_size > 1:
             from collections import defaultdict
@@ -1669,56 +1711,36 @@ class VoiceWorkflow:
                 completed_segments = 0
                 for future in as_completed(future_map):
                     if _is_stopped():
-                        try:
-                            executor.shutdown(wait=False, cancel_futures=True)
-                        except Exception:
-                            pass
+                        executor.shutdown(wait=True, cancel_futures=True)
+                        for batch in future_map.values():
+                            for job in batch:
+                                _retain_completed_audio(job)
                         break
                     batch = future_map[future]
                     try:
                         future.result()
                         for job in batch:
                             idx = int(job["idx"])
-                            txt = str(job["text"])
                             seg_wav = str(job["wav_path"])
-                            if not (os.path.exists(seg_wav) and os.path.getsize(seg_wav) > 100):
+                            if not is_valid_non_silent_wav(seg_wav):
                                 target_duration = max(
                                     0.2,
                                     float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
                                 )
                                 self._write_silence_wav(seg_wav, target_duration)
-                            manifest_segments[str(job["global_idx"])] = {
-                                "cache_key": str(job["cache_key"]),
-                                "wav_path": seg_wav,
-                                "text": txt,
-                                "voice_name": job["voice_name"],
-                                "provider_speed": provider_speed,
-                                "normalizer_signature": normalizer_signature,
-                            }
-                            manifest_by_cache_key[str(job["cache_key"])] = dict(manifest_segments[str(job["global_idx"])])
-                            wavs[idx] = seg_wav
+                            _record_job_result(job)
                     except Exception as exc:
                         print(f"[Voice Workflow] CapCut batch execution exception: {exc}")
                         for job in batch:
                             idx = int(job["idx"])
-                            txt = str(job["text"])
                             seg_wav = str(job["wav_path"])
-                            if not (os.path.exists(seg_wav) and os.path.getsize(seg_wav) > 100):
+                            if not is_valid_non_silent_wav(seg_wav):
                                 target_duration = max(
                                     0.2,
                                     float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
                                 )
                                 self._write_silence_wav(seg_wav, target_duration)
-                            manifest_segments[str(job["global_idx"])] = {
-                                "cache_key": str(job["cache_key"]),
-                                "wav_path": seg_wav,
-                                "text": txt,
-                                "voice_name": job["voice_name"],
-                                "provider_speed": provider_speed,
-                                "normalizer_signature": normalizer_signature,
-                            }
-                            manifest_by_cache_key[str(job["cache_key"])] = dict(manifest_segments[str(job["global_idx"])])
-                            wavs[idx] = seg_wav
+                            _record_job_result(job)
 
                     completed_segments += len(batch)
                     total_segments = len(segments)
@@ -1739,10 +1761,15 @@ class VoiceWorkflow:
                 completed_count = 0
                 for future in as_completed(future_map):
                     if _is_stopped():
-                        try:
-                            executor.shutdown(wait=False, cancel_futures=True)
-                        except Exception:
-                            pass
+                        executor.shutdown(wait=True, cancel_futures=True)
+                        for completed_future, completed_job in future_map.items():
+                            if completed_future.cancelled():
+                                continue
+                            try:
+                                completed_future.result()
+                            except Exception:
+                                continue
+                            _retain_completed_audio(completed_job)
                         break
                     job = future_map[future]
                     idx = int(job["idx"])
@@ -1757,6 +1784,8 @@ class VoiceWorkflow:
                             os.replace(work_path, seg_wav)
                             if not self._is_valid_elevenlabs_audio(seg_wav):
                                 raise RuntimeError("ElevenLabs output could not be saved as valid audio.")
+                        elif not is_valid_non_silent_wav(seg_wav):
+                            raise RuntimeError("TTS returned invalid or silent audio.")
                     except Exception as exc:
                         if job["provider"] == "omnivoice":
                             omnivoice_failure_event.set()
@@ -1800,7 +1829,7 @@ class VoiceWorkflow:
                                         continue
                                 if not os.path.exists(completed_path) or os.path.getsize(completed_path) <= 44:
                                     continue
-                                _record_successful_job(completed_job)
+                                _record_job_result(completed_job)
                             for pending_job in pending_jobs:
                                 work_path = str(pending_job.get("work_wav_path") or "")
                                 if work_path:
@@ -1831,6 +1860,7 @@ class VoiceWorkflow:
                             f"\"{preview}\". Using silence placeholder. Error: {exc}"
                         )
 
+                    _record_job_result(job)
                     completed_count += 1
                     total_segments = len(segments)
                     done = cache_hits + completed_count
@@ -1841,20 +1871,6 @@ class VoiceWorkflow:
                         on_progress(msg)
                     elif log:
                         print(f"[Voice Workflow] {msg}")
-
-                    if job["provider"] == "elevenlabs":
-                        _record_successful_job(job)
-                    else:
-                        manifest_segments[str(job["global_idx"])] = {
-                            "cache_key": str(job["cache_key"]),
-                            "wav_path": seg_wav,
-                            "text": txt,
-                            "voice_name": job["voice_name"],
-                            "provider_speed": provider_speed,
-                            "normalizer_signature": normalizer_signature,
-                        }
-                        manifest_by_cache_key[str(job["cache_key"])] = dict(manifest_segments[str(job["global_idx"])])
-                        wavs[idx] = seg_wav
 
         manifest["segments"] = manifest_segments
         manifest["by_cache_key"] = manifest_by_cache_key

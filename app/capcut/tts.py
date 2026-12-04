@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 
 import requests
 from requests.adapters import HTTPAdapter
+from app.utils.voice_preview_utils import is_valid_non_silent_wav
 from .transport import create_capcut_session, get_capcut_backend
 from .api import (SUCCEEDED, checked_json, check_task_failure, matching_task, request_headers,
                   request_query, task_payload, task_status)
@@ -26,6 +27,32 @@ except ImportError:
     from .device import DeviceConfig, DEFAULT_DEVICE
     from tts_processor import convert_audio_data_to_wav
     from . import signing as signers
+
+
+def _download_audio(session, url, is_cancelled=None):
+    """Retry one idempotent download; never resubmit a synthesis request here."""
+    for attempt in range(2):
+        if is_cancelled and is_cancelled():
+            return None
+        try:
+            response = session.get(url, timeout=60)
+            response.raise_for_status()
+            return response.content
+        except (requests.RequestException, TimeoutError) as error:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+            transient = (
+                isinstance(error, (requests.Timeout, requests.ConnectionError, TimeoutError))
+                or status in (408, 429, 500, 502, 503, 504)
+            )
+            if attempt or not transient:
+                raise
+            print(f"[CapCut TTS] Audio download interrupted ({type(error).__name__}, status={status}); retrying once without resynthesizing.")
+            until = time.monotonic() + 1.0
+            while time.monotonic() < until:
+                if is_cancelled and is_cancelled():
+                    return None
+                time.sleep(min(0.1, max(0.0, until - time.monotonic())))
+
 
 CAPCUT_TTS_BASE_URL = "https://editor-api-sg.capcutapi.com"
 _CACHED_CAPCUT_CATALOG = None
@@ -321,12 +348,11 @@ def synthesize_capcut_tts_wav_16k_mono(
             raise RuntimeError("CapCut TTS returned no audio url")
         audio_url = results[0]["speech_url"]
         # Download MP3 directly in memory
-        resp = session.get(audio_url, timeout=60)
-        resp.raise_for_status()
+        audio_data = _download_audio(session, audio_url, is_cancelled)
 
-        if is_cancelled and is_cancelled():
+        if audio_data is None or (is_cancelled and is_cancelled()):
             return ""
-        convert_audio_data_to_wav(resp.content, wav_path)
+        convert_audio_data_to_wav(audio_data, wav_path)
         return wav_path
 
     finally:
@@ -389,10 +415,9 @@ def synthesize_capcut_tts_batch(
                     raise RuntimeError(f"CapCut TTS item missing speech_url for '{job.get('text', '')[:30]}'")
 
                 try:
-                    resp = session.get(audio_url, timeout=60)
-                    resp.raise_for_status()
-                    if not (is_cancelled and is_cancelled()):
-                        convert_audio_data_to_wav(resp.content, job["wav_path"])
+                    audio_data = _download_audio(session, audio_url, is_cancelled)
+                    if audio_data is not None and not (is_cancelled and is_cancelled()):
+                        convert_audio_data_to_wav(audio_data, job["wav_path"])
                         return True
                     return False
                 except Exception as e:
@@ -423,6 +448,18 @@ def synthesize_capcut_tts_batch(
     except Exception as exc:
         if is_cancelled and is_cancelled():
             return []
+
+        completed = [job for job in valid_jobs if is_valid_non_silent_wav(job.get("wav_path", ""))]
+        if completed:
+            missing = [job for job in valid_jobs if job not in completed]
+            print(f"[CapCut TTS] Keeping {len(completed)} completed item(s); retrying only {len(missing)} unfinished item(s).")
+            if not missing:
+                return completed
+            synthesize_capcut_tts_batch(
+                missing, voice_id=voice_id, speed=speed, tmp_dir=tmp_dir,
+                on_progress=on_progress, is_cancelled=is_cancelled, _depth=_depth+1,
+            )
+            return [] if is_cancelled and is_cancelled() else valid_jobs
 
         # If batch is larger than 4, split into two halves (Adaptive Binary Splitting)
         if len(valid_jobs) > 4 and _depth < 5:
