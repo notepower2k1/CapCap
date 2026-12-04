@@ -802,6 +802,10 @@ class ExportWorkflow:
 
             self._emit_progress(on_progress, 95, "Finalizing exported video...")
             self._mark_completed(state, output_path)
+            from services.usage_telemetry import record_usage
+            if os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+                record_usage("project", video_path)
+                record_usage("export", video_path)
             self._emit_progress(on_progress, 100, "Export completed.")
             return output_path
         except Exception:

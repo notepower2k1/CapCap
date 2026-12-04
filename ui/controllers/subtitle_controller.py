@@ -885,6 +885,8 @@ class SubtitleController:
             return
 
         self.gui.current_segments = segments
+        from services.usage_telemetry import record_usage
+        record_usage("project", self.gui.video_path_edit.text())
         self.gui.current_translated_segments = []
         self.gui.progress_bar.setValue(60)
         self.gui.apply_segments_to_timeline()
@@ -1327,6 +1329,8 @@ class SubtitleController:
 
         self.gui.progress_bar.setValue(100)
         self.gui.translated_text.setText(translated_srt)
+        from services.usage_telemetry import record_usage
+        record_usage("project", self.gui.video_path_edit.text())
 
         fallback_text = ""
         actual_provider = getattr(self.gui, "_last_translation_provider", "")

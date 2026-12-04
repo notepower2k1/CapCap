@@ -313,6 +313,8 @@ if __name__ == "__main__":
     runtime_logs = _capture_runtime_output()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(True)
+    from controllers.usage_controller import install_usage_reporting
+    install_usage_reporting(app)
     apply_application_dark_theme(app)
 
     from PySide6.QtGui import QIcon
@@ -332,6 +334,8 @@ if __name__ == "__main__":
 
     video_path = show_launcher(None)
     if not video_path:
+        from services.usage_telemetry import client
+        client.flush_on_exit()
         os._exit(0)
 
     LauncherWindow.add_recent(None, video_path)

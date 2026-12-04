@@ -1265,4 +1265,6 @@ class PrepareWorkflow:
         print(f"[Timing] Build translated subtitle: {translated_subtitle_elapsed:.2f}s")
         print(f"[Timing] Prepare workflow total: {workflow_elapsed:.2f}s")
         print(f"\nCOMPLETED! Project saved at: {project_state.project_root}")
+        from services.usage_telemetry import record_usage
+        record_usage("project", video_path)
         return project_state

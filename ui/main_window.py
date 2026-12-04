@@ -4241,6 +4241,9 @@ class VideoTranslatorGUI(QMainWindow):
         if not state:
             return
         self.project_bridge.update_step(state, step_name, status)
+        if status == "done" and step_name in ("transcribe", "transcription", "translate", "translation", "translate_raw", "refine_translation", "voice", "tts", "generate_tts"):
+            from services.usage_telemetry import record_usage
+            record_usage("project", self._current_video_path)
 
     def update_project_artifact(self, artifact_name: str, path: str):
         state = self.ensure_current_project()
