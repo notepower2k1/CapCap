@@ -13,8 +13,10 @@ from pathlib import Path
 
 if __package__:
     from .build_nemotron_runtime import payload_present
+    from .build_speaker_identity import stage_model as stage_speaker_identity
 else:
     from build_nemotron_runtime import payload_present
+    from build_speaker_identity import stage_model as stage_speaker_identity
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -73,6 +75,7 @@ def find_iscc() -> Path | None:
 
 
 def build_app(windowed: bool = True) -> bool:
+    stage_speaker_identity(ROOT_DIR)
     if not payload_present(ROOT_DIR):
         prepare = subprocess.run([sys.executable, str(ROOT_DIR / "scripts" / "build_nemotron_runtime.py")], cwd=ROOT_DIR)
         if prepare.returncode:
@@ -104,6 +107,11 @@ def build_installer() -> None:
             print(f"[*] Thư mục ứng dụng {DIST_APP_DIR} chưa có file CapCap.exe. Tự động đóng gói...")
         if not build_app(windowed=is_windowed):
             return
+
+    # Model-only packaging changes can reuse the unchanged application binary.
+    # Always verify/stage this mandatory resource before compiling the installer.
+    identity_model = stage_speaker_identity(ROOT_DIR)
+    stage_speaker_identity(DIST_APP_DIR / "_internal", source=identity_model)
 
     # 2. Đảm bảo có vc_redist.x64.exe
     if not ensure_vc_redist():

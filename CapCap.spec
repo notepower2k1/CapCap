@@ -19,6 +19,7 @@ for _p in (str(project_root), str(ui_root), str(app_root)):
         sys.path.insert(0, _p)
 
 from app.services.speaker_diarization_service import MODEL_DIR, MODEL_NAME, RUNTIME_DIR, RUNTIME_FILES
+from app.services.speaker_identity import MODEL_NAME as SPEAKER_IDENTITY_MODEL_NAME
 
 datas = [
     (str(project_root / "assets"), "assets"),
@@ -37,6 +38,7 @@ datas = [
     (str(project_root / "models" / "piper" / "config.json"), "models/piper"),
     (str(project_root / "models" / "piper" / "voices.json"), "models/piper"),
     (str(project_root / "models" / MODEL_DIR / MODEL_NAME), f"models/{MODEL_DIR}"),
+    (str(project_root / "models" / "speaker_identity" / SPEAKER_IDENTITY_MODEL_NAME), "models/speaker_identity"),
     (str(project_root / "installer" / "licenses" / "OpenMDW-1.1.txt"), f"models/{MODEL_DIR}"),
     (str(project_root / "bin" / RUNTIME_DIR / "licenses"), f"bin/{RUNTIME_DIR}/licenses"),
     # Ship one ready-to-use offline transcription engine. Keep only the

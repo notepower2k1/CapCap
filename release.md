@@ -5,7 +5,7 @@ Các thay đổi sau bản 9.2.1.
 ## Tính năng mới
 
 - **Bộ nhớ series:** Lưu và dùng lại tên nhân vật, hồ sơ, xưng hô, thuật ngữ và quy tắc dịch giữa các tập. Có thể thêm nhân vật mới và cập nhật bộ nhớ thủ công.
-- **Gợi ý nhân vật theo giọng:** Đối chiếu mẫu giọng đã lưu để giảm chọn tay ở tập tiếp theo. Người dùng kiểm tra và xác nhận trước khi áp dụng; model so giọng khoảng 40 MB được tải khi cần.
+- **Gợi ý nhân vật theo giọng:** Đối chiếu mẫu giọng đã lưu để giảm chọn tay ở tập tiếp theo. Người dùng kiểm tra và xác nhận trước khi áp dụng; model so giọng khoảng 40 MB đã kèm sẵn trong bộ cài, không cần tải thêm.
 - **Hỗ trợ thêm bộ mã hóa phần cứng:** Tự chọn NVIDIA NVENC, Intel Quick Sync hoặc AMD AMF khi máy hỗ trợ; dùng CPU nếu không có bộ mã hóa phù hợp.
 
 ## Cải tiến
