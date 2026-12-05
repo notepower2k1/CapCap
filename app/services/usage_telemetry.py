@@ -17,7 +17,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from contextlib import closing
 
-APP_VERSION = "9.2.1"
+APP_VERSION = "9.3.0"
 DEFAULT_ENDPOINT = "https://capcap-3al.pages.dev"
 SEND_INTERVAL_SECONDS = 300  # Retry guard for explicitly requested flushes.
 _log = logging.getLogger(__name__)

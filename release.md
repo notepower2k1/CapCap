@@ -1,3 +1,28 @@
+# RELEASE NOTES — V9.3.0
+Ngày cập nhật: 05/12/2026
+Các thay đổi sau bản 9.2.1.
+
+## Tính năng mới
+
+- **Bộ nhớ series:** Lưu và dùng lại tên nhân vật, hồ sơ, xưng hô, thuật ngữ và quy tắc dịch giữa các tập. Có thể thêm nhân vật mới và cập nhật bộ nhớ thủ công.
+- **Gợi ý nhân vật theo giọng:** Đối chiếu mẫu giọng đã lưu để giảm chọn tay ở tập tiếp theo. Người dùng kiểm tra và xác nhận trước khi áp dụng; model so giọng khoảng 40 MB được tải khi cần.
+- **Hỗ trợ thêm bộ mã hóa phần cứng:** Tự chọn NVIDIA NVENC, Intel Quick Sync hoặc AMD AMF khi máy hỗ trợ; dùng CPU nếu không có bộ mã hóa phù hợp.
+
+## Cải tiến
+
+- **Tiếp tục dịch sau gián đoạn:** Chạy lại cùng project và cấu hình để dùng lại các batch AI hợp lệ đã lưu, gồm cả dịch phụ đề phụ.
+- **Khôi phục tạo giọng:** Giữ các câu TTS thành công, ưu tiên tạo lại phần còn thiếu hoặc lỗi; cải thiện tải và thử lại âm thanh CapCut.
+- **Ngữ cảnh:** Hai checkbox nhận diện người nói và phân tích xưng hô chỉ chạy khi nhấn **Phân tích**. Quy trình chính và Performance dùng lại kết quả phù hợp đã lưu, không tự phân tích mới theo trạng thái checkbox.
+- Cải thiện popup bộ nhớ series: hướng dẫn điều kiện sử dụng, hiển thị trạng thái liên kết và bố trí nút rõ hơn.
+
+## Sửa lỗi
+
+- Sửa lỗi ký tự Unicode trong tên video/đường dẫn khiến bước chuẩn bị hoặc trích âm thanh dừng trên Windows.
+- Giữ cập nhật ngữ cảnh từ các batch dịch thành công khi batch khác lỗi; bảo vệ nội dung đã sửa thủ công và tách ngữ cảnh phụ đề phụ khỏi hồ sơ chính.
+- Sửa việc xóa ngữ cảnh nhưng vẫn gửi hướng dẫn cũ, và lỗi mất dấu **&** trên một số nút/nhãn.
+
+**Lưu ý:** Cập nhật hoặc reload extension sau khi cài bản mới. Gợi ý nhân vật theo giọng vẫn cần được kiểm tra. Thay đổi hồ sơ trong project chỉ được dùng cho tập sau khi nhấn **Cập nhật bộ nhớ series**.
+
 # RELEASE NOTES – V9.2.1
 Ngày cập nhật: 02/12/2026
 

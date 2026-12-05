@@ -1,6 +1,6 @@
 {
   "name": "capcap-browser-bridge-tests",
-  "version": "9.2.1",
+  "version": "9.3.0",
   "private": true,
   "scripts": {
     "test": "node --test tests/*.test.cjs ../tests/test_browser_chatgpt_submit.cjs"

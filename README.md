@@ -26,6 +26,7 @@
 ## ✨ Điểm nổi bật
 
 * **[Bố cục video](docs/video-layout.md):** Hook + phụ đề, tiêu đề + part, khung điện ảnh; nền màu/ảnh/nền mờ, bo góc và đổ bóng, lưu theo project.
+* **[Bộ nhớ series](docs/series-memory.md):** Dùng lại hồ sơ nhân vật, xưng hô và thuật ngữ giữa các tập; gợi ý nhân vật theo giọng để kiểm tra và xác nhận.
 
 * 🔄 **Quy trình 5 bước trực quan:** Chuẩn bị → Chép lời (STT / OCR) → Dịch AI → Lồng tiếng (TTS) → Xuất video.
 * 🗂️ **Quality / Performance:** Chọn editor đầy đủ hoặc giao diện frame tĩnh cho video dài. Performance có hàng đợi chạy tuần tự, lưu cấu hình từng video và cho phép xuất video riêng khi cần hoặc tự xuất sau xử lý.
@@ -33,7 +34,7 @@
 * 🧠 **Dịch thuật AI chuẩn ngữ cảnh & xưng hô:** Tích hợp Gemini 2.5, GPT-4o, DeepSeek, Ollama (offline) cùng Google/Bing Dịch. Tự động phân tích quan hệ nhân vật và cho phép góp ý xưng hô bằng lời.
 * 🎙️ **Lồng tiếng & Tách nhạc nền thông minh:** Hỗ trợ ElevenLabs TTS (chất lượng phòng thu), Piper (offline), Edge TTS, CapCut TTS và VieNeu TTS (nhân bản giọng). Tự động tách giọng gốc và giữ trọn nhạc nền (BGM).
 * 🎬 **Biên tập Timeline đa tầng chuyên nghiệp:** Chỉnh sửa phụ đề trực quan, thêm Logo, Làm mờ (Blur), Mặt nạ (Mask), Văn bản (Text). Cho phép tạo lại giọng đọc tức thì cho từng câu vừa sửa.
-* ⚡ **Xuất video siêu tốc:** Tăng tốc phần cứng GPU (NVIDIA NVENC), hỗ trợ xuất riêng file âm thanh (Voice, BGM, Mix) hoặc xuất sang dự án **CapCut Draft** để dựng tiếp.
+* ⚡ **Xuất video siêu tốc:** Tự chọn bộ mã hóa phù hợp NVIDIA NVENC, Intel Quick Sync, AMD AMF hoặc CPU; hỗ trợ xuất riêng file âm thanh (Voice, BGM, Mix) hoặc xuất sang dự án **CapCut Draft** để dựng tiếp.
 
 ---
 
@@ -47,6 +48,8 @@
 * 📋 [Ghi chú phát hành (Release Notes)](release.md)
 * 🎙️ [Chọn CapCut Web / PC cho STT và TTS](docs/capcut-web-pc.md)
 * 💬 [Chế độ phụ đề video và song ngữ](docs/subtitle-presentation.md)
+* 🧠 [Bộ nhớ series và gợi ý nhân vật](docs/series-memory.md)
+* 🔄 [Tiếp tục dịch](docs/translation-recovery.md) và [khôi phục tạo giọng](docs/tts-recovery.md)
 
 ---
 

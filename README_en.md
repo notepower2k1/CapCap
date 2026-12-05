@@ -33,7 +33,8 @@
 * 🧠 **Context-Aware AI Translation & Pronoun Consistency:** Integrates Gemini 2.5, GPT-4o, DeepSeek, Ollama (offline), and Google/Bing Web Translate. Automatically infers character relationships and supports interactive natural-language feedback.
 * 🎙️ **Multi-Voice TTS & BGM Separation:** Supports ElevenLabs TTS (studio-grade quality), Piper (offline), Edge TTS, CapCut TTS, and VieNeu TTS (voice cloning). Separates speech from background music (BGM) to preserve original soundtracks.
 * 🎬 **Multi-Track Timeline Editor:** Visual subtitle editing, Logo, Blur, Mask, and Text overlays. Supports instant in-place voice regeneration for edited subtitle lines.
-* ⚡ **High-Speed Hardware Rendering:** Accelerated by NVIDIA NVENC, supports standalone audio track export (Voice, BGM, Mix), and direct export to **CapCut Draft** projects.
+* 🧠 **[Series Memory](docs/series-memory.md):** Reuse character profiles, addressing rules and terminology across episodes, with voice-based character suggestions for manual review.
+* ⚡ **High-Speed Hardware Rendering:** Automatically selects an available NVIDIA NVENC, Intel Quick Sync, AMD AMF or CPU encoder. Supports standalone audio track export (Voice, BGM, Mix) and export to **CapCut Draft** projects.
 
 ---
 
@@ -47,6 +48,8 @@
 * 📋 [Release Notes](release.md)
 * 🎙️ [CapCut Web / PC for STT and TTS (Vietnamese)](docs/capcut-web-pc.md)
 * 💬 [Subtitle display modes and bilingual subtitles (Vietnamese)](docs/subtitle-presentation.md)
+* 🧠 [Series memory and character suggestions (Vietnamese)](docs/series-memory.md)
+* 🔄 [Translation recovery](docs/translation-recovery.md) and [TTS recovery](docs/tts-recovery.md) (Vietnamese)
 
 ---
 
