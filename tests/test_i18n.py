@@ -3,10 +3,10 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtGui import QWindow
+from PySide6.QtGui import QAction, QKeySequence, QWindow
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QGroupBox, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QWidget
 
 from ui import i18n
 
@@ -84,6 +84,63 @@ class I18nTests(unittest.TestCase):
             i18n.language_items(),
             (("English", "en"), ("Tiếng Việt", "vi")),
         )
+
+    def test_literal_ampersands_are_visible_on_buttons_in_both_languages(self):
+        keys = ("Review & edit", "Review & edit characters", "Context & addressing analysis",
+                "Use saved characters & context", "Save & translate again")
+        for language in ("en", "vi"):
+            i18n.set_language(language, MemorySettings())
+            for source in keys:
+                with self.subTest(language=language, source=source):
+                    button = QPushButton(i18n.qt_label(source))
+                    self.assertEqual(button.text().replace("&&", "&"), i18n.t(source))
+                    self.assertTrue(QKeySequence.mnemonic(button.text()).isEmpty())
+                    self.assertEqual(button.shortcut().toString(), "")
+
+    def test_ampersands_round_trip_without_growing_or_altering_plain_copy(self):
+        host = QWidget()
+        source = "Review & edit"
+        button = QPushButton(source, host)
+        checkbox = QCheckBox("Context & addressing analysis", host)
+        group = QGroupBox(source, host)
+        tabs = QTabWidget(host)
+        tabs.addTab(QWidget(), source)
+        action = QAction(source, host)
+        host.addAction(action)
+        label = QLabel(source, host)
+        button.setToolTip(source)
+        host.setWindowTitle(source)
+        prompt = QLineEdit(host)
+        prompt.setText("A&B && &H00FFFFFF https://example.test/?a=1&b=2")
+        original = prompt.text()
+        for language in ("vi", "en", "vi", "en", "vi"):
+            i18n.set_language(language, MemorySettings())
+            i18n.localize_widget_tree(host)
+            expected = i18n.t(source).replace("&", "&&")
+            self.assertEqual(button.text(), expected)
+            self.assertEqual(group.title(), expected)
+            self.assertEqual(tabs.tabText(0), expected)
+            self.assertEqual(action.text(), expected)
+            self.assertEqual(checkbox.text(), i18n.t("Context & addressing analysis").replace("&", "&&"))
+            self.assertEqual(label.text(), i18n.t(source))
+            self.assertEqual(button.toolTip(), i18n.t(source))
+            self.assertEqual(host.windowTitle(), i18n.t(source))
+            self.assertEqual(prompt.text(), original)
+
+    def test_authored_mnemonics_remain_shortcuts(self):
+        host = QWidget()
+        button = QPushButton("&File", host)
+        i18n.localize_widget_tree(host)
+        self.assertEqual(button.text(), "&File")
+        self.assertFalse(QKeySequence.mnemonic(button.text()).isEmpty())
+
+    def test_escaped_translated_label_keeps_its_source_on_language_change(self):
+        i18n.set_language("vi", MemorySettings())
+        button = QPushButton(i18n.qt_label("Review & edit characters"))
+        i18n.localize_widget_tree(button)
+        i18n.set_language("en", MemorySettings())
+        i18n.localize_widget_tree(button)
+        self.assertEqual(button.text(), "Review && edit characters")
 
     def test_localizer_accepts_non_widget_qt_windows(self):
         i18n.set_language("vi", MemorySettings())

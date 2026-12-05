@@ -1081,6 +1081,7 @@ class TranslationOrchestrator:
         warnings = []
         providers_used = set()
         translated_texts_map = {}
+        committed_context_batches = set()
         is_ollama = (provider_type or "").strip().lower() == "ollama"
         try:
             batch_timeout = int(os.getenv("CAPCAP_OLLAMA_TIMEOUT") or "3600") if is_ollama else int(os.getenv("CAPCAP_AI_TIMEOUT") or "300")
@@ -1170,16 +1171,25 @@ class TranslationOrchestrator:
                 while next_commit in translated_texts_map:
                     if tracker is not None and getattr(polisher, 'supports_context_updates', False) is True:
                         tracker.commit(next_commit + 1, translated_texts_map[next_commit])
+                        committed_context_batches.add(next_commit)
                     next_commit += 1
                 while len(remaining) < max_workers and next_submit < len(batches):
                     remaining.add(submit(next_submit))
                     next_submit += 1
         finally:
             try:
-                if hasattr(polisher, "cancel_pending"):
-                    polisher.cancel_pending()
+                # Keep context evidence from successful batches even if an earlier
+                # batch failed or the user canceled while results were buffered.
+                tracker = getattr(polisher, 'context_revisions', None)
+                if tracker is not None and getattr(polisher, 'supports_context_updates', False) is True:
+                    for idx in sorted(translated_texts_map.keys() - committed_context_batches):
+                        tracker.commit(idx + 1, translated_texts_map[idx])
             finally:
-                executor.shutdown(wait=False, cancel_futures=True)
+                try:
+                    if hasattr(polisher, "cancel_pending"):
+                        polisher.cancel_pending()
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
 
         merged = []
         for idx in range(len(batches)):

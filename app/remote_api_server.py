@@ -417,6 +417,8 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
             )
             if "asr_options" in payload:
                 prepare_kwargs["asr_options"] = payload["asr_options"]
+            if "reuse_saved_analysis" in payload:
+                prepare_kwargs["reuse_saved_analysis"] = bool(payload["reuse_saved_analysis"])
             if "subtitle_presentation" in payload:
                 prepare_kwargs["subtitle_presentation"] = payload["subtitle_presentation"]
             model_id = str(payload.get("elevenlabs_model_id") or "").strip()

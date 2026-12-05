@@ -34,9 +34,9 @@ from translation import (
 )
 
 try:
-    from i18n import t
+    from i18n import t, qt_label
 except ImportError:
-    from ui.i18n import t
+    from ui.i18n import t, qt_label
 
 
 class TranslationPromptDialog(QDialog):
@@ -168,14 +168,14 @@ class TranslationPromptDialog(QDialog):
 
         state = getattr(self.parent(), "current_project_state", None)
         root = str(getattr(state, "project_root", "") or "")
-        self.use_context_cb = QCheckBox(t("Use saved characters & context"))
+        self.use_context_cb = QCheckBox(qt_label("Use saved characters & context"))
         self.use_context_cb.setEnabled(bool(ProjectService.load_dialogue_context(root)))
         self.use_context_cb.setChecked(self.use_context_cb.isEnabled())
         layout.addWidget(self.use_context_cb)
         self.character_status = QLabel()
         self.character_status.setWordWrap(True)
         layout.addWidget(self.character_status)
-        self.open_characters_btn = QPushButton(t("Review & edit characters"))
+        self.open_characters_btn = QPushButton(qt_label("Review & edit characters"))
         self.open_characters_btn.clicked.connect(self._open_characters)
         layout.addWidget(self.open_characters_btn)
         self._refresh_character_context()

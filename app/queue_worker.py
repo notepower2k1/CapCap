@@ -27,6 +27,8 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
     if task not in {"process","export","full"}:
         raise ValueError("Unknown queue task")
     prepare = dict(config["prepare"])
+    # Older saved profiles may still contain the Context tab's checkbox state.
+    prepare.update(speaker_diarization=False, analyze_dialogue_context=False, reuse_saved_analysis=True)
     service = runtime.project_service
     state_path = service.project_file(str(Path(service.projects_root)/service._build_project_id(video)))
     if task!="export" and Path(state_path).is_file():

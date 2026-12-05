@@ -27,11 +27,20 @@ def save_workspace(project_root, workspace):
     path = Path(project_root) / "analysis" / "characters.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     ProjectService._write_json_atomically(str(path), workspace)
-    ProjectService.save_dialogue_context(project_root, guidance(workspace))
+    # An empty, manually reviewed workspace must clear the previous guidance too.
+    # Unlike optional provider replies, it is an explicit replacement.
+    ProjectService._write_json_atomically(
+        ProjectService.dialogue_context_path(project_root), {"text": guidance(workspace)}
+    )
 
 
 def guidance(workspace):
     lines = [workspace.get("context", "").strip()]
+    memory = workspace.get("series_memory", {})
+    if isinstance(memory, dict) and str(memory.get("guidance") or "").strip():
+        lines.append("### Reviewed series terminology and rules\n" + memory["guidance"].strip())
+    if isinstance(memory, dict) and memory.get("shared_only"):
+        return "\n".join(line for line in lines if line.strip())
     profiles = workspace.get("profiles", {})
     for speaker, profile in profiles.items():
         lines.append(f"[{speaker}] {profile.get('name', speaker)} — {profile.get('gender', '')}. "

@@ -1,0 +1,635 @@
+"""Review and transfer series knowledge without sharing episode speaker IDs."""
+from copy import deepcopy
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView,
+    QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
+    QScrollArea, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
+
+from i18n import t
+from services.character_workspace import guidance, source_signature, with_speakers
+from services.series_memory import (SeriesMemoryStore, apply_memory, binding_for, current_mapping,
+                                   language_key, publish_profiles, speaker_readiness, suggest_links)
+
+
+NEW_CHARACTER = "__new_character__"
+
+
+def fit_choice_message_box(message):
+    """QMessageBox's default half-screen limit can squeeze styled long buttons."""
+    message.ensurePolished()
+    buttons = message.buttons()
+    for button in buttons:
+        button.ensurePolished()
+        button.setMinimumWidth(max(button.sizeHint().width(),
+                                   button.fontMetrics().horizontalAdvance(button.text()) + 36))
+    button_box = message.findChild(QDialogButtonBox)
+    if button_box is None:
+        return
+    screen = message.screen().availableGeometry()
+    available = min(1120, max(320, screen.width() - 80))
+    natural = sum(button.minimumWidth() for button in buttons) + 12 * max(0, len(buttons) - 1) + 48
+    stacked = natural > available
+    button_box.setOrientation(Qt.Vertical if stacked else Qt.Horizontal)
+    width = min(available, max(480, max(button.minimumWidth() for button in buttons) + 48) if stacked
+                else max(560, natural))
+    # QMessageBox computes and fixes its size in showEvent. A label constraint
+    # participates in that calculation; resize()/setMinimumWidth() alone does not.
+    label = message.findChild(QLabel, "qt_msgbox_label")
+    if label is not None:
+        label.setWordWrap(True)
+        label.setMinimumWidth(max(0, width - 48))
+
+
+class SeriesMemoryDialog(QDialog):
+    def __init__(self, controller):
+        super().__init__(controller.gui)
+        self.controller, self.gui = controller, controller.gui
+        self.root = controller.root()
+        self.cues = deepcopy(self.gui.current_segments or [])
+        self.source_language = self.gui.get_source_language_code()
+        self.target_language = self.gui.get_target_language_code()
+        self.source_digest = source_signature(self.cues, self.source_language, self.target_language)
+        self.workspace = with_speakers(controller.workspace(), self.cues)
+        self.store = SeriesMemoryStore(self.gui.workspace_root)
+        self.series, self.loading, self.combos = None, False, {}
+        self.suggested_links = {}
+        self.links_reviewed = False
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.setInterval(120)
+        self.preview_timer.timeout.connect(self.render_preview)
+        self.stale_binding = False
+        self.setWindowTitle(t("Series memory"))
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.setMinimumSize(800, 580)
+        available = self.screen().availableGeometry()
+        self.resize(min(1050, available.width() - 50), min(800, available.height() - 50))
+        self.setStyleSheet(
+            "QDialog, QWidget#seriesPane { background: #101826; color: #e6eef9; }"
+            "QLabel { color: #d8e5f5; }"
+            "QTableWidget, QPlainTextEdit { background: #142132; color: #e6eef9;"
+            " border: 1px solid #30465f; selection-background-color: #285578; }"
+            "QHeaderView::section { background: #203249; color: #d8e5f5; padding: 5px; border: 0; }"
+            "QToolButton { color: #9fb3ca; background: transparent; border: 0; padding: 6px 0; }"
+            "QPushButton#mainActionBtn:disabled { background: #203249; color: #8294a9; border: 0; }"
+        )
+        outer = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel(t("Series")))
+        self.selector = QComboBox()
+        self.selector.currentIndexChanged.connect(self.select_series)
+        bar.addWidget(self.selector, 1)
+        self.create_button = QPushButton(t("Create new series"))
+        self.create_button.clicked.connect(self.create_series)
+        bar.addWidget(self.create_button)
+        remove = QPushButton(t("Delete series"))
+        remove.clicked.connect(self.delete_series)
+        bar.addWidget(remove)
+        outer.addLayout(bar)
+        self.active_label = QLabel()
+        self.active_label.setTextFormat(Qt.PlainText)
+        outer.addWidget(self.active_label)
+        helper = QLabel(t("Choose a series, check who each character is, then use it for this episode. Updating the shared memory is a separate action."))
+        helper.setWordWrap(True)
+        helper.setObjectName("helperLabel")
+        outer.addWidget(helper)
+        self.voice_status = QLabel()
+        self.voice_status.setWordWrap(True)
+        self.voice_status.setTextFormat(Qt.PlainText)
+        self.voice_status.setObjectName("helperLabel")
+        outer.addWidget(self.voice_status)
+        self.requirements = QLabel()
+        self.requirements.setWordWrap(True)
+        self.requirements.setTextFormat(Qt.PlainText)
+        self.requirements.setObjectName("helperLabel")
+        outer.addWidget(self.requirements)
+        self.detection_button = QPushButton(self.detection_label())
+        self.detection_button.clicked.connect(self.request_speakers)
+        outer.addWidget(self.detection_button)
+        links = QWidget()
+        links.setObjectName("seriesPane")
+        links_layout = QVBoxLayout(links)
+        self.links = QTableWidget(0, 3)
+        links_layout.addWidget(QLabel(t("Who is this character in the series?")))
+        self.links.setHorizontalHeaderLabels([t("Character in this episode"), t("Character in the series"), t("Voice suggestion")])
+        self.links.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.links.verticalHeader().setVisible(False)
+        self.links.setMinimumHeight(100)
+        links_layout.addWidget(self.links, 1)
+        links_layout.addWidget(QLabel(t("Content to use for this episode")))
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setMinimumHeight(85)
+        links_layout.addWidget(self.preview, 1)
+        outer.addWidget(links, 1)
+        self.optional_toggle = QToolButton()
+        self.optional_toggle.setText(t("Terminology and shared rules (optional)"))
+        self.optional_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.optional_toggle.setCheckable(True)
+        self.optional_toggle.setArrowType(Qt.RightArrow)
+        outer.addWidget(self.optional_toggle)
+        shared = QWidget()
+        shared.setObjectName("seriesPane")
+        shared_layout = QVBoxLayout(shared)
+        form = QFormLayout()
+        self.name = QLineEdit()
+        self.name.setMaxLength(120)
+        self.notes = QPlainTextEdit()
+        self.notes.setPlaceholderText(t("Shared facts and translation rules only; keep episode summaries in the project context."))
+        self.notes.setMaximumHeight(80)
+        form.addRow(t("Series name"), self.name)
+        form.addRow(t("Shared rules"), self.notes)
+        shared_layout.addLayout(form)
+        shared_layout.addWidget(QLabel(t("Preferred terminology")))
+        self.terms = QTableWidget(0, 2)
+        self.terms.setHorizontalHeaderLabels([t("Original term"), t("Preferred translation")])
+        self.terms.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.terms.verticalHeader().setVisible(False)
+        self.terms.setMinimumHeight(90)
+        shared_layout.addWidget(self.terms, 1)
+        terms_bar = QHBoxLayout()
+        add = QPushButton(t("Add term"))
+        add.clicked.connect(lambda: self.terms.insertRow(self.terms.rowCount()))
+        terms_bar.addWidget(add)
+        remove_term = QPushButton(t("Remove term"))
+        remove_term.clicked.connect(lambda: self.terms.removeRow(self.terms.currentRow()))
+        terms_bar.addWidget(remove_term)
+        terms_bar.addStretch()
+        shared_layout.addLayout(terms_bar)
+        shared_hint = QLabel(t("Edit profiles in Review & edit. Update series memory to share those changes with future episodes."))
+        shared_hint.setWordWrap(True)
+        shared_layout.addWidget(shared_hint)
+        self.optional_panel = QScrollArea()
+        self.optional_panel.setWidgetResizable(True)
+        self.optional_panel.setWidget(shared)
+        self.optional_panel.setMaximumHeight(270)
+        self.optional_panel.hide()
+        self.optional_toggle.toggled.connect(self.toggle_optional)
+        outer.addWidget(self.optional_panel)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
+        outer.addWidget(self.status)
+        actions = QHBoxLayout()
+        self.apply_button = QPushButton(t("Use for this episode"))
+        self.apply_button.setObjectName("mainActionBtn")
+        self.apply_button.setDefault(True)
+        self.apply_button.clicked.connect(self.apply)
+        actions.addWidget(self.apply_button)
+        self.publish_button = QPushButton(t("Update series memory"))
+        self.publish_button.clicked.connect(self.publish)
+        actions.addWidget(self.publish_button)
+        self.detach_button = QPushButton(t("Unlink series"))
+        self.detach_button.setToolTip(t("Remove shared rules from this project. Already copied character profiles remain editable here."))
+        self.detach_button.clicked.connect(self.detach)
+        actions.addWidget(self.detach_button)
+        actions.addStretch()
+        close = QPushButton(t("Close"))
+        close.clicked.connect(self.reject)
+        actions.addWidget(close)
+        outer.addLayout(actions)
+        self.name.textChanged.connect(self.update_preview)
+        self.notes.textChanged.connect(self.update_preview)
+        self.terms.itemChanged.connect(self.update_preview)
+        from controllers.series_voice_controller import SeriesVoiceController
+        self.voice = SeriesVoiceController(self)
+        self.reload()
+
+    def toggle_optional(self, expanded):
+        self.optional_panel.setVisible(expanded)
+        self.optional_toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "optional_panel"):
+            self.optional_panel.setMaximumHeight(min(270, max(120, self.height() // 3)))
+
+    def update_active_label(self):
+        memory = self.controller.workspace().get("series_memory", {})
+        if isinstance(memory, dict) and memory:
+            key = ("This episode uses: {name} · revision {revision}" if memory.get("source_signature") == self.source_digest
+                   else "Previously used: {name} · revision {revision}. Review the character links again.")
+            self.active_label.setText(t(key,
+                                       name=memory.get("name", ""), revision=memory.get("revision", 0)))
+            if memory.get("shared_only"):
+                self.active_label.setText(self.active_label.text() + " · " + t("Only terminology and shared rules"))
+        else:
+            self.active_label.setText(t("No series memory is applied to this episode yet."))
+
+    def check_project(self):
+        if not any(str(cue.get("original_text") or cue.get("text") or "").strip() for cue in self.cues):
+            raise ValueError("Create or import a transcript first.")
+        if (self.controller.root() != self.root
+                or source_signature(self.gui.current_segments or [], self.gui.get_source_language_code(),
+                                    self.gui.get_target_language_code()) != self.source_digest):
+            raise ValueError("Transcript changed. Reopen the character editor.")
+        if self.controller.processing_running():
+            raise ValueError("Wait for the current workflow to finish.")
+
+    def detection_label(self):
+        state = getattr(self.gui, "current_project_state", None)
+        prior = bool(state and (state.settings.get("speaker_diarization_signature")
+                               or state.artifacts.get("speaker_diarization")))
+        return t("Detect speakers again" if prior else "Detect speakers for this episode")
+
+    def reload(self, preferred=None, mapping=None):
+        self.loading = True
+        binding = self.gui.current_project_state.settings.get("series_memory_binding", {})
+        binding = binding if isinstance(binding, dict) else {}
+        snapshot = self.workspace.get("series_memory", {})
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        selected = preferred or binding.get("series_id") or snapshot.get("id")
+        self.selector.clear()
+        self.selector.addItem(t("Choose a series"), "")
+        self.available_series = {series["id"]: series for series in self.store.list()}
+        for series in self.available_series.values():
+            self.selector.addItem(f'{series["name"]} ({series["target_language"]})', series["id"])
+        index = self.selector.findData(selected)
+        self.selector.setCurrentIndex(max(0, index))
+        self.loading = False
+        self.select_series(mapping=mapping, force=True)
+        self.update_active_label()
+
+    def select_series(self, _index=None, *, mapping=None, force=False):
+        if self.loading:
+            return
+        if not force and self.shared_dirty():
+            if QMessageBox.question(self, t("Series memory"), t("Discard unsaved changes?"),
+                                    QMessageBox.Discard | QMessageBox.Cancel) != QMessageBox.Discard:
+                self.selector.blockSignals(True)
+                self.selector.setCurrentIndex(max(0, self.selector.findData(self.series["id"])))
+                self.selector.blockSignals(False)
+                return
+        self.loading = True
+        try:
+            selected = self.selector.currentData()
+            self.series = self.store.load(selected) if selected else None
+            self.name.setText(self.series["name"] if self.series else "")
+            self.notes.setPlainText(self.series["notes"] if self.series else "")
+            terms = self.series["glossary"] if self.series else []
+            self.terms.setRowCount(len(terms))
+            for row, term in enumerate(terms):
+                for column, key in enumerate(("source", "translation")):
+                    self.terms.setItem(row, column, QTableWidgetItem(term[key]))
+            self.links.setRowCount(0)
+            self.combos = {}
+            self.suggested_links = {}
+            self.links_reviewed = mapping is not None
+            self.voice.manual_links.clear()
+            self.stale_binding = False
+            if self.series:
+                binding = self.gui.current_project_state.settings.get("series_memory_binding", {})
+                binding = binding if isinstance(binding, dict) else {}
+                if mapping is None:
+                    mapping = current_mapping(binding, self.series, self.cues, self.source_language, self.target_language)
+                    self.stale_binding = bool(not mapping and binding.get("speaker_map")
+                                              and binding.get("series_id") == self.series["id"])
+                    reviewed = (binding.get("series_id") == self.series["id"]
+                                and binding.get("source_signature") == self.source_digest
+                                and mapping == binding.get("speaker_map"))
+                    self.links_reviewed = reviewed
+                    if (not reviewed and not self.stale_binding
+                            and language_key(self.series["target_language"]) == language_key(self.target_language)):
+                        self.suggested_links = suggest_links(self.workspace, self.series)
+                        mapping = self.suggested_links
+                for speaker, profile in self.workspace["profiles"].items():
+                    row = self.links.rowCount()
+                    self.links.insertRow(row)
+                    item = QTableWidgetItem(f'{profile.get("name") or speaker} ({speaker})')
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    self.links.setItem(row, 0, item)
+                    combo = QComboBox()
+                    combo.addItem(t("Not linked"), "")
+                    combo.addItem(t("Create a new series character"), NEW_CHARACTER)
+                    for character, saved in self.series["characters"].items():
+                        label = saved.get("name") or character[:8]
+                        if self.suggested_links.get(speaker) == character:
+                            label = t("{name} (suggested)", name=label)
+                        combo.addItem(label, character)
+                    combo.setCurrentIndex(max(0, combo.findData(mapping.get(speaker, ""))))
+                    combo.currentIndexChanged.connect(lambda _index, speaker=speaker: self.link_changed(speaker))
+                    self.links.setCellWidget(row, 1, combo)
+                    self.combos[speaker] = combo
+                    item = QTableWidgetItem(t("Suggested by name") if speaker in self.suggested_links else "")
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    self.links.setItem(row, 2, item)
+        except (OSError, ValueError, TypeError) as exc:
+            self.series = None
+            self.status.setText(t(str(exc)))
+        finally:
+            self.loading = False
+        self.voice.refresh()
+        self.render_preview()
+
+    def draft(self):
+        data = deepcopy(self.series)
+        data["name"] = self.name.text().strip()
+        data["notes"] = self.notes.toPlainText().strip()
+        data["glossary"] = []
+        for row in range(self.terms.rowCount()):
+            values = [self.terms.item(row, column).text().strip() if self.terms.item(row, column) else "" for column in range(2)]
+            if any(values):
+                if not all(values):
+                    raise ValueError("Fill in both the original term and its translation.")
+                data["glossary"].append(dict(source=values[0], translation=values[1]))
+        return data
+
+    def shared_dirty(self):
+        if self.series is None:
+            return False
+        try:
+            return self.draft() != self.series
+        except ValueError:
+            return True
+
+    def selected_links(self):
+        mapping = {speaker: combo.currentData() for speaker, combo in self.combos.items() if combo.currentData()}
+        create = [speaker for speaker, value in mapping.items() if value == NEW_CHARACTER]
+        return {speaker: value for speaker, value in mapping.items() if value != NEW_CHARACTER}, create
+
+    def link_changed(self, speaker):
+        if self.loading:
+            return
+        self.suggested_links.pop(speaker, None)
+        self.voice.manual_links.add(speaker)
+        self.voice.refresh()
+        self.update_preview()
+
+    def confirm_suggestions(self):
+        if not self.suggested_links:
+            return True
+        answer = QMessageBox.question(self, t("Confirm characters"),
+            t("{count} character choices were suggested by voice or name, including possible new characters. Have you checked them?",
+              count=len(self.suggested_links)), QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return False
+        self.suggested_links = {}
+        return True
+
+    def update_preview(self, *_):
+        if not self.loading:
+            self.preview_timer.start()
+
+    def render_preview(self):
+        if self.loading:
+            return
+        self.publish_button.setEnabled(self.series is not None and not self.voice.busy)
+        self.create_button.setEnabled(not self.voice.busy)
+        self.apply_button.setEnabled(self.series is not None)
+        self.optional_panel.setEnabled(self.series is not None)
+        mapping, _ = self.selected_links()
+        readiness = speaker_readiness(self.cues, mapping)
+        is_ocr = self.gui.get_transcription_engine() == "ocr"
+        notes = [t("Transcript → speaker labels → confirm characters → use for this episode. Re-analyzing context is optional.")]
+        if not readiness["total"]:
+            notes = [t("Create or import a transcript first.")]
+        elif readiness["missing"] == readiness["total"]:
+            notes.append(t("No dialogue has a speaker label. Detect speakers or assign labels manually to use character addressing rules."))
+        elif readiness["missing"]:
+            notes.append(t("{missing}/{total} cues have no speaker label. Character addressing rules cannot be applied reliably to those cues.",
+                           missing=readiness["missing"], total=readiness["total"]))
+        if is_ocr:
+            notes.append(t("OCR subtitles: assign speaker labels in Review & edit, or use only terminology and shared rules."))
+        if readiness["unlinked"] and self.series:
+            notes.append(t("{count} speakers in this episode have no series character selected.", count=len(readiness["unlinked"])))
+        self.requirements.setText("\n".join(notes))
+        self.detection_button.setVisible(bool(readiness["total"] and readiness["missing"] and not is_ocr))
+        self.detection_button.setText(self.detection_label())
+        self.detection_button.setToolTip(t("Optional: reruns speaker detection for the entire episode. You can instead label the missing cues manually."))
+        self.apply_button.setEnabled(self.series is not None and bool(readiness["total"]))
+        if not self.series:
+            self.preview.clear()
+            self.status.setText(t("Create or choose a series to reuse character names and addressing rules."))
+            return
+        try:
+            mapping, create = self.selected_links()
+            data = self.draft()
+            binding = binding_for(data, mapping, self.cues, self.source_language, self.target_language)
+            preview = guidance(apply_memory(self.workspace, data, binding, self.cues,
+                                           self.source_language, self.target_language))
+            self.preview.setPlainText(preview.replace("### Reviewed series terminology and rules", t("Shared rules")))
+            status = t("{selected} characters selected; {new} new characters. Memory revision {revision}.",
+                       selected=len(mapping), new=len(create), revision=self.series["revision"])
+            if self.stale_binding:
+                status = t("Transcript or speaker labels changed. Review the character links again.") + "\n" + status
+            elif self.suggested_links:
+                status += "\n" + t("Voice and name suggestions need your confirmation before use.")
+            self.status.setText(status)
+        except (ValueError, TypeError) as exc:
+            self.preview.clear()
+            self.status.setText(t(str(exc)))
+
+    def close_for_review(self, action):
+        self.check_project()
+        if self.shared_dirty() and QMessageBox.question(self, t("Series memory"), t("Discard unsaved changes?"),
+                    QMessageBox.Discard | QMessageBox.Cancel) != QMessageBox.Discard:
+            return
+        super().reject()
+        QTimer.singleShot(0, action)
+
+    def request_speakers(self):
+        try:
+            self.check_project()
+            if self.gui.get_transcription_engine() == "ocr":
+                raise ValueError("OCR subtitles: assign speaker labels in Review & edit, or use only terminology and shared rules.")
+            # Close first so the existing analysis popup can own the UI. Nothing
+            # is applied and no character-context analysis is requested here.
+            self.close_for_review(lambda: self.controller.run(speakers=True, context=False))
+        except (OSError, ValueError) as exc:
+            self.show_error(exc)
+
+    def choose_readiness_action(self, readiness, *, has_common):
+        from widgets.series_action_dialog import SeriesActionDialog
+        message = SeriesActionDialog(self)
+        message.setWindowTitle(t("Check speaker labels"))
+        if readiness["missing"]:
+            message.setText(t("{missing}/{total} cues have no speaker label. Detect speakers or review labels before using character addressing rules.",
+                              missing=readiness["missing"], total=readiness["total"]))
+        else:
+            message.setText(t("{count} speakers have no series character selected. Only the selected characters will receive saved profiles and addressing rules.",
+                              count=len(readiness["unlinked"])))
+        detect = None
+        if readiness["missing"] and self.gui.get_transcription_engine() != "ocr":
+            detect = message.addButton(self.detection_label(), QMessageBox.ActionRole)
+            detect.setToolTip(t("Optional: reruns speaker detection for the entire episode. You can instead label the missing cues manually."))
+        edit = message.addButton(t("Edit speaker labels"), QMessageBox.ActionRole) if readiness["missing"] else None
+        use_selected = None
+        if readiness["speakers"] and self.selected_links()[0]:
+            use_selected = message.addButton(t("Use selected characters only"), QMessageBox.AcceptRole)
+        common = message.addButton(t("Only terminology and shared rules"), QMessageBox.ActionRole)
+        common.setEnabled(has_common)
+        if not has_common:
+            common.setToolTip(t("This series has no terminology or shared rules yet."))
+        back = message.addButton(t("Back to character selection"), QMessageBox.RejectRole)
+        message.setDefaultButton(back)
+        message.setEscapeButton(back)
+        message.exec()
+        clicked = message.clickedButton()
+        if detect is not None and clicked is detect:
+            return "detect"
+        if edit is not None and clicked is edit:
+            return "edit"
+        if use_selected is not None and clicked is use_selected:
+            return "selected"
+        return "shared" if clicked is common else "review"
+
+    def checked_application(self, series, mapping):
+        readiness = speaker_readiness(self.cues, mapping)
+        if not readiness["missing"] and not readiness["unlinked"]:
+            return mapping, False
+        has_common = bool(series["notes"].strip() or series["glossary"])
+        action = self.choose_readiness_action(readiness, has_common=has_common)
+        if action == "detect":
+            self.request_speakers()
+            return None
+        if action == "edit":
+            self.close_for_review(self.controller.open_editor)
+            return None
+        if action == "shared":
+            if not has_common:
+                raise ValueError("This series has no terminology or shared rules yet.")
+            return {}, True
+        if action == "selected":
+            active = {speaker: character for speaker, character in mapping.items() if speaker in readiness["speakers"]}
+            return (active, False) if active else None
+        return None
+
+    def choose_series_action(self):
+        choice = QMessageBox(self)
+        choice.setWindowTitle(t("Series memory"))
+        choice.setText(t("Is this episode part of an existing series, or do you want to create a separate series?"))
+        existing = choice.addButton(t("Use an existing series"), QMessageBox.AcceptRole)
+        create = choice.addButton(t("Create a new series from this episode"), QMessageBox.ActionRole)
+        cancel = choice.addButton(t("Cancel"), QMessageBox.RejectRole)
+        compatible = [series for series in self.available_series.values()
+                      if language_key(series["target_language"]) == language_key(self.target_language)]
+        existing.setEnabled(bool(compatible))
+        choice.setDefaultButton(existing if compatible else create)
+        choice.setEscapeButton(cancel)
+        fit_choice_message_box(choice)
+        choice.exec()
+        return "existing" if choice.clickedButton() is existing else "create" if choice.clickedButton() is create else None
+
+    def create_series(self):
+        try:
+            self.check_project()
+            if self.voice.busy:
+                return
+            action = self.choose_series_action()
+            if action == "existing":
+                if self.series is None or language_key(self.series["target_language"]) != language_key(self.target_language):
+                    target = next((series["id"] for series in self.available_series.values()
+                                   if language_key(series["target_language"]) == language_key(self.target_language)), "")
+                    self.selector.setCurrentIndex(max(0, self.selector.findData(target)))
+                self.selector.setFocus()
+                return
+            if action != "create":
+                return
+            if self.shared_dirty() and QMessageBox.question(self, t("Series memory"), t("Discard unsaved changes?"),
+                        QMessageBox.Discard | QMessageBox.Cancel) != QMessageBox.Discard:
+                return
+            name, ok = QInputDialog.getText(self, t("Create new series"), t("Series name"))
+            if not ok or not name.strip():
+                return
+            data, mapping = self.store.create_from_workspace(name, self.target_language, self.workspace,
+                                                            voice_samples=self.voice.samples)
+            self.series = data
+            self.reload(data["id"], mapping)
+            checked = self.checked_application(data, mapping) if mapping else None
+            applied = self.apply_snapshot(data, checked[0], shared_only=checked[1], close=False) if checked else False
+            self.status.setText(t("Series created and used for this episode.") if applied
+                                else t("Series created. Add shared rules or characters before using it."))
+        except (OSError, ValueError) as exc:
+            self.show_error(exc)
+
+    def publish(self):
+        try:
+            self.check_project()
+            if self.voice.busy:
+                return
+            if not self.series:
+                return
+            mapping, create = self.selected_links()
+            if not self.confirm_suggestions():
+                return
+            data, mapping = publish_profiles(self.draft(), self.workspace, mapping, create_speakers=create)
+            from services.speaker_identity import enroll_samples
+            data = enroll_samples(data, mapping, self.voice.samples)
+            binding_for(data, mapping, self.cues, self.source_language, self.target_language)
+            self.series = self.store.save(data, expected_revision=self.series["revision"])
+            try:
+                self.controller.set_series_binding(binding_for(self.series, mapping, self.cues,
+                                                              self.source_language, self.target_language))
+            finally:
+                self.reload(self.series["id"], mapping)
+            self.status.setText(t("Series memory updated. Use for this episode to apply the changes here."))
+        except (OSError, ValueError, TypeError) as exc:
+            self.show_error(exc)
+
+    def apply(self):
+        try:
+            self.check_project()
+            if not self.series:
+                return
+            mapping, create = self.selected_links()
+            if self.shared_dirty() or create:
+                raise ValueError("Update series memory to save shared changes and new characters first.")
+            latest = self.store.load(self.series["id"])
+            if latest["revision"] != self.series["revision"]:
+                raise ValueError("Series memory changed. Reopen it before saving.")
+            binding_for(latest, mapping, self.cues, self.source_language, self.target_language)
+            checked = self.checked_application(latest, mapping)
+            if checked and (checked[1] or self.confirm_suggestions()):
+                if not checked[0] and not latest["notes"].strip() and not latest["glossary"]:
+                    raise ValueError("Link a character or add shared rules before applying.")
+                self.apply_snapshot(latest, checked[0], shared_only=checked[1])
+        except (OSError, ValueError, TypeError) as exc:
+            self.show_error(exc)
+
+    def apply_snapshot(self, series, mapping, *, shared_only=False, close=True):
+        binding = binding_for(series, mapping, self.cues, self.source_language, self.target_language)
+        workspace = apply_memory(self.workspace, series, binding, self.cues, self.source_language, self.target_language,
+                                 shared_only=shared_only)
+        if not self.controller.save_editor(workspace, self.cues, deepcopy(self.gui._speaker_voice_assignments())):
+            return False
+        self.controller.set_series_binding(binding)
+        self.workspace = with_speakers(self.controller.workspace(), self.cues)
+        self.update_active_label()
+        print(f'[Series Memory] Applied id={series["id"]} revision={series["revision"]} linked={len(mapping)}', flush=True)
+        if close:
+            self.accept()
+        return True
+
+    def detach(self):
+        try:
+            self.check_project()
+            workspace = deepcopy(self.workspace)
+            workspace.pop("series_memory", None)
+            if self.controller.save_editor(workspace, self.cues, deepcopy(self.gui._speaker_voice_assignments())):
+                self.controller.set_series_binding({})
+                self.accept()
+        except (OSError, ValueError) as exc:
+            self.show_error(exc)
+
+    def delete_series(self):
+        if not self.series:
+            return
+        if QMessageBox.question(self, t("Delete series"), t("Delete this shared memory? Existing project snapshots will be kept.")) != QMessageBox.Yes:
+            return
+        try:
+            self.check_project()
+            self.store.delete(self.series["id"], expected_revision=self.series["revision"])
+            self.reload()
+        except (OSError, ValueError) as exc:
+            self.show_error(exc)
+
+    def show_error(self, error):
+        print(f"[Series Memory] Operation failed: {type(error).__name__}", flush=True)
+        QMessageBox.warning(self, t("Series memory"), t(str(error)))
+
+    def reject(self):
+        if self.shared_dirty() and QMessageBox.question(self, t("Series memory"), t("Discard unsaved changes?"),
+                    QMessageBox.Discard | QMessageBox.Cancel) != QMessageBox.Discard:
+            return
+        super().reject()

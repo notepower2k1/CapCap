@@ -76,6 +76,7 @@ class ResourceDownloadService:
         "ocr:engine",
         "cuda:whisper",
         "diarization:model",
+        "speaker_identity:model",
         "voice:pack",
         "voice:pack-en",
         "voice:vieneu",
@@ -855,6 +856,18 @@ class ResourceDownloadService:
                 "auto_download_supported": True,
                 "description": "Bundled model for automatic offline speaker detection.",
             },
+            {
+                "id": "speaker_identity:model",
+                "name": "Series Voice Matching (ERes2Net)",
+                "kind": "diarization",
+                "status": "installed" if self.is_resource_installed("speaker_identity:model") else "missing",
+                "target_dir": join_root("models", "speaker_identity"),
+                "open_url": "https://github.com/modelscope/3D-Speaker",
+                "download_url": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models",
+                "expected_filename": "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+                "auto_download_supported": True,
+                "description": "Optional 40 MB model for suggesting the same character across series episodes. Downloads on first use.",
+            },
         ]
 
         vietnamese_entries = self._piper_voice_entries("vi")
@@ -939,6 +952,10 @@ class ResourceDownloadService:
             return all(os.path.isfile(os.path.join(model_dir, name)) for name in ("model.int8.onnx", "tokens.txt"))
         if resource_id == "diarization:model":
             return SpeakerDiarizationService.has_model()
+        if resource_id == "speaker_identity:model":
+            from .speaker_identity import SpeakerIdentityService
+            path = SpeakerIdentityService.model_path()
+            return path.is_file() and path.stat().st_size == 39_593_761
         if resource_id.startswith("whisper:"):
             model_name = resource_id.split(":", 1)[1].strip().lower()
             return self._is_whisper_installed(model_name)
@@ -1448,6 +1465,12 @@ class ResourceDownloadService:
             )
             if progress_cb:
                 progress_cb(100, "Nemotron-3 speaker model is ready.")
+            return
+
+        if resource_id == "speaker_identity:model":
+            from .speaker_identity import MODEL_NAME as identity_name, MODEL_URL as identity_url, MODEL_SHA256 as identity_sha
+            self._download_file(identity_url, join_root("models", "speaker_identity", identity_name), progress_cb,
+                                "Downloading speaker matching model...", sha256=identity_sha)
             return
 
         if resource_id == "cuda:whisper":

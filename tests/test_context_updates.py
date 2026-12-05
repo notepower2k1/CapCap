@@ -11,6 +11,7 @@ for path in (ROOT, ROOT / 'app', ROOT / 'ui'):
 from translation.context_updates import ContextRevisions, parse_batch_reply, OPEN, CLOSE
 from translation.errors import TranslationValidationError
 from services.character_workspace import save_workspace, load_workspace, load_context_revisions
+from services.project_service import ProjectService
 
 CUES = [{'start': 0, 'end': 1, 'text': 'I am a senior', 'speaker': 'SPEAKER_00'},
         {'start': 2, 'end': 3, 'text': 'Hello senior', 'speaker': 'SPEAKER_01'}]
@@ -172,3 +173,44 @@ def test_parallel_updates_commit_in_video_order_and_submission_is_bounded():
     )
     assert commits == [1, 2]
     assert updates.version == 1
+
+
+def test_parallel_failure_preserves_context_from_later_successful_batch(tmp_path):
+    import threading
+    from translation.orchestrator import TranslationOrchestrator
+
+    release_failure = threading.Event()
+    cues = CUES + [dict(start=4, end=5, text='At the university', speaker='SPEAKER_00')]
+    updates = ContextRevisions(cues, 'Campus', str(tmp_path))
+    commits = []
+    commit = updates.commit
+
+    def ordered(number, rows):
+        commits.append(number)
+        commit(number, rows)
+
+    updates.commit = ordered
+
+    class Provider:
+        supports_context_updates = True
+        context_revisions = updates
+
+        def polish_batch(self, **kw):
+            n = kw['batch_number']
+            updates.snapshot(n, kw['start_offset'], kw['source_texts'], kw['source_speakers'])
+            if n == 2:
+                assert release_failure.wait(3)
+                raise TranslationValidationError('Invalid second batch')
+            changes = [dict(kind='context', field='context', value='University setting',
+                            evidence=[{'cue': 1, 'quote': 'At the university'}])] if n == 3 else []
+            return reply(changes), [], 'test'
+
+    with pytest.raises(TranslationValidationError, match='Invalid second batch'):
+        TranslationOrchestrator()._run_ai_batch_requests(
+            polisher=Provider(), batches=[([cue['text']], None, 1000, [cue['speaker']]) for cue in cues],
+            src_lang='en', target_lang='vi', style_instruction='', max_workers=2,
+            base_segments=cues, batch_callback=lambda start, _: release_failure.set() if start == 2 else None,
+        )
+    assert commits == [1, 3]
+    assert load_workspace(str(tmp_path))['context'] == 'University setting'
+    assert ProjectService.load_dialogue_context(str(tmp_path)) == 'University setting'

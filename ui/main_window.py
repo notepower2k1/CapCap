@@ -122,9 +122,9 @@ from worker_adapters import (
 )
 
 try:
-    from ui.i18n import current_source_text, localize_widget_tree, set_current_source_text, t
+    from ui.i18n import current_source_text, localize_widget_tree, set_current_source_text, t, qt_label
 except ImportError:
-    from i18n import current_source_text, localize_widget_tree, set_current_source_text, t
+    from i18n import current_source_text, localize_widget_tree, set_current_source_text, t, qt_label
 
 # Import our backend modules
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'app'))
@@ -14337,7 +14337,7 @@ class VideoTranslatorGUI(QMainWindow):
                         f"{t('Do you want to import anyway or cancel to fix the file?')}"
                     )
                     import_btn = msg_box.addButton(t("Import Anyway"), QMessageBox.AcceptRole)
-                    cancel_btn = msg_box.addButton(t("Cancel & Review"), QMessageBox.RejectRole)
+                    cancel_btn = msg_box.addButton(qt_label("Cancel & Review"), QMessageBox.RejectRole)
                     msg_box.setDefaultButton(cancel_btn)
                     msg_box.exec()
 
@@ -17181,6 +17181,7 @@ class VideoTranslatorGUI(QMainWindow):
             "rewrite_translation_thread",
             "prepare_workflow_thread",
             "character_analysis_thread",
+            "_series_voice_thread",
             "export_thread",
             "quick_preview_thread",
             "frame_preview_thread",

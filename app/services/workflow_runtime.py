@@ -33,6 +33,7 @@ class WorkflowRuntime:
         speaker_diarization: bool = False,
         speaker_diarization_num_speakers: int = -1,
         analyze_dialogue_context: bool | None = None,
+        reuse_saved_analysis: bool = False,
         skip_translation: bool = False,
         prefetch_voice_name: str = "",
         prefetch_voice_speed: float = 1.0,
@@ -66,6 +67,8 @@ class WorkflowRuntime:
         )
         if elevenlabs_model_id:
             prepare_kwargs["elevenlabs_model_id"] = elevenlabs_model_id
+        if reuse_saved_analysis:
+            prepare_kwargs["reuse_saved_analysis"] = True
         return self.prepare_workflow.run(video_path, **prepare_kwargs)
 
     def run_voice(

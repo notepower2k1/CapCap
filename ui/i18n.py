@@ -23,6 +23,122 @@ _current_language: str | None = None
 # the catalog can be extended without changing callers.  Technical product
 # names and values entered by the user intentionally stay in English.
 VI_TRANSLATIONS: dict[str, str] = {
+    "Series memory": "Bộ nhớ series",
+    "Voice suggestion": "Gợi ý theo giọng",
+    "Voice and name differ": "Giọng và tên khác nhau",
+    "Suggested by name": "Gợi ý theo tên",
+    "Good voice match": "Khớp tốt",
+    "Check voice match": "Cần kiểm tra",
+    "New character?": "Nhân vật mới?",
+    "No saved voice yet": "Chưa lưu mẫu giọng",
+    "Not enough evidence": "Chưa xác định",
+    "Selected manually": "Đã chọn thủ công",
+    "Confirmed character": "Đã xác nhận",
+    "Voice similarity: {score}. This is not a probability.": "Độ tương đồng giọng: {score}. Đây không phải xác suất đúng.",
+    "Assign speaker labels to get voice-based suggestions.": "Gán nhãn người nói để nhận gợi ý theo giọng.",
+    "No original audio for voice matching. Name suggestions are still available.": "Chưa có âm thanh gốc để so giọng. Vẫn có thể gợi ý theo tên hoặc chọn thủ công.",
+    "Preparing voice matching...": "Đang chuẩn bị so giọng...",
+    "Comparing character voices...": "Đang đối chiếu giọng nhân vật...",
+    "Downloading voice matching model: {done}%": "Đang tải model so giọng: {done}%",
+    "Preparing voice samples: {done}/{total}": "Đang chuẩn bị mẫu giọng: {done}/{total}",
+    "Voice matching unavailable; you can still select characters manually.": "Chưa thể so giọng; bạn vẫn có thể chọn nhân vật thủ công.",
+    "{count} voice samples ready. Samples are saved to the series only when you update its memory.": "Đã có {count} mẫu giọng. Chỉ lưu vào series khi nhấn Cập nhật bộ nhớ series.",
+    "{count} character choices were suggested by voice or name, including possible new characters. Have you checked them?": "Có {count} lựa chọn được gợi ý theo giọng hoặc tên, gồm cả nhân vật có thể mới. Bạn đã kiểm tra và xác nhận đúng chưa?",
+    "Voice and name suggestions need your confirmation before use.": "Các gợi ý theo giọng hoặc tên cần được xác nhận trước khi dùng.",
+    "Invalid series voice samples.": "Mẫu giọng trong series không hợp lệ.",
+    "Detect speakers for this episode": "Nhận diện người nói cho tập này",
+    "Detect speakers again": "Nhận diện lại người nói",
+    "Optional: reruns speaker detection for the entire episode. You can instead label the missing cues manually.": "Không bắt buộc: chạy nhận diện lại toàn bộ tập. Bạn có thể gán thủ công các câu còn thiếu nhãn.",
+    "These options run only when you click Analyze. The main workflow reuses saved results without running a new analysis.": "Các lựa chọn này chỉ chạy khi nhấn Phân tích. Quy trình chính dùng lại kết quả đã lưu và không tự chạy phân tích mới.",
+    "Edit speaker labels": "Gán nhãn người nói thủ công",
+    "Back to character selection": "Quay lại chọn nhân vật",
+    "Check speaker labels": "Kiểm tra nhãn người nói",
+    "Only terminology and shared rules": "Chỉ dùng thuật ngữ và quy tắc chung",
+    "Use selected characters only": "Chỉ dùng các nhân vật đã chọn",
+    "Transcript → speaker labels → confirm characters → use for this episode. Re-analyzing context is optional.": "Chép lời → nhận diện/gán nhãn người nói → xác nhận nhân vật → Dùng cho tập này. Không bắt buộc phân tích lại ngữ cảnh.",
+    "No dialogue has a speaker label. Detect speakers or assign labels manually to use character addressing rules.": "Chưa có câu nào được gán người nói. Hãy nhận diện hoặc gán nhãn thủ công để dùng xưng hô theo nhân vật.",
+    "{missing}/{total} cues have no speaker label. Character addressing rules cannot be applied reliably to those cues.": "{missing}/{total} câu chưa có nhãn người nói. Xưng hô theo nhân vật chưa thể áp dụng tin cậy cho các câu đó.",
+    "OCR subtitles: assign speaker labels in Review & edit, or use only terminology and shared rules.": "Phụ đề OCR: gán nhãn người nói tại Duyệt & chỉnh sửa, hoặc chỉ dùng thuật ngữ và quy tắc chung.",
+    "{count} speakers in this episode have no series character selected.": "Có {count} người nói trong tập chưa được chọn nhân vật tương ứng trong series.",
+    "{missing}/{total} cues have no speaker label. Detect speakers or review labels before using character addressing rules.": "{missing}/{total} câu chưa có nhãn người nói. Nên nhận diện hoặc kiểm tra nhãn trước khi dùng xưng hô theo nhân vật.",
+    "{count} speakers have no series character selected. Only the selected characters will receive saved profiles and addressing rules.": "Có {count} người nói chưa được chọn nhân vật trong series. Chỉ các nhân vật đã chọn mới nhận hồ sơ và xưng hô đã lưu.",
+    "This series has no terminology or shared rules yet.": "Series này chưa có thuật ngữ hoặc quy tắc chung để dùng riêng.",
+    "Create new series": "Tạo series mới",
+    "Use an existing series": "Dùng series đã có",
+    "Create a new series from this episode": "Tạo series mới từ tập này",
+    "Is this episode part of an existing series, or do you want to create a separate series?": "Tập này thuộc series đã có hay bạn muốn tạo một series riêng?",
+    "Use for this episode": "Dùng cho tập này",
+    "Update series memory": "Cập nhật bộ nhớ series",
+    "Who is this character in the series?": "Nhân vật này là ai trong series?",
+    "Character in this episode": "Nhân vật trong tập này",
+    "Character in the series": "Là ai trong series?",
+    "Content to use for this episode": "Nội dung sẽ dùng cho tập này",
+    "{selected} characters selected; {new} new characters. Memory revision {revision}.": "{selected} nhân vật đã chọn; {new} nhân vật mới. Bộ nhớ phiên bản {revision}.",
+    "Terminology and shared rules (optional)": "Thuật ngữ và quy tắc chung (tùy chọn)",
+    "This episode uses: {name} · revision {revision}": "Tập này đang dùng: {name} · phiên bản {revision}",
+    "Previously used: {name} · revision {revision}. Review the character links again.": "Đã dùng trước đây: {name} · phiên bản {revision}. Hãy xác nhận lại nhân vật.",
+    "No series memory is applied to this episode yet.": "Tập này chưa dùng bộ nhớ series.",
+    "Choose a series, check who each character is, then use it for this episode. Updating the shared memory is a separate action.": "Chọn series, xác nhận nhân vật tương ứng rồi nhấn Dùng cho tập này. Chỉ nhấn Cập nhật bộ nhớ series khi muốn sửa dữ liệu chung.",
+    "Edit profiles in Review & edit. Update series memory to share those changes with future episodes.": "Chỉnh hồ sơ tại Duyệt & chỉnh sửa. Nhấn Cập nhật bộ nhớ series để dùng các thay đổi đó cho những tập sau.",
+    "{name} (suggested)": "{name} (gợi ý)",
+    "Confirm characters": "Xác nhận nhân vật",
+    "{count} characters were suggested by matching names. Have you checked that they are the right people?": "Có {count} nhân vật được gợi ý theo tên trùng khớp. Bạn đã kiểm tra và xác nhận đây là đúng người chưa?",
+    "Suggestions by name need your confirmation before use.": "Các gợi ý theo tên cần được bạn xác nhận trước khi dùng.",
+    "Series created and used for this episode.": "Đã tạo series và dùng cho tập này.",
+    "Series created. Add shared rules or characters before using it.": "Đã tạo series. Thêm nhân vật hoặc quy tắc chung trước khi dùng.",
+    "Series memory updated. Use for this episode to apply the changes here.": "Đã cập nhật bộ nhớ series. Nhấn Dùng cho tập này để áp dụng các thay đổi vào tập hiện tại.",
+    "Update series memory to save shared changes and new characters first.": "Nhấn Cập nhật bộ nhớ series để lưu quy tắc chung và nhân vật mới trước.",
+    "Discard unsaved changes?": "Bỏ các thay đổi chưa lưu?",
+    "Series": "Series",
+    "New series": "Tạo series",
+    "Delete series": "Xóa series",
+    "Choose a series": "Chọn series",
+    "Series name": "Tên series",
+    "Shared rules": "Quy tắc chung",
+    "Character links": "Liên kết nhân vật",
+    "Project character": "Nhân vật trong project",
+    "Series character": "Nhân vật trong series",
+    "Not linked": "Không liên kết",
+    "Create a new series character": "Tạo nhân vật mới trong series",
+    "Preview after applying": "Xem trước sau khi áp dụng",
+    "Preferred terminology": "Thuật ngữ thống nhất",
+    "Original term": "Từ gốc",
+    "Preferred translation": "Bản dịch dùng chung",
+    "Add term": "Thêm thuật ngữ",
+    "Remove term": "Xóa thuật ngữ",
+    "Save to series": "Lưu vào series",
+    "Apply to project": "Áp dụng vào project",
+    "Unlink series": "Bỏ liên kết series",
+    "Series: {name} · revision {revision}": "Series: {name} · phiên bản {revision}",
+    "Link characters explicitly. Save updates the shared memory; Apply copies it into this project. Other projects stay unchanged.": "Chọn nhân vật tương ứng giữa project và series. Lưu cập nhật bộ nhớ chung; Áp dụng chép bộ nhớ vào project này. Các project khác được giữ nguyên.",
+    "Shared facts and translation rules only; keep episode summaries in the project context.": "Chỉ nhập thông tin và quy tắc dùng chung. Giữ tóm tắt từng tập trong ngữ cảnh của project.",
+    "Edit character profiles and addressing rules in Review & edit, then save them to the series.": "Chỉnh hồ sơ và xưng hô tại Duyệt & chỉnh sửa, sau đó lưu vào series.",
+    "Remove shared rules from this project. Already copied character profiles remain editable here.": "Gỡ quy tắc chung khỏi project này. Hồ sơ nhân vật đã chép vẫn được giữ để chỉnh sửa trong project.",
+    "Create or choose a series to reuse character names and addressing rules.": "Tạo hoặc chọn series để dùng lại tên nhân vật và quy tắc xưng hô.",
+    "{linked} linked characters; {new} new characters. Shared memory revision {revision}.": "{linked} nhân vật đã liên kết; {new} nhân vật mới. Bộ nhớ chung phiên bản {revision}.",
+    "Saved to series. Apply it to a project when ready.": "Đã lưu vào series. Chọn Áp dụng khi muốn dùng trong project.",
+    "Save shared changes and new characters to the series before applying.": "Lưu quy tắc chung và nhân vật mới vào series trước khi áp dụng.",
+    "Delete this shared memory? Existing project snapshots will be kept.": "Xóa bộ nhớ chung này? Dữ liệu đã áp dụng trong các project vẫn được giữ.",
+    "Fill in both the original term and its translation.": "Nhập đủ từ gốc và bản dịch của từng thuật ngữ.",
+    "Invalid series ID.": "Mã series không hợp lệ.",
+    "Invalid series memory.": "Dữ liệu bộ nhớ series không hợp lệ.",
+    "Invalid series terminology.": "Thuật ngữ của series không hợp lệ.",
+    "Each original term must appear only once.": "Mỗi từ gốc chỉ được xuất hiện một lần trong danh sách thuật ngữ.",
+    "Link a character or add shared rules before applying.": "Liên kết nhân vật hoặc thêm quy tắc chung trước khi áp dụng.",
+    "Invalid series character.": "Nhân vật trong series không hợp lệ.",
+    "Invalid series character profile.": "Hồ sơ nhân vật trong series không hợp lệ.",
+    "Invalid series relations.": "Quan hệ nhân vật trong series không hợp lệ.",
+    "Invalid series relation target.": "Nhân vật được liên kết trong quan hệ không hợp lệ.",
+    "Invalid series addressing rule.": "Quy tắc xưng hô của series không hợp lệ.",
+    "Series memory changed. Reopen it before saving.": "Bộ nhớ series đã thay đổi. Mở lại để lấy bản mới trước khi lưu hoặc áp dụng.",
+    "Series memory is being saved by another window. Try again.": "Cửa sổ khác đang lưu bộ nhớ series. Hãy thử lại.",
+    "Series memory uses a different target language.": "Ngôn ngữ đích của series khác project hiện tại.",
+    "A linked series character no longer exists.": "Nhân vật series đã liên kết không còn tồn tại.",
+    "A project character no longer exists.": "Nhân vật trong project không còn tồn tại.",
+    "A linked character no longer exists.": "Nhân vật đã liên kết không còn tồn tại.",
+    "Linked project profiles conflict. Save them separately or merge the characters first.": "Các hồ sơ liên kết tới cùng nhân vật đang khác nhau. Hãy lưu riêng hoặc gộp nhân vật trong project trước.",
+    "Linked project addressing rules conflict.": "Các quy tắc xưng hô liên kết tới cùng nhân vật đang mâu thuẫn.",
+    "Transcript or speaker labels changed. Review the character links again.": "Phụ đề hoặc nhãn người nói đã thay đổi. Hãy kiểm tra lại liên kết nhân vật.",
     "Drag to change overlay order": "Kéo để đổi thứ tự lớp phủ",
     "Fixed layer order": "Thứ tự lớp cố định",
     "Blur stays on the source video below translated subtitles": "Blur che vùng trên video nguồn, bên dưới phụ đề dịch",
@@ -2157,27 +2273,48 @@ def _source_for_text(value: str) -> str | None:
     return None
 
 
-def _translate_object_value(obj, getter, setter, property_name: str) -> None:
+def _escape_ampersands(value: str) -> str:
+    return re.sub(r"(?<!&)&(?!&)", "&&", value)
+
+
+def qt_label(source_text: str, **values: Any) -> str:
+    """Translate literal labels for buttons/check boxes, where Qt parses &."""
+    return _escape_ampersands(t(source_text, **values))
+
+
+def _translate_object_value(obj, getter, setter, property_name: str, *, mnemonics=False) -> None:
     current = str(getter() or "")
     if not current:
         return
     stored = obj.property(property_name)
+    literal = mnemonics and (" & " in current or "&&" in current
+                             or bool(obj.property(f"{property_name}_literal_ampersands")))
+    if literal:
+        obj.setProperty(f"{property_name}_literal_ampersands", True)
     known_values = {
         str(stored),
         _translate_text(str(stored), "en"),
         _translate_text(str(stored), "vi"),
     } if stored is not None else set()
+    if literal:
+        known_values.update(_escape_ampersands(value) for value in list(known_values))
     if stored is None or current not in known_values:
-        stored = _source_for_text(current) or current
+        source_value = current.replace("&&", "&") if literal else current
+        stored = _source_for_text(source_value) or source_value
         obj.setProperty(property_name, stored)
     obj.setProperty(f"{property_name}_language", current_language())
-    setter(_translate_text(str(stored), current_language()))
+    translated = _translate_text(str(stored), current_language())
+    # Preserve deliberately authored shortcuts such as &File. Natural-language
+    # connectors and labels created with qt_label are literal copy instead.
+    if mnemonics and (literal or " & " in translated):
+        translated = _escape_ampersands(translated)
+    setter(translated)
 
 
 def localize_widget_tree(root) -> None:
     """Translate visible Qt copy while retaining the English source per object."""
     try:
-        from PySide6.QtWidgets import QComboBox, QGroupBox, QLineEdit, QPlainTextEdit, QTabWidget, QTextEdit, QWidget
+        from PySide6.QtWidgets import QAbstractButton, QComboBox, QGroupBox, QLabel, QLineEdit, QPlainTextEdit, QTabWidget, QTextEdit, QWidget
     except ImportError:
         return
     try:
@@ -2215,13 +2352,16 @@ def localize_widget_tree(root) -> None:
                     widget, lambda i=index: widget.tabText(i),
                     lambda value, i=index: widget.setTabText(i, value),
                     f"_capcap_i18n_tab_{index}",
+                    mnemonics=True,
                 )
         elif isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit)):
             # User-entered paths, API values, style instructions, and prompt
             # bodies are payload, not localizable UI copy.
             pass
         elif hasattr(widget, "text") and hasattr(widget, "setText"):
-            _translate_object_value(widget, widget.text, widget.setText, "_capcap_i18n_text")
+            _translate_object_value(widget, widget.text, widget.setText, "_capcap_i18n_text",
+                                    mnemonics=isinstance(widget, QAbstractButton)
+                                    or (isinstance(widget, QLabel) and widget.buddy() is not None))
         if hasattr(widget, "windowTitle") and hasattr(widget, "setWindowTitle"):
             _translate_object_value(widget, widget.windowTitle, widget.setWindowTitle, "_capcap_i18n_title")
         if hasattr(widget, "toolTip") and hasattr(widget, "setToolTip"):
@@ -2231,10 +2371,10 @@ def localize_widget_tree(root) -> None:
         if hasattr(widget, "placeholderText") and hasattr(widget, "setPlaceholderText"):
             _translate_object_value(widget, widget.placeholderText, widget.setPlaceholderText, "_capcap_i18n_placeholder")
         if isinstance(widget, QGroupBox):
-            _translate_object_value(widget, widget.title, widget.setTitle, "_capcap_i18n_group_title")
+            _translate_object_value(widget, widget.title, widget.setTitle, "_capcap_i18n_group_title", mnemonics=True)
         for action in widget.actions() if hasattr(widget, "actions") else ():
             if hasattr(action, "text") and hasattr(action, "setText"):
-                _translate_object_value(action, action.text, action.setText, "_capcap_i18n_action_text")
+                _translate_object_value(action, action.text, action.setText, "_capcap_i18n_action_text", mnemonics=True)
             if hasattr(action, "toolTip") and hasattr(action, "setToolTip"):
                 _translate_object_value(action, action.toolTip, action.setToolTip, "_capcap_i18n_action_tooltip")
 

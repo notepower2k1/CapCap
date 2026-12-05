@@ -120,6 +120,18 @@ class PerformanceQueueTests(unittest.TestCase):
         restored.retry(restored.jobs[0])
         self.assertEqual(restored.jobs[0]["status"],"pending")
 
+    def test_analysis_checkboxes_are_not_queue_execution_flags(self):
+        from utils.performance_config import capture
+        editor = self.editor(self.source())
+        editor.speaker_diarization_cb.setChecked(True)
+        editor.character_context_cb.setChecked(True)
+        config = capture(editor)
+        self.assertFalse(config["prepare"]["speaker_diarization"])
+        self.assertFalse(config["prepare"]["analyze_dialogue_context"])
+        self.assertTrue(config["prepare"]["reuse_saved_analysis"])
+        self.assertTrue(editor.speaker_diarization_cb.isChecked())
+        self.assertTrue(editor.character_context_cb.isChecked())
+
     def test_completed_quality_project_cannot_be_added_to_performance(self):
         from services.project_work_mode import project_work_mode
         video=self.source()

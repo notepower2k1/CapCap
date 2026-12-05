@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from i18n import t
+from i18n import t, qt_label
 from services.character_workspace import speaker_of, with_speakers, source_signature
 from utils.capcut_notice import watch_capcut_selection
 
@@ -319,7 +319,7 @@ class CharacterEditor(QDialog):
             button.clicked.connect(action if action == self.restore else lambda _=False, fn=action: self.rerun(fn))
             buttons.addWidget(button)
         buttons.addStretch()
-        for label, action in ((t("Save"), self.save), (t("Save & translate again"), self.translate), (t("Close"), self.close)):
+        for label, action in ((t("Save"), self.save), (qt_label("Save & translate again"), self.translate), (t("Close"), self.close)):
             button = QPushButton(label)
             button.clicked.connect(action)
             buttons.addWidget(button)

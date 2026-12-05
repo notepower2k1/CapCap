@@ -335,6 +335,7 @@ class PrepareWorkflow:
         speaker_diarization: bool = False,
         speaker_diarization_num_speakers: int = -1,
         analyze_dialogue_context: bool | None = None,
+        reuse_saved_analysis: bool = False,
         skip_translation: bool = False,
         prefetch_voice_name: str = "",
         prefetch_voice_speed: float = 1.0,
@@ -345,6 +346,9 @@ class PrepareWorkflow:
         subtitle_presentation: dict | None = None,
     ) -> str:
         optimize_subtitles = False
+        if reuse_saved_analysis:
+            speaker_diarization = False
+            analyze_dialogue_context = False
 
         def _report_step(step_id, message="", percent=None):
             if not step_callback:
@@ -438,6 +442,20 @@ class PrepareWorkflow:
             return ProjectService.save_dialogue_context(project_state.project_root, context)
 
         def _character_translation_context():
+            from services.character_workspace import load_workspace
+            from services.series_memory import applied_guidance
+            saved_guidance = applied_guidance(load_workspace(project_state.project_root), raw_segments,
+                                              source_language, target_language)
+            if saved_guidance:
+                return saved_guidance
+            if reuse_saved_analysis:
+                from services.character_workspace import guidance, source_signature
+                workspace = load_workspace(project_state.project_root)
+                if (not workspace.get("stale") and workspace.get("source_signature")
+                        == source_signature(raw_segments, source_language, target_language)):
+                    return guidance(workspace) or "__SKIP__"
+                print("[Characters] No matching saved context. Analyze in the Context tab when needed.")
+                return "__SKIP__"
             if analyze_dialogue_context is None:
                 return ""
             if not analyze_dialogue_context:
@@ -738,8 +756,15 @@ class PrepareWorkflow:
                         project_state.set_step_status("diarize", "done")
                         self.project_service.save_project(project_state)
             else:
-                print("\n[Prepare Workflow] Speaker Diarization: DISABLED (Checkbox is OFF or OCR mode)")
-                project_state.set_step_status("diarize", "skipped")
+                if reuse_saved_analysis:
+                    from services import SpeakerDiarizationService
+                    cached_signature = self._speaker_diarization_signature(audio_output_path, SpeakerDiarizationService.cache_key())
+                    if project_state.settings.get("speaker_diarization_signature") == cached_signature:
+                        speaker_turns = self.project_service.load_json_artifact(project_state, "speaker_diarization", default=[]) or []
+                    print(f"[Diarization] Reuse only: saved_turns={len(speaker_turns)}. No new recognition requested.")
+                else:
+                    print("\n[Prepare Workflow] Speaker Diarization: DISABLED")
+                project_state.set_step_status("diarize", "done" if speaker_turns else "skipped")
                 self.project_service.save_project(project_state)
 
             engine_name = "CapCut" if is_capcut else ("SenseVoice" if is_sensevoice else "Whisper")
@@ -1002,6 +1027,15 @@ class PrepareWorkflow:
             )
             project_state.set_step_status("transcribe", "done")
             self.project_service.save_project(project_state)
+
+        if reuse_saved_analysis:
+            from services.character_workspace import apply_speaker_overrides, load_workspace
+            previous_speakers = [seg.get("speaker") or seg.get("metadata", {}).get("speaker", "") for seg in raw_segments]
+            raw_segments = apply_speaker_overrides(raw_segments, load_workspace(project_state.project_root))
+            if previous_speakers != [seg.get("speaker") or seg.get("metadata", {}).get("speaker", "") for seg in raw_segments]:
+                segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
+                self.project_service.save_json_artifact(project_state, "transcript_raw", "analysis/transcript_raw.json", raw_segments)
+                self.project_service.save_segment_artifact(project_state, "transcript_segments", "analysis/transcript_segments.json", segment_models)
 
         print("\n--- Step 3: Generating Original Subtitle ---")
         subtitle_started = time.perf_counter()

@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QThread, Signal, Qt
 from PySide6.QtWidgets import QCheckBox, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
-from i18n import t
+from i18n import t, qt_label
 from services.character_workspace import analyze_characters, cue_key, load_workspace, save_workspace, speaker_of, with_speakers
 from services.project_service import ProjectService
 from widgets.translation_progress_dialog import TranslationProgressDialog
@@ -64,11 +64,15 @@ class CharacterController(QObject):
         layout = QVBoxLayout(panel)
         self.gui.speaker_diarization_cb = QCheckBox(t("Speaker detection"))
         self.gui.speaker_diarization_cb.setChecked(False)
-        self.gui.character_context_cb = QCheckBox(t("Context & addressing analysis"))
+        self.gui.character_context_cb = QCheckBox(qt_label("Context & addressing analysis"))
         self.gui.character_context_cb.setChecked(False)
         for control in (self.gui.speaker_diarization_cb, self.gui.character_context_cb):
             control.toggled.connect(self.options_changed)
             layout.addWidget(control)
+        analysis_hint = QLabel(t("These options run only when you click Analyze. The main workflow reuses saved results without running a new analysis."))
+        analysis_hint.setWordWrap(True)
+        analysis_hint.setObjectName("helperLabel")
+        layout.addWidget(analysis_hint)
         self.prerequisite_hint = QLabel(t("Create or import a transcript first."))
         self.prerequisite_hint.setObjectName("helperLabel")
         self.prerequisite_hint.setWordWrap(True)
@@ -80,9 +84,12 @@ class CharacterController(QObject):
         self.summary.setTextFormat(Qt.PlainText)
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
-        self.open_button = QPushButton(t("Review & edit"))
+        self.open_button = QPushButton(qt_label("Review & edit"))
         self.open_button.clicked.connect(self.open_editor)
         layout.addWidget(self.open_button)
+        self.series_button = QPushButton(t("Series memory"))
+        self.series_button.clicked.connect(self.open_series_memory)
+        layout.addWidget(self.series_button)
         layout.addStretch()
         self.refresh()
         return panel
@@ -130,6 +137,10 @@ class CharacterController(QObject):
                 for s, p in profiles.items()
             )
         context = data.get("context", "")
+        memory = data.get("series_memory", {})
+        if isinstance(memory, dict) and memory:
+            text += "\n" + t("Series: {name} · revision {revision}", name=memory.get("name", ""),
+                              revision=memory.get("revision", 0))
         from services.character_workspace import load_context_revisions
         revisions = load_context_revisions(root, cues) if root else {}
         if revisions:
@@ -156,6 +167,8 @@ class CharacterController(QObject):
                  or self.gui.character_context_cb.isChecked())
         )
         self.open_button.setEnabled(ready and bool(self.root()) and has_transcript)
+        self.series_button.setEnabled(ready and bool(self.root()) and has_transcript)
+        self.series_button.setToolTip(reason or t("Transcript → speaker labels → confirm characters → use for this episode. Re-analyzing context is optional."))
         audio_transcript = self.gui.get_transcription_engine() != "ocr"
         self.gui.speaker_diarization_cb.setEnabled(not self.busy and audio_transcript)
         self.gui.character_context_cb.setEnabled(not self.busy)
@@ -297,6 +310,32 @@ class CharacterController(QObject):
         dialog.deleteLater()
         self.refresh()
 
+    def open_series_memory(self):
+        if not self.root() or not self.transcript_ready():
+            QMessageBox.information(self.gui, t("Series memory"), t("Create or import a transcript first."))
+            return
+        if self.busy or self.processing_running():
+            QMessageBox.information(self.gui, t("Series memory"), t("Wait for the current workflow to finish."))
+            return
+        if hasattr(self.gui, "_preview_is_playing") and self.gui._preview_is_playing():
+            self.gui.media_player.pause()
+        from widgets.series_memory_dialog import SeriesMemoryDialog
+        dialog = SeriesMemoryDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+        self.refresh()
+
+    def set_series_binding(self, binding):
+        state = self.gui.current_project_state
+        previous = deepcopy(state.settings.get("series_memory_binding", {}))
+        state.set_setting("series_memory_binding", deepcopy(binding))
+        try:
+            self.gui.project_service.save_project(state)
+        except OSError:
+            state.set_setting("series_memory_binding", previous)
+            raise
+        self.refresh()
+
     def save_editor(self, workspace, cues, assignments, *, manual=True):
         if not self.root():
             return False
@@ -309,6 +348,8 @@ class CharacterController(QObject):
         profile_changed = workspace != self.workspace()
         voice_changed = assignments != self.gui._speaker_voice_assignments()
         if manual and (changed or profile_changed or voice_changed):
+            from services.character_workspace import source_signature
+            workspace["source_signature"] = source_signature(cues, self.gui.get_source_language_code(), self.gui.get_target_language_code())
             workspace["edited"] = True
             overrides = workspace.setdefault("speaker_overrides", {})
             for index in changed:

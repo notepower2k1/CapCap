@@ -101,6 +101,27 @@ def test_profile_roundtrip_preserves_two_way_rules_and_manual_speakers(tmp_path)
     assert load_workspace(str(tmp_path / "other"))["profiles"] == {}
 
 
+def test_clearing_manual_context_clears_guidance_used_by_translation(tmp_path):
+    save_workspace(str(tmp_path), {"context": "Old rules", "profiles": {}})
+    cleared = {"context": "", "profiles": {}, "edited": True}
+    save_workspace(str(tmp_path), cleared)
+    assert load_workspace(str(tmp_path)) == cleared
+    assert ProjectService.load_dialogue_context(str(tmp_path)) == ""
+
+
+def test_manual_guidance_write_failure_is_reported_to_caller(tmp_path):
+    original_write = ProjectService._write_json_atomically
+
+    def fail_guidance(path, payload):
+        if Path(path).name == "dialogue_context.json":
+            raise OSError("Disk full")
+        original_write(path, payload)
+
+    with patch.object(ProjectService, "_write_json_atomically", side_effect=fail_guidance):
+        with pytest.raises(OSError, match="Disk full"):
+            save_workspace(str(tmp_path), {"context": "New rules", "profiles": {}})
+
+
 def editor_for(tmp_path, translations=None):
     gui = QWidget()
     gui.workspace_root = str(tmp_path)
