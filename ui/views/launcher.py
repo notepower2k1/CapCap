@@ -560,6 +560,12 @@ class LauncherWindow(QDialog):
 
         self._build_ui()
         self._build_processing_modes()
+        from ui.controllers.supporter_controller import SupporterController
+        self._supporter_controller = SupporterController(self)
+        self._supporter_controller.changed.connect(self._update_supporter_badge)
+        self._update_supporter_badge(self._supporter_controller.status)
+        if self._supporter_controller.status.get("configured"):
+            QTimer.singleShot(0, lambda: self._supporter_controller.run("refresh"))
         # Leave room for mode selection and the queue toolbar/table. Clamp the
         # default to the usable desktop so smaller laptop screens still fit.
         screen=self.screen()
@@ -855,6 +861,11 @@ class LauncherWindow(QDialog):
 
         footer_row = QHBoxLayout()
         footer_row.setContentsMargins(0, 0, 0, 0)
+        self.supporter_btn = QPushButton("Supporter")
+        self.supporter_btn.setMinimumHeight(32)
+        self.supporter_btn.setStyleSheet("QPushButton {color:#6ee7d6; background:#142638; border:1px solid #34506f; border-radius:6px; padding:5px 14px;}")
+        self.supporter_btn.clicked.connect(self._on_supporter)
+        footer_row.addWidget(self.supporter_btn)
         footer_row.addStretch()
         self._footer_version_label = QLabel("Version 9.3.0")
         self._footer_version_label.setStyleSheet("color: #4a6382; font-size: 11px; font-weight: 600;")
@@ -988,6 +999,8 @@ class LauncherWindow(QDialog):
         self.open_project_btn.setText(t("Open Project Folder"))
         self.open_project_btn.setToolTip(t("Open the CapCap projects folder"))
         self.about_btn.setText(t("About / Help"))
+        if hasattr(self, "_supporter_controller"):
+            self._update_supporter_badge(self._supporter_controller.status)
         self.section_label.setText(t("Recent Projects"))
         self.empty_label.setText(t('No recent projects. Click "+ New Project" to start.'))
         self.loading_title.setText(t("Opening Project..."))
@@ -1498,6 +1511,22 @@ class LauncherWindow(QDialog):
                 t("Some data could not be removed:\n\n{detail}", detail=detail), QMessageBox.Ok, self)
             message.setStyleSheet(MSG_STYLE)
             message.exec()
+
+    def _on_supporter(self):
+        from ui.views.supporter_dialog import SupporterDialog
+        dialog = SupporterDialog(self._supporter_controller, self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _update_supporter_badge(self, status):
+        vi = get_language() == "vi"
+        if status.get("active") and status.get("verified"):
+            label = "Supporter · Đang hiệu lực" if vi else "Supporter · Active"
+        elif status.get("configured"):
+            label = "Supporter · Kiểm tra key" if vi else "Supporter · Check key"
+        else:
+            label = "Supporter"
+        self.supporter_btn.setText(label)
 
     def _on_about(self):
         from PySide6.QtCore import QUrl
