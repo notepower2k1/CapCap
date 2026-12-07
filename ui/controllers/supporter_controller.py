@@ -36,6 +36,10 @@ class SupporterController(QObject):
 
         threading.Thread(target=work, name="CapCap-Supporter", daemon=True).start()
 
+    def mark_read(self, identifiers):
+        if not self.busy:
+            self.run('mark_notifications_read',dict(self.status),identifiers)
+
     @Slot(object)
     def _finish(self, result):
         data, error = result

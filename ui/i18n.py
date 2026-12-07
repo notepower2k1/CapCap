@@ -871,6 +871,8 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Priority Support · send log": "Hỗ trợ ưu tiên · gửi log",
     "Priority Support · send log (Supporter)": "Hỗ trợ ưu tiên · gửi log (Supporter)",
     "Send support log (Supporter)": "Gửi log hỗ trợ (Supporter)",
+    "Contact / Support (Supporter)": "Liên hệ / Hỗ trợ (Supporter)",
+    "Contact / Priority Support (Supporter)": "Liên hệ / Hỗ trợ ưu tiên (Supporter)",
     "Original language": "Ngôn ngữ gốc",
     "Output": "Đầu ra",
     "Output folder": "Thư mục đầu ra",

@@ -217,32 +217,30 @@ class SupporterUiTests(unittest.TestCase):
 
     def test_both_update_views_share_the_verified_result_and_clear_on_revocation_or_offline(self):
         from ui.controllers.supporter_controller import SupporterController
-        from ui.views.supporter_updates import SupporterUpdateNotice, SupporterUpdateButton, UpdateDialog
+        from ui.views.notification_center import NotificationBell, NotificationDetailDialog
         from PySide6.QtWidgets import QPlainTextEdit
         client = SupporterClient(store=MemoryStore(), transport=lambda *args: self.fail('Rendering must not call the API'))
         controller = SupporterController(client=client)
-        banner = SupporterUpdateNotice(controller)
-        editor_button = SupporterUpdateButton(controller)
-        self.assertTrue(banner.isHidden())
-        self.assertTrue(editor_button.isHidden())
+        banner = NotificationBell(controller)
+        editor_button = NotificationBell(controller)
+        self.assertTrue(banner.badge.isHidden())
+        self.assertTrue(editor_button.badge.isHidden())
         update = {'version':'9.3.1','channel':'public','notes':'<script>plain release notes</script>',
                   'url':'https://github.com/notepower2k1/CapCap/releases/download/v9.3.1/setup.exe'}
-        active = {'active':True,'verified':True,'entitlements':['updates'],'update':update}
+        active = {'active':True,'verified':True,'entitlements':['updates'],'updates_checked':True,'update':update}
         controller.status = active
         controller.changed.emit(active)
-        self.assertFalse(banner.isHidden())
-        self.assertFalse(editor_button.isHidden())
-        self.assertIn('9.3.1', banner.label.text())
-        dialog = UpdateDialog(update)
+        self.assertFalse(banner.badge.isHidden())
+        self.assertFalse(editor_button.badge.isHidden())
+        self.assertEqual(banner.badge.text(),'1')
+        self.assertIsNone(banner.popup,'Rendering must not open the notification inbox')
+        dialog = NotificationDetailDialog(banner.items[0])
         self.assertEqual(dialog.findChild(QPlainTextEdit).toPlainText(), update['notes'])
-        banner.dismiss.click()
-        controller.changed.emit(active)
-        self.assertTrue(banner.isHidden())
-        self.assertFalse(editor_button.isHidden(), 'Hiding the banner does not remove the editor update action')
         for status in (active | {'verified':False}, active | {'active':False}, active | {'entitlements':[]}):
             controller.changed.emit(status)
-            self.assertTrue(banner.isHidden())
-            self.assertTrue(editor_button.isHidden())
+            self.assertTrue(banner.badge.isHidden())
+            self.assertTrue(editor_button.badge.isHidden())
+            self.assertFalse(banner.items)
         for widget in (banner, editor_button, dialog):
             widget.close()
             widget.deleteLater()

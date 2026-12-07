@@ -33,6 +33,14 @@ def report():
 
 
 class SupportReportTests(unittest.TestCase):
+    def test_contact_request_does_not_require_a_log(self):
+        calls=[]
+        def transport(path,payload,token):calls.append(payload);return {'id':payload['id']}
+        client=SupporterClient(store=activated_store(),transport=transport)
+        data=report();data.pop('log_text')
+        self.assertEqual(client.send_support_report(data)['id'],data['id'])
+        self.assertEqual(calls[0]['log_text'],'')
+
     def test_missing_activation_never_sends_a_report_and_server_revocation_is_not_bypassed_by_cache(self):
         calls=[]
         client=SupporterClient(store=Store(),transport=lambda *args:calls.append(args))
@@ -115,6 +123,27 @@ class SupportReportUiTests(unittest.TestCase):
             controller.status=state;controller.changed.emit(state)
             self.assertFalse(dialog.send.isEnabled());dialog.send.click()
         dialog.close();dialog.deleteLater();controller.deleteLater()
+
+    def test_log_is_opt_in_and_unchecking_never_sends_hidden_log_text(self):
+        from PySide6.QtTest import QTest
+        from ui.controllers.supporter_controller import SupporterController
+        from ui.views.support_report_dialog import SupportReportDialog
+        calls=[]
+        def transport(path,payload,token):calls.append(payload);return {'id':payload['id']}
+        controller=SupporterController(client=SupporterClient(store=activated_store(),transport=transport))
+        controller.status={'active':True,'verified':True,'configured':True,'entitlements':['priority_support']}
+        with patch('ui.views.support_report_dialog.collect_support_log',return_value='Private local log') as collect:
+            dialog=SupportReportDialog(controller)
+            collect.assert_not_called();self.assertFalse(dialog.attach_log.isChecked());self.assertTrue(dialog.log.isHidden())
+            dialog.subject.setText('Question');dialog.description.setPlainText('General contact message')
+            self.assertTrue(dialog.send.isEnabled())
+            dialog.attach_log.setChecked(True);collect.assert_called_once();self.assertEqual(dialog.log.toPlainText(),'Private local log')
+            dialog.attach_log.setChecked(False);self.assertTrue(dialog.log.isHidden())
+            dialog.send.click();deadline=time.monotonic()+3
+            while dialog.busy and time.monotonic()<deadline:self.app.processEvents();QTest.qWait(5)
+            self.assertTrue(dialog.sent);self.assertEqual(calls[0]['log_text'],'')
+            dialog.close();dialog.deleteLater()
+        controller.deleteLater()
 
 
 if __name__=='__main__':unittest.main()

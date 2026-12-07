@@ -128,7 +128,9 @@ class SupporterClient:
                                          data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
         try:
             with urllib.request.build_opener(_NoRedirect).open(request, timeout=8) as response:
-                result = json.loads(response.read(32769).decode("utf-8"))
+                raw=response.read(262145)
+                if len(raw)>262144:raise ValueError('Response too large')
+                result = json.loads(raw.decode("utf-8"))
                 if not isinstance(result, dict):
                     raise ValueError("Invalid response")
                 return result
@@ -159,6 +161,9 @@ class SupporterClient:
                         "entitlements": [item for item in reply.get("entitlements", []) if item in ENTITLEMENTS]}
             result["updates_checked"] = reply.get("updates_checked") is True
             result["update"] = None
+            from .app_notifications import clean_notifications
+            result['notifications_checked']=reply.get('notifications_checked') is True
+            result['notifications']=clean_notifications(reply.get('notifications',[])) if result['active'] and 'updates' in result['entitlements'] and result['notifications_checked'] else []
             update = reply.get("update")
             if result["active"] and "updates" in result["entitlements"] and result["updates_checked"] and isinstance(update, dict):
                 version, channel, notes, url = (update.get(k, "") for k in ("version", "channel", "notes", "url"))
@@ -167,7 +172,7 @@ class SupporterClient:
                         and channel in ("public", "early") and isinstance(notes, str) and len(notes) <= 5000):
                     if not isinstance(url, str) or not url.startswith("https://github.com/notepower2k1/CapCap/releases/download/"):
                         url = ""
-                    result["update"] = {"version": version, "channel": channel, "notes": notes, "url": url if channel == "public" else ""}
+                    result["update"] = {"version": version, "channel": channel, "notes": notes, "url": url if channel == "public" else "",'created_at':str(update.get('created_at',''))[:40]}
             return result
         except (KeyError, ValueError, TypeError, AttributeError):
             raise SupporterError("INVALID_RESPONSE", "Invalid activation response.") from None
@@ -180,7 +185,7 @@ class SupporterClient:
                 result["configured"] = bool(state.get("credential"))
                 result["verified"] = False
                 result["entitlements"] = []  # Online grants always require server verification.
-                result.update(update=None, updates_checked=False)
+                result.update(update=None, updates_checked=False,notifications=[],notifications_checked=False)
                 if result.get("expires_at"):
                     expiry = datetime.fromisoformat(result["expires_at"].replace("Z", "+00:00"))
                     if expiry <= datetime.now(timezone.utc):
@@ -205,10 +210,10 @@ class SupporterClient:
             reply = self._clean_reply(self.transport("activate", {"key": key, "device_id": device_id,
                 "device_secret": pending["secret"], "app_version": APP_VERSION, "check_updates": True}), device_id)
             state["credential"] = f"CCDV.{reply['id']}.{pending['secret']}"
-            state["status"] = reply
+            state["status"] = {k:v for k,v in reply.items() if k not in ('update','notifications')}
             state.pop("pending", None)
             self.store.save(state)
-            return reply | {"configured": True, "verified": True}
+            return reply | {"configured": True, "verified": True,'notification_reads':self._notification_reads(state,reply['id'])}
 
     def refresh(self):
         with self._lock:
@@ -217,9 +222,27 @@ class SupporterClient:
             if not token:
                 return {"configured": False, "active": False, "status": "unconfigured", "verified": False}
             reply = self._clean_reply(self.transport("status", {"device_id": state["device_id"], "app_version": APP_VERSION, "check_updates": True}, token), state["device_id"])
-            state["status"] = reply
+            state["status"] = {k:v for k,v in reply.items() if k not in ('update','notifications')}
             self.store.save(state)
-            return reply | {"configured": True, "verified": True}
+            return reply | {"configured": True, "verified": True,'notification_reads':self._notification_reads(state,reply['id'])}
+
+    @staticmethod
+    def _notification_reads(state, key_id):
+        return dict(state.get('notification_reads') or {}) if state.get('notification_read_for')==key_id else {}
+
+    def mark_notifications_read(self, status, identifiers):
+        from .app_notifications import notification_items
+        with self._lock:
+            state=self._state()
+            if status.get('id')!=state.get('status',{}).get('id'):raise SupporterError('INVALID_DEVICE_SESSION')
+            reads=self._notification_reads(state,status['id'])
+            for item in notification_items(status):
+                if item['id'] in identifiers:
+                    reads.pop(item['id'],None);reads[item['id']]=item['fingerprint']
+            reads=dict(list(reads.items())[-200:])
+            state.update(notification_read_for=status['id'],notification_reads=reads)
+            self.store.save(state)
+            return status|{'notification_reads':reads}
 
     def forget(self):
         with self._lock:
@@ -236,7 +259,7 @@ class SupporterClient:
                 raise SupporterError("SUPPORTER_REQUIRED")
             hidden = environment_secrets() + [token, state.get('pending', {}).get('key', ''), state.get('pending', {}).get('secret', '')]
             data = {}
-            for name,limit,required in [('subject',160,True),('description',6000,True),('contact',160,False),('log_text',MAX_LOG_BYTES,True)]:
+            for name,limit,required in [('subject',160,True),('description',6000,True),('contact',160,False),('log_text',MAX_LOG_BYTES,False)]:
                 value = report.get(name, '')
                 if not isinstance(value,str) or len(value)>limit or (required and not value.strip()):
                     raise SupporterError('INVALID_REPORT')

@@ -63,11 +63,10 @@ class SupporterDialog(QDialog):
         form.addRow(text("Installation", "Bản cài đặt"), self.device_label)
         form.addRow("Key", self.key_hint)
         root.addWidget(status_box)
-        from ui.views.supporter_updates import SupporterUpdateNotice
+        from ui.views.notification_center import NotificationBell
         self.update_status = QLabel()
         self.update_status.setWordWrap(True)
-        root.addWidget(self.update_status)
-        root.addWidget(SupporterUpdateNotice(controller, self))
+        info_row=QHBoxLayout();info_row.addWidget(self.update_status,1);info_row.addWidget(NotificationBell(controller,self));root.addLayout(info_row)
         self.key_input = QLineEdit()
         self.key_input.setObjectName("supporterKeyInput")
         self.key_input.setPlaceholderText("CCSP-…")
