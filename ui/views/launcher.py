@@ -560,12 +560,13 @@ class LauncherWindow(QDialog):
 
         self._build_ui()
         self._build_processing_modes()
-        from ui.controllers.supporter_controller import SupporterController
-        self._supporter_controller = SupporterController(self)
+        from ui.controllers.supporter_controller import application_supporter_controller
+        from ui.views.supporter_updates import SupporterUpdateNotice
+        self._supporter_controller = application_supporter_controller()
         self._supporter_controller.changed.connect(self._update_supporter_badge)
         self._update_supporter_badge(self._supporter_controller.status)
-        if self._supporter_controller.status.get("configured"):
-            QTimer.singleShot(0, lambda: self._supporter_controller.run("refresh"))
+        self._supporter_update_notice = SupporterUpdateNotice(self._supporter_controller, self)
+        self.layout().insertWidget(1, self._supporter_update_notice)
         # Leave room for mode selection and the queue toolbar/table. Clamp the
         # default to the usable desktop so smaller laptop screens still fit.
         screen=self.screen()
@@ -1001,6 +1002,7 @@ class LauncherWindow(QDialog):
         self.about_btn.setText(t("About / Help"))
         if hasattr(self, "_supporter_controller"):
             self._update_supporter_badge(self._supporter_controller.status)
+            self._supporter_update_notice.render(self._supporter_controller.status)
         self.section_label.setText(t("Recent Projects"))
         self.empty_label.setText(t('No recent projects. Click "+ New Project" to start.'))
         self.loading_title.setText(t("Opening Project..."))

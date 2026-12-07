@@ -63,6 +63,11 @@ class SupporterDialog(QDialog):
         form.addRow(text("Installation", "Bản cài đặt"), self.device_label)
         form.addRow("Key", self.key_hint)
         root.addWidget(status_box)
+        from ui.views.supporter_updates import SupporterUpdateNotice
+        self.update_status = QLabel()
+        self.update_status.setWordWrap(True)
+        root.addWidget(self.update_status)
+        root.addWidget(SupporterUpdateNotice(controller, self))
         self.key_input = QLineEdit()
         self.key_input.setObjectName("supporterKeyInput")
         self.key_input.setPlaceholderText("CCSP-…")
@@ -98,6 +103,9 @@ class SupporterDialog(QDialog):
         close = QPushButton(text("Close", "Đóng"))
         close.clicked.connect(self.close)
         footer.addWidget(website)
+        from ui.views.support_report_dialog import SupportReportButton
+        self.support_button = SupportReportButton(self, controller=controller, compact=True)
+        footer.addWidget(self.support_button)
         footer.addStretch()
         footer.addWidget(close)
         root.addLayout(footer)
@@ -126,6 +134,13 @@ class SupporterDialog(QDialog):
         self.device_label.setText(status.get("device_id") or "—")
         self.key_hint.setText(status.get("key_hint") or "—")
         error = status.get("error_code")
+        from services.supporter_client import APP_VERSION
+        info = text("Installed version: ", "Phiên bản đang dùng: ") + APP_VERSION
+        if status.get("verified") and status.get("active") and "updates" in status.get("entitlements", []):
+            info += text(" · No newer release.", " · Chưa có bản mới hơn.") if status.get("updates_checked") and not status.get("update") else ""
+            if not status.get("updates_checked"):
+                info += text(" · Update check unavailable. Refresh to retry.", " · Chưa kiểm tra được cập nhật. Nhấn Làm mới để thử lại.")
+        self.update_status.setText(info)
         self.message.setText(text(*ERRORS.get(error, ("Service unavailable. Please try again.", "Dịch vụ chưa sẵn sàng. Vui lòng thử lại."))) if error else "")
         self.message.setVisible(bool(error))
         busy = status.get("busy", False)

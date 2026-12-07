@@ -68,6 +68,9 @@ def _build_header_bar(gui):
     layout.setSpacing(12)
     gui.header_bar = header
     gui.header_layout = layout
+    from ui.controllers.supporter_controller import application_supporter_controller
+    from ui.views.supporter_updates import SupporterUpdateButton
+    gui.supporter_update_button = SupporterUpdateButton(application_supporter_controller(), header)
 
     logo_label = QLabel()
     logo_label.setFixedSize(34, 34)
@@ -92,6 +95,7 @@ def _build_header_bar(gui):
     gui.project_title_label = QLabel("Project: No video selected")
     gui.project_title_label.setObjectName("statusHeadline")
     layout.addWidget(gui.project_title_label, 1)
+    layout.addWidget(gui.supporter_update_button)
     gui.run_all_btn.setMinimumHeight(42)
     layout.addWidget(gui.run_all_btn)
     gui.export_btn.setObjectName("secondaryActionBtn")

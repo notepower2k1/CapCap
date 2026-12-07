@@ -1,6 +1,7 @@
 """Background key operations shared by launcher and Supporter dialog."""
 import threading
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, Signal, Slot, QTimer
+from PySide6.QtWidgets import QApplication
 from services.supporter_client import supporter_client, SupporterError
 
 
@@ -21,7 +22,6 @@ class SupporterController(QObject):
         self.busy = True
         self.status = self.status | {"busy": True, "error_code": None}
         self.changed.emit(dict(self.status))
-
         def work():
             try:
                 result = (getattr(self.client, action)(*args), None)
@@ -49,3 +49,17 @@ class SupporterController(QObject):
                 self.status.update(active=False, status="invalid", entitlements=[])
         self.status["busy"] = False
         self.changed.emit(dict(self.status))
+
+
+def application_supporter_controller():
+    """Keep one verification/result alive when switching launcher and editor."""
+    app = QApplication.instance()
+    if app is None:
+        raise RuntimeError("A QApplication is required")
+    controller = getattr(app, "_capcap_supporter_controller", None)
+    if controller is None:
+        controller = SupporterController(app)
+        app._capcap_supporter_controller = controller
+        if controller.status.get("configured"):
+            QTimer.singleShot(0, lambda: controller.run("refresh"))
+    return controller

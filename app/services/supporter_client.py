@@ -125,7 +125,7 @@ class SupporterClient:
         if token:
             headers["Authorization"] = "Bearer " + token
         request = urllib.request.Request(self.endpoint + "/api/licenses/" + path,
-                                         data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+                                         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
         try:
             with urllib.request.build_opener(_NoRedirect).open(request, timeout=8) as response:
                 result = json.loads(response.read(32769).decode("utf-8"))
@@ -154,9 +154,21 @@ class SupporterClient:
             expiry = datetime.fromisoformat(reply["expires_at"].replace("Z", "+00:00"))
             if expiry.tzinfo is None:
                 raise ValueError("Timezone required")
-            return {key: reply.get(key) for key in
+            result = {key: reply.get(key) for key in
                     ("id", "key_hint", "label", "source", "active", "status", "activated_at", "expires_at", "device_id", "server_time")} | {
                         "entitlements": [item for item in reply.get("entitlements", []) if item in ENTITLEMENTS]}
+            result["updates_checked"] = reply.get("updates_checked") is True
+            result["update"] = None
+            update = reply.get("update")
+            if result["active"] and "updates" in result["entitlements"] and result["updates_checked"] and isinstance(update, dict):
+                version, channel, notes, url = (update.get(k, "") for k in ("version", "channel", "notes", "url"))
+                if (isinstance(version, str) and len(version) <= 40 and version != APP_VERSION
+                        and re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?", version)
+                        and channel in ("public", "early") and isinstance(notes, str) and len(notes) <= 5000):
+                    if not isinstance(url, str) or not url.startswith("https://github.com/notepower2k1/CapCap/releases/download/"):
+                        url = ""
+                    result["update"] = {"version": version, "channel": channel, "notes": notes, "url": url if channel == "public" else ""}
+            return result
         except (KeyError, ValueError, TypeError, AttributeError):
             raise SupporterError("INVALID_RESPONSE", "Invalid activation response.") from None
 
@@ -168,6 +180,7 @@ class SupporterClient:
                 result["configured"] = bool(state.get("credential"))
                 result["verified"] = False
                 result["entitlements"] = []  # Online grants always require server verification.
+                result.update(update=None, updates_checked=False)
                 if result.get("expires_at"):
                     expiry = datetime.fromisoformat(result["expires_at"].replace("Z", "+00:00"))
                     if expiry <= datetime.now(timezone.utc):
@@ -190,7 +203,7 @@ class SupporterClient:
             # Save BEFORE the HTTP request: even a lost response can be retried safely.
             self.store.save(state)
             reply = self._clean_reply(self.transport("activate", {"key": key, "device_id": device_id,
-                "device_secret": pending["secret"], "app_version": APP_VERSION}), device_id)
+                "device_secret": pending["secret"], "app_version": APP_VERSION, "check_updates": True}), device_id)
             state["credential"] = f"CCDV.{reply['id']}.{pending['secret']}"
             state["status"] = reply
             state.pop("pending", None)
@@ -203,7 +216,7 @@ class SupporterClient:
             token = state.get("credential")
             if not token:
                 return {"configured": False, "active": False, "status": "unconfigured", "verified": False}
-            reply = self._clean_reply(self.transport("status", {"device_id": state["device_id"], "app_version": APP_VERSION}, token), state["device_id"])
+            reply = self._clean_reply(self.transport("status", {"device_id": state["device_id"], "app_version": APP_VERSION, "check_updates": True}, token), state["device_id"])
             state["status"] = reply
             self.store.save(state)
             return reply | {"configured": True, "verified": True}
@@ -213,6 +226,32 @@ class SupporterClient:
             state = self._state()
             self.store.save({"endpoint": self.endpoint, "device_id": state.get("device_id") or str(uuid.uuid4())})
         return {"configured": False, "active": False, "status": "unconfigured", "verified": False}
+
+    def send_support_report(self, report):
+        from .support_logs import redact_log, environment_secrets, MAX_LOG_BYTES
+        with self._lock:
+            state = self._state()
+            token = state.get("credential")
+            if not token:
+                raise SupporterError("SUPPORTER_REQUIRED")
+            hidden = environment_secrets() + [token, state.get('pending', {}).get('key', ''), state.get('pending', {}).get('secret', '')]
+            data = {}
+            for name,limit,required in [('subject',160,True),('description',6000,True),('contact',160,False),('log_text',MAX_LOG_BYTES,True)]:
+                value = report.get(name, '')
+                if not isinstance(value,str) or len(value)>limit or (required and not value.strip()):
+                    raise SupporterError('INVALID_REPORT')
+                data[name] = redact_log(value.strip(), hidden)
+            if len(data['log_text'].encode('utf-8'))>MAX_LOG_BYTES:
+                raise SupporterError('REPORT_TOO_LARGE')
+            try:
+                uuid.UUID(report['id'])
+            except (KeyError,ValueError,TypeError,AttributeError):
+                raise SupporterError('INVALID_REPORT') from None
+            data.update(id=report['id'], device_id=state['device_id'], app_version=APP_VERSION)
+            result = self.transport('support', data, token)
+            if result.get('id') != report['id']:
+                raise SupporterError('INVALID_RESPONSE')
+            return result
 
 
 _client = None

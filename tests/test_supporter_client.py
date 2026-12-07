@@ -152,6 +152,26 @@ class SupporterClientTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_update_metadata_requires_verified_grants_and_cannot_open_arbitrary_urls(self):
+        store = MemoryStore()
+        def transport(path, payload, token=''):
+            self.assertTrue(payload['check_updates'])
+            return reply(payload, updates_checked=True, update={'version':'9.3.1','channel':'public',
+                'notes':'Release notes', 'url':'https://evil.invalid/setup.exe'})
+        client = SupporterClient(store=store, transport=transport)
+        status = client.activate(KEY)
+        self.assertTrue(status['updates_checked'])
+        self.assertEqual(status['update']['url'], '')
+        self.assertEqual(status['update']['version'], '9.3.1')
+        self.assertIsNone(client.cached_status()['update'])
+        self.assertFalse(client.cached_status()['updates_checked'])
+        device_id = store.data['device_id']
+        data = reply({'device_id':device_id}, updates_checked=True, update=status['update'])
+        for override in ({'active':False}, {'entitlements':[]}, {'updates_checked':False}):
+            self.assertIsNone(client._clean_reply(data | override, device_id)['update'])
+        private = data | {'update': status['update'] | {'channel':'early','url':'https://github.com/notepower2k1/CapCap/releases/download/test/file.exe'}}
+        self.assertEqual(client._clean_reply(private, device_id)['update']['url'], '')
+
 
 class SupporterUiTests(unittest.TestCase):
     @classmethod
@@ -194,6 +214,59 @@ class SupporterUiTests(unittest.TestCase):
             dialog.close()
             dialog.deleteLater()
         controller.deleteLater()
+
+    def test_both_update_views_share_the_verified_result_and_clear_on_revocation_or_offline(self):
+        from ui.controllers.supporter_controller import SupporterController
+        from ui.views.supporter_updates import SupporterUpdateNotice, SupporterUpdateButton, UpdateDialog
+        from PySide6.QtWidgets import QPlainTextEdit
+        client = SupporterClient(store=MemoryStore(), transport=lambda *args: self.fail('Rendering must not call the API'))
+        controller = SupporterController(client=client)
+        banner = SupporterUpdateNotice(controller)
+        editor_button = SupporterUpdateButton(controller)
+        self.assertTrue(banner.isHidden())
+        self.assertTrue(editor_button.isHidden())
+        update = {'version':'9.3.1','channel':'public','notes':'<script>plain release notes</script>',
+                  'url':'https://github.com/notepower2k1/CapCap/releases/download/v9.3.1/setup.exe'}
+        active = {'active':True,'verified':True,'entitlements':['updates'],'update':update}
+        controller.status = active
+        controller.changed.emit(active)
+        self.assertFalse(banner.isHidden())
+        self.assertFalse(editor_button.isHidden())
+        self.assertIn('9.3.1', banner.label.text())
+        dialog = UpdateDialog(update)
+        self.assertEqual(dialog.findChild(QPlainTextEdit).toPlainText(), update['notes'])
+        banner.dismiss.click()
+        controller.changed.emit(active)
+        self.assertTrue(banner.isHidden())
+        self.assertFalse(editor_button.isHidden(), 'Hiding the banner does not remove the editor update action')
+        for status in (active | {'verified':False}, active | {'active':False}, active | {'entitlements':[]}):
+            controller.changed.emit(status)
+            self.assertTrue(banner.isHidden())
+            self.assertTrue(editor_button.isHidden())
+        for widget in (banner, editor_button, dialog):
+            widget.close()
+            widget.deleteLater()
+        controller.deleteLater()
+
+    def test_launcher_and_editor_reuse_one_application_controller(self):
+        from ui.controllers.supporter_controller import application_supporter_controller, SupporterController
+        prior = getattr(self.app, '_capcap_supporter_controller', None)
+        if hasattr(self.app, '_capcap_supporter_controller'):
+            del self.app._capcap_supporter_controller
+        try:
+            with patch('ui.controllers.supporter_controller.supporter_client', return_value=SupporterClient(store=MemoryStore())) as factory:
+                first = application_supporter_controller()
+                second = application_supporter_controller()
+                self.assertIs(first, second)
+                self.assertIs(first.parent(), self.app)
+                factory.assert_called_once()
+                self.assertIsInstance(first, SupporterController)
+        finally:
+            controller = self.app._capcap_supporter_controller
+            del self.app._capcap_supporter_controller
+            controller.deleteLater()
+            if prior is not None:
+                self.app._capcap_supporter_controller = prior
 
 
 if __name__ == "__main__":

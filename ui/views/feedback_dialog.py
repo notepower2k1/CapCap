@@ -146,6 +146,10 @@ def show_feedback_dialog(gui):
 
     layout.addWidget(bug_card)
 
+    from ui.views.support_report_dialog import SupportReportButton
+    priority_button = SupportReportButton(dialog, log_source=gui)
+    layout.addWidget(priority_button)
+
     # Card 2: Đề xuất chức năng mới (Feature Request)
     feat_card = QFrame(dialog)
     feat_card.setProperty("frameClass", "feedbackCard")
