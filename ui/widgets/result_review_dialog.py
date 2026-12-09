@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QHBoxLayou
     QLabel, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget)
 from i18n import t
 from ui.controllers.subtitle_shortening_controller import can_shorten
+from ui.help import bind_help, create_help_button
 
 CATEGORIES = {"subtitles": "Subtitles", "voice": "Voice", "layers": "Visual layers", "resources": "Resources"}
 LEVELS = {"attention": "Needs review", "suggestion": "Suggestion"}
@@ -93,6 +94,7 @@ class ResultReviewDialog(QDialog):
     def __init__(self, controller):
         super().__init__(controller.gui)
         self.controller = controller
+        bind_help(self, "result_review.dialog")
         self.setWindowTitle(t("Result assessment"))
         self.setModal(False)
         self.setWindowModality(Qt.NonModal)
@@ -125,6 +127,7 @@ class ResultReviewDialog(QDialog):
         self.cancel_button = QPushButton(t("Cancel"))
         self.cancel_button.clicked.connect(controller.cancel)
         actions.addWidget(self.cancel_button)
+        actions.addWidget(create_help_button(self, "result_review.dialog"))
         layout.addLayout(actions)
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
@@ -153,6 +156,7 @@ class ResultReviewDialog(QDialog):
         self.go_button.clicked.connect(self.go_selected)
         detail_layout.addWidget(self.go_button)
         self.shorten_button = QPushButton(t("Shorten with AI"))
+        bind_help(self.shorten_button, "subtitle_shortening.dialog")
         self.shorten_button.clicked.connect(lambda: controller.shortening.open(self.selected_items()))
         detail_layout.addWidget(self.shorten_button)
         split.addWidget(detail)

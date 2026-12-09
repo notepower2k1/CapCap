@@ -2265,6 +2265,24 @@ VI_TRANSLATIONS: dict[str, str] = {
     "ChatGPT Web": "ChatGPT Web",
     "Gemini Web": "Gemini Web",
     "Google Gemini Web": "Google Gemini Web",
+    "Guide": "Hướng dẫn",
+    "CapCap Guide": "Hướng dẫn CapCap",
+    "Quick Start": "Bắt đầu nhanh",
+    "Quick Start (5 Steps)": "Bắt đầu nhanh (5 bước)",
+    "Inspect UI (Shift+F1)": "Soi giao diện (Shift+F1)",
+    "Locate on screen": "Chỉ vị trí",
+    "When to use": "Khi nào nên dùng",
+    "Basic steps": "Thao tác cơ bản",
+    "Important notes": "Lưu ý dễ nhầm",
+    "Related controls": "Điều khiển liên quan",
+    "Full Guide": "Xem đầy đủ",
+    "Video Tutorials": "Video hướng dẫn",
+    "Help Guide (F1)": "Hướng dẫn sử dụng (F1)",
+    "Guide (F1) · Shift+F1 to inspect controls": "Hướng dẫn (F1) · Shift+F1 để soi từng nút",
+    "Search features, buttons, popups...": "Tìm tính năng, nút, popup...",
+    "Inspect Mode: Click any highlighted item for help · Esc to exit": "Chế độ soi: Click vào vùng sáng để xem hướng dẫn · Nhấn Esc để thoát",
+    "Interactive Guide": "Hướng dẫn trực quan",
+    "Not visible in current view": "Mục này đang nằm ở cửa sổ hoặc chế độ khác",
 }
 
 
@@ -2460,6 +2478,11 @@ def set_language(value: Any, settings=None) -> str:
                 except Exception:
                     pass
     except ImportError:
+        pass
+    try:
+        if "ui.help" in sys.modules:
+            sys.modules["ui.help"].refresh_help_language()
+    except Exception:
         pass
     return language
 

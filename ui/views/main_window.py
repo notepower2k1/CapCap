@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, Q
 from .advanced_tabs import build_advanced_group
 from .preview_panel import build_preview_panel
 from .start_panel import build_start_group
+from ui.help import bind_help, create_help_button, open_help, start_inspect_mode
 from ui.i18n import t
 
 
@@ -57,6 +58,7 @@ def build_main_window_ui(gui):
     # The first show event only finalizes geometry that Qt cannot know until
     # the window has a real viewport.
     gui.prepare_responsive_layout()
+    bind_help(gui, "editor.window")
 
 
 def _build_header_bar(gui):
@@ -71,6 +73,7 @@ def _build_header_bar(gui):
     from ui.controllers.supporter_controller import application_supporter_controller
     from ui.views.notification_center import NotificationBell
     gui.notification_bell = NotificationBell(application_supporter_controller(), header)
+    bind_help(gui.notification_bell, "launcher.notifications")
 
     logo_label = QLabel()
     logo_label.setFixedSize(34, 34)
@@ -151,8 +154,20 @@ def _build_header_bar(gui):
     gui.settings_action.triggered.connect(gui.open_model_settings_dialog)
     gui.feedback_action = more_menu.addAction("Feedback")
     gui.feedback_action.triggered.connect(gui.open_feedback_dialog)
+    more_menu.addSeparator()
+    gui.help_guide_action = more_menu.addAction(t("Help Guide (F1)"))
+    gui.help_guide_action.triggered.connect(lambda: open_help(None, context_widget=gui))
+    gui.inspect_ui_action = more_menu.addAction(t("Inspect UI (Shift+F1)"))
+    gui.inspect_ui_action.triggered.connect(lambda: start_inspect_mode(gui))
     gui.more_actions_btn.setMenu(more_menu)
     layout.addWidget(gui.more_actions_btn)
+    gui.help_btn = create_help_button(header, "editor.window", compact=False)
+    gui.help_btn.setFixedSize(42, 42)
+    layout.addWidget(gui.help_btn)
+    bind_help(gui.run_all_btn, "editor.run_all")
+    bind_help(gui.export_btn, "editor.export")
+    bind_help(gui.preview_5s_btn, "editor.preview_5s")
+    bind_help(gui.more_actions_btn, "editor.more_menu")
     gui.titlebar_min_btn = None
     gui.titlebar_close_btn = None
     return header

@@ -298,6 +298,10 @@ except ImportError:
 
 
 def launch_editor_for_video(target_video: str, runtime_logs=None) -> VideoTranslatorGUI:
+    app_instance = QApplication.instance()
+    if app_instance is not None:
+        from ui.help import install_help_system
+        install_help_system(app_instance)
     from editor_factory import create_editor
     win = create_editor()
     if runtime_logs is not None:
@@ -329,6 +333,9 @@ if __name__ == "__main__":
         app.setWindowIcon(build_contrasting_window_icon(app_icon_path, is_dark_bg=False))
         # Install global filter ensuring all popups and dialogs automatically display the black icon
         install_dialog_icon_filter(app, app_icon_path)
+
+    from ui.help import install_help_system
+    install_help_system(app)
 
     from views.launcher import show_launcher, LauncherWindow
 

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 from language_support import SENSEVOICE_LANGUAGES
 from runtime_paths import models_path
+from ui.help import bind_help, create_help_button
 from ui.i18n import t
 from utils.capcut_notice import watch_capcut_selection
 from utils.file_dialog_utils import open_folder as open_folder_impl
@@ -68,6 +69,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     dialog.setMinimumWidth(600)
     dialog.setMinimumHeight(460)
     dialog.resize(650, 560)
+    bind_help(dialog, "settings.dialog")
     dialog.setStyleSheet(
         """
             QDialog {
@@ -710,6 +712,8 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     open_voices_folder_btn = QPushButton(t("Open Voices Folder"), dialog)
     button_row.addWidget(manage_resources_btn)
     button_row.addWidget(open_voices_folder_btn)
+    help_btn = create_help_button(dialog, "settings.dialog")
+    button_row.addWidget(help_btn)
     button_row.addStretch(1)
     cancel_btn = QPushButton(t("Cancel"), dialog)
     save_btn = QPushButton(t("Save"), dialog)

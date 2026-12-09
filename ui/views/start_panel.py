@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 from widgets.spin_boxes import ReliableDoubleSpinBox, ReliableSpinBox
 from utils.capcut_notice import watch_capcut_selection
+from ui.help import bind_help
 
 try:
     from i18n import current_source_text, t
@@ -354,6 +355,10 @@ def build_start_group(gui, left_layout):
     _add_tab(t("Summary"), 7, "summary")
     _add_tab(t("Result assessment"), 8, "review")
     _add_tab("Advanced", 9, "advanced")
+    for page_key, tab_btn in gui.workflow_tab_buttons.items():
+        bind_help(tab_btn, f"editor.tab_{page_key}")
+    for page_key, container in gui.workflow_page_containers.items():
+        bind_help(container, f"editor.tab_{page_key}")
     gui.show_progress_btn = QPushButton("Show Progress")
     gui.show_progress_btn.clicked.connect(gui.show_active_progress_dialog)
     gui.show_progress_btn.setVisible(False)
@@ -444,6 +449,8 @@ def build_start_group(gui, left_layout):
 
     output_layout.addWidget(audio_cleanup_card)
     characters_layout.addWidget(gui.character_controller.build_panel())
+    if getattr(gui.character_controller, "series_button", None) is not None:
+        bind_help(gui.character_controller.series_button, "series_memory.dialog")
 
     if hasattr(gui, "update_speaker_diarization_availability"):
         gui.update_speaker_diarization_availability()
@@ -1059,6 +1066,8 @@ def build_start_group(gui, left_layout):
     gui.video_summary_controller = VideoSummaryController(gui, summary_page, summary_layout)
     from ui.controllers.result_review_controller import ResultReviewController
     gui.result_review_controller = ResultReviewController(gui, review_layout)
+    if getattr(gui.result_review_controller, "details_button", None) is not None:
+        bind_help(gui.result_review_controller.details_button, "result_review.dialog")
 
     for page in pages:
         if page is not summary_page:

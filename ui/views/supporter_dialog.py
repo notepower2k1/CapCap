@@ -3,6 +3,7 @@ from datetime import datetime
 from PySide6.QtCore import Qt, Slot, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QMessageBox, QGroupBox, QFormLayout
+from ui.help import bind_help, create_help_button
 from ui.i18n import get_language
 
 
@@ -42,9 +43,13 @@ class SupporterDialog(QDialog):
         """)
         root = QVBoxLayout(self)
         root.setSpacing(14)
+        bind_help(self, "supporter.dialog")
+        heading_row = QHBoxLayout()
         heading = QLabel("CapCap Supporter")
         heading.setStyleSheet("font-size:20px; font-weight:700; color:#6ee7d6;")
-        root.addWidget(heading)
+        heading_row.addWidget(heading, 1)
+        heading_row.addWidget(create_help_button(self, "supporter.dialog"))
+        root.addLayout(heading_row)
         description = QLabel(text("Activate the key supplied by the administrator. Its duration starts on the first successful activation.",
                                   "Nhập key do admin cấp. Thời hạn bắt đầu từ lần kích hoạt thành công đầu tiên."))
         description.setWordWrap(True)

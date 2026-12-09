@@ -3,6 +3,7 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QHeaderView,
     QLabel, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget)
 from i18n import t
+from ui.help import bind_help, create_help_button
 from ui.widgets.translation_progress_dialog import provider_label
 
 
@@ -67,6 +68,7 @@ class SubtitleShorteningDialog(QDialog):
     def __init__(self, owner, cues, provider):
         super().__init__(owner.gui)
         self.owner = owner
+        bind_help(self, "subtitle_shortening.dialog")
         self.setWindowTitle(t("Shorten subtitles with AI"))
         self.setModal(False)
         available = self.screen().availableGeometry()
@@ -135,6 +137,7 @@ class SubtitleShorteningDialog(QDialog):
         close = QPushButton(t("Close"))
         close.clicked.connect(self.close)
         actions.addWidget(close)
+        actions.addWidget(create_help_button(self, "subtitle_shortening.dialog"))
         layout.addLayout(actions)
         self.table.selectionModel().currentChanged.connect(self.selection_changed)
         self.model.dataChanged.connect(self.selection_changed)

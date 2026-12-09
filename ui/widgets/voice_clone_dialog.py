@@ -25,6 +25,8 @@ try:
 except ImportError:
     from ui.i18n import t
 
+from ui.help import bind_help, create_help_button
+
 
 class CreateVoiceCloneDialog(QDialog):
     """Modal dialog allowing users to create and save a new clone voice."""
@@ -60,14 +62,18 @@ class CreateVoiceCloneDialog(QDialog):
         self._winsound_active = False
 
     def _init_ui(self):
+        bind_help(self, "voice_clone.dialog")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(14)
 
         # Header
+        header_row = QHBoxLayout()
         header_title = QLabel("Clone Voice from Audio Sample")
         header_title.setObjectName("dialogTitle")
-        layout.addWidget(header_title)
+        header_row.addWidget(header_title, 1)
+        header_row.addWidget(create_help_button(self, "voice_clone.dialog"))
+        layout.addLayout(header_row)
 
         header_desc = QLabel(
             t("Provide a short reference audio sample (3 - 15s) and its matching transcript.")

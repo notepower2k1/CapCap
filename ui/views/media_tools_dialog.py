@@ -50,6 +50,8 @@ try:
 except ImportError:
     from ui.i18n import localize_widget_tree, t
 
+from ui.help import bind_help, create_help_button
+
 try:
     from runtime_paths import bin_path, subprocess_hidden_kwargs
 except ImportError:
@@ -552,6 +554,7 @@ class MediaToolsDialog(QDialog):
         self.setMinimumSize(820, 680)
         self.resize(840, 700)
         self.setStyleSheet(DIALOG_STYLE)
+        bind_help(self, "media_tools.dialog")
 
         self._worker: _MediaToolWorker | None = None
         self._last_output_location: str = ""
@@ -570,6 +573,7 @@ class MediaToolsDialog(QDialog):
         header_sub.setStyleSheet("font-size: 12px; color: #8ea3bf; margin-left: 8px;")
         header_layout.addWidget(header_sub)
         header_layout.addStretch()
+        header_layout.addWidget(create_help_button(self, "media_tools.dialog"))
         main_layout.addLayout(header_layout)
 
         # Tab Widget

@@ -6,6 +6,7 @@ from services.processing_queue import ProcessingQueue,editor_busy,acquire,releas
 from services.project_service import ProjectService
 from worker_adapters.queue_workers import QueueRunner
 from i18n import t
+from ui.help import bind_help
 
 
 class QueuePanel(QWidget):
@@ -74,6 +75,14 @@ class QueuePanel(QWidget):
         layout.addLayout(run)
         layout.addWidget(self.status)
         self.table.itemSelectionChanged.connect(self._update_export_button)
+        bind_help(self, "launcher.queue_panel")
+        bind_help(self.buttons["Configure"], "launcher.queue_configure")
+        bind_help(self.buttons["Open in Quality"], "launcher.queue_open_quality")
+        bind_help(self.auto_export_checkbox, "launcher.queue_auto_export")
+        bind_help(self.buttons["Start queue"], "launcher.queue_start")
+        bind_help(self.buttons["Export selected videos"], "launcher.queue_export_selected")
+        bind_help(self.buttons["Stop after current video"], "launcher.queue_stop")
+        bind_help(self.buttons["Stop now"], "launcher.queue_stop")
         self.refresh()
 
     def selected(self):

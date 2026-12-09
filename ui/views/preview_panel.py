@@ -30,6 +30,7 @@ from runtime_paths import asset_path
 from widgets import MpvVideoView, VideoView
 from utils.icon_utils import load_icon
 from utils.media_backend import is_mpv_backend_available
+from ui.help import bind_help
 
 try:
     import shiboken6
@@ -2708,5 +2709,17 @@ def build_preview_panel(gui):
     initial_mode = getattr(gui, "_workspace_layout_mode", "landscape")
     if initial_mode == "portrait":
         apply_workspace_layout_mode(gui, "portrait")
+
+    bind_help(gui.preview_card, "editor.preview_tools")
+    bind_help(gui.preview_blur_group_widget, "editor.preview_tools")
+    bind_help(gui.blur_add_btn, "editor.preview_tools")
+    bind_help(gui.add_logo_btn, "editor.preview_tools")
+    bind_help(gui.add_mask_btn, "editor.preview_tools")
+    bind_help(gui.add_text_btn, "editor.preview_tools")
+    bind_help(gui.add_background_btn, "editor.preview_tools")
+    bind_help(gui.ocr_region_btn, "editor.preview_tools")
+    bind_help(gui.ocr_translator_btn, "editor.preview_tools")
+    bind_help(gui.timeline, "editor.timeline")
+    bind_help(gui.inspector_stack, "editor.inspector")
 
     return right_panel

@@ -36,6 +36,8 @@ try:
 except ImportError:
     from ui.i18n import get_language, language_items, localize_widget_tree, set_language, t
 
+from ui.help import bind_help, create_help_button, open_help
+
 
 
 def _recent_projects_path():
@@ -735,7 +737,11 @@ class LauncherWindow(QDialog):
         action_row_one.addWidget(self.import_project_btn)
         from ui.views.notification_center import NotificationBell
         self.notification_bell=NotificationBell(self._supporter_controller,self)
+        bind_help(self.notification_bell, "launcher.notifications")
         action_row_one.addWidget(self.notification_bell)
+        self.help_btn = create_help_button(self, "launcher.window", compact=False)
+        self.help_btn.setFixedSize(44, 44)
+        action_row_one.addWidget(self.help_btn)
 
         self.split_btn = QPushButton(t("Media Tools"))
         self.split_btn.setToolTip(t("Split video, merge videos, separate or mux audio & video"))
@@ -866,6 +872,7 @@ class LauncherWindow(QDialog):
         self.supporter_btn.setMinimumHeight(32)
         self.supporter_btn.setStyleSheet("QPushButton {color:#6ee7d6; background:#142638; border:1px solid #34506f; border-radius:6px; padding:5px 14px;}")
         self.supporter_btn.clicked.connect(self._on_supporter)
+        bind_help(self.supporter_btn, "launcher.supporter")
         footer_row.addWidget(self.supporter_btn)
         footer_row.addStretch()
         self._footer_version_label = QLabel("Version 9.3.0")
@@ -929,6 +936,15 @@ class LauncherWindow(QDialog):
         loading_center_layout.addStretch(1)
         self.loading_container.hide()
         root.addWidget(self.loading_container, 1)
+        bind_help(self, "launcher.window")
+        bind_help(self.cpu_btn, "launcher.device_mode")
+        bind_help(self.gpu_btn, "launcher.device_mode")
+        bind_help(self.new_btn, "launcher.new_project")
+        bind_help(self.import_project_btn, "launcher.import_project")
+        bind_help(self.split_btn, "launcher.media_tools")
+        bind_help(self.resource_btn, "launcher.resources")
+        bind_help(self.clean_video_btn, "launcher.clean_data")
+        bind_help(self.open_project_btn, "launcher.open_folder")
         self._retranslate_ui()
 
     def _on_language_changed(self, index: int):
@@ -948,6 +964,7 @@ class LauncherWindow(QDialog):
         self.ui_mode_combo.addItem(t("Performance — video queue"),"performance")
         selected = settings.value("ui_work_mode","quality")
         self.ui_mode_combo.setCurrentIndex(max(0,self.ui_mode_combo.findData(selected)))
+        bind_help(self.ui_mode_combo, "launcher.work_mode")
         self.layout().insertWidget(1,self.ui_mode_combo)
         self._queue_panel = QueuePanel(workspace_root(),self)
         self.layout().insertWidget(4,self._queue_panel,1)
@@ -1000,6 +1017,8 @@ class LauncherWindow(QDialog):
         self.open_project_btn.setText(t("Open Project Folder"))
         self.open_project_btn.setToolTip(t("Open the CapCap projects folder"))
         self.about_btn.setText(t("About / Help"))
+        if hasattr(self, "help_btn"):
+            self.help_btn.setToolTip(t("Guide (F1) · Shift+F1 to inspect controls"))
         if hasattr(self, "_supporter_controller"):
             self._update_supporter_badge(self._supporter_controller.status)
             self.notification_bell.render(self._supporter_controller.status)
@@ -1029,6 +1048,7 @@ class LauncherWindow(QDialog):
             getattr(self, "clean_video_btn", None),
             getattr(self, "open_project_btn", None),
             getattr(self, "about_btn", None),
+            getattr(self, "help_btn", None),
             getattr(self, "cpu_btn", None),
             getattr(self, "gpu_btn", None),
             getattr(self, "language_combo", None),
@@ -1607,9 +1627,23 @@ class LauncherWindow(QDialog):
         donation_row.addWidget(qr_label)
         donation_row.addStretch()
         layout.addLayout(donation_row)
+        guide_btn = QPushButton(t("Interactive Guide"), dialog)
+        guide_btn.setStyleSheet(
+            "QPushButton { background-color: #1c314a; color: #8ad7ff; font-weight: 600; "
+            "border: 1px solid #34506f; border-radius: 6px; padding: 6px 14px; } "
+            "QPushButton:hover { background-color: #274466; border-color: #4ecdc4; color: #ffffff; }"
+        )
+        def _open_interactive_guide():
+            dialog.accept()
+            open_help("quickstart", context_widget=self)
+        guide_btn.clicked.connect(_open_interactive_guide)
         buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
         buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
+        about_footer_row = QHBoxLayout()
+        about_footer_row.addWidget(guide_btn)
+        about_footer_row.addStretch()
+        about_footer_row.addWidget(buttons)
+        layout.addLayout(about_footer_row)
         dialog.exec()
 
     def _on_split_video(self):

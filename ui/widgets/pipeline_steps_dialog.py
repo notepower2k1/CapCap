@@ -1,11 +1,13 @@
-from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QVBoxLayout
 
 from i18n import t
+from ui.help import bind_help, create_help_button
 
 
 class PipelineStepsDialog(QDialog):
     def __init__(self, parent, *, has_transcript, has_translation, same_language, supports_voice):
         super().__init__(parent)
+        bind_help(self, "pipeline_steps.dialog")
         self.setWindowTitle(t("Choose processing steps"))
         self._has_transcript = has_transcript
         self._has_translation = has_translation
@@ -32,7 +34,11 @@ class PipelineStepsDialog(QDialog):
         buttons.button(QDialogButtonBox.Cancel).setText(t("Cancel"))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        footer = QHBoxLayout()
+        footer.addWidget(create_help_button(self, "pipeline_steps.dialog"))
+        footer.addStretch(1)
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
         self.setMinimumWidth(360)
         self._update_steps()
 

@@ -1,5 +1,6 @@
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
+from ui.help import bind_help, create_help_button
 from ui.i18n import t
 
 
@@ -42,6 +43,7 @@ def show_normalizer_dict_dialog(gui):
     ]
 
     dialog = QDialog(gui)
+    bind_help(dialog, "normalizer_dict.dialog")
     if hasattr(gui, "light_window_icon") and gui.light_window_icon and not gui.light_window_icon.isNull():
         dialog.setWindowIcon(gui.light_window_icon)
     dialog.setWindowTitle(t("Normalizer Dictionary"))
@@ -72,9 +74,12 @@ def show_normalizer_dict_dialog(gui):
     layout.setContentsMargins(16, 16, 16, 16)
     layout.setSpacing(12)
 
+    title_row = QHBoxLayout()
     title = QLabel("Manage Normalizer Dictionary", dialog)
     title.setStyleSheet("color: #f8fbff; font-size: 16px; font-weight: 700;")
-    layout.addWidget(title)
+    title_row.addWidget(title, 1)
+    title_row.addWidget(create_help_button(dialog, "normalizer_dict.dialog"))
+    layout.addLayout(title_row)
 
     project_name = str(getattr(state, "project_id", "") or "current project")
     hint = QLabel(

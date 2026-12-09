@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QDialog, QLabel, QTreeWidget, QTreeWidgetItem, QP
                                QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox, QProgressBar, QHeaderView)
 
 from i18n import t
+from ui.help import bind_help, create_help_button
 from app.services.resource_package import build_catalog, read_package, export_resources, import_resources, find_imported_package, require_package_video
 from app.capcut.draft_export import ExportCancelled
 
@@ -152,6 +153,7 @@ class ResourceSelectionDialog(QDialog):
     def __init__(self, items, parent=None, *, importing=False):
         super().__init__(parent)
         self.setStyleSheet(_DIALOG_STYLE)
+        bind_help(self, "resource_export.dialog")
         self.setWindowTitle(t("Import CapCap package…") if importing else t("Export Resources…"))
         self.resize(740, 560)
         self.setMinimumSize(580, 400)
@@ -169,6 +171,7 @@ class ResourceSelectionDialog(QDialog):
         tools.addWidget(self.select_all)
         tools.addWidget(self.clear_all)
         tools.addStretch()
+        tools.addWidget(create_help_button(self, "resource_export.dialog"))
         layout.addLayout(tools)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels([t("Resource"), t("Size")])

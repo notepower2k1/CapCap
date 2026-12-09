@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout, QHBoxLayout, Q
 from main_window import VideoTranslatorGUI
 from runtime_paths import bin_path, subprocess_hidden_kwargs
 from i18n import t
+from ui.help import bind_help, open_help
 
 
 class SubtitleTable(QAbstractTableModel):
@@ -173,6 +174,17 @@ class PerformanceEditor(VideoTranslatorGUI):
         self.more_actions_btn.show()
         self.exit_project_action.setText(t("Back to Launcher"))
         self._refresh_layer_choices()
+        bind_help(self, "performance.editor")
+        bind_help(self._performance_table, "performance.table")
+        bind_help(self._frame_button, "performance.table")
+        if getattr(self, "help_btn", None) is not None:
+            try:
+                self.help_btn.clicked.disconnect()
+            except Exception:
+                pass
+            self.help_btn.clicked.connect(lambda checked=False: open_help("performance.editor", context_widget=self))
+            bind_help(self.help_btn, "performance.editor")
+            self.help_btn.show()
 
     def apply_responsive_layout(self,*args):
         self.setMinimumSize(1000,680)
@@ -195,6 +207,9 @@ class PerformanceEditor(VideoTranslatorGUI):
         action=getattr(self,"exit_project_action",None)
         if action is not None:
             action.setText(t("Back to Launcher"))
+        help_btn = getattr(self, "help_btn", None)
+        if help_btn is not None:
+            help_btn.show()
 
     def _select_video_layer_for_inspector(self):
         super()._select_video_layer_for_inspector()

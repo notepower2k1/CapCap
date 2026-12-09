@@ -19,6 +19,7 @@ from services.recap_render import (
 )
 from services.recap_voice import current_clip_path
 from widgets.translation_progress_dialog import TranslationProgressDialog
+from ui.help import bind_help, create_help_button
 from ui.widgets.recap_timeline import SYNC_TOLERANCE_MS, RecapSourceTimeline, RecapSpan, RecapTimeline, timecode
 
 
@@ -126,6 +127,7 @@ class RecapStudioController(QObject):
         self._following_playhead = False
 
         self.dialog = QDialog(self.gui)
+        bind_help(self.dialog, "recap_studio.dialog")
         self.dialog.setObjectName("recapStudioDialog")
         self.dialog.setStyleSheet("QDialog#recapStudioDialog { background: #101826; }")
         self.dialog.setWindowTitle(t("Recap studio"))
@@ -149,6 +151,7 @@ class RecapStudioController(QObject):
         self.use_btn = QPushButton(t("Open recap as a new project"))
         self.use_btn.clicked.connect(self.render)
         actions.addWidget(self.use_btn)
+        actions.addWidget(create_help_button(self.dialog, "recap_studio.dialog"))
         layout.addLayout(actions)
         self.voice_progress_row = QWidget()
         voice_progress = QHBoxLayout(self.voice_progress_row)

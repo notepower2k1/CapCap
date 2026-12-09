@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from i18n import t, qt_label
 from services.character_workspace import speaker_of, with_speakers, source_signature
+from ui.help import bind_help, create_help_button
 from utils.capcut_notice import watch_capcut_selection
 
 
@@ -113,8 +114,12 @@ class CharacterEditor(QDialog):
             "QScrollArea { border: 0; background: #101826; }"
         )
         outer = QVBoxLayout(self)
+        bind_help(self, "character_editor.dialog")
+        top_row = QHBoxLayout()
         self.status = QLabel()
-        outer.addWidget(self.status)
+        top_row.addWidget(self.status, 1)
+        top_row.addWidget(create_help_button(self, "character_editor.dialog"))
+        outer.addLayout(top_row)
         splitter = QSplitter()
         outer.addWidget(splitter, 1)
 
