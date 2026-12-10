@@ -1,8 +1,9 @@
 """Shared bell and notification inbox. Opening it never starts a network request."""
 from datetime import datetime
+import re
 from PySide6.QtCore import Qt,Slot,QSize,QPoint
 from PySide6.QtGui import QColor,QPainter,QPainterPath,QPen
-from PySide6.QtWidgets import QDialog,QFrame,QHBoxLayout,QLabel,QListWidget,QListWidgetItem,QPlainTextEdit,QPushButton,QToolButton,QVBoxLayout,QStyle
+from PySide6.QtWidgets import QApplication,QDialog,QFrame,QHBoxLayout,QLabel,QListWidget,QListWidgetItem,QPlainTextEdit,QPushButton,QToolButton,QVBoxLayout,QStyle
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 from services.app_notifications import notification_items
@@ -19,6 +20,7 @@ def title(item):
 
 
 def category(item):
+    if item.get('private'):return text('Private message','Tin nhắn riêng')
     return {'release':text('Release','Phiên bản mới'),'announcement':text('From CapCap','Từ CapCap'),'support':text('Priority Support','Hỗ trợ ưu tiên')}[item['kind']]
 
 
@@ -58,6 +60,11 @@ class NotificationDetailDialog(QDialog):
         heading.setStyleSheet('font-size:19px; font-weight:700;');root.addWidget(heading)
         body=QPlainTextEdit();body.setReadOnly(True);body.setPlainText(content(item));root.addWidget(body,1)
         row=QHBoxLayout()
+        key = re.search(r'CCSP-[A-F0-9]{48}',content(item),re.IGNORECASE) if item.get('private') else None
+        if key:
+            copy_key=QPushButton(text('Copy Supporter key','Sao chép key Supporter'))
+            copy_key.clicked.connect(lambda: QApplication.clipboard().setText(key.group(0)))
+            row.addWidget(copy_key)
         url=item.get('url','')
         if item['kind']=='release':
             if url.startswith('https://github.com/notepower2k1/CapCap/releases/download/'):
@@ -91,17 +98,19 @@ class NotificationPopup(QFrame):
         self.heading.setText(text('Notifications','Thông báo')+(f' · {count}' if count else ''))
         self.refresh.setToolTip(text('Refresh notifications','Làm mới thông báo'))
         self.refresh.setAccessibleName(self.refresh.toolTip())
-        self.refresh.setEnabled(bool(status.get('configured') and not status.get('busy')))
+        self.refresh.setEnabled(bool((status.get('configured') or status.get('device_inbox_available')) and not status.get('busy')))
         self.read_all.setText(text('Mark all as read','Đánh dấu tất cả đã đọc'))
         self.read_all.setEnabled(bool(count and not status.get('busy')))
         self.list.setEnabled(not status.get('busy'))
         self.empty.setVisible(not self.items);self.list.setVisible(bool(self.items))
         if status.get('busy'):
             message=text('Refreshing notifications…','Đang làm mới thông báo…')
+        elif status.get('device_inbox_error') and not status.get('verified'):
+            message=text('Private messages could not be loaded. Refresh to try again.','Chưa tải được tin nhắn riêng. Nhấn làm mới để thử lại.')
         elif status.get('error_code'):
             message=text('Could not verify notifications. Refresh to try again.','Chưa xác minh được thông báo. Nhấn làm mới để thử lại.')
         elif not status.get('verified') or not status.get('active'):
-            message=text('Activate a valid Supporter key to receive releases and messages from CapCap.','Kích hoạt key Supporter còn hạn để nhận bản phát hành và thông tin từ CapCap.')
+            message=text('No private messages yet. Activate a valid Supporter key to receive general announcements and releases.','Chưa có tin nhắn riêng. Kích hoạt key Supporter còn hạn để nhận thông báo chung và bản phát hành.')
         elif not status.get('updates_checked') or not status.get('notifications_checked'):
             message=text('Notifications could not be loaded completely. Refresh to retry.','Chưa tải được đầy đủ thông báo. Nhấn làm mới để thử lại.')
         else:message=text('You are all caught up. No notifications yet.','Chưa có thông báo mới.')
@@ -114,7 +123,8 @@ class NotificationPopup(QFrame):
             card=QFrame();layout=QVBoxLayout(card);layout.setContentsMargins(10,8,10,8);layout.setSpacing(4)
             label=QLabel(('●  ' if item['unread'] else '')+title(item));label.setTextFormat(Qt.PlainText);label.setWordWrap(True);label.setMaximumHeight(38)
             label.setStyleSheet('font-size:13px; font-weight:600; color:'+('#e4f3ff' if item['unread'] else '#9caec2')+';');layout.addWidget(label)
-            preview=QLabel(' '.join(content(item).split())[:100]);preview.setTextFormat(Qt.PlainText);preview.setWordWrap(True);preview.setMaximumHeight(32);preview.setStyleSheet('font-size:11px; color:#91a7bf;');layout.addWidget(preview)
+            preview_text=re.sub(r'CCSP-[A-F0-9]{48}','CCSP-…',' '.join(content(item).split()),flags=re.IGNORECASE)[:100]
+            preview=QLabel(preview_text);preview.setTextFormat(Qt.PlainText);preview.setWordWrap(True);preview.setMaximumHeight(32);preview.setStyleSheet('font-size:11px; color:#91a7bf;');layout.addWidget(preview)
             stamp=QLabel(' · '.join(filter(None,[category(item),date(item.get('created_at',''))])));stamp.setStyleSheet('font-size:10px; color:#70bdb9;');layout.addWidget(stamp)
             card.setAttribute(Qt.WA_TransparentForMouseEvents);self.list.setItemWidget(entry,card)
 

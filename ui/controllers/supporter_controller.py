@@ -9,10 +9,16 @@ class SupporterController(QObject):
     changed = Signal(dict)
     _completed = Signal(object)
 
-    def __init__(self, parent=None, client=None):
+    def __init__(self, parent=None, client=None, inbox_client=None):
         super().__init__(parent)
         self.client = client or supporter_client()
+        if inbox_client is None and client is None:
+            from services.device_inbox import DeviceInboxClient
+            inbox_client = DeviceInboxClient(endpoint=self.client.endpoint)
+        self.inbox_client = inbox_client
         self.status = self.client.cached_status()
+        if self.inbox_client:
+            self.status.update(self.inbox_client.cached_status())
         self.busy = False
         self._completed.connect(self._finish)
 
@@ -24,11 +30,32 @@ class SupporterController(QObject):
         self.changed.emit(dict(self.status))
         def work():
             try:
-                result = (getattr(self.client, action)(*args), None)
+                if action == 'mark_notifications_read':
+                    data, identifiers = args
+                    if data.get('id'):
+                        data = self.client.mark_notifications_read(data, identifiers)
+                    if self.inbox_client:
+                        data = self.inbox_client.mark_notifications_read(data, identifiers)
+                else:
+                    data = getattr(self.client, action)(*args)
+                result = (data, None)
             except SupporterError as exc:
                 result = (None, exc.code)
             except Exception:
                 result = (None, "SERVICE_UNAVAILABLE")
+            if self.inbox_client:
+                if action in ('refresh', 'activate'):
+                    try:
+                        inbox = self.inbox_client.refresh()
+                    except Exception:
+                        inbox = self.inbox_client.cached_status() | {'device_inbox_error': 'NETWORK'}
+                else:
+                    inbox = {key:value for key,value in self.status.items()
+                             if key.startswith('device_') or key == 'installation_id'}
+                    if result[0] is not None:
+                        inbox.update({key:value for key,value in result[0].items()
+                                      if key.startswith('device_') or key == 'installation_id'})
+                result = ((result[0] or self.client.cached_status()) | inbox, result[1])
             try:
                 self._completed.emit(result)
             except RuntimeError:
@@ -48,6 +75,7 @@ class SupporterController(QObject):
             self.status = dict(data)
         else:
             self.status = self.client.cached_status()
+        if error:
             self.status.update(error_code=error, verified=False)
             if error in ("INVALID_DEVICE_SESSION", "DEVICE_MISMATCH"):
                 self.status.update(active=False, status="invalid", entitlements=[])
@@ -64,6 +92,6 @@ def application_supporter_controller():
     if controller is None:
         controller = SupporterController(app)
         app._capcap_supporter_controller = controller
-        if controller.status.get("configured"):
+        if controller.status.get("configured") or controller.inbox_client:
             QTimer.singleShot(0, lambda: controller.run("refresh"))
     return controller

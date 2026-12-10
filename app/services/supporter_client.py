@@ -128,8 +128,8 @@ class SupporterClient:
                                          data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
         try:
             with urllib.request.build_opener(_NoRedirect).open(request, timeout=8) as response:
-                raw=response.read(262145)
-                if len(raw)>262144:raise ValueError('Response too large')
+                raw=response.read(524289)
+                if len(raw)>524288:raise ValueError('Response too large')
                 result = json.loads(raw.decode("utf-8"))
                 if not isinstance(result, dict):
                     raise ValueError("Invalid response")

@@ -59,13 +59,14 @@ class SupporterDialog(QDialog):
         self.status_label = QLabel()
         self.expiry_label = QLabel()
         self.device_label = QLabel()
+        self.device_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.key_hint = QLabel()
         for label in (self.status_label, self.expiry_label, self.device_label, self.key_hint):
             label.setTextFormat(Qt.PlainText)
             label.setWordWrap(True)
         form.addRow(text("Status", "Trạng thái"), self.status_label)
         form.addRow(text("Expires", "Hết hạn"), self.expiry_label)
-        form.addRow(text("Installation", "Bản cài đặt"), self.device_label)
+        form.addRow(text("Message device ID", "Mã thiết bị nhận tin"), self.device_label)
         form.addRow("Key", self.key_hint)
         root.addWidget(status_box)
         from ui.views.notification_center import NotificationBell
@@ -135,7 +136,7 @@ class SupporterDialog(QDialog):
         except (KeyError, ValueError, TypeError, AttributeError):
             expiry = "—"
         self.expiry_label.setText(expiry)
-        self.device_label.setText(status.get("device_id") or "—")
+        self.device_label.setText(status.get("installation_id") or status.get("device_id") or "—")
         self.key_hint.setText(status.get("key_hint") or "—")
         error = status.get("error_code")
         from services.supporter_client import APP_VERSION
@@ -149,7 +150,7 @@ class SupporterDialog(QDialog):
         self.message.setVisible(bool(error))
         busy = status.get("busy", False)
         self.activate_button.setEnabled(not busy)
-        self.refresh_button.setEnabled(not busy and status.get("configured", False))
+        self.refresh_button.setEnabled(not busy and bool(status.get("configured") or status.get("device_inbox_available")))
         self.forget_button.setEnabled(not busy and status.get("configured", False))
         self.key_input.setEnabled(not busy)
         if status.get("verified") and not error:
