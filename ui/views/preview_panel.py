@@ -136,6 +136,8 @@ def _make_vertical_layer_btn(text: str, color: str, tooltip: str, checkable: boo
 
 
 class OcrRegionOverlay(QWidget):
+    edited = Signal()
+    scan_status = ""
     _HANDLE_SIZE = 10
     _MIN_W = 40
     _MIN_H = 10
@@ -324,6 +326,8 @@ class OcrRegionOverlay(QWidget):
         return False
 
     def sync_to_view(self):
+        if not _is_valid_qobject(self):
+            return
         if not _is_valid_qobject(self._target_view):
             self.hide()
             return
@@ -477,7 +481,10 @@ class OcrRegionOverlay(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event):
+        changed = self._drag_mode and self._rect_on_press != self._ocr_rect()
         self._drag_mode = ""
+        if changed:
+            self.edited.emit()
         if self._editable:
             self.setCursor(Qt.OpenHandCursor)
         event.accept()
@@ -516,6 +523,13 @@ class OcrRegionOverlay(QWidget):
         p.setFont(font)
         label = f"OCR {self._norm.height()*100:.0f}%"
         p.drawText(int(rect.right() - 90), int(rect.bottom() - 6), label)
+        if self.scan_status:
+            width = min(self.width(), p.fontMetrics().horizontalAdvance(self.scan_status) + 16)
+            badge = QRectF(max(0, min(rect.left(), self.width()-width)),
+                           max(0, rect.top()-24), width, 22)
+            p.fillRect(badge, QColor(12, 24, 38, 235))
+            p.setPen(QColor("#ffce85"))
+            p.drawText(badge, Qt.AlignCenter, self.scan_status)
         p.end()
 
 
@@ -1297,7 +1311,8 @@ def build_preview_panel(gui):
         "QPushButton { color: #ffc15e; font-weight: bold; font-size: 13px; padding: 0; }"
     )
     gui.ocr_region_btn.setText("OCR")
-    gui.ocr_region_btn.setToolTip("Edit OCR subtitle region")
+    gui.ocr_region_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+    gui.ocr_region_btn.setToolTip(t("Show or hide OCR region. Right-click to detect again."))
     gui.ocr_region_btn.setFixedSize(38, 38)
     gui.ocr_region_btn.setStyleSheet("QPushButton { color: #6ee7d6; font-weight: bold; font-size: 10px; padding: 0; }")
     gui.ocr_region_btn.hide()
@@ -1512,7 +1527,7 @@ def build_preview_panel(gui):
         _ocr_orig_show(event)
         _sync_ocr_overlay()
     _ocr_video.showEvent = _ocr_show_handler
-    QtCore.QTimer.singleShot(0, _sync_ocr_overlay)
+    QtCore.QTimer.singleShot(0, gui, _sync_ocr_overlay)
 
     timeline_card = QFrame()
     timeline_card.setObjectName("statusCard")
@@ -2035,6 +2050,10 @@ def build_preview_panel(gui):
     gui.blur_inspector_summary_label.setObjectName("helperLabel")
     gui.blur_inspector_summary_label.setWordWrap(True)
     blur_layout.addWidget(gui.blur_inspector_summary_label)
+    gui.blur_find_btn = QPushButton(t("Find subtitle region"))
+    blur_layout.addWidget(gui.blur_find_btn)
+    from controllers.subtitle_region_controller import SubtitleRegionController
+    gui.subtitle_region_controller = SubtitleRegionController(gui)
     _add_layer_timing_controls(blur_layout, "blur")
 
     # --- Blur Radius ---

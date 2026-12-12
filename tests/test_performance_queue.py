@@ -569,6 +569,69 @@ print('EDITOR_PROCESS_EXITED_CLEANLY',flush=True)
         self.assertEqual(len(saved),2)
         self.assertAlmostEqual(saved[1]["start"],.6)
 
+    def test_ocr_detection_cached_and_blur_only_moves_selection(self):
+        video = self.source()
+        editor = self.editor(video)
+        finder = editor.subtitle_region_controller
+        crop = (.1, .8, .8, .12)
+        with patch("services.subtitle_region.detect_region", return_value=crop) as detect:
+            editor.set_project_transcription_engine("ocr")
+            finder.timer.stop()
+            finder.auto()
+            self.assertTrue(finder.pool.waitForDone(3000))
+            self.app.processEvents()
+            self.assertEqual(editor.ocr_region_overlay._norm.getRect(), crop)
+            editor.on_add_timeline_layer("blur")
+            editor.on_add_timeline_layer("blur")
+            first, second = next(tr.layers for tr in editor.timeline._timeline.tracks if tr.name == "B1")
+            before = finder.geometry(first)
+            editor.timeline.select_layer(second.id)
+            editor.blur_find_btn.click()
+            self.assertEqual(finder.geometry(second), crop)
+            self.assertEqual(finder.geometry(first), before)
+            editor._flush_pending_timeline_persist()
+            editor.hide()
+            reopened = self.editor(video)
+            reopened.subtitle_region_controller.auto()
+            self.assertEqual(reopened.ocr_region_overlay._norm.getRect(), crop)
+            detect.assert_called_once()
+
+    def test_manual_ocr_crop_wins_against_late_detection(self):
+        from PySide6.QtCore import QRectF
+        editor = self.editor(self.source())
+        finder = editor.subtitle_region_controller
+        editor.set_project_transcription_engine("ocr")
+        with patch("services.subtitle_region.detect_region", return_value=(.1, .8, .8, .1)):
+            finder.auto()
+            finder.pool.waitForDone(3000)
+            manual = QRectF(.2, .5, .6, .2)
+            editor.ocr_region_overlay._norm = manual
+            editor.ocr_region_overlay._save_rect()
+            editor.ocr_region_overlay.edited.emit()
+            self.app.processEvents()
+            finder.restore()
+            self.assertEqual(editor.ocr_region_overlay._norm, manual)
+            self.assertIsNone(finder.job)
+
+    def test_blur_detection_in_audio_mode_reused_when_switching_to_ocr(self):
+        editor = self.editor(self.source())
+        editor.set_project_transcription_engine("whisper")
+        finder = editor.subtitle_region_controller
+        self.assertFalse(finder.timer.isActive())
+        editor.on_add_timeline_layer("blur")
+        layer = next(tr.layers[0] for tr in editor.timeline._timeline.tracks if tr.name == "B1")
+        editor.timeline.select_layer(layer.id)
+        crop = (.08, .7, .84, .12)
+        with patch("services.subtitle_region.detect_region", return_value=crop) as detect:
+            editor.blur_find_btn.click()
+            self.assertTrue(finder.pool.waitForDone(3000))
+            self.app.processEvents()
+            self.assertEqual(finder.geometry(layer), crop)
+            editor.set_project_transcription_engine("ocr")
+            self.assertEqual(editor.ocr_region_overlay._norm.getRect(), crop)
+            self.assertFalse(finder.timer.isActive())
+            detect.assert_called_once()
+
     def test_ocr_toolbar_and_crop_are_restored_per_video(self):
         from PySide6.QtCore import QRectF
         from services.processing_queue import ENV_KEYS

@@ -2283,6 +2283,15 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Inspect Mode: Click any highlighted item for help · Esc to exit": "Chế độ soi: Click vào vùng sáng để xem hướng dẫn · Nhấn Esc để thoát",
     "Interactive Guide": "Hướng dẫn trực quan",
     "Not visible in current view": "Mục này đang nằm ở cửa sổ hoặc chế độ khác",
+    "Show or hide OCR region. Right-click to detect again.": "Ẩn/hiện vùng OCR. Nhấn chuột phải để tìm lại.",
+    "Find subtitle region": "Tìm vùng phụ đề",
+    "Detect subtitle region again": "Tìm lại vùng phụ đề",
+    "Finding subtitles…": "Đang tìm vùng phụ đề…",
+    "Stop detection and continue with the current region?": "Dừng tìm vùng phụ đề và tiếp tục với vùng hiện tại?",
+    "Select an unlocked blur layer first.": "Hãy chọn một lớp làm mờ chưa khóa.",
+    "OCR unavailable. Select manually.": "OCR chưa sẵn sàng. Hãy chọn vùng thủ công.",
+    "No clear subtitles. Select manually.": "Chưa xác định được phụ đề. Hãy chọn vùng thủ công.",
+    "Subtitle region detected": "Đã tìm thấy vùng phụ đề",
 }
 
 

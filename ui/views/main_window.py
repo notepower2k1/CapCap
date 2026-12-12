@@ -52,7 +52,7 @@ def build_main_window_ui(gui):
     if hasattr(gui, "left_panel_stack"):
         gui.left_panel_stack.currentChanged.connect(gui.sync_runtime_log_view)
     _initialize_ui_state(gui)
-    QTimer.singleShot(0, gui.sync_left_panel_container_width)
+    QTimer.singleShot(0, gui, gui.sync_left_panel_container_width)
     QTimer.singleShot(0, gui.sync_runtime_log_view)
     # Configure the static responsive profile before the editor is shown.
     # The first show event only finalizes geometry that Qt cannot know until

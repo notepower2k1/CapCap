@@ -3,6 +3,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 import time
 
 import cv2
@@ -11,7 +12,7 @@ import numpy as np
 from runtime_paths import bin_path, subprocess_hidden_kwargs, subprocess_text_kwargs
 
 _OCR_ENGINE = None
-_OCR_ENGINE_LOCK = None
+_OCR_ENGINE_LOCK = threading.Lock()
 
 
 class _ReusableDetectorPreProcess:
@@ -148,10 +149,6 @@ def _onnx_cuda_provider_ready() -> tuple[bool, str]:
 
 
 def _get_lock():
-    global _OCR_ENGINE_LOCK
-    if _OCR_ENGINE_LOCK is None:
-        import threading
-        _OCR_ENGINE_LOCK = threading.Lock()
     return _OCR_ENGINE_LOCK
 
 
@@ -624,7 +621,8 @@ def ocr_frame(engine, image, profiling=None):
     inference_started = time.perf_counter()
     box_thresh = float(os.getenv("OCR_BOX_THRESH", "0.3"))
     text_score = float(os.getenv("OCR_TEXT_SCORE", "0.5"))
-    result = engine(image, use_cls=False, text_score=text_score, box_thresh=box_thresh)
+    with _get_lock():
+        result = engine(image, use_cls=False, text_score=text_score, box_thresh=box_thresh)
     inference_elapsed = time.perf_counter() - inference_started
     if profiling is not None:
         profiling["ocr_inference"] += inference_elapsed
@@ -677,7 +675,8 @@ def extract_ocr_text_from_video_region(video_path, position_seconds, normalized_
         crop = cv2.resize(crop, (MAX_CROP_WIDTH, max(1, int(crop.shape[0] * scale))), interpolation=cv2.INTER_LINEAR)
 
     engine = _load_ocr_engine()
-    result = engine(crop, use_cls=False, text_score=0.45, box_thresh=0.35)
+    with _get_lock():
+        result = engine(crop, use_cls=False, text_score=0.45, box_thresh=0.35)
     # Unlike subtitle OCR, retain short labels and UI text: this utility is
     # meant for any visible text rather than only spoken subtitles.
     lines = [" ".join(str(value or "").split()) for value in (getattr(result, "txts", []) or [])]

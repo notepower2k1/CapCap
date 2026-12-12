@@ -1010,6 +1010,8 @@ class VideoTranslatorGUI(QMainWindow):
             self.log(f"[Subtitle Source] Changed to {engine}; cleared Selection Range.")
         self.update_speaker_diarization_availability()
         self._update_ocr_overlay()
+        if hasattr(self, "subtitle_region_controller"):
+            self.subtitle_region_controller.engine_changed(switched=previous != engine)
 
     def _alternate_transcription_engine(self) -> str:
         return "whisper" if self.get_transcription_engine() == "ocr" else "ocr"
@@ -4725,6 +4727,8 @@ class VideoTranslatorGUI(QMainWindow):
         )
         if not bool(getattr(self, "_alternate_ocr_range_pending", None)):
             self._ocr_overlay_visible = project_engine == "ocr" and not has_transcript
+        if hasattr(self, "subtitle_region_controller"):
+            self.subtitle_region_controller.restore()
         self._update_ocr_overlay()
         # Clear any stale layer selection from the previous project so
         # the inspector does not stay pinned to a track that no longer
@@ -5034,7 +5038,7 @@ class VideoTranslatorGUI(QMainWindow):
             if checked and not getattr(overlay, "_is_suppressed", lambda: False)():
                 overlay.sync_to_view()
                 overlay.raise_()
-                QTimer.singleShot(0, overlay.sync_to_view)
+                QTimer.singleShot(0, overlay, overlay.sync_to_view)
             else:
                 overlay.hide()
         self._update_ocr_overlay()
@@ -5831,7 +5835,7 @@ class VideoTranslatorGUI(QMainWindow):
         if event.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
             scroll_area = getattr(self, "left_panel_scroll_area", None)
             if scroll_area and watched in (scroll_area, scroll_area.viewport(), scroll_area.verticalScrollBar()):
-                QTimer.singleShot(0, self.sync_left_panel_container_width)
+                QTimer.singleShot(0, scroll_area, self.sync_left_panel_container_width)
         return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event):
@@ -15678,6 +15682,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.refresh_ui_state()
 
     def run_transcription(self):
+        if hasattr(self, "subtitle_region_controller") and not self.subtitle_region_controller.ready():
+            return
         is_ocr = self.get_transcription_engine() == "ocr"
         if not self.ensure_required_resources(
             "Transcription",
@@ -16680,6 +16686,8 @@ class VideoTranslatorGUI(QMainWindow):
             removed.append(normalized)
 
     def _reset_project_runtime_state(self) -> None:
+        if hasattr(self, "subtitle_region_controller"):
+            self.subtitle_region_controller.cancel()
         self._is_cleaning_or_resetting = True
         self._project_media_request = None
         self._project_audio_switching = True
@@ -17107,6 +17115,9 @@ class VideoTranslatorGUI(QMainWindow):
         QTimer.singleShot(50, lambda: _relaunch_launcher(existing_window=self))
 
     def _terminate_workers(self, close_media: bool = True):
+        finder = getattr(self, "subtitle_region_controller", None)
+        if finder is not None:
+            finder.cancel()
         review = getattr(self, "result_review_controller", None)
         if review is not None:
             review.shutdown()
@@ -17210,6 +17221,17 @@ class VideoTranslatorGUI(QMainWindow):
                     worker.wait(1000)
                     if worker.isRunning():
                         print(f"[Cleanup] Worker {name} still finishing, keeping safe reference...")
+                        if name in ("_timeline_waveform_worker", "_timeline_thumbnail_worker"):
+                            # A Python reference alone cannot keep a Qt child
+                            # alive when the editor is destroyed mid-decode.
+                            app = QApplication.instance()
+                            worker.setParent(app)
+                            app.aboutToQuit.connect(worker.wait)
+                            worker.finished.connect(worker.deleteLater)
+                            if not worker.isRunning():
+                                worker.deleteLater()
+                            setattr(self, name, None)
+                            continue
                         self._retiring_workers.append(worker)
                         worker.finished.connect(
                             lambda w=worker: self._retiring_workers.remove(w) if w in self._retiring_workers else None
@@ -17286,6 +17308,8 @@ class VideoTranslatorGUI(QMainWindow):
         QTimer.singleShot(50, lambda: _check_finished(worker))
 
     def closeEvent(self, event):
+        if hasattr(self, "subtitle_region_controller"):
+            self.subtitle_region_controller.cancel()
         try:
             if self.current_project_state and self.current_project_state.settings.get("processing_profile"):
                 self.save_processing_profile()
@@ -17698,11 +17722,11 @@ class VideoTranslatorGUI(QMainWindow):
                         return
                     self.hide_loading_overlay(fade=False)
                     # Let Qt repaint the editor before revealing MPV's native child window.
-                    QTimer.singleShot(100, _show_loaded_preview)
+                    QTimer.singleShot(100, self, _show_loaded_preview)
 
-                QTimer.singleShot(150, _on_overlay_dismissed)
+                QTimer.singleShot(150, self, _on_overlay_dismissed)
 
-            QTimer.singleShot(50, _deferred_load_media)
+            QTimer.singleShot(50, self, _deferred_load_media)
         except Exception as _load_err:
             if self._project_media_request is media_request:
                 self._project_audio_switching = False

@@ -525,6 +525,7 @@ class PerformanceEditor(VideoTranslatorGUI):
                 QMessageBox.critical(self,t("Error"),str(exc))
                 return
         self._closing=True
+        self.subtitle_region_controller.cancel()
         worker = getattr(self,"_frame_worker",None)
         if worker and worker.isRunning():
             if worker.process and worker.process.poll() is None:

@@ -419,6 +419,9 @@ class PipelineController:
 
     def run_all_pipeline(self, video_path=None, requires_separation=None, target_stage="full", *, force_transcription=False):
         """Entry point for the full generation process."""
+        finder = getattr(self.gui, "subtitle_region_controller", None)
+        if finder is not None and not finder.ready():
+            return
         if getattr(getattr(self.gui, "character_controller", None), "busy", False) is True:
             return
         if video_path is None:
