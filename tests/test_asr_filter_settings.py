@@ -102,6 +102,42 @@ class TestASRFilterSettings(unittest.TestCase):
         if callback_errors:
             raise callback_errors[0]
 
+    def test_rapidocr_quality_visibility_save_and_cancel(self):
+        self.engine = "ocr"
+
+        def controls():
+            dialog, *_, save, cancel = self._controls()
+            return (dialog.findChild(QComboBox, "transcription_engine_combo"),
+                    dialog.findChild(QComboBox, "ocrBackendCombo"),
+                    dialog.findChild(QComboBox, "ocrQualityCombo"), save, cancel)
+
+        def choose():
+            engine, backend, quality, save, _ = controls()
+            self.assertEqual(quality.currentData(), "standard")
+            self.assertEqual([quality.itemData(i) for i in range(3)], ["fast", "balanced", "standard"])
+            self.assertFalse(quality.isHidden())
+            with patch("app.ocr_processor.get_windows_ocr_languages", return_value=[]):
+                backend.setCurrentIndex(backend.findData("winocr"))
+            self.assertTrue(quality.isHidden())
+            backend.setCurrentIndex(backend.findData("rapidocr"))
+            engine.setCurrentIndex(engine.findData("whisper"))
+            self.assertTrue(quality.isHidden())
+            engine.setCurrentIndex(engine.findData("ocr"))
+            self.assertFalse(quality.isHidden())
+            quality.setCurrentIndex(quality.findData("balanced"))
+            save.click()
+
+        def reopen():
+            _, _, quality, _, cancel = controls()
+            self.assertEqual(quality.currentData(), "balanced")
+            quality.setCurrentIndex(quality.findData("fast"))
+            cancel.click()
+
+        self._open_dialog(choose)
+        self._open_dialog(reopen)
+        self.assertEqual(os.environ["OCR_QUALITY"], "balanced")
+        self.assertIn("OCR_QUALITY=balanced", (Path(self.temp_dir.name)/".env").read_text(encoding="utf-8"))
+
     def test_defaults_ranges_and_independent_enabled_states(self):
         def inspect_dialog():
             dialog, dedup, dedup_threshold, hallucination, silence_threshold, _save, _cancel = self._controls()

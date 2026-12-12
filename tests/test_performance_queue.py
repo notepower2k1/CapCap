@@ -632,6 +632,19 @@ print('EDITOR_PROCESS_EXITED_CLEANLY',flush=True)
             self.assertFalse(finder.timer.isActive())
             detect.assert_called_once()
 
+    def test_ocr_quality_is_owned_by_each_queue_profile(self):
+        from utils.performance_config import capture, restore
+        from services.processing_queue import ENV_KEYS
+        editor = self.editor(self.source())
+        self.assertIn("OCR_QUALITY", ENV_KEYS)
+        os.environ.pop("OCR_QUALITY", None)
+        standard = capture(editor)
+        os.environ["OCR_QUALITY"] = "fast"
+        fast = capture(editor)
+        for profile, expected in ((standard, "standard"), (fast, "fast"), ({}, "standard")):
+            restore(editor, profile, refresh=False)
+            self.assertEqual(os.environ["OCR_QUALITY"], expected)
+
     def test_ocr_toolbar_and_crop_are_restored_per_video(self):
         from PySide6.QtCore import QRectF
         from services.processing_queue import ENV_KEYS

@@ -10,20 +10,14 @@ import cv2
 import numpy as np
 
 from runtime_paths import bin_path, subprocess_hidden_kwargs, subprocess_text_kwargs
+from ocr_quality import DETECTOR_SIZES, ocr_quality
 
 _OCR_ENGINE = None
 _OCR_ENGINE_LOCK = threading.Lock()
 
 
 class _ReusableDetectorPreProcess:
-    """RapidOCR detector preprocessing with reusable numeric work buffers.
-
-    The arithmetic intentionally mirrors RapidOCR's DetPreProcess: the input
-    is converted/scaled in float32, then mean/std operations occur in float64
-    because RapidOCR's mean/std arrays are float64, and the final NCHW tensor
-    is float32.  Only temporary allocations are changed; tensor shape, dtype,
-    channel order, and numerical values remain equivalent.
-    """
+    """Apply RapidOCR's exact per-channel normalization via 256-entry tables."""
 
     def __init__(self, target, shared_buffers):
         self._target = target
@@ -33,32 +27,37 @@ class _ReusableDetectorPreProcess:
         return getattr(self._target, name)
 
     def __call__(self, image):
+        if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
+            return self._target(image)
         resized = self._target.resize(image)
         if resized is None:
             return None
 
         shape = tuple(resized.shape)
-        buffers = self._shared_buffers.get(shape)
-        if buffers is None:
+        # Different crops can create very large tensors. Keep only the most
+        # recent shape; all calls for a given video normally share that shape.
+        cache = self._shared_buffers
+        if cache.get("shape") != shape:
+            cache.clear()
             height, width, channels = shape
-            buffers = {
-                "float32": np.empty(shape, dtype=np.float32),
-                "float64": np.empty(shape, dtype=np.float64),
-                "output": np.empty((1, channels, height, width), dtype=np.float32),
-            }
-            self._shared_buffers[shape] = buffers
+            cache.update(
+                shape=shape,
+                planes=tuple(np.empty((height, width), np.uint8) for _ in range(channels)),
+                output=np.empty((1, channels, height, width), np.float32),
+            )
 
-        float32_buffer = buffers["float32"]
-        float64_buffer = buffers["float64"]
-        output = buffers["output"]
-
-        np.copyto(float32_buffer, resized, casting="unsafe")
-        float32_buffer *= self._target.scale
-        np.copyto(float64_buffer, float32_buffer, casting="unsafe")
-        float64_buffer -= self._target.mean
-        float64_buffer /= self._target.std
-        np.copyto(output[0], float64_buffer.transpose((2, 0, 1)), casting="unsafe")
-        return output
+        # Evaluate the same float32 -> float64 -> float32 expression as the
+        # original detector, but only once per possible byte and channel.
+        key = (self.scale, tuple(self.mean), tuple(self.std))
+        if cache.get("normalization") != key:
+            ramp = np.arange(256, dtype=np.float32)[:, None]
+            values = (ramp * self.scale - self.mean) / self.std
+            cache["tables"] = np.ascontiguousarray(values.T, dtype=np.float32)
+            cache["normalization"] = key
+        planes = cv2.split(resized, cache["planes"])
+        for plane, table, dst in zip(planes, cache["tables"], cache["output"][0]):
+            cv2.LUT(plane, table, dst=dst)
+        return cache["output"]
 
 
 def _enable_reusable_detector_preprocess(engine):
@@ -347,6 +346,36 @@ class WindowsMediaOcrEngine:
             return WindowsMediaOcrResult([])
 
 
+def _use_cpu_recognition(variant):
+    """Limit the measured PP-OCRv6 workaround to single RTX 2060 6 GB systems."""
+    if variant != "PP-OCRv6":
+        return False
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, timeout=2, check=True, **subprocess_text_kwargs(),
+        )
+        rows = result.stdout.strip().splitlines()
+        if len(rows) != 1:
+            return False
+        name, memory = rows[0].rsplit(",", 1)
+        return bool(re.search(r"\bRTX 2060$", name.strip(), re.I)) and 5900 <= int(memory) <= 6144
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def _configure_ocr_sessions(engine, variant):
+    # Only recognition exhibited multi-second stalls. Keep text detection on
+    # CUDA and switch the recognition session once before publishing the engine.
+    detector = engine.text_det.session.session
+    recognizer = engine.text_rec.session.session
+    if ("CUDAExecutionProvider" in recognizer.get_providers()
+            and _use_cpu_recognition(variant)):
+        recognizer.set_providers(["CPUExecutionProvider"])
+    print(f"[OCR] RapidOCR engine loaded ({variant} ONNX, "
+          f"detection={detector.get_providers()[0]}, recognition={recognizer.get_providers()[0]})")
+
+
 def _load_ocr_engine(backend: str = "", lang: str = ""):
     global _OCR_ENGINE
     backend = str(backend or os.getenv("OCR_BACKEND", "rapidocr") or "rapidocr").strip().lower()
@@ -430,16 +459,17 @@ def _load_ocr_engine(backend: str = "", lang: str = ""):
         cuda_ready, cuda_reason = _onnx_cuda_provider_ready()
         if cuda_ready:
             try:
-                _OCR_ENGINE = RapidOCR(params={
+                engine = RapidOCR(params={
                     **base_params,
                     "EngineConfig.onnxruntime.use_cuda": True,
                 })
-                print(f"[OCR] RapidOCR engine loaded ({variant} ONNX, CUDA GPU)")
+                _configure_ocr_sessions(engine, variant)
+                _OCR_ENGINE = engine
             except Exception as exc:
                 # This covers a genuine RapidOCR initialization failure after
                 # the provider itself loaded successfully.
                 _OCR_ENGINE = RapidOCR(params=base_params)
-                print(f"[OCR] CUDA initialization failed; using CPU ({variant}): {exc}")
+                print(f"[OCR] GPU session setup failed; using CPU ({variant}): {exc}")
         else:
             _OCR_ENGINE = RapidOCR(params=base_params)
             detail = f" ({cuda_reason})" if cuda_reason else ""
@@ -605,7 +635,7 @@ def _is_blank_region(image):
     return lap_var < 25.0
 
 
-def ocr_frame(engine, image, profiling=None):
+def ocr_frame(engine, image, profiling=None, *, detector_size=None):
     """OCR one frame and optionally accumulate lightweight aggregate timings."""
     preprocess_started = time.perf_counter()
     h, w = image.shape[:2]
@@ -622,7 +652,18 @@ def ocr_frame(engine, image, profiling=None):
     box_thresh = float(os.getenv("OCR_BOX_THRESH", "0.3"))
     text_score = float(os.getenv("OCR_TEXT_SCORE", "0.5"))
     with _get_lock():
-        result = engine(image, use_cls=False, text_score=text_score, box_thresh=box_thresh)
+        # The engine is also shared with the region finder and frame translator.
+        # Neither should inherit the subtitle scan's temporary detector settings.
+        detector = getattr(engine, "text_det", None)
+        previous = getattr(detector, "limit_side_len", None)
+        override = detector_size is not None and previous is not None and previous != detector_size
+        if override:
+            detector.limit_side_len = detector_size
+        try:
+            result = engine(image, use_cls=False, text_score=text_score, box_thresh=box_thresh)
+        finally:
+            if override:
+                detector.limit_side_len = previous
     inference_elapsed = time.perf_counter() - inference_started
     if profiling is not None:
         profiling["ocr_inference"] += inference_elapsed
@@ -762,6 +803,12 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
             ocr_engine = _load_ocr_engine(backend=backend, lang=language)
             profiling["engine_init"] = time.perf_counter() - engine_started
 
+        detector_size = None
+        if getattr(ocr_engine, "text_det", None) is not None:
+            quality = ocr_quality()
+            detector_size = DETECTOR_SIZES[quality]
+            print(f"[OCR] RapidOCR quality={quality}, detector short side={detector_size}px")
+
         segments = []
         last_frame_texts = []
         prev_hash = None
@@ -818,7 +865,7 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
                     texts = []
                     prev_hash = cur_hash
                 else:
-                    texts = ocr_frame(ocr_engine, cropped, profiling=profiling)
+                    texts = ocr_frame(ocr_engine, cropped, profiling=profiling, detector_size=detector_size)
                     ocr_count += 1
                     prev_hash = cur_hash
 

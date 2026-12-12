@@ -8,7 +8,20 @@ from uuid import uuid4
 
 _lock = threading.Lock()
 _owner = None
-ENV_KEYS = ("CAPCAP_DEVICE", "CAPCAP_OMNIVOICE_STEPS", "ELEVENLABS_MODEL", "OPENAI_PROVIDER", "OPENAI_MODEL", "OLLAMA_MODEL", "TRANSCRIPTION_ENGINE", "OCR_SUBTITLE_RECT", "CAPCUT_BACKEND", "CAPCUT_PC_PATH")
+ENV_KEYS = (
+    "CAPCAP_DEVICE", "CAPCAP_OMNIVOICE_STEPS", "ELEVENLABS_MODEL", "OPENAI_PROVIDER",
+    "OPENAI_MODEL", "OLLAMA_MODEL", "TRANSCRIPTION_ENGINE", "OCR_SUBTITLE_RECT",
+    "OCR_QUALITY", "OCR_BACKEND", "OCR_SAMPLING_FPS", "CAPCUT_BACKEND", "CAPCUT_PC_PATH",
+)
+
+
+def restore_profile_environment(config):
+    """Apply the same allowlist and legacy OCR default in the editor and queue."""
+    from ocr_quality import ocr_quality
+    saved = config.get("environment", {})
+    values = {key: str(value) for key, value in saved.items() if key in ENV_KEYS}
+    values["OCR_QUALITY"] = ocr_quality(values.get("OCR_QUALITY", "standard"))
+    os.environ.update(values)
 
 
 def project_ready_to_export(state):

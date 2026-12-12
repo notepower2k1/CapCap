@@ -193,8 +193,8 @@ def main():
     from worker_stdio import configure_worker_text_streams
     configure_worker_text_streams()
     spec = json.loads(Path(os.environ["CAPCAP_QUEUE_JOB_FILE"]).read_text(encoding="utf-8"))
-    from services.processing_queue import ENV_KEYS
-    os.environ.update({str(k): str(v) for k,v in spec["config"].get("environment", {}).items() if k in ENV_KEYS})
+    from services.processing_queue import restore_profile_environment
+    restore_profile_environment(spec["config"])
     # Qt fonts are needed for text overlays during export; no GUI/player is loaded.
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication

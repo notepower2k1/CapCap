@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from unittest.mock import MagicMock, patch
 import numpy as np
 import cv2
 
@@ -14,6 +15,96 @@ import ocr_processor
 
 
 class TestOcrEnhancements(unittest.TestCase):
+    def test_quality_affects_only_rapidocr_cache(self):
+        from services.project_service import ProjectService
+        from ocr_quality import ocr_quality, DETECTOR_SIZES
+        service = ProjectService(PROJECT_ROOT)
+        def signatures(backend):
+            with patch.dict(os.environ, OCR_BACKEND=backend):
+                result = []
+                for value in ("fast", "balanced", "standard", "invalid"):
+                    os.environ["OCR_QUALITY"] = value
+                    result.append(service.build_ocr_transcription_signature(__file__))
+                return result
+        fast, balanced, standard, invalid = signatures("rapidocr")
+        self.assertEqual(len({fast, balanced, standard}), 3)
+        self.assertEqual(invalid, standard)
+        self.assertEqual(len(set(signatures("winocr"))), 1)
+        self.assertEqual(DETECTOR_SIZES[ocr_quality("FAST")], 224)
+        self.assertEqual(DETECTOR_SIZES[ocr_quality("balanced")], 416)
+        self.assertEqual(DETECTOR_SIZES[ocr_quality("")], 736)
+
+    def test_shared_detector_size_restored_even_after_failure(self):
+        engine = MagicMock()
+        engine.text_det.limit_side_len = 736
+        seen = []
+        def recognize(*args, **kwargs):
+            seen.append(engine.text_det.limit_side_len)
+            if len(seen) == 2:
+                raise RuntimeError("failed inference")
+            return MagicMock(txts=[])
+        engine.side_effect = recognize
+        image = np.zeros((64, 256, 3), dtype=np.uint8)
+        ocr_processor.ocr_frame(engine, image, detector_size=224)
+        self.assertEqual(engine.text_det.limit_side_len, 736)
+        with self.assertRaises(RuntimeError):
+            ocr_processor.ocr_frame(engine, image, detector_size=416)
+        ocr_processor.ocr_frame(engine, image)
+        self.assertEqual(seen, [224, 416, 736])
+
+    def test_detector_tables_match_all_byte_values_and_reuse_storage(self):
+        cache = {}
+        image = np.arange(256, dtype=np.uint8).reshape(16, 16)
+        image = np.stack((image, image.T, 255 - image), axis=2)
+        previous = None
+        for mean, std in [
+            ([.485, .456, .406], [.229, .224, .225]),
+            ([.5] * 3, [.5] * 3),
+        ]:
+            target = MagicMock(scale=1/255., mean=np.array(mean), std=np.array(std))
+            target.resize.side_effect = lambda img: img
+            preprocess = ocr_processor._ReusableDetectorPreProcess(target, cache)
+            for sample in (image, image[::-1]):
+                expected = ((sample.astype(np.float32)*target.scale - target.mean) / target.std)
+                actual = preprocess(sample)
+                np.testing.assert_array_equal(actual, expected.transpose(2, 0, 1)[None].astype(np.float32))
+                self.assertEqual(actual.dtype, np.float32)
+                self.assertTrue(actual.flags.c_contiguous)
+                if previous is not None:
+                    self.assertIs(actual, previous)
+                previous = actual
+        small = preprocess(image[:8])
+        self.assertEqual(small.shape, (1, 3, 8, 16))
+        self.assertIsNot(previous, small)
+        self.assertIs(preprocess(image.astype(np.float32)), target.return_value)
+        target.resize.side_effect = None
+        target.resize.return_value = None
+        self.assertIsNone(preprocess(image))
+
+    @patch("ocr_processor.subprocess.run")
+    def test_hybrid_ocr_only_changes_recognition_on_measured_gpu(self, run):
+        engine = MagicMock()
+        det = engine.text_det.session.session
+        rec = engine.text_rec.session.session
+        det.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        rec.get_providers.return_value = det.get_providers.return_value
+        run.return_value.stdout = "NVIDIA GeForce RTX 2060, 6144\n"
+        ocr_processor._configure_ocr_sessions(engine, "PP-OCRv4")
+        run.assert_not_called()
+        rec.set_providers.assert_not_called()
+        ocr_processor._configure_ocr_sessions(engine, "PP-OCRv6")
+        rec.set_providers.assert_called_once_with(["CPUExecutionProvider"])
+        det.set_providers.assert_not_called()
+
+    @patch("ocr_processor.subprocess.run")
+    def test_unverified_hardware_keeps_existing_providers(self, run):
+        for report in ("RTX 3060, 6144", "RTX 2060, 12288", "RTX 2060 SUPER, 8192",
+                       "RTX 2060, 6144\nRTX 4090, 24576", "N/A", ""):
+            run.return_value.stdout = report
+            self.assertFalse(ocr_processor._use_cpu_recognition("PP-OCRv6"))
+        run.side_effect = FileNotFoundError()
+        self.assertFalse(ocr_processor._use_cpu_recognition("PP-OCRv6"))
+
     def test_sanitize_ocr_line_repairs_radicals(self):
         # '亻尔' -> '你'
         self.assertEqual(ocr_processor._sanitize_ocr_line("临走之前再求亻尔个事"), "临走之前再求你个事")

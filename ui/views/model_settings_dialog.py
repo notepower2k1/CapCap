@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from language_support import SENSEVOICE_LANGUAGES
+from ocr_quality import ocr_quality
 from runtime_paths import models_path
 from ui.help import bind_help, create_help_button
 from ui.i18n import t
@@ -356,6 +357,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     ocr_backend_label = QLabel(t("OCR Engine:"), trans_content)
     ocr_backend_label.setVisible(current_engine == "ocr")
     ocr_backend_combo = QComboBox(trans_content)
+    ocr_backend_combo.setObjectName("ocrBackendCombo")
     ocr_backend_combo.addItem("RapidOCR (Default)", "rapidocr")
     ocr_backend_combo.addItem("Windows Media OCR (Native)", "winocr")
     current_ocr_backend = str(os.getenv("OCR_BACKEND", gui.settings.value("ocr_backend", "rapidocr")) or "rapidocr").strip().lower()
@@ -426,6 +428,24 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     trans_layout.addWidget(sampling_label)
     trans_layout.addWidget(sampling_combo)
 
+    quality_label = QLabel(t("Recognition quality:"), trans_content)
+    quality_combo = QComboBox(trans_content)
+    quality_combo.setObjectName("ocrQualityCombo")
+    quality_combo.addItem(t("Fast (224 px)"), "fast")
+    quality_combo.addItem(t("Balanced (416 px)"), "balanced")
+    quality_combo.addItem(t("Standard (736 px, recommended)"), "standard")
+    quality_combo.setCurrentIndex(quality_combo.findData(ocr_quality()))
+    quality_combo.setToolTip(t("Lower settings run faster but may miss small or faint subtitles."))
+    trans_layout.addWidget(quality_label)
+    trans_layout.addWidget(quality_combo)
+
+    def update_ocr_quality_visibility():
+        visible = engine_combo.currentData() == "ocr" and ocr_backend_combo.currentData() == "rapidocr"
+        quality_label.setVisible(visible)
+        quality_combo.setVisible(visible)
+
+    ocr_backend_combo.currentIndexChanged.connect(update_ocr_quality_visibility)
+
     capcut_stt_widget, capcut_stt_backend_combo, capcut_chunk_combo, capcut_stt_workers_combo = (
         build_capcut_stt_settings(trans_content, gui.settings)
     )
@@ -447,6 +467,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         region_combo.setVisible(is_ocr)
         sampling_label.setVisible(is_ocr)
         sampling_combo.setVisible(is_ocr)
+        update_ocr_quality_visibility()
         capcut_stt_widget.setVisible(is_capcut_engine)
 
     engine_combo.currentIndexChanged.connect(update_engine_fields)
@@ -830,6 +851,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         "OCR_BACKEND": new_ocr_backend,
         "OCR_SUBTITLE_REGION": new_ocr_region,
         "OCR_SAMPLING_FPS": new_ocr_sampling_fps,
+        "OCR_QUALITY": ocr_quality(quality_combo.currentData()),
         "CAPCUT_STT_CHUNK_SECONDS": new_capcut_chunk,
         "CAPCUT_BACKEND": new_capcut_backend,
         "CAPCUT_PC_PATH": new_capcut_pc_path,

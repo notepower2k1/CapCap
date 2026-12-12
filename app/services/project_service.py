@@ -9,6 +9,7 @@ from typing import Any
 
 from core.models import Segment, coerce_segments
 from core.state import ProjectState
+from ocr_quality import ocr_quality
 
 
 class ProjectService:
@@ -350,6 +351,10 @@ class ProjectService:
 
     def build_ocr_transcription_signature(self, video_path: str, *, region: str = "bottom", language: str = "auto") -> str:
         """Fingerprint all inputs that affect video-subtitle OCR output."""
+        backend = str(os.getenv("OCR_BACKEND") or "rapidocr").strip().lower()
+        quality = ocr_quality()
+        # Keep the original signature for existing standard and Windows OCR projects.
+        extra = {"quality": quality} if backend == "rapidocr" and quality != "standard" else {}
         return self._hash_payload(
             {
                 # OCR text filtering and temporal merging are part of the
@@ -360,7 +365,8 @@ class ProjectService:
                 "subtitle_rect": str(os.getenv("OCR_SUBTITLE_RECT") or "").strip(),
                 "crop_ratio": str(os.getenv("OCR_CROP_RATIO") or "0.25").strip(),
                 "sampling_fps": str(os.getenv("OCR_SAMPLING_FPS") or "auto").strip().lower(),
-                "backend": str(os.getenv("OCR_BACKEND") or "rapidocr").strip().lower(),
+                "backend": backend,
+                **extra,
                 "language": str(language or "auto").strip().lower(),
             }
         )

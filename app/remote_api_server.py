@@ -71,11 +71,19 @@ _STATUS = {"phase": "idle", "message": "Idle", "progress": 0, "detail": ""}
 
 
 def _reload_env() -> None:
+    # A local worker inherits the active project's OCR settings. Reloading
+    # global preferences must not replace them with the last saved profile.
+    profile = {}
+    if os.getenv("CAPCAP_LOCAL_OCR_PROFILE") == "1":
+        profile = {key: os.environ[key] for key in ("OCR_QUALITY", "OCR_BACKEND", "OCR_SAMPLING_FPS")
+                   if key in os.environ}
     try:
         from dotenv import load_dotenv
         load_dotenv(os.path.join(WORKSPACE_ROOT, ".env"), override=True)
     except Exception:
         pass
+    finally:
+        os.environ.update(profile)
 
 
 def _set_status(phase: str, message: str = "", progress: int | None = None, detail: str = "") -> None:

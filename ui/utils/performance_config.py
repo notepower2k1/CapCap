@@ -4,7 +4,8 @@ import os
 from PySide6.QtWidgets import QComboBox, QCheckBox, QRadioButton, QSpinBox, QDoubleSpinBox, QSlider, QLineEdit
 from i18n import current_source_text, set_current_source_text
 
-from services.processing_queue import ENV_KEYS
+from services.processing_queue import ENV_KEYS, restore_profile_environment
+from ocr_quality import ocr_quality
 
 
 def capture(gui):
@@ -48,7 +49,11 @@ def _capture(gui):
     overlay=getattr(gui,"ocr_region_overlay",None)
     if overlay is not None:
         overlay._save_rect()
-    return dict(controls=controls, environment={k: os.environ[k] for k in ENV_KEYS if k in os.environ},
+    environment = {k: os.environ[k] for k in ENV_KEYS if k in os.environ}
+    environment["OCR_QUALITY"] = ocr_quality()
+    environment.setdefault("OCR_BACKEND", "rapidocr")
+    environment.setdefault("OCR_SAMPLING_FPS", "auto")
+    return dict(controls=controls, environment=environment,
         prepare=dict(mode=gui.get_output_mode_key(), audio_handling_mode=gui.get_audio_handling_mode(),
             source_language=gui.get_source_language_code(), target_language=gui.get_target_language_code(),
             translator_ai=gui.is_ai_polish_enabled(), translator_style=gui.get_ai_style_instruction(),
@@ -111,7 +116,7 @@ def restore(gui, config, *, refresh=True):
     if hasattr(gui, "voice_rhythm_extend_cb"):
         from services.reading_rhythm import prefers_reading_rhythm
         gui.voice_rhythm_extend_cb.setVisible(prefers_reading_rhythm(current_source_text(gui.voice_timing_sync_combo)))
-    os.environ.update({k:str(v) for k,v in config.get("environment",{}).items() if k in ENV_KEYS})
+    restore_profile_environment(config)
     overlay=getattr(gui,"ocr_region_overlay",None)
     if overlay is not None:
         overlay._load_rect()
