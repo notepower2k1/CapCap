@@ -528,12 +528,14 @@ def iter_video_thumbnails(
     width: int = 180,
     max_thumbnails: int = 120,
     max_bytes: int = 8 * 1024 * 1024,
+    keyframe_only: bool = False,
 ) -> Iterator[Tuple[float, np.ndarray]]:
     """Yield (actual_pts_seconds, rgb_ndarray) for requested video timestamps.
 
     Decodes video in-process using PyAV without subprocess CLI calls.
     Output RGB array has shape (h, width, 3) and dtype uint8.
     Compensates for non-zero stream.start_time and bounds output memory to max_bytes.
+    When keyframe_only=True, seeks and decodes only the nearest keyframe per target.
     """
     if not timestamps or not path or not os.path.exists(path):
         return
@@ -564,50 +566,109 @@ def iter_video_thumbnails(
         target_w = max(2, (int(width) // 2) * 2)
         target_h = max(2, (int(round(target_w * orig_h / max(1, orig_w))) // 2) * 2)
 
-        current_frame = None
-        current_rel_time = -1.0
-        frame_iter = container.decode(stream)
         yielded_bytes = 0
+        run_normal_loop = not keyframe_only
 
-        for target in timestamps:
-            target_s = max(0.0, float(target))
-            if current_rel_time < 0.0 or target_s < current_rel_time or (target_s - current_rel_time) > 1.5:
+        if keyframe_only:
+            try:
+                stream.codec_context.skip_frame = "NONKEY"
+            except Exception:
+                pass
+
+            last_yielded_pts = -1.0
+            yielded_any = False
+            hit_max_bytes = False
+
+            for target in timestamps:
+                target_s = max(0.0, float(target))
                 seek_pts = start_pts + int(round(target_s / tb))
                 try:
                     container.seek(seek_pts, stream=stream, backward=True)
                     frame_iter = container.decode(stream)
                 except (av.FFmpegError, OSError):
-                    pass
+                    continue
 
-            target_frame = None
-            for frame in frame_iter:
-                f_pts = frame.pts if frame.pts is not None else (
-                    int(round(frame.time / tb)) if frame.time is not None else (start_pts + int(round(target_s / tb)))
-                )
-                rel_pts = f_pts - start_pts
-                ft = float(rel_pts * tb)
-                current_frame = frame
-                current_rel_time = ft
-                if ft >= target_s - 0.04:
-                    target_frame = frame
-                    break
+                target_frame = None
+                try:
+                    for frame in frame_iter:
+                        target_frame = frame
+                        break
+                except (av.FFmpegError, OSError):
+                    target_frame = None
 
-            if target_frame is None and current_frame is not None:
-                target_frame = current_frame
+                if target_frame is None:
+                    continue
 
-            if target_frame is not None:
                 tf_pts = target_frame.pts if target_frame.pts is not None else (
-                    int(round(target_frame.time / tb)) if target_frame.time is not None else (start_pts + int(round(target_s / tb)))
+                    int(round(target_frame.time / tb)) if target_frame.time is not None else seek_pts
                 )
                 actual_pts = max(0.0, float((tf_pts - start_pts) * tb))
+                if last_yielded_pts >= 0.0 and abs(actual_pts - last_yielded_pts) < 1e-3:
+                    continue
+
                 rf = target_frame.reformat(width=target_w, height=target_h, format="rgb24")
                 arr = np.ascontiguousarray(rf.to_ndarray())
 
                 frame_bytes = int(arr.nbytes)
                 if yielded_bytes + frame_bytes > max_bytes:
+                    hit_max_bytes = True
                     break
                 yielded_bytes += frame_bytes
+                last_yielded_pts = actual_pts
+                yielded_any = True
                 yield actual_pts, arr
+
+            if not yielded_any and not hit_max_bytes:
+                try:
+                    stream.codec_context.skip_frame = "DEFAULT"
+                except Exception:
+                    pass
+                run_normal_loop = True
+
+        if run_normal_loop:
+            current_frame = None
+            current_rel_time = -1.0
+            frame_iter = container.decode(stream)
+
+            for target in timestamps:
+                target_s = max(0.0, float(target))
+                if current_rel_time < 0.0 or target_s < current_rel_time or (target_s - current_rel_time) > 1.5:
+                    seek_pts = start_pts + int(round(target_s / tb))
+                    try:
+                        container.seek(seek_pts, stream=stream, backward=True)
+                        frame_iter = container.decode(stream)
+                    except (av.FFmpegError, OSError):
+                        pass
+
+                target_frame = None
+                for frame in frame_iter:
+                    f_pts = frame.pts if frame.pts is not None else (
+                        int(round(frame.time / tb)) if frame.time is not None else (start_pts + int(round(target_s / tb)))
+                    )
+                    rel_pts = f_pts - start_pts
+                    ft = float(rel_pts * tb)
+                    current_frame = frame
+                    current_rel_time = ft
+                    if ft >= target_s - 0.04:
+                        target_frame = frame
+                        break
+
+                if target_frame is None and current_frame is not None:
+                    target_frame = current_frame
+
+                if target_frame is not None:
+                    tf_pts = target_frame.pts if target_frame.pts is not None else (
+                        int(round(target_frame.time / tb)) if target_frame.time is not None else (start_pts + int(round(target_s / tb)))
+                    )
+                    actual_pts = max(0.0, float((tf_pts - start_pts) * tb))
+                    rf = target_frame.reformat(width=target_w, height=target_h, format="rgb24")
+                    arr = np.ascontiguousarray(rf.to_ndarray())
+
+                    frame_bytes = int(arr.nbytes)
+                    if yielded_bytes + frame_bytes > max_bytes:
+                        break
+                    yielded_bytes += frame_bytes
+                    yield actual_pts, arr
     finally:
         if container is not None:
             try:
@@ -620,10 +681,12 @@ def build_waveform(
     path: str,
     *,
     bucket_count: int = 1200,
+    long_duration_threshold_s: float = 1200.0,
 ) -> Tuple[list[float], float]:
     """Build audio waveform envelope without decoding full PCM array into RAM.
 
     Streams PCM chunks using AudioReader and computes bucket peak/RMS envelope.
+    For long PyAV-decoded streams (> long_duration_threshold_s), uses sampled-seek extraction.
     Returns (waveform_envelope, duration_seconds).
     """
     if not path or not os.path.exists(path):
@@ -631,6 +694,8 @@ def build_waveform(
 
     stat = os.stat(path)
     cache_key = BoundedWaveformCache.compute_fingerprint(path, stat, bucket_count)
+    if float(long_duration_threshold_s) != 1200.0:
+        cache_key = (cache_key, float(long_duration_threshold_s))
     cached = _WAVEFORM_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -720,6 +785,78 @@ def build_waveform(
             else:
                 duration_s = 0.0
 
+            if duration_s > long_duration_threshold_s and duration_s > 0.0 and astream.time_base:
+                sample_buckets = max(1, min(int(bucket_count), 960))
+                tb = float(astream.time_base)
+                start_pts = astream.start_time if astream.start_time is not None else 0
+                bucket_peaks = np.zeros(sample_buckets, dtype=np.float32)
+                bucket_rms = np.zeros(sample_buckets, dtype=np.float32)
+                global_peak = 0.0
+                decoded_buckets = 0
+
+                for i in range(sample_buckets):
+                    t_sec = (i / float(sample_buckets)) * duration_s
+                    seek_pts = start_pts + int(round(t_sec / tb))
+                    try:
+                        container.seek(seek_pts, stream=astream, backward=True)
+                    except (av.FFmpegError, OSError):
+                        continue
+
+                    chunks = []
+                    frames_read = 0
+                    try:
+                        for frame in container.decode(astream):
+                            arr = frame.to_ndarray()
+                            if arr.ndim == 2:
+                                arr = np.mean(arr, axis=0, dtype=np.float32)
+                            else:
+                                arr = arr.flatten().astype(np.float32)
+                            if arr.size > 0:
+                                chunks.append(arr)
+                            frames_read += 1
+                            if frames_read >= 2:
+                                break
+                    except (av.FFmpegError, OSError):
+                        pass
+
+                    if not chunks:
+                        continue
+
+                    samples = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+                    if samples.size == 0:
+                        continue
+
+                    pk = float(np.max(np.abs(samples)))
+                    samples64 = samples.astype(np.float64)
+                    rms = float(np.sqrt(np.mean(samples64 * samples64)))
+                    bucket_peaks[i] = pk
+                    bucket_rms[i] = rms
+                    if pk > global_peak:
+                        global_peak = pk
+                    decoded_buckets += 1
+
+                if decoded_buckets > 0:
+                    container.close()
+                    if global_peak <= 0.0:
+                        result = ([0.0] * sample_buckets, duration_s)
+                        _WAVEFORM_CACHE.put(cache_key, result)
+                        return result
+
+                    norm_peaks = bucket_peaks / global_peak
+                    norm_rms = bucket_rms / global_peak
+                    values = np.maximum(norm_peaks, norm_rms * 1.15)
+                    envelope = np.clip(values ** 0.85, 0.03, 1.0)
+                    waveform = [float(x) for x in envelope]
+
+                    result = (waveform, duration_s)
+                    _WAVEFORM_CACHE.put(cache_key, result)
+                    return result
+
+                try:
+                    container.seek(start_pts, stream=astream, backward=True)
+                except (av.FFmpegError, OSError):
+                    pass
+
             sr = astream.rate or 48000
             total_samples = int(round(duration_s * sr)) if duration_s > 0 else 0
             actual_buckets = int(min(bucket_count, max(240, round(duration_s * 12.0)))) if duration_s > 0 else bucket_count
@@ -751,12 +888,21 @@ def build_waveform(
                 if pk > global_peak:
                     global_peak = pk
 
-                s_indices = sample_offset + np.arange(n)
-                b_indices = np.minimum(num_buckets - 1, s_indices // chunk_size)
+                b_start = min(num_buckets - 1, sample_offset // chunk_size)
+                b_end = min(num_buckets - 1, (sample_offset + n - 1) // chunk_size)
+                if b_start == b_end:
+                    if pk > bucket_peaks[b_start]:
+                        bucket_peaks[b_start] = pk
+                    arr64 = arr.astype(np.float64)
+                    bucket_sum_sq[b_start] += float(np.dot(arr64, arr64))
+                    bucket_counts[b_start] += n
+                else:
+                    s_indices = sample_offset + np.arange(n)
+                    b_indices = np.minimum(num_buckets - 1, s_indices // chunk_size)
 
-                np.maximum.at(bucket_peaks, b_indices, abs_arr)
-                np.add.at(bucket_sum_sq, b_indices, arr.astype(np.float64) ** 2)
-                np.add.at(bucket_counts, b_indices, 1)
+                    np.maximum.at(bucket_peaks, b_indices, abs_arr)
+                    np.add.at(bucket_sum_sq, b_indices, arr.astype(np.float64) ** 2)
+                    np.add.at(bucket_counts, b_indices, 1)
 
                 sample_offset += n
 
@@ -857,3 +1003,182 @@ def build_waveform(
         _WAVEFORM_CACHE.put(cache_key, result)
         return result
 
+
+def _finalize_window_envelope(
+    b_peaks: np.ndarray,
+    b_sum_sq: np.ndarray,
+    b_counts: np.ndarray,
+) -> list[float]:
+    """Normalize windowed bucket peak/RMS statistics into a silence-safe [0.0, 1.0] envelope."""
+    max_peak = float(np.max(b_peaks)) if b_peaks.size else 0.0
+    if max_peak <= 1e-5:
+        return [0.0] * len(b_peaks)
+    scale = max(0.25, max_peak)
+    norm_peaks = np.clip(b_peaks / scale, 0.0, 1.0)
+    safe_counts = np.maximum(1, b_counts)
+    norm_rms = np.clip(np.sqrt(b_sum_sq / safe_counts) / scale, 0.0, 1.0)
+    values = np.maximum(norm_peaks, norm_rms * 1.15)
+    envelope = np.clip(values ** 0.85, 0.03, 1.0)
+    return [float(x) for x in envelope]
+
+
+def build_waveform_window(
+    path: str,
+    start_s: float,
+    end_s: float,
+    *,
+    bucket_count: int = 600,
+) -> Tuple[list[float], float, float]:
+    """Extract a silence-safe waveform envelope for the requested [start_s, end_s] time window.
+
+    Uses SoundFile direct sample seeking for audio files (WAV/FLAC/OGG) and PyAV
+    container seeking for video/compressed containers (MP4/MKV/WebM).
+    Returns (envelope, win_start_s, win_end_s).
+    """
+    if not path or not os.path.exists(path):
+        return [], 0.0, 0.0
+
+    req_start = max(0.0, float(start_s))
+    req_end = float(end_s)
+    buckets = max(16, min(2000, int(bucket_count)))
+    if req_end <= req_start:
+        return [], req_start, req_start
+
+    # 1. Fast path: SoundFile direct sample seek for WAV/FLAC/OGG
+    try:
+        with sf.SoundFile(path) as sf_file:
+            sr = sf_file.samplerate
+            total_samples = len(sf_file)
+            duration_s = total_samples / float(sr) if sr > 0 else 0.0
+            if total_samples <= 0 or duration_s <= 0.0:
+                return [], req_start, req_start
+
+            win_start = min(req_start, duration_s)
+            win_end = min(req_end, duration_s)
+            if win_end <= win_start:
+                return [], win_start, win_start
+
+            s0 = max(0, int(math.floor(win_start * sr)))
+            s1 = min(total_samples, int(math.ceil(win_end * sr)))
+            win_samples = max(1, s1 - s0)
+
+            b_peaks = np.zeros(buckets, dtype=np.float32)
+            b_sum_sq = np.zeros(buckets, dtype=np.float64)
+            b_counts = np.zeros(buckets, dtype=np.int64)
+
+            sf_file.seek(s0)
+            remaining = win_samples
+            local_offset = 0
+            while remaining > 0:
+                to_read = min(65536, remaining)
+                block = sf_file.read(to_read, dtype="float32")
+                if len(block) == 0:
+                    break
+                mono = _downmix_to_mono(block)
+                n = len(mono)
+                if n == 0:
+                    break
+
+                sample_idx = local_offset + np.arange(n, dtype=np.int64)
+                b_idx = np.clip((sample_idx * buckets) // win_samples, 0, buckets - 1)
+                np.maximum.at(b_peaks, b_idx, np.abs(mono))
+                np.add.at(b_sum_sq, b_idx, mono.astype(np.float64) ** 2)
+                np.add.at(b_counts, b_idx, 1)
+
+                local_offset += n
+                remaining -= n
+
+            return _finalize_window_envelope(b_peaks, b_sum_sq, b_counts), win_start, win_end
+    except Exception:
+        # Not an audio file SoundFile can open; proceed to PyAV fast path
+        pass
+
+    # 2. Fast path: PyAV seek + windowed decode for MP4/MKV/WebM
+    if av is not None:
+        container = None
+        try:
+            container = av.open(path)
+            if not container.streams.audio:
+                return [], req_start, req_start
+
+            astream = container.streams.audio[0]
+            if astream.duration and astream.time_base:
+                duration_s = float(astream.duration * astream.time_base)
+            elif container.duration:
+                duration_s = float(container.duration) / 1_000_000.0
+            else:
+                duration_s = 0.0
+
+            win_start = min(req_start, duration_s) if duration_s > 0.0 else req_start
+            win_end = min(req_end, duration_s) if duration_s > 0.0 else req_end
+            if win_end <= win_start:
+                return [], win_start, win_start
+
+            sr = int(astream.rate or 48000)
+            tb = float(astream.time_base) if astream.time_base else (1.0 / float(sr))
+            start_pts = astream.start_time if astream.start_time is not None else 0
+            seek_pts = start_pts + int(round(win_start / tb))
+            try:
+                container.seek(seek_pts, stream=astream, backward=True)
+            except (av.FFmpegError, OSError):
+                pass
+
+            span = max(1e-6, win_end - win_start)
+            b_peaks = np.zeros(buckets, dtype=np.float32)
+            b_sum_sq = np.zeros(buckets, dtype=np.float64)
+            b_counts = np.zeros(buckets, dtype=np.int64)
+            cursor_t = win_start
+
+            for frame in container.decode(astream):
+                if frame.pts is not None:
+                    ft = (frame.pts - start_pts) * tb
+                elif frame.time is not None:
+                    ft = float(frame.time)
+                else:
+                    ft = cursor_t
+
+                if ft > win_end + 0.1:
+                    break
+
+                arr = _downmix_to_mono(frame.to_ndarray())
+                n = len(arr)
+                f_end = ft + n / float(sr)
+                cursor_t = f_end
+                if n == 0 or f_end < win_start:
+                    continue
+
+                b0 = max(0, min(buckets - 1, int(((ft - win_start) / span) * buckets)))
+                b1 = max(0, min(buckets - 1, int(((f_end - win_start) / span) * buckets)))
+                if b0 == b1 and ft >= win_start and f_end <= win_end:
+                    pk = float(np.max(np.abs(arr)))
+                    if pk > b_peaks[b0]:
+                        b_peaks[b0] = pk
+                    a64 = arr.astype(np.float64)
+                    b_sum_sq[b0] += float(np.dot(a64, a64))
+                    b_counts[b0] += n
+                else:
+                    ts = ft + np.arange(n, dtype=np.float64) / float(sr)
+                    mask = (ts >= win_start) & (ts <= win_end)
+                    if np.any(mask):
+                        valid_arr = arr[mask]
+                        valid_ts = ts[mask]
+                        b_indices = np.clip(
+                            ((valid_ts - win_start) / span * buckets).astype(np.int64),
+                            0,
+                            buckets - 1,
+                        )
+                        np.maximum.at(b_peaks, b_indices, np.abs(valid_arr))
+                        np.add.at(b_sum_sq, b_indices, valid_arr.astype(np.float64) ** 2)
+                        np.add.at(b_counts, b_indices, 1)
+
+            return _finalize_window_envelope(b_peaks, b_sum_sq, b_counts), win_start, win_end
+        except Exception:
+            return [], req_start, req_start
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except (av.FFmpegError, OSError):
+                    pass
+
+    return [], req_start, req_start

@@ -1264,6 +1264,22 @@ def build_preview_panel(gui):
     gui.timeline.segmentTimingChanged.connect(gui.on_timeline_segment_timing_changed)
     gui.timeline.layerTimingChanged.connect(gui.on_timeline_layer_timing_changed)
     gui.timeline.zoomChanged.connect(lambda value: gui.timeline_zoom_label.setText(f"{value}%"))
+    if hasattr(gui, "schedule_viewport_thumbnail_refresh"):
+        gui.timeline.zoomChanged.connect(lambda _value: gui.schedule_viewport_thumbnail_refresh())
+        try:
+            gui.timeline.horizontalScrollBar().valueChanged.connect(
+                lambda _value: gui.schedule_viewport_thumbnail_refresh()
+            )
+        except Exception:
+            pass
+    if hasattr(gui, "schedule_viewport_waveform_refresh"):
+        gui.timeline.zoomChanged.connect(lambda _value: gui.schedule_viewport_waveform_refresh())
+        try:
+            gui.timeline.horizontalScrollBar().valueChanged.connect(
+                lambda _value: gui.schedule_viewport_waveform_refresh()
+            )
+        except Exception:
+            pass
     gui.timeline.layerSelected.connect(gui.on_timeline_layer_selected)
     gui.timeline.layoutChanged.connect(lambda: getattr(gui, '_sync_track_labels', lambda: None)())
     gui.time_label = QLabel("00:00 / 00:00")

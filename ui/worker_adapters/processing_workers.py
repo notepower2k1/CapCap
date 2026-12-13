@@ -800,7 +800,7 @@ class TimelineWaveformWorker(QThread):
         try:
             if self.isInterruptionRequested():
                 return
-            max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 3600.0))
+            max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
             if self.duration_s > max_visual_dur:
                 self.completed.emit(self.request_signature, [], self.duration_s, "")
                 return
@@ -940,17 +940,81 @@ class TimelineWaveformWorker(QThread):
             self.completed.emit(self.request_signature, [], 0.0, details or str(exc))
 
 
+class TimelineWaveformWindowWorker(QThread):
+    # Do not shadow QThread.finished. The native signal is needed to retain
+    # and safely dispose of the worker only after run() has actually exited.
+    completed = Signal(object, float, float, object, str)
+
+    def __init__(self, request_signature, video_path, start_s: float, end_s: float, bucket_count: int = 600):
+        super().__init__()
+        self._cancelled = False
+        self.request_signature = request_signature
+        self.video_path = str(video_path or "").strip()
+        self.start_s = max(0.0, float(start_s or 0.0))
+        self.end_s = max(self.start_s, float(end_s or 0.0))
+        self.bucket_count = max(16, int(bucket_count or 600))
+
+    def requestInterruption(self):
+        self._cancelled = True
+        try:
+            super().requestInterruption()
+        except Exception:
+            pass
+
+    def isInterruptionRequested(self) -> bool:
+        if getattr(self, "_cancelled", False):
+            return True
+        try:
+            return super().isInterruptionRequested()
+        except Exception:
+            return False
+
+    def run(self):
+        try:
+            if self.isInterruptionRequested():
+                return
+            if not self.video_path or not os.path.exists(self.video_path) or self.end_s <= self.start_s:
+                self.completed.emit(self.request_signature, self.start_s, self.end_s, [], "")
+                return
+
+            from app.media_decode import build_waveform_window
+
+            if self.isInterruptionRequested():
+                return
+            samples, win_start, win_end = build_waveform_window(
+                self.video_path,
+                self.start_s,
+                self.end_s,
+                bucket_count=self.bucket_count,
+            )
+            if self.isInterruptionRequested():
+                return
+            self.completed.emit(
+                self.request_signature,
+                float(win_start),
+                float(win_end),
+                list(samples or []),
+                "",
+            )
+        except Exception as exc:
+            details = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+            self.completed.emit(self.request_signature, self.start_s, self.end_s, [], details or str(exc))
+
+
 class TimelineThumbnailWorker(QThread):
     # Do not shadow QThread.finished. The native signal is needed to retain
     # and safely dispose of the worker only after run() has actually exited.
     completed = Signal(object, object, str)
+    batch_ready = Signal(object, object)
 
-    def __init__(self, request_signature, video_path, duration_s, thumb_dir):
+    def __init__(self, request_signature, video_path, duration_s, thumb_dir, *, timestamps=None, width: int = 180):
         super().__init__()
         self.request_signature = request_signature
         self.video_path = str(video_path or "").strip()
         self.duration_s = max(0.0, float(duration_s or 0.0))
         self.thumb_dir = str(thumb_dir or "").strip()
+        self.timestamps = list(timestamps) if timestamps is not None else None
+        self.width = max(64, int(width or 180))
         self._cancelled = False
 
     def requestInterruption(self):
@@ -975,7 +1039,7 @@ class TimelineThumbnailWorker(QThread):
                 self.completed.emit(self.request_signature, [], "interrupted")
                 emitted = True
                 return
-            max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 3600.0))
+            max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
             if self.duration_s > max_visual_dur:
                 self.completed.emit(self.request_signature, [], "")
                 emitted = True
@@ -986,22 +1050,39 @@ class TimelineThumbnailWorker(QThread):
                 emitted = True
                 return
 
-            # Adapt density to media length: short clips need frequent visual
-            # landmarks, while long videos stay bounded for fast preparation.
-            if self.duration_s <= 60.0:
-                interval_s = max(2.0, self.duration_s / 12.0)
-            elif self.duration_s <= 300.0:
-                interval_s = max(5.0, self.duration_s / 30.0)
-            else:
-                interval_s = max(20.0, self.duration_s / 90.0)
-            thumb_count = max(1, min(120, int(math.ceil(self.duration_s / interval_s))))
-            if self.duration_s <= 1.0:
-                timestamps = [0.0]
-            else:
+            if self.timestamps is not None:
                 timestamps = [
-                    min(self.duration_s - 0.05, max(0.0, idx * interval_s))
-                    for idx in range(thumb_count)
+                    min(max(0.0, self.duration_s - 0.05), max(0.0, float(t)))
+                    for t in self.timestamps
                 ]
+                if not timestamps:
+                    self.completed.emit(self.request_signature, [], "")
+                    emitted = True
+                    return
+                thumb_width = self.width
+            else:
+                # Adapt density to media length: short clips need frequent visual
+                # landmarks, while long videos use a lightweight overview base
+                # supplemented on-demand by viewport detail thumbnails.
+                if self.duration_s <= 60.0:
+                    interval_s = max(2.0, self.duration_s / 12.0)
+                    thumb_count = max(1, min(120, int(math.ceil(self.duration_s / interval_s))))
+                    thumb_width = 180
+                elif self.duration_s <= 300.0:
+                    interval_s = max(5.0, self.duration_s / 30.0)
+                    thumb_count = max(1, min(120, int(math.ceil(self.duration_s / interval_s))))
+                    thumb_width = 180
+                else:
+                    interval_s = max(15.0, self.duration_s / 40.0)
+                    thumb_count = max(1, min(48, int(math.ceil(self.duration_s / interval_s))))
+                    thumb_width = 160
+                if self.duration_s <= 1.0:
+                    timestamps = [0.0]
+                else:
+                    timestamps = [
+                        min(self.duration_s - 0.05, max(0.0, idx * interval_s))
+                        for idx in range(thumb_count)
+                    ]
 
             os.makedirs(self.thumb_dir, exist_ok=True)
             digest = hashlib.md5(
@@ -1015,7 +1096,14 @@ class TimelineThumbnailWorker(QThread):
                 from PySide6.QtGui import QImage
 
                 thumbnails = []
-                for idx, (actual_pts, rgb) in enumerate(iter_video_thumbnails(self.video_path, timestamps, width=180)):
+                for idx, (actual_pts, rgb) in enumerate(
+                    iter_video_thumbnails(
+                        self.video_path,
+                        timestamps,
+                        width=thumb_width,
+                        keyframe_only=False,
+                    )
+                ):
                     if self.isInterruptionRequested():
                         self.completed.emit(self.request_signature, [], "interrupted")
                         emitted = True
@@ -1024,6 +1112,8 @@ class TimelineThumbnailWorker(QThread):
                     rgb_contig = np.ascontiguousarray(rgb)
                     image = QImage(rgb_contig.data, w, h, w * 3, QImage.Format_RGB888).copy()
                     thumbnails.append((float(actual_pts), image))
+                    if len(thumbnails) % 12 == 0:
+                        self.batch_ready.emit(self.request_signature, list(thumbnails))
 
                 if self.isInterruptionRequested():
                     self.completed.emit(self.request_signature, [], "interrupted")
@@ -1081,7 +1171,7 @@ class TimelineThumbnailWorker(QThread):
                         "-q:v",
                         "4",
                         "-vf",
-                        "scale=180:-1:force_original_aspect_ratio=decrease",
+                        f"scale={thumb_width}:-1:force_original_aspect_ratio=decrease",
                         output_path,
                     ]
                     try:

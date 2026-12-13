@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import QMetaObject, QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 from app.services.time_warp_service import TimeWarpService
@@ -248,6 +248,7 @@ class QtMediaPlayerBackend(QObject):
     positionChanged = Signal(int)
     durationChanged = Signal(int)
     stateChanged = Signal(int)  # QMediaPlayer.PlaybackState
+    mediaReady = Signal()
 
     def __init__(self, video_view):
         super().__init__(video_view)
@@ -301,6 +302,8 @@ class QtMediaPlayerBackend(QObject):
     def _on_media_status(self, status):
         try:
             from PySide6.QtMultimedia import QMediaPlayer as _QMP
+            if status in (_QMP.LoadedMedia, _QMP.BufferedMedia):
+                self.mediaReady.emit()
             if status == _QMP.EndOfMedia:
                 # Pause (hold last frame) and emit StoppedState so the
                 # timeline play state is re-synced to "not playing".
@@ -489,6 +492,11 @@ class MpvMediaPlayerBackend(QObject):
     positionChanged = Signal(int)
     durationChanged = Signal(int)
     stateChanged = Signal(int)  # QMediaPlayer.PlaybackState
+    mediaReady = Signal()
+
+    @Slot()
+    def _emit_media_ready(self):
+        self.mediaReady.emit()
 
     def __init__(self, video_view):
         super().__init__(video_view)
@@ -605,6 +613,10 @@ class MpvMediaPlayerBackend(QObject):
         def _on_file_loaded(event):
             self._apply_current_subtitle()
             self._apply_blur_filter()
+            try:
+                QMetaObject.invokeMethod(self, "_emit_media_ready", Qt.QueuedConnection)
+            except Exception:
+                pass
 
         @self._player.event_callback("end-file")
         def _on_end_file(event):

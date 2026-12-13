@@ -10,7 +10,9 @@ for p in (PROJECT_ROOT, APP_DIR, UI_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from PySide6.QtCore import QEvent
+from types import SimpleNamespace
+from PySide6.QtCore import QEvent, QObject, Signal, SignalInstance
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication, QWidget
 from widgets.loading_overlay import MainWindowLoadingOverlay
 from main_window import VideoTranslatorGUI
@@ -44,6 +46,13 @@ class TestMainWindowLoadingOverlay(unittest.TestCase):
         self.overlay.show_for_video("", max_timeout_ms=1000)
         self.assertTrue(self.overlay.isVisible())
         self.assertFalse(self.overlay.subtitle_label.isVisible())
+
+    def test_explicit_completion_loading_stops_previous_safety_timer(self):
+        self.overlay.show_for_video("first.mp4", max_timeout_ms=1000)
+        self.assertTrue(self.overlay._safety_timer.isActive())
+        self.overlay.show_for_video("second.mp4", max_timeout_ms=0)
+        self.assertFalse(self.overlay._safety_timer.isActive())
+        self.assertTrue(self.overlay.isVisible())
 
     def test_set_status(self):
         self.overlay.set_status("Custom status")
@@ -120,6 +129,10 @@ class TestMainWindowLoadingOverlay(unittest.TestCase):
 
     def test_load_video_project_exception_dismisses_overlay(self):
         gui = MagicMock(spec=VideoTranslatorGUI)
+        gui.media_player = None
+        gui.project_service = MagicMock()
+        gui.project_service.projects_root = "."
+        gui.project_service._build_project_id.return_value = "proj"
         gui.video_path_edit = MagicMock()
         gui.update_project_header = MagicMock(side_effect=RuntimeError("Simulated header crash"))
         gui.show_loading_overlay = MagicMock()
@@ -128,7 +141,7 @@ class TestMainWindowLoadingOverlay(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             VideoTranslatorGUI.load_video_project(gui, "test.mp4")
 
-        gui.show_loading_overlay.assert_called_once_with("test.mp4")
+        gui.show_loading_overlay.assert_called_once_with("test.mp4", timeout_ms=0)
         gui.hide_loading_overlay.assert_called_once_with(fade=False)
 
     def test_native_video_surface_stays_hidden_while_project_is_loading(self):
@@ -148,29 +161,50 @@ class TestMainWindowLoadingOverlay(unittest.TestCase):
             view.hide()
             view.deleteLater()
 
-    def test_preview_is_revealed_after_overlay_dismissal_and_skips_stale_callbacks(self):
+    def _make_load_project_gui_mock(self, *, media_backend_ready=True):
         gui = MagicMock(spec=VideoTranslatorGUI)
         for name in ("video_path_edit", "transcript_text", "translated_text", "timeline", "media_player", "video_view"):
             setattr(gui, name, MagicMock())
+        gui.project_service = MagicMock()
+        gui.project_service.projects_root = "."
+        gui.project_service._build_project_id.return_value = "proj"
+        gui.ensure_current_project.return_value = SimpleNamespace(
+            settings={},
+            set_setting=MagicMock(),
+        )
+        gui.video_view.video_source_width = 1920
+        gui.video_view.video_source_height = 1080
         gui._loading_overlay = MagicMock(spec=MainWindowLoadingOverlay)
-        gui._media_backend_ready = True
+        gui._media_backend_ready = media_backend_ready
+        gui.performance_mode = False
         gui.isVisible.return_value = True
-        gui.show_loading_overlay.side_effect = lambda path: VideoTranslatorGUI.show_loading_overlay(gui, path)
+        gui.show_loading_overlay.side_effect = lambda path, **kw: VideoTranslatorGUI.show_loading_overlay(gui, path, **kw)
         gui.hide_loading_overlay.side_effect = lambda **kw: VideoTranslatorGUI.hide_loading_overlay(gui, **kw)
+        return gui
+
+    def test_preview_is_revealed_after_overlay_dismissal_and_skips_stale_callbacks(self):
+        gui = self._make_load_project_gui_mock(media_backend_ready=True)
         callbacks = []
-        with patch("main_window.QTimer.singleShot", side_effect=lambda ms, cb: callbacks.append((ms, cb))), \
+        with patch("main_window.QTimer.singleShot", side_effect=lambda ms, *rest: callbacks.append((ms, rest[-1]))), \
                 patch("views.launcher.LauncherWindow.add_recent"), \
                 patch("views.launcher._get_video_duration", return_value=10.0):
             VideoTranslatorGUI.load_video_project(gui, "test.mp4")
-            _, load_media = callbacks.pop(0)
+            delay_ms, load_media = callbacks.pop(0)
+            self.assertEqual(delay_ms, 20)
             load_media()
+            gui.media_player.setSource.assert_called()
+            gui._loading_overlay.dismiss.assert_not_called()
             gui.video_view.video_surface.show.assert_not_called()
-            _, dismiss_overlay = callbacks.pop(0)
-            dismiss_overlay()
+
+            delay_ms, finish_loading = callbacks.pop(0)
+            self.assertEqual(delay_ms, 150)
+            finish_loading()
+            gui.sync_live_subtitle_preview.assert_called_once()
             gui._loading_overlay.dismiss.assert_called_once_with(fade=False)
             gui.video_view.video_surface.show.assert_not_called()
+
             delay_ms, reveal_preview = callbacks.pop(0)
-            self.assertEqual(delay_ms, 100)
+            self.assertEqual(delay_ms, 60)
             reveal_preview()
             gui.video_view.video_surface.show.assert_called_once()
 
@@ -184,6 +218,206 @@ class TestMainWindowLoadingOverlay(unittest.TestCase):
             gui._current_video_path = os.path.abspath("another.mp4")
             reveal_preview()
             gui.video_view.video_surface.show.assert_not_called()
+
+    def _run_finish_loading_with_ready_fn(self, ready_fn, clock):
+        gui = self._make_load_project_gui_mock(media_backend_ready=True)
+        gui._initial_visuals_ready = ready_fn
+        callbacks = []
+        with patch("main_window.QTimer.singleShot", side_effect=lambda ms, *rest: callbacks.append((ms, rest[-1]))), \
+                patch("main_window.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("views.launcher.LauncherWindow.add_recent"), \
+                patch("views.launcher._get_video_duration", return_value=10.0):
+            VideoTranslatorGUI.load_video_project(gui, "test.mp4")
+            callbacks.pop(0)[1]()  # load media
+            _, finish_loading = callbacks.pop(0)
+            finish_loading()
+        return gui, callbacks, clock
+
+    def test_overlay_waits_for_initial_visuals_then_dismisses(self):
+        state = {"ready": False}
+        clock = [100.0]
+        gui, callbacks, _ = self._run_finish_loading_with_ready_fn(lambda: state["ready"], clock)
+        gui._loading_overlay.dismiss.assert_not_called()
+        gui._loading_overlay.set_status.assert_any_call(t("Preparing timeline thumbnails & waveform..."))
+        delay_ms, poll = callbacks.pop(0)
+        self.assertEqual(delay_ms, 50)
+        with patch("main_window.QTimer.singleShot", side_effect=lambda ms, *rest: callbacks.append((ms, rest[-1]))), \
+                patch("main_window.time.monotonic", side_effect=lambda: clock[0]):
+            clock[0] += 0.5
+            poll()
+            gui._loading_overlay.dismiss.assert_not_called()
+            delay_ms, poll = callbacks.pop(0)
+            self.assertEqual(delay_ms, 50)
+            state["ready"] = True
+            poll()
+        gui._loading_overlay.dismiss.assert_called_once_with(fade=False)
+        gui.video_view.video_surface.show.assert_not_called()
+        self.assertEqual(callbacks.pop(0)[0], 60)
+
+    def test_overlay_waits_beyond_old_deadlines_until_visuals_ready(self):
+        clock = [100.0]
+        state = {"ready": False}
+        gui, callbacks, _ = self._run_finish_loading_with_ready_fn(lambda: state["ready"], clock)
+        gui._loading_overlay.show_for_video.assert_called_once_with("test.mp4", 0)
+        gui._loading_overlay.dismiss.assert_not_called()
+        _, poll = callbacks.pop(0)
+        with patch("main_window.QTimer.singleShot", side_effect=lambda ms, *rest: callbacks.append((ms, rest[-1]))), \
+                patch("main_window.time.monotonic", side_effect=lambda: clock[0]):
+            for delay in (3.9, 4.1, 30, 120):
+                clock[0] += delay
+                poll()
+                gui._loading_overlay.dismiss.assert_not_called()
+                _, poll = callbacks.pop(0)
+            state["ready"] = True
+            poll()
+            gui._loading_overlay.dismiss.assert_called_once_with(fade=False)
+            poll()  # idempotent
+        gui._loading_overlay.dismiss.assert_called_once_with(fade=False)
+
+    def test_visuals_poll_for_previous_project_cannot_dismiss_current_overlay(self):
+        gui, callbacks, _ = self._run_finish_loading_with_ready_fn(lambda: False, [100.])
+        _, poll = callbacks.pop(0)
+        gui._current_video_path = os.path.abspath("another.mp4")
+        poll()
+        gui._loading_overlay.dismiss.assert_not_called()
+
+    def test_qt_media_backend_emits_media_ready_on_loaded_and_buffered(self):
+        from ui.utils.media_backend import QtMediaPlayerBackend
+
+        backend = QtMediaPlayerBackend(self.parent)
+        try:
+            self.assertIsInstance(backend.mediaReady, SignalInstance)
+            emitted = []
+            backend.mediaReady.connect(lambda: emitted.append(True))
+            backend._on_media_status(QMediaPlayer.LoadingMedia)
+            self.assertEqual(emitted, [])
+            backend._on_media_status(QMediaPlayer.LoadedMedia)
+            backend._on_media_status(QMediaPlayer.BufferedMedia)
+            self.assertEqual(len(emitted), 2)
+        finally:
+            backend.deleteLater()
+
+    def test_hide_loading_overlay_schedules_viewport_refresh_only_after_loading(self):
+        for loading, perf, expected in ((True, False, True), (False, False, False), (True, True, False)):
+            gui = MagicMock(spec=VideoTranslatorGUI)
+            gui._loading_overlay = MagicMock(spec=MainWindowLoadingOverlay)
+            gui._project_loading_in_progress = loading
+            gui.performance_mode = perf
+            VideoTranslatorGUI.hide_loading_overlay(gui, fade=False)
+            if expected:
+                gui.schedule_viewport_thumbnail_refresh.assert_called_once_with(delay_ms=20)
+                gui.schedule_viewport_waveform_refresh.assert_called_once_with(delay_ms=20)
+            else:
+                gui.schedule_viewport_thumbnail_refresh.assert_not_called()
+                gui.schedule_viewport_waveform_refresh.assert_not_called()
+
+    def test_mpv_emit_media_ready_slot_and_queued_file_loaded(self):
+        from ui.utils.media_backend import MpvMediaPlayerBackend
+
+        obj = MagicMock()
+        MpvMediaPlayerBackend._emit_media_ready(obj)
+        obj.mediaReady.emit.assert_called_once()
+
+        import inspect
+        src = inspect.getsource(MpvMediaPlayerBackend.__init__)
+        self.assertIn('QMetaObject.invokeMethod(self, "_emit_media_ready", Qt.QueuedConnection)', src)
+
+    def test_mpv_media_backend_emits_media_ready_on_file_loaded(self):
+        from ui.utils.media_backend import MpvMediaPlayerBackend
+
+        event_handlers = {}
+        fake_player = MagicMock()
+
+        def register_event(name):
+            def decorator(fn):
+                event_handlers[name] = fn
+                return fn
+            return decorator
+
+        fake_player.event_callback.side_effect = register_event
+        fake_mpv_mod = SimpleNamespace(MPV=MagicMock(return_value=fake_player))
+        view = QWidget(self.parent)
+        view.get_mpv_target_winid = lambda: 0
+
+        prev_mpv = sys.modules.get("mpv")
+        sys.modules["mpv"] = fake_mpv_mod
+        try:
+            with patch("ui.utils.media_backend.prepare_mpv_bundle"), \
+                    patch("ui.utils.media_backend.MpvGpuLutPrototype"):
+                backend = MpvMediaPlayerBackend(view)
+        finally:
+            if prev_mpv is None:
+                sys.modules.pop("mpv", None)
+            else:
+                sys.modules["mpv"] = prev_mpv
+
+        try:
+            self.assertIsInstance(backend.mediaReady, SignalInstance)
+            self.assertIn("file-loaded", event_handlers)
+            emitted = []
+            backend.mediaReady.connect(lambda: emitted.append(True))
+            with patch.object(backend, "_apply_current_subtitle"), \
+                    patch.object(backend, "_apply_blur_filter"):
+                event_handlers["file-loaded"]({})
+            QApplication.processEvents()
+            self.assertEqual(emitted, [True])
+        finally:
+            backend.close()
+            backend.deleteLater()
+
+    def test_load_video_project_shows_window_before_initializing_media_backend(self):
+        gui = self._make_load_project_gui_mock(media_backend_ready=False)
+        order = []
+        gui.show.side_effect = lambda: order.append("show")
+        gui.ensure_media_backend_ready.side_effect = lambda: order.append("ensure_backend")
+        callbacks = []
+        with patch("main_window.QTimer.singleShot", side_effect=lambda ms, *rest: callbacks.append((ms, rest[-1]))), \
+                patch("views.launcher.LauncherWindow.add_recent"), \
+                patch("views.launcher._get_video_duration", return_value=10.0):
+            VideoTranslatorGUI.load_video_project(gui, "test.mp4")
+            self.assertEqual(order, ["show"])
+            gui.ensure_media_backend_ready.assert_not_called()
+
+            _, load_media = callbacks.pop(0)
+            load_media()
+            self.assertEqual(order, ["show", "ensure_backend"])
+
+    def test_loading_overlay_waits_for_real_media_ready_signal_and_skips_duplicate_probe(self):
+        class DummyPlayer(QObject):
+            mediaReady = Signal()
+
+            def __init__(self):
+                super().__init__()
+                self.setSource = MagicMock()
+                self.is_playing = MagicMock(return_value=False)
+
+        gui = self._make_load_project_gui_mock(media_backend_ready=True)
+        gui.media_player = DummyPlayer()
+        gui.refresh_video_dimensions = MagicMock()
+        callbacks = []
+        with patch("main_window.QTimer.singleShot", side_effect=lambda ms, *rest: callbacks.append((ms, rest[-1]))), \
+                patch("views.launcher.LauncherWindow.add_recent"), \
+                patch("views.launcher._get_video_duration", return_value=10.0):
+            VideoTranslatorGUI.load_video_project(gui, "test.mp4")
+            self.assertEqual(gui.refresh_video_dimensions.call_count, 1)
+
+            delay_ms, load_media = callbacks.pop(0)
+            self.assertEqual(delay_ms, 20)
+            load_media()
+
+            self.assertEqual(gui.refresh_video_dimensions.call_count, 1)
+            gui.media_player.setSource.assert_called()
+            gui._loading_overlay.dismiss.assert_not_called()
+
+            fallback_ms, fallback_cb = callbacks.pop(0)
+            self.assertEqual(fallback_ms, 2500)
+
+            gui.media_player.mediaReady.emit()
+            gui._loading_overlay.dismiss.assert_called_once_with(fade=False)
+
+            # Fallback firing afterwards must be a no-op.
+            fallback_cb()
+            gui._loading_overlay.dismiss.assert_called_once_with(fade=False)
 
 
 if __name__ == "__main__":

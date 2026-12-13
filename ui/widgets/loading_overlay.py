@@ -154,6 +154,7 @@ class MainWindowLoadingOverlay(QWidget):
             self.setGeometry(self.parent().rect())
         self.show()
         self.raise_()
+        self._safety_timer.stop()
         if max_timeout_ms > 0:
             self._safety_timer.start(max_timeout_ms)
 

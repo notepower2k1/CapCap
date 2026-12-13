@@ -335,7 +335,7 @@ def _prepare_timeline_visual_cache(video_path: str, temp_root: str, progress_cb=
             return
 
         duration_s = _get_video_duration(source)
-        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 3600.0))
+        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
         if duration_s > max_visual_dur:
             print(f"[Launcher] Video duration ({duration_s:.1f}s > {max_visual_dur:.0f}s): skipping precomputed visual cache.")
             manifest = {

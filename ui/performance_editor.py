@@ -323,6 +323,12 @@ class PerformanceEditor(VideoTranslatorGUI):
     def refresh_timeline_video_thumbnails(self):
         return
 
+    def schedule_viewport_thumbnail_refresh(self, *args, **kwargs):
+        return
+
+    def schedule_viewport_waveform_refresh(self, *args, **kwargs):
+        return
+
     def _run_pending_timeline_visual_refresh(self):
         return
 

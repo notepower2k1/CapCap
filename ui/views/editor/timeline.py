@@ -123,6 +123,7 @@ class EditorTimeline(QGraphicsView):
         self._explicit_drag_mode: str | None = None
         self._waveform_samples: list[float] = []
         self._waveform_duration_s = 0.0
+        self._waveform_detail_window: tuple[float, float, list[float]] | None = None
         self._waveform_pixmap_cache: tuple | None = None  # tuple: (key, QPixmap)
         self._waveform_tile_cache: OrderedDict = OrderedDict()
         self._video_thumbnails: list[tuple[float, object]] = []
@@ -199,6 +200,7 @@ class EditorTimeline(QGraphicsView):
         self._overlap_row_assignments.clear()
         self._waveform_samples = []
         self._waveform_duration_s = 0.0
+        self._waveform_detail_window = None
         self._waveform_pixmap_cache = None
         self._waveform_tile_cache.clear()
         self._video_thumbnails = []
@@ -582,10 +584,47 @@ class EditorTimeline(QGraphicsView):
             if isinstance(value, (int, float))
         ]
         duration_s = max(0.0, float(duration_s or 0.0))
-        if duration_s == self._waveform_duration_s and normalized_samples == self._waveform_samples:
+        if (
+            duration_s == self._waveform_duration_s
+            and normalized_samples == self._waveform_samples
+            and self._waveform_detail_window is None
+        ):
             return
         self._waveform_samples = normalized_samples
         self._waveform_duration_s = duration_s
+        if not normalized_samples:
+            self._waveform_detail_window = None
+        self._waveform_pixmap_cache = None
+        self._waveform_tile_cache.clear()
+        self._invalidate_viewport_cache()
+        self.viewport().update()
+
+    def set_waveform_detail_window(self, start_s: float, end_s: float, samples: list | None) -> None:
+        if not samples or float(end_s) <= float(start_s):
+            if self._waveform_detail_window is not None:
+                self._waveform_detail_window = None
+                self._waveform_pixmap_cache = None
+                self._waveform_tile_cache.clear()
+                self._invalidate_viewport_cache()
+                self.viewport().update()
+            return
+        normalized = [
+            max(0.0, min(1.0, float(v)))
+            for v in samples
+            if isinstance(v, (int, float))
+        ]
+        if not normalized:
+            if self._waveform_detail_window is not None:
+                self._waveform_detail_window = None
+                self._waveform_pixmap_cache = None
+                self._waveform_tile_cache.clear()
+                self._invalidate_viewport_cache()
+                self.viewport().update()
+            return
+        new_val = (max(0.0, float(start_s)), float(end_s), normalized)
+        if self._waveform_detail_window == new_val:
+            return
+        self._waveform_detail_window = new_val
         self._waveform_pixmap_cache = None
         self._waveform_tile_cache.clear()
         self._invalidate_viewport_cache()
@@ -595,12 +634,24 @@ class EditorTimeline(QGraphicsView):
         """Alias for set_waveform_data."""
         return self.set_waveform_data(*args, **kwargs)
 
+    def visible_time_range(self) -> tuple[float, float, float]:
+        pps = max(0.001, float(getattr(self, "pixels_per_second", self.DEFAULT_PPS) or self.DEFAULT_PPS))
+        scroll_x = self.horizontalScrollBar().value() if hasattr(self, "horizontalScrollBar") and self.horizontalScrollBar() is not None else 0
+        view_w = self.viewport().width() if hasattr(self, "viewport") and self.viewport() is not None else 800
+        start_s = max(0.0, (float(scroll_x) - self.CONTENT_LEFT_PAD) / pps)
+        end_s = max(start_s, (float(scroll_x + max(0, view_w)) - self.CONTENT_LEFT_PAD) / pps)
+        if self._duration > 0.0:
+            start_s = min(start_s, self._duration)
+            end_s = min(end_s, self._duration)
+        return (start_s, end_s, pps)
+
     def set_video_thumbnails(self, thumbnails: list) -> None:
         normalized = [
             (max(0.0, float(timestamp)), pixmap)
             for timestamp, pixmap in (thumbnails or [])
             if pixmap is not None and not getattr(pixmap, "isNull", lambda: True)()
         ]
+        normalized.sort(key=lambda item: item[0])
         # Qt changes the cache key when pixels change, even on the same QPixmap.
         signature = [
             (timestamp, pixmap.cacheKey() if isinstance(pixmap, QPixmap) else id(pixmap))
@@ -2076,7 +2127,9 @@ class EditorTimeline(QGraphicsView):
 
         samples = self._waveform_samples
         duration_s = self._waveform_duration_s or self._duration
-        if not samples or duration_s <= 0.0 or h <= 4:
+        detail = self._waveform_detail_window
+        has_detail = bool(detail is not None and detail[2])
+        if (not samples and not has_detail) or duration_s <= 0.0 or h <= 4:
             return
 
         vis_l = max(x, left)
@@ -2084,7 +2137,25 @@ class EditorTimeline(QGraphicsView):
         if vis_r <= vis_l:
             return
 
-        cache_key = (int(w), int(h), round(float(self.pixels_per_second), 3), len(self.waveform_samples), id(self.waveform_samples))
+        detail_sig = (round(detail[0], 2), round(detail[1], 2), len(detail[2]), id(detail[2])) if detail is not None else None
+        n_samples = len(samples)
+
+        def _sample_amplitude(time_s: float, max_amp: float) -> float:
+            if detail is not None and detail[0] <= time_s <= detail[1] and detail[2]:
+                d_start, d_end, d_samples = detail
+                d_idx = min(
+                    len(d_samples) - 1,
+                    max(0, int(((time_s - d_start) / max(1e-6, d_end - d_start)) * len(d_samples))),
+                )
+                raw_amp = d_samples[d_idx]
+            elif n_samples == 0:
+                return 0.0
+            else:
+                index = min(n_samples - 1, max(0, int((time_s / duration_s) * n_samples)))
+                raw_amp = samples[index]
+            return raw_amp * max_amp
+
+        cache_key = (int(w), int(h), round(float(self.pixels_per_second), 3), len(self.waveform_samples), id(self.waveform_samples), detail_sig)
 
         if w <= 8192:
             if self._waveform_pixmap_cache is not None and self._waveform_pixmap_cache[0] == cache_key:
@@ -2112,8 +2183,7 @@ class EditorTimeline(QGraphicsView):
                 strokes = []
                 for local_x in range(0, w_int, 2):
                     time_s = (local_x / max(1, w)) * duration_s
-                    index = min(len(samples) - 1, max(0, int((time_s / duration_s) * len(samples))))
-                    amplitude = samples[index] * max_amp
+                    amplitude = _sample_amplitude(time_s, max_amp)
                     strokes.append((local_x, int(center_y - amplitude), int(center_y + amplitude)))
                 p.setPen(soft_pen)
                 for local_x, top_y, bottom_y in strokes:
@@ -2139,13 +2209,12 @@ class EditorTimeline(QGraphicsView):
         first_tile = local_l // tile_w_max
         last_tile = (local_r - 1) // tile_w_max
         pps_key = round(float(self.pixels_per_second), 3)
-        n_samples = len(samples)
 
         for tile_idx in range(first_tile, last_tile + 1):
             tile_start = tile_idx * tile_w_max
             tile_end = min(w_int, tile_start + tile_w_max)
             tile_w = max(1, tile_end - tile_start)
-            tile_key = (tile_idx, int(w), int(h), pps_key, n_samples, id(samples))
+            tile_key = (tile_idx, int(w), int(h), pps_key, n_samples, id(samples), detail_sig)
 
             if tile_key in self._waveform_tile_cache:
                 tile_pix = self._waveform_tile_cache[tile_key]
@@ -2171,8 +2240,7 @@ class EditorTimeline(QGraphicsView):
                 strokes = []
                 for local_x in range(tile_start + (tile_start % 2), tile_end, 2):
                     time_s = (local_x / max(1, w)) * duration_s
-                    index = min(n_samples - 1, max(0, int((time_s / duration_s) * n_samples)))
-                    amplitude = samples[index] * max_amp
+                    amplitude = _sample_amplitude(time_s, max_amp)
                     strokes.append((local_x - tile_start, int(center_y - amplitude), int(center_y + amplitude)))
                 p.setPen(soft_pen)
                 for tx, top_y, bottom_y in strokes:

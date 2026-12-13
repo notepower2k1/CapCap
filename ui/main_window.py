@@ -7,8 +7,11 @@ import time
 import copy
 import glob
 import hashlib
+import math
 import shutil
 import threading
+from bisect import bisect_left
+from collections import OrderedDict
 from uuid import uuid4
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout,
@@ -17,7 +20,7 @@ from PySide6.QtWidgets import (
                              QFrame, QProgressBar, QMessageBox,
                              QScrollArea,
                              QColorDialog, QTabWidget, QDialog, QSizePolicy, QInputDialog, QLayout)
-from PySide6.QtCore import Qt, QUrl, QTimer, QSettings, QEvent, Signal, QSignalBlocker, QPoint, QRect, QSize
+from PySide6.QtCore import Qt, QUrl, QTimer, QSettings, QEvent, Signal, QSignalBlocker, QPoint, QRect, QSize, QThread
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QIcon, QImage, QKeySequence, QPixmap, QShortcut, QTextCursor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
@@ -117,6 +120,7 @@ from worker_adapters import (
     VocalSeparationWorker,
     VoiceOverWorker,
     TimelineThumbnailWorker,
+    TimelineWaveformWindowWorker,
     TimelineWaveformWorker,
     AlternateRangeTranscriptionWorker,
 )
@@ -240,10 +244,25 @@ class VideoTranslatorGUI(QMainWindow):
         self._timeline_waveform_duration_s = 0.0
         self._timeline_waveform_worker = None
         self._desired_timeline_waveform_request = None
+        self._timeline_viewport_waveform_worker = None
+        self._desired_viewport_waveform_request = None
+        self._timeline_viewport_waveform_cache = OrderedDict()
+        self._timeline_viewport_waveform_max_entries = 24
+        self._timeline_viewport_waveform_timer = QTimer(self)
+        self._timeline_viewport_waveform_timer.setSingleShot(True)
+        self._timeline_viewport_waveform_timer.timeout.connect(self._refresh_viewport_waveform)
         self._timeline_video_thumb_cache_key = None
         self._timeline_video_thumbnails = []
+        self._timeline_overview_thumbnails = []
+        self._timeline_viewport_thumb_cache = OrderedDict()
+        self._timeline_viewport_thumb_max_entries = 160
         self._timeline_thumbnail_worker = None
+        self._timeline_viewport_thumbnail_worker = None
         self._desired_timeline_thumbnail_request = None
+        self._desired_viewport_thumb_request = None
+        self._timeline_viewport_thumb_timer = QTimer(self)
+        self._timeline_viewport_thumb_timer.setSingleShot(True)
+        self._timeline_viewport_thumb_timer.timeout.connect(self._refresh_viewport_video_thumbnails)
         self._retiring_workers = []
         self._elevenlabs_sync_worker = None
         self._voice_catalog_elevenlabs_key = ""
@@ -469,8 +488,9 @@ class VideoTranslatorGUI(QMainWindow):
     def _setup_shortcuts(self):
         pass
 
-    def show_loading_overlay(self, video_path: str = "", timeout_ms: int = 4000):
+    def show_loading_overlay(self, video_path: str = "", timeout_ms: int = 8000):
         self._project_loading_in_progress = True
+        self._initial_visuals_loading = False
         if hasattr(self, "video_view"):
             if hasattr(self.video_view, "subtitle_item"):
                 try:
@@ -502,10 +522,17 @@ class VideoTranslatorGUI(QMainWindow):
             overlay.raise_()
 
     def hide_loading_overlay(self, fade: bool = True):
+        was_loading = getattr(self, "_project_loading_in_progress", False) is True
         self._project_loading_in_progress = False
+        self._initial_visuals_loading = False
         overlay = getattr(self, "_loading_overlay", None)
         if overlay is not None:
             overlay.dismiss(fade=fade)
+        if was_loading and not getattr(self, "performance_mode", False):
+            if hasattr(self, "schedule_viewport_thumbnail_refresh"):
+                self.schedule_viewport_thumbnail_refresh(delay_ms=20)
+            if hasattr(self, "schedule_viewport_waveform_refresh"):
+                self.schedule_viewport_waveform_refresh(delay_ms=20)
 
     def prepare_responsive_layout(self):
         """Apply only the target-screen responsive profile while hidden."""
@@ -3308,6 +3335,64 @@ class VideoTranslatorGUI(QMainWindow):
         except (OSError, ValueError, TypeError):
             return None
 
+    def _save_launcher_timeline_visual_cache(self, *, waveform=None, duration_s=None) -> None:
+        """Persist computed waveform/visual metadata into the launcher visual cache manifest."""
+        video_path = self._normalize_local_file_path(
+            self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else ""
+        )
+        if not video_path or not os.path.exists(video_path):
+            return
+        try:
+            stat = os.stat(video_path)
+            source_abs = os.path.abspath(video_path)
+            cache_dir = os.path.join(self.get_workspace_temp_root(create=True), "timeline_visuals")
+            os.makedirs(cache_dir, exist_ok=True)
+            digest = hashlib.md5(source_abs.encode("utf-8")).hexdigest()[:12]
+            manifest_path = os.path.join(cache_dir, f"{digest}.json")
+            data = {}
+            if os.path.exists(manifest_path):
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as handle:
+                        loaded = json.load(handle)
+                        if isinstance(loaded, dict):
+                            data = loaded
+                except (OSError, ValueError, TypeError):
+                    data = {}
+            data["visual_version"] = 4
+            data["source"] = source_abs
+            data["size"] = int(stat.st_size)
+            data["mtime_ns"] = int(getattr(stat, "st_mtime_ns", 0))
+            if duration_s is not None and float(duration_s) > 0.0:
+                data["duration_s"] = float(duration_s)
+            if waveform is not None:
+                data["waveform"] = [round(float(v), 3) for v in waveform]
+            data.setdefault("thumbnails", [])
+            with open(manifest_path, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, separators=(",", ":"))
+        except (OSError, ValueError, TypeError):
+            return
+
+    def _reset_viewport_waveform_state(self):
+        self._timeline_viewport_waveform_failures = set()
+        cache = getattr(self, "_timeline_viewport_waveform_cache", None)
+        if cache is not None:
+            cache.clear()
+        self._desired_viewport_waveform_request = None
+        timer = getattr(self, "_timeline_viewport_waveform_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        wf_worker = getattr(self, "_timeline_viewport_waveform_worker", None)
+        if wf_worker is not None and getattr(wf_worker, "isRunning", lambda: False)():
+            try:
+                wf_worker.requestInterruption()
+            except Exception:
+                pass
+        if hasattr(self, "timeline"):
+            self.timeline.set_waveform_detail_window(0.0, 0.0, None)
+
     def refresh_timeline_waveform(self):
         if not hasattr(self, "timeline"):
             return
@@ -3317,6 +3402,7 @@ class VideoTranslatorGUI(QMainWindow):
             self._timeline_waveform_cache_key = None
             self._timeline_waveform_samples = []
             self._timeline_waveform_duration_s = 0.0
+            self._reset_viewport_waveform_state()
             self.timeline.set_waveform_data([], 0.0)
             return
 
@@ -3325,12 +3411,18 @@ class VideoTranslatorGUI(QMainWindow):
             self.timeline.set_waveform_data(
                 self._timeline_waveform_samples, self._timeline_waveform_duration_s
             )
+            self.schedule_viewport_waveform_refresh(delay_ms=80)
             return
+
+        self._reset_viewport_waveform_state()
+        # Reset stops the viewport timer. Start it again independently of the
+        # full-video overview, whose decode may take minutes on long videos.
+        self.schedule_viewport_waveform_refresh(delay_ms=0)
 
         duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
         if duration_s <= 0.0:
             duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
-        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 3600.0))
+        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
         if duration_s > max_visual_dur:
             self._timeline_waveform_cache_key = request_signature
             self._timeline_waveform_samples = []
@@ -3350,6 +3442,7 @@ class VideoTranslatorGUI(QMainWindow):
             self.timeline.set_waveform_data(
                 self._timeline_waveform_samples, self._timeline_waveform_duration_s
             )
+            self.schedule_viewport_waveform_refresh(delay_ms=80)
             return
         worker = self._timeline_waveform_worker
         if worker is not None and worker.isRunning():
@@ -3381,6 +3474,9 @@ class VideoTranslatorGUI(QMainWindow):
                 worker.deleteLater()
             except Exception:
                 pass
+        if (self._desired_timeline_waveform_request is not None
+                and self._desired_timeline_waveform_request != self._timeline_waveform_cache_key):
+            self.refresh_timeline_waveform()
 
     def _on_timeline_waveform_ready(self, request_signature, waveform, duration_s, error):
         if request_signature != self._desired_timeline_waveform_request:
@@ -3399,8 +3495,176 @@ class VideoTranslatorGUI(QMainWindow):
                 f"[Timeline] waveform generated: samples={len(self._timeline_waveform_samples)} "
                 f"duration={self._timeline_waveform_duration_s:.1f}s"
             )
+            if self._timeline_waveform_samples:
+                self._save_launcher_timeline_visual_cache(
+                    waveform=self._timeline_waveform_samples,
+                    duration_s=self._timeline_waveform_duration_s,
+                )
         if hasattr(self, "timeline"):
             self.timeline.set_waveform_data(self._timeline_waveform_samples, self._timeline_waveform_duration_s)
+        if not error and self._timeline_waveform_samples:
+            self.schedule_viewport_waveform_refresh(delay_ms=80)
+
+    def schedule_viewport_waveform_refresh(self, delay_ms: int = 110) -> None:
+        if not hasattr(self, "timeline"):
+            return
+        if getattr(self, "_project_loading_in_progress", False) and not getattr(
+            self, "_initial_visuals_loading", False
+        ):
+            return
+        if self._timeline_waveform_request_signature() is None:
+            return
+        timer = getattr(self, "_timeline_viewport_waveform_timer", None)
+        if timer is None:
+            self._refresh_viewport_waveform()
+            return
+        timer.start(max(0, int(delay_ms)))
+
+    def _compute_viewport_waveform_window(self, *, ahead=False) -> tuple[float, float, int] | None:
+        if not hasattr(self, "timeline"):
+            return None
+        duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
+        if duration_s <= 0.0:
+            duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
+        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
+        if duration_s <= 0.0 or duration_s > max_visual_dur:
+            return None
+
+        vis_start, vis_end, pps = self.timeline.visible_time_range()
+        if vis_end <= vis_start:
+            return None
+
+        overview = getattr(self, "_timeline_waveform_samples", []) or []
+        overview_count = len(overview)
+        if overview_count > 0 and (duration_s / overview_count) <= (2.0 / max(0.001, pps)) * 1.5:
+            return None
+
+        vis_span = max(2.0, vis_end - vis_start)
+        if vis_span > 90.0:
+            return None
+
+        align = max(2.0, min(15.0, float(round(vis_span * 0.25))))
+        pad = vis_span * 0.35
+        win_start = max(0.0, math.floor(max(0.0, vis_start - pad) / align) * align)
+        win_end = min(duration_s, math.ceil((vis_end + pad) / align) * align)
+        if ahead:
+            win_end = min(duration_s, math.ceil((vis_end + vis_span + pad) / align) * align)
+        win_end = min(win_end, win_start + 90.0)
+        if win_end <= win_start:
+            return None
+
+        buckets = max(240, min(1800 if ahead else 900, int(round((win_end - win_start) * pps / 2.0))))
+        return (round(win_start, 2), round(win_end, 2), buckets)
+
+    def _refresh_viewport_waveform(self) -> None:
+        base_sig = self._timeline_waveform_request_signature()
+        if base_sig is None:
+            return
+        window = self._compute_viewport_waveform_window()
+        if window is None:
+            return
+        from utils.timeline_prefetch import covering_waveform
+        cache = getattr(self, "_timeline_viewport_waveform_cache", None)
+        visible_hit = covering_waveform(cache or {}, base_sig, window)
+        if visible_hit:
+            key, samples = visible_hit
+            cache.move_to_end(key)
+            self.timeline.set_waveform_detail_window(key[1], key[2], samples)
+            if not getattr(self, "_project_loading_in_progress", False):
+                ahead_window = self._compute_viewport_waveform_window(ahead=True)
+                # Refill when less than three quarters of a viewport remain, so
+                # normal playback does not request a new window every scroll.
+                start, end, pps = self.timeline.visible_time_range()
+                duration = max(0., float(getattr(self.timeline, "_duration", 0.) or 0.))
+                if key[2] < min(duration, end + (end-start)*.75):
+                    window = ahead_window or window
+                else:
+                    return
+            else:
+                return
+        win_start, win_end, buckets = window
+        cache_key = (base_sig, win_start, win_end, buckets)
+        self._desired_viewport_waveform_request = cache_key
+
+        cache = getattr(self, "_timeline_viewport_waveform_cache", None)
+        if cache is not None and cache_key in cache:
+            cache.move_to_end(cache_key)
+            if hasattr(self, "timeline"):
+                self.timeline.set_waveform_detail_window(win_start, win_end, cache[cache_key])
+            return
+        if cache_key in getattr(self, "_timeline_viewport_waveform_failures", set()):
+            return
+
+        worker = getattr(self, "_timeline_viewport_waveform_worker", None)
+        if worker is not None and worker.isRunning():
+            pending = getattr(worker, "request_signature", None)
+            vis_start, vis_end, _ = self.timeline.visible_time_range()
+            if (pending != cache_key and (not isinstance(pending, tuple) or len(pending) != 4
+                    or pending[0] != base_sig or pending[2] <= vis_start or pending[1] >= vis_end)):
+                try:
+                    worker.requestInterruption()
+                except Exception:
+                    pass
+            return
+
+        video_path = self._normalize_local_file_path(
+            self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else ""
+        )
+        worker = TimelineWaveformWindowWorker(
+            cache_key,
+            video_path,
+            win_start,
+            win_end,
+            bucket_count=buckets,
+        )
+        worker.setParent(self)
+        worker.completed.connect(self._on_viewport_waveform_ready)
+        worker.finished.connect(lambda w=worker: self._on_viewport_waveform_worker_finished(w))
+        self._timeline_viewport_waveform_worker = worker
+        worker.start(QThread.LowPriority)
+
+    def _on_viewport_waveform_ready(self, request_signature, start_s, end_s, samples, error):
+        base_sig = self._timeline_waveform_request_signature()
+        if (
+            not isinstance(request_signature, tuple)
+            or len(request_signature) < 1
+            or request_signature[0] != base_sig
+        ):
+            return
+        if error != "interrupted" and (error or not samples):
+            if not hasattr(self, "_timeline_viewport_waveform_failures"):
+                self._timeline_viewport_waveform_failures = set()
+            self._timeline_viewport_waveform_failures.add(request_signature)
+            print(f"[Timeline] waveform detail unavailable: {error or 'no audio samples'}")
+        if not error and samples:
+            sample_list = list(samples)
+            cache = self._timeline_viewport_waveform_cache
+            cache[request_signature] = sample_list
+            cache.move_to_end(request_signature)
+            max_entries = max(1, int(getattr(self, "_timeline_viewport_waveform_max_entries", 24) or 24))
+            while len(cache) > max_entries:
+                cache.popitem(last=False)
+            vis_start, vis_end, _ = self.timeline.visible_time_range()
+            if start_s <= vis_start and end_s >= vis_end:
+                self.timeline.set_waveform_detail_window(start_s, end_s, sample_list)
+
+    def _on_viewport_waveform_worker_finished(self, worker=None):
+        if worker is None:
+            worker = getattr(self, "_timeline_viewport_waveform_worker", None)
+        if getattr(self, "_timeline_viewport_waveform_worker", None) is worker:
+            self._timeline_viewport_waveform_worker = None
+        if hasattr(self, "_retiring_workers") and worker in self._retiring_workers:
+            try:
+                self._retiring_workers.remove(worker)
+            except ValueError:
+                pass
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
+        if self._desired_viewport_waveform_request is not None:
+            self._refresh_viewport_waveform()
 
     def schedule_timeline_visual_refresh(self, *, waveform: bool = True, thumbnails: bool = True, delay_ms: int = 40):
         # V1/A1 visuals are tied only to the source media, not to a pipeline
@@ -3426,6 +3690,42 @@ class VideoTranslatorGUI(QMainWindow):
         if refresh_thumbnails:
             self.refresh_timeline_video_thumbnails()
 
+    def _reset_viewport_thumbnail_state(self):
+        self._timeline_viewport_thumb_failures = set()
+        self._timeline_viewport_thumb_attempt = None
+        self._timeline_overview_thumbnails = []
+        cache = getattr(self, "_timeline_viewport_thumb_cache", None)
+        if cache is not None:
+            cache.clear()
+        self._desired_viewport_thumb_request = None
+        timer = getattr(self, "_timeline_viewport_thumb_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        vp_worker = getattr(self, "_timeline_viewport_thumbnail_worker", None)
+        if vp_worker is not None and getattr(vp_worker, "isRunning", lambda: False)():
+            try:
+                vp_worker.requestInterruption()
+            except Exception:
+                pass
+
+    def _merged_timeline_thumbnails(self) -> list:
+        cache = getattr(self, "_timeline_viewport_thumb_cache", None)
+        merged = list(cache.items()) if cache else []
+        detail_ts = sorted(ts for ts, _ in merged)
+        for ts, pix in list(getattr(self, "_timeline_overview_thumbnails", []) or []):
+            if detail_ts:
+                idx = bisect_left(detail_ts, ts)
+                if idx < len(detail_ts) and abs(detail_ts[idx] - ts) <= 0.75:
+                    continue
+                if idx > 0 and abs(detail_ts[idx - 1] - ts) <= 0.75:
+                    continue
+            merged.append((ts, pix))
+        merged.sort(key=lambda item: item[0])
+        return merged
+
     def refresh_timeline_video_thumbnails(self):
         if not hasattr(self, "timeline"):
             return
@@ -3434,6 +3734,7 @@ class VideoTranslatorGUI(QMainWindow):
             self._timeline_video_thumb_cache_key = None
             self._timeline_video_thumbnails = []
             self._desired_timeline_thumbnail_request = None
+            self._reset_viewport_thumbnail_state()
             self.timeline.set_video_thumbnails([])
             worker = self._timeline_thumbnail_worker
             if worker is not None and worker.isRunning():
@@ -3446,17 +3747,20 @@ class VideoTranslatorGUI(QMainWindow):
         self._desired_timeline_thumbnail_request = request_signature
         if self._timeline_video_thumb_cache_key == request_signature:
             self.timeline.set_video_thumbnails(self._timeline_video_thumbnails)
+            self.schedule_viewport_thumbnail_refresh(delay_ms=80)
             return
 
         # Request signature changed: immediately release old thumbnail buffers
         self._timeline_video_thumb_cache_key = None
         self._timeline_video_thumbnails = []
+        self._reset_viewport_thumbnail_state()
         self.timeline.set_video_thumbnails([])
+        self.schedule_viewport_thumbnail_refresh(delay_ms=0)
 
         duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
         if duration_s <= 0.0:
             duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
-        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 3600.0))
+        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
         if duration_s > max_visual_dur:
             self._timeline_video_thumb_cache_key = request_signature
             self._timeline_video_thumbnails = []
@@ -3476,8 +3780,11 @@ class VideoTranslatorGUI(QMainWindow):
                     pixmaps.append((float(timestamp_s), pixmap))
             if pixmaps:
                 self._timeline_video_thumb_cache_key = request_signature
-                self._timeline_video_thumbnails = pixmaps
-                self.timeline.set_video_thumbnails(pixmaps)
+                self._timeline_overview_thumbnails = pixmaps
+                merged = self._merged_timeline_thumbnails()
+                self._timeline_video_thumbnails = merged
+                self.timeline.set_video_thumbnails(merged)
+                self.schedule_viewport_thumbnail_refresh(delay_ms=80)
                 return
         worker = self._timeline_thumbnail_worker
         if worker is not None and worker.isRunning():
@@ -3491,10 +3798,12 @@ class VideoTranslatorGUI(QMainWindow):
         thumb_dir = os.path.join(self.get_workspace_temp_root(create=True), "timeline_thumbnails")
         worker = TimelineThumbnailWorker(request_signature, video_path, duration_s, thumb_dir)
         worker.setParent(self)
+        worker.batch_ready.connect(self._on_timeline_video_thumbnails_batch)
         worker.completed.connect(self._on_timeline_video_thumbnails_ready)
         worker.finished.connect(lambda w=worker: self._on_timeline_thumbnail_worker_finished(w))
         self._timeline_thumbnail_worker = worker
         worker.start()
+        self.schedule_viewport_thumbnail_refresh(delay_ms=80)
 
     def _on_timeline_thumbnail_worker_finished(self, worker=None):
         if worker is None:
@@ -3517,28 +3826,254 @@ class VideoTranslatorGUI(QMainWindow):
         ):
             self.refresh_timeline_video_thumbnails()
 
+    @staticmethod
+    def _convert_thumbnail_items_to_pixmaps(thumbnails):
+        pixmaps = []
+        for timestamp_s, item in list(thumbnails or []):
+            if isinstance(item, QPixmap):
+                pixmap = item
+            elif isinstance(item, QImage):
+                pixmap = QPixmap.fromImage(item)
+            else:
+                pixmap = QPixmap(str(item or ""))
+            if not pixmap.isNull():
+                pixmaps.append((float(timestamp_s), pixmap))
+        return pixmaps
+
+    def _on_timeline_video_thumbnails_batch(self, request_signature, thumbnails):
+        if request_signature != self._desired_timeline_thumbnail_request:
+            return
+        pixmaps = self._convert_thumbnail_items_to_pixmaps(thumbnails)
+        self._timeline_overview_thumbnails = pixmaps
+        merged = self._merged_timeline_thumbnails()
+        self._timeline_video_thumbnails = merged
+        if hasattr(self, "timeline"):
+            self.timeline.set_video_thumbnails(merged)
+
     def _on_timeline_video_thumbnails_ready(self, request_signature, thumbnails, error):
         if request_signature != self._desired_timeline_thumbnail_request:
             return
         if error:
             print(f"[Timeline] thumbnail generation failed: {error}")
             self._timeline_video_thumb_cache_key = request_signature
-            self._timeline_video_thumbnails = []
+            self._timeline_overview_thumbnails = []
         else:
-            pixmaps = []
-            for timestamp_s, item in list(thumbnails or []):
-                if isinstance(item, QPixmap):
-                    pixmap = item
-                elif isinstance(item, QImage):
-                    pixmap = QPixmap.fromImage(item)
-                else:
-                    pixmap = QPixmap(str(item or ""))
-                if not pixmap.isNull():
-                    pixmaps.append((float(timestamp_s), pixmap))
             self._timeline_video_thumb_cache_key = request_signature
-            self._timeline_video_thumbnails = pixmaps
+            self._timeline_overview_thumbnails = self._convert_thumbnail_items_to_pixmaps(thumbnails)
+        merged = self._merged_timeline_thumbnails()
+        self._timeline_video_thumbnails = merged
         if hasattr(self, "timeline"):
-            self.timeline.set_video_thumbnails(self._timeline_video_thumbnails)
+            self.timeline.set_video_thumbnails(merged)
+
+    def _initial_visuals_ready(self) -> bool:
+        """Wait for the visible timeline data, or an explicit terminal result."""
+        if getattr(self, "performance_mode", False) or not hasattr(self, "timeline"):
+            return True
+        duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
+        if duration_s <= 0.0:
+            duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
+        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
+        if duration_s <= 0.0 or duration_s > max_visual_dur:
+            return True
+
+        thumb_sig = self._timeline_thumbnail_request_signature()
+        if thumb_sig is not None:
+            missing, _step = self._compute_viewport_thumbnail_timestamps()
+            if missing:
+                return False
+
+        wave_sig = self._timeline_waveform_request_signature()
+        if wave_sig is not None:
+            samples = getattr(self, "_timeline_waveform_samples", None) or []
+            overview_ready = self._timeline_waveform_cache_key == wave_sig
+            if overview_ready and not samples:
+                worker = getattr(self, "_timeline_waveform_worker", None)
+                running = worker is not None and worker.isRunning()
+                if not running:
+                    return True
+            window = self._compute_viewport_waveform_window()
+            if window is not None:
+                win_start, win_end, buckets = window
+                cache = getattr(self, "_timeline_viewport_waveform_cache", None) or {}
+                key = (wave_sig, win_start, win_end, buckets)
+                if key not in cache and key not in getattr(self, "_timeline_viewport_waveform_failures", set()):
+                    return False
+            elif not overview_ready:
+                return False
+        return True
+
+    def schedule_viewport_thumbnail_refresh(self, delay_ms: int = 110) -> None:
+        if not hasattr(self, "timeline"):
+            return
+        if getattr(self, "_project_loading_in_progress", False) and not getattr(
+            self, "_initial_visuals_loading", False
+        ):
+            return
+        if self._timeline_thumbnail_request_signature() is None:
+            return
+        timer = getattr(self, "_timeline_viewport_thumb_timer", None)
+        if timer is None:
+            self._refresh_viewport_video_thumbnails()
+            return
+        timer.start(max(0, int(delay_ms)))
+
+    def _compute_viewport_thumbnail_timestamps(self, *, ahead=False) -> tuple[list[float], float]:
+        if not hasattr(self, "timeline"):
+            return ([], 1.0)
+        duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
+        if duration_s <= 0.0:
+            duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
+        if duration_s <= 0.0:
+            return ([], 1.0)
+        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
+        if duration_s > max_visual_dur:
+            return ([], 1.0)
+
+        vis_start, vis_end, pps = self.timeline.visible_time_range()
+        raw_step = 110.0 / max(0.001, pps)
+        grid_steps = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 120.0, 240.0)
+        step = 0.25
+        for s in grid_steps:
+            if s <= raw_step:
+                step = s
+            else:
+                break
+
+        overview = getattr(self, "_timeline_overview_thumbnails", []) or []
+        if len(overview) >= 2:
+            overview_step = duration_s / max(1, len(overview))
+            if overview_step <= step * 1.1:
+                return ([], step)
+
+        max_ts = max(0.0, duration_s - 0.05)
+        t = max(0.0, math.floor(vis_start / step) * step)
+        end_limit = min(max_ts, vis_end + step + (max(0., vis_end-vis_start) if ahead else 0.))
+        candidates = []
+        while t <= end_limit + 1e-6 and len(candidates) < (36 if ahead else 18):
+            ts = min(max_ts, round(t, 3))
+            if not candidates or abs(ts - candidates[-1]) > 1e-6:
+                candidates.append(ts)
+            t += step
+
+        failures = getattr(self, "_timeline_viewport_thumb_failures", set())
+        base_sig = self._timeline_thumbnail_request_signature()
+        candidates = [ts for ts in candidates if (base_sig, ts) not in failures]
+        cache = getattr(self, "_timeline_viewport_thumb_cache", None)
+        if not cache:
+            return (candidates, step)
+
+        cached_keys = sorted(cache.keys())
+        missing = []
+        tol = step * 0.45
+        for ts in candidates:
+            idx = bisect_left(cached_keys, ts)
+            if idx < len(cached_keys) and abs(cached_keys[idx] - ts) <= tol:
+                continue
+            if idx > 0 and abs(cached_keys[idx - 1] - ts) <= tol:
+                continue
+            missing.append(ts)
+        return (missing, step)
+
+    def _refresh_viewport_video_thumbnails(self) -> None:
+        base_sig = self._timeline_thumbnail_request_signature()
+        if base_sig is None:
+            return
+        missing, step = self._compute_viewport_thumbnail_timestamps()
+        if not missing and not getattr(self, "_project_loading_in_progress", False):
+            missing, step = self._compute_viewport_thumbnail_timestamps(ahead=True)
+        if not missing:
+            return
+        vp_sig = (base_sig, round(step, 3), round(missing[0], 2), round(missing[-1], 2), len(missing))
+        self._desired_viewport_thumb_request = vp_sig
+
+        worker = getattr(self, "_timeline_viewport_thumbnail_worker", None)
+        if worker is not None and worker.isRunning():
+            pending = getattr(worker, "request_signature", None)
+            vis_start, vis_end, _ = self.timeline.visible_time_range()
+            if (pending != vp_sig and (not isinstance(pending, tuple) or len(pending) != 5
+                    or pending[0] != base_sig or abs(float(pending[1])-step) > .001
+                    or pending[3] < vis_start or pending[2] > vis_end + (vis_end-vis_start))):
+                try:
+                    worker.requestInterruption()
+                except Exception:
+                    pass
+            return
+
+        duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
+        if duration_s <= 0.0:
+            duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
+        video_path = self._normalize_local_file_path(self.video_path_edit.text().strip())
+        thumb_dir = os.path.join(self.get_workspace_temp_root(create=True), "timeline_thumbnails")
+        worker = TimelineThumbnailWorker(
+            vp_sig,
+            video_path,
+            duration_s,
+            thumb_dir,
+            timestamps=missing,
+            width=160,
+        )
+        worker.setParent(self)
+        worker.completed.connect(self._on_viewport_video_thumbnails_ready)
+        worker.finished.connect(lambda w=worker: self._on_viewport_thumbnail_worker_finished(w))
+        self._timeline_viewport_thumbnail_worker = worker
+        self._timeline_viewport_thumb_attempt = (vp_sig, tuple(missing))
+        worker.start(QThread.LowPriority)
+
+    def _on_viewport_video_thumbnails_ready(self, request_signature, thumbnails, error):
+        base_sig = self._timeline_thumbnail_request_signature()
+        if (
+            not isinstance(request_signature, tuple)
+            or len(request_signature) < 1
+            or request_signature[0] != base_sig
+        ):
+            return
+        # Keep successes from partial batches and settle missing frames as
+        # unavailable. A completed decode failure must not hold Loading forever.
+        pixmaps = self._convert_thumbnail_items_to_pixmaps(thumbnails) if not error else []
+        attempt = getattr(self, "_timeline_viewport_thumb_attempt", None)
+        if attempt and attempt[0] == request_signature and error != "interrupted":
+            returned = [float(ts) for ts, _ in pixmaps]
+            # Video frames need not land on the exact requested timestamp.
+            # Use the same tolerance as the viewport cache coverage check.
+            tolerance = max(.05, float(request_signature[1]) * .45)
+            failed = [ts for ts in attempt[1] if not any(abs(ts-r) <= tolerance for r in returned)]
+            if failed:
+                if not hasattr(self, "_timeline_viewport_thumb_failures"):
+                    self._timeline_viewport_thumb_failures = set()
+                self._timeline_viewport_thumb_failures.update((base_sig, ts) for ts in failed)
+                print(f"[Timeline] {len(failed)} viewport thumbnails unavailable: {error or 'empty decode result'}")
+        if not error and thumbnails:
+            if pixmaps:
+                cache = self._timeline_viewport_thumb_cache
+                for ts, pix in pixmaps:
+                    key = round(float(ts), 2)
+                    cache[key] = pix
+                    cache.move_to_end(key)
+                max_entries = max(1, int(getattr(self, "_timeline_viewport_thumb_max_entries", 160) or 160))
+                while len(cache) > max_entries:
+                    cache.popitem(last=False)
+                merged = self._merged_timeline_thumbnails()
+                self._timeline_video_thumbnails = merged
+                if hasattr(self, "timeline"):
+                    self.timeline.set_video_thumbnails(merged)
+
+    def _on_viewport_thumbnail_worker_finished(self, worker=None):
+        if worker is None:
+            worker = getattr(self, "_timeline_viewport_thumbnail_worker", None)
+        if getattr(self, "_timeline_viewport_thumbnail_worker", None) is worker:
+            self._timeline_viewport_thumbnail_worker = None
+        if hasattr(self, "_retiring_workers") and worker in self._retiring_workers:
+            try:
+                self._retiring_workers.remove(worker)
+            except ValueError:
+                pass
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
+        if self._desired_viewport_thumb_request is not None:
+            self._refresh_viewport_video_thumbnails()
 
     def _hide_legacy_audio_source_controls(self):
         """Keep pre-timeline Audio Source widgets out of the active UI.
@@ -4696,6 +5231,8 @@ class VideoTranslatorGUI(QMainWindow):
             )
         self._timeline_video_thumb_cache_key = None
         self._timeline_video_thumbnails = []
+        self._reset_viewport_thumbnail_state()
+        self._reset_viewport_waveform_state()
         self.processed_artifacts.update(context["artifacts"])
         self.last_original_srt_path = self._normalize_local_file_path(context["last_original_srt_path"] or self.last_original_srt_path)
         self.last_translated_srt_path = self._normalize_local_file_path(context["last_translated_srt_path"] or self.last_translated_srt_path)
@@ -14557,7 +15094,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._sync_segment_models_from_current_segments()
         if hasattr(self, "timeline"):
             self.timeline.set_segments(self.current_segments)
-            self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True)
+            if hasattr(self, "schedule_timeline_visual_refresh"):
+                self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True, delay_ms=0)
         self.log(f"[Import] Original subtitle loaded: {file_path} ({len(imported_segments)} segments)")
         QMessageBox.information(self, t("Import Success"), t("Loaded {count} segments from original subtitle.", count=len(imported_segments)))
         self.refresh_ui_state()
@@ -17019,9 +17557,11 @@ class VideoTranslatorGUI(QMainWindow):
         self._timeline_waveform_samples = []
         self._timeline_waveform_duration_s = 0.0
         self._desired_timeline_waveform_request = None
+        self._reset_viewport_waveform_state()
         self._timeline_video_thumb_cache_key = None
         self._timeline_video_thumbnails = []
         self._desired_timeline_thumbnail_request = None
+        self._reset_viewport_thumbnail_state()
         if hasattr(self, "timeline"):
             self.timeline.set_video_thumbnails([])
         self._allow_post_pipeline_preview_assets = False
@@ -17451,6 +17991,10 @@ class VideoTranslatorGUI(QMainWindow):
 
         if hasattr(self, "_timeline_visual_refresh_timer"):
             self._timeline_visual_refresh_timer.stop()
+        if hasattr(self, "_timeline_viewport_thumb_timer"):
+            self._timeline_viewport_thumb_timer.stop()
+        if hasattr(self, "_timeline_viewport_waveform_timer"):
+            self._timeline_viewport_waveform_timer.stop()
         self._pending_timeline_waveform_refresh = False
         self._pending_timeline_thumbnail_refresh = False
         if hasattr(self, "auto_frame_preview_timer"):
@@ -17484,7 +18028,9 @@ class VideoTranslatorGUI(QMainWindow):
             "frame_preview_thread",
             "preview_thread",
             "_timeline_waveform_worker",
+            "_timeline_viewport_waveform_worker",
             "_timeline_thumbnail_worker",
+            "_timeline_viewport_thumbnail_worker",
         ]
         for name in attrs:
             worker = getattr(self, name, None)
@@ -17507,7 +18053,7 @@ class VideoTranslatorGUI(QMainWindow):
                     worker.wait(1000)
                     if worker.isRunning():
                         print(f"[Cleanup] Worker {name} still finishing, keeping safe reference...")
-                        if name in ("_timeline_waveform_worker", "_timeline_thumbnail_worker"):
+                        if name in ("_timeline_waveform_worker", "_timeline_viewport_waveform_worker", "_timeline_thumbnail_worker", "_timeline_viewport_thumbnail_worker"):
                             # A Python reference alone cannot keep a Qt child
                             # alive when the editor is destroyed mid-decode.
                             app = QApplication.instance()
@@ -17746,7 +18292,10 @@ class VideoTranslatorGUI(QMainWindow):
         source_path = os.path.abspath(video_path)
 
         def is_current_media_request():
-            return self._project_media_request is media_request and self._current_video_path == source_path
+            return (
+                getattr(self, "_project_media_request", None) is media_request
+                and getattr(self, "_current_video_path", None) == source_path
+            )
 
         try:
             self._is_cleaning_or_resetting = True
@@ -17767,23 +18316,26 @@ class VideoTranslatorGUI(QMainWindow):
                 editor = getattr(self, name, None)
                 if editor is not None:
                     editor.clear()
-            if self.media_player is not None:
-                self.media_player.setSource(QUrl())
+            media_player = getattr(self, "media_player", None)
+            if media_player is not None:
+                media_player.setSource(QUrl())
 
-            candidate = os.path.join(self.project_service.projects_root,
-                self.project_service._build_project_id(video_path), "project.json")
-            if os.path.isfile(candidate):
-                saved_state = self.project_service.load_project(candidate)
-                profile = saved_state.settings.get("processing_profile")
-                if profile:
-                    self._run_deferred_startup_stage1()
-                    self._run_deferred_startup_stage2()
-                    from utils.performance_config import restore
-                    restore(self, profile, refresh=False)
+            project_service = getattr(self, "project_service", None)
+            if project_service is not None:
+                candidate = os.path.join(project_service.projects_root,
+                    project_service._build_project_id(video_path), "project.json")
+                if os.path.isfile(candidate):
+                    saved_state = project_service.load_project(candidate)
+                    profile = saved_state.settings.get("processing_profile")
+                    if profile:
+                        self._run_deferred_startup_stage1()
+                        self._run_deferred_startup_stage2()
+                        from utils.performance_config import restore
+                        restore(self, profile, refresh=False)
             if self._project_media_request is not media_request:
                 return
             LauncherWindow.add_recent(getattr(self, "settings", None), video_path)
-            self.show_loading_overlay(video_path)
+            self.show_loading_overlay(video_path, timeout_ms=0)
             if self._project_media_request is not media_request:
                 return
             self._current_video_path = source_path
@@ -17862,19 +18414,22 @@ class VideoTranslatorGUI(QMainWindow):
             self._is_cleaning_or_resetting = False
             # Preserve imported language preferences before ensure_project()
             # applies the current widgets. This also covers a cold launcher.
-            candidate = os.path.join(self.project_service.projects_root,
-                self.project_service._build_project_id(video_path), "project.json")
-            if os.path.isfile(candidate):
-                try:
-                    imported_state = self.project_service.load_project(candidate)
-                    if imported_state.settings.get("resource_package_imported") or imported_state.settings.get("recap_project"):
-                        from controllers.resource_export_controller import restore_imported_project_languages
-                        restore_imported_project_languages(self, imported_state)
-                except Exception as exc:
-                    self.log(f"[Resources] Could not restore imported project preferences: {exc}")
+            project_service = getattr(self, "project_service", None)
+            if project_service is not None:
+                candidate = os.path.join(project_service.projects_root,
+                    project_service._build_project_id(video_path), "project.json")
+                if os.path.isfile(candidate):
+                    try:
+                        imported_state = project_service.load_project(candidate)
+                        if imported_state.settings.get("resource_package_imported") or imported_state.settings.get("recap_project"):
+                            from controllers.resource_export_controller import restore_imported_project_languages
+                            restore_imported_project_languages(self, imported_state)
+                    except Exception as exc:
+                        self.log(f"[Resources] Could not restore imported project preferences: {exc}")
             self.current_project_state = self.ensure_current_project(persist_presentation=False)
             self.current_project_state.set_setting("ui_work_mode","performance" if getattr(self,"performance_mode",False) else "quality")
-            self.project_service.save_project(self.current_project_state)
+            if project_service is not None:
+                project_service.save_project(self.current_project_state)
             self.load_project_context(self.current_project_state)
             if not is_current_media_request():
                 return
@@ -17897,7 +18452,11 @@ class VideoTranslatorGUI(QMainWindow):
                 redraw = getattr(self.timeline, "_redraw", None)
                 if callable(redraw):
                     redraw()
-            self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True)
+            if hasattr(self, "schedule_timeline_visual_refresh"):
+                self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True, delay_ms=0)
+            if not getattr(self, "performance_mode", False):
+                # Let viewport detail loaders run behind the loading overlay.
+                self._initial_visuals_loading = True
 
             # Probe video dimensions reliably (from video_view or directly from video_path)
             w = 0
@@ -17928,23 +18487,18 @@ class VideoTranslatorGUI(QMainWindow):
                 self.hide_loading_overlay(fade=False)
                 return
 
-            # 4a. Pre-initialize media backend BEFORE showing the window.
-            # mpv.MPV() GPU context init blocks for 2-5 seconds on first run.
-            # By running it before show(), the user still sees the loading overlay
-            # while MPV initializes. Qt timers haven't fired yet so no freeze is visible.
-            try:
-                print(f"[Preview] Media backend pre-init starting (MPV GPU context)...")
-                self.ensure_media_backend_ready()
-                print(f"[Preview] Media backend ready")
-            except Exception as _be_err:
-                print(f"[Preview] Media backend pre-init error: {_be_err}")
-
             # 5. Show the complete editor UI cohesively as one window and paint immediately
+            # Heavy media backend init & file loading run asynchronously behind the overlay.
+            overlay = getattr(self, "_loading_overlay", None)
+            if overlay is not None and hasattr(overlay, "set_status"):
+                if not getattr(self, "_media_backend_ready", False):
+                    overlay.set_status(t("Initializing media player..."))
+                else:
+                    overlay.set_status(t("Loading video & audio tracks..."))
             self.show()
             self.raise_()
             self.activateWindow()
             self.setFocus()
-            overlay = getattr(self, "_loading_overlay", None)
             if overlay is not None and overlay.isVisible():
                 parent_rect = overlay.parent().rect() if overlay.parent() is not None else self.rect()
                 overlay.setGeometry(parent_rect)
@@ -17954,21 +18508,162 @@ class VideoTranslatorGUI(QMainWindow):
             except Exception:
                 pass
 
-            # 6. Defer media backend loading slightly so the entire UI paints first on screen
-            # before MPV initializes and renders into the settled video canvas
+            # 6. Defer media backend initialization and loading so the Main UI paints immediately
+            # behind MainWindowLoadingOverlay and becomes responsive as soon as media is ready.
             def _deferred_load_media():
                 if not is_current_media_request():
                     return
+                settled = {"done": False}
+                media_ready_binding = {"sig": None, "slot": None}
+
+                def _disconnect_media_ready():
+                    sig = media_ready_binding.get("sig")
+                    slot = media_ready_binding.get("slot")
+                    if sig is not None and slot is not None and hasattr(sig, "disconnect"):
+                        try:
+                            sig.disconnect(slot)
+                        except Exception:
+                            pass
+                    media_ready_binding["sig"] = None
+                    media_ready_binding["slot"] = None
+
+                def _finish_loading():
+                    if settled["done"]:
+                        return
+                    settled["done"] = True
+                    _disconnect_media_ready()
+                    if not self.isVisible() or not is_current_media_request():
+                        return
+                    try:
+                        overlay_inner = getattr(self, "_loading_overlay", None)
+                        if overlay_inner is not None and hasattr(overlay_inner, "set_status"):
+                            overlay_inner.set_status(t("Preparing preview..."))
+                        layout = getattr(self, "video_layout_controller", None)
+                        if layout is not None and layout.current():
+                            layout.refresh()
+                        if hasattr(self, "sync_live_subtitle_preview"):
+                            self.sync_live_subtitle_preview()
+                        self._timed_layer_preview_signature = None
+                        if hasattr(self, "refresh_timed_layer_preview"):
+                            self.refresh_timed_layer_preview()
+                        if hasattr(self, "_select_video_layer_for_inspector"):
+                            self._select_video_layer_for_inspector()
+                    except Exception as exc:
+                        print(f"[Preview] Preview prep error: {exc}")
+
+                    def _dismiss_and_reveal():
+                        if not self.isVisible() or not is_current_media_request():
+                            return
+                        try:
+                            self.hide_loading_overlay(fade=False)
+                        finally:
+                            self._initial_visuals_loading = False
+                        if not self.isVisible() or not is_current_media_request():
+                            return
+                        if hasattr(self, "schedule_viewport_thumbnail_refresh"):
+                            self.schedule_viewport_thumbnail_refresh(delay_ms=0)
+                        if hasattr(self, "schedule_viewport_waveform_refresh"):
+                            self.schedule_viewport_waveform_refresh(delay_ms=0)
+                        # Let Qt repaint the editor before revealing MPV's native child window.
+                        QTimer.singleShot(60, self, _reveal_video_surface)
+
+                    def _reveal_video_surface():
+                        if (
+                            getattr(self, "_project_loading_in_progress", False)
+                            or not self.isVisible()
+                            or not is_current_media_request()
+                        ):
+                            return
+                        if (
+                            hasattr(self, "video_view")
+                            and hasattr(self.video_view, "video_surface")
+                            and self.video_view.video_surface is not None
+                        ):
+                            try:
+                                self.video_view.video_surface.show()
+                            except Exception:
+                                pass
+                        if hasattr(self, "media_player") and not self.media_player.is_playing():
+                            if hasattr(self, "_show_subtitle_drag_layer"):
+                                self._show_subtitle_drag_layer()
+
+
+                    visuals_done = {"done": False}
+
+                    def _poll_visuals():
+                        if visuals_done["done"]:
+                            return
+                        if not self.isVisible() or not is_current_media_request():
+                            visuals_done["done"] = True
+                            return
+                        try:
+                            ready = True
+                            if (
+                                not getattr(self, "performance_mode", False)
+                                and self.isVisible()
+                                and is_current_media_request()
+                            ):
+                                ready = self._initial_visuals_ready() is not False
+                        except Exception as exc:
+                            print(f"[Preview] Initial visuals poll error: {exc}")
+                            ready = True
+                        if not ready:
+                            QTimer.singleShot(50, self, _poll_visuals)
+                            return
+                        visuals_done["done"] = True
+                        _dismiss_and_reveal()
+
+                    if not getattr(self, "performance_mode", False):
+                        try:
+                            overlay_inner = getattr(self, "_loading_overlay", None)
+                            if overlay_inner is not None and hasattr(overlay_inner, "set_status"):
+                                overlay_inner.set_status(t("Preparing timeline thumbnails & waveform..."))
+                        except Exception:
+                            pass
+                    _poll_visuals()
+
+                is_real_signal = False
                 try:
+                    if not getattr(self, "performance_mode", False):
+                        self._initial_visuals_loading = True
+                        if hasattr(self, "schedule_viewport_thumbnail_refresh"):
+                            self.schedule_viewport_thumbnail_refresh(delay_ms=0)
+                        if hasattr(self, "schedule_viewport_waveform_refresh"):
+                            self.schedule_viewport_waveform_refresh(delay_ms=0)
                     if hasattr(self, "_set_default_preview_timeline_sizes"):
                         self._set_default_preview_timeline_sizes()
-                    if not getattr(self, '_media_backend_ready', False):
+                    overlay_inner = getattr(self, "_loading_overlay", None)
+                    if not getattr(self, "_media_backend_ready", False):
+                        if overlay_inner is not None and hasattr(overlay_inner, "set_status"):
+                            overlay_inner.set_status(t("Initializing media player..."))
+                        QApplication.processEvents()
                         self.ensure_media_backend_ready()
                     if not is_current_media_request():
                         return
-                    self.media_player.setSource(QUrl.fromLocalFile(video_path))
+                    if overlay_inner is not None and hasattr(overlay_inner, "set_status"):
+                        overlay_inner.set_status(t("Loading video & audio tracks..."))
+
+                    def _on_media_ready(*_args):
+                        _finish_loading()
+
+                    player = getattr(self, "media_player", None)
+                    media_ready_sig = getattr(player, "mediaReady", None) if player is not None else None
+                    from PySide6.QtCore import SignalInstance
+                    is_real_signal = isinstance(media_ready_sig, SignalInstance)
+                    if media_ready_sig is not None and hasattr(media_ready_sig, "connect"):
+                        media_ready_sig.connect(_on_media_ready)
+                        media_ready_binding["sig"] = media_ready_sig
+                        media_ready_binding["slot"] = _on_media_ready
+                    if player is not None:
+                        player.setSource(QUrl.fromLocalFile(video_path))
                     self._project_audio_switching = False
-                    if hasattr(self, "refresh_video_dimensions"):
+                    vv = getattr(self, "video_view", None)
+                    try:
+                        vw = int(getattr(vv, "video_source_width", 0) or 0)
+                        vh = int(getattr(vv, "video_source_height", 0) or 0)
+                    except (TypeError, ValueError):
+                        vw, vh = 0, 0
+                    if (vw <= 0 or vh <= 0) and hasattr(self, "refresh_video_dimensions"):
                         self.refresh_video_dimensions(video_path)
                     if hasattr(self, "sync_preview_audio_track_to_output"):
                         self.sync_preview_audio_track_to_output(apply_to_player=True, force=True)
@@ -17978,43 +18673,14 @@ class VideoTranslatorGUI(QMainWindow):
                     print(f"[Preview] Deferred media load error: {exc}")
 
                 if not is_current_media_request():
+                    _disconnect_media_ready()
                     return
                 self._project_audio_switching = False
+                if not settled["done"]:
+                    fallback_ms = 2500 if is_real_signal else 150
+                    QTimer.singleShot(fallback_ms, self, _finish_loading)
 
-                def _show_loaded_preview():
-                    if (
-                        getattr(self, "_project_loading_in_progress", False)
-                        or not self.isVisible()
-                        or not is_current_media_request()
-                    ):
-                        return
-                    if hasattr(self, "video_view") and hasattr(self.video_view, "video_surface") and self.video_view.video_surface is not None:
-                        try:
-                            self.video_view.video_surface.show()
-                        except Exception:
-                            pass
-                    layout = getattr(self, 'video_layout_controller', None)
-                    if layout is not None and layout.current():
-                        layout.refresh()
-                    if hasattr(self, "sync_live_subtitle_preview"):
-                        self.sync_live_subtitle_preview()
-                    if hasattr(self, "media_player") and not self.media_player.is_playing():
-                        self._show_subtitle_drag_layer()
-                    self._timed_layer_preview_signature = None
-                    if hasattr(self, "refresh_timed_layer_preview"):
-                        self.refresh_timed_layer_preview()
-                    self._select_video_layer_for_inspector()
-
-                def _on_overlay_dismissed():
-                    if not self.isVisible() or not is_current_media_request():
-                        return
-                    self.hide_loading_overlay(fade=False)
-                    # Let Qt repaint the editor before revealing MPV's native child window.
-                    QTimer.singleShot(100, self, _show_loaded_preview)
-
-                QTimer.singleShot(150, self, _on_overlay_dismissed)
-
-            QTimer.singleShot(50, self, _deferred_load_media)
+            QTimer.singleShot(20, self, _deferred_load_media)
         except Exception as _load_err:
             if self._project_media_request is media_request:
                 self._project_audio_switching = False
