@@ -106,18 +106,12 @@ class TrackLabelBar(QFrame):
         """Store a reference to the timeline so the labels can be
         scrolled in sync with the timeline's vertical scrollbar."""
         self._timeline_widget = timeline
-        # Repaint the labels whenever the timeline scrolls or its
-        # geometry changes so the track label positions follow the
-        # layer content.
+        # Repaint the labels whenever the timeline scrolls vertically so
+        # the track label positions follow the layer content.
         try:
             sb = timeline.verticalScrollBar()
             if sb is not None:
                 sb.valueChanged.connect(self.update)
-        except Exception:
-            pass
-        try:
-            # Repaint on horizontal scroll and viewport changes too
-            timeline.horizontalScrollBar().valueChanged.connect(self.update)
         except Exception:
             pass
 

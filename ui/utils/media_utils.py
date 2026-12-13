@@ -342,6 +342,7 @@ def stop_video(gui):
     _stop_freeze_timer(gui)
     gui._active_freeze_warp = None
     gui._completed_freeze_warps = set()
+    gui._last_applied_audio_fade = {}
     if hasattr(gui, "stop_audio_preview"):
         gui.stop_audio_preview()
     elif hasattr(gui, "audio_preview_player"):
@@ -503,6 +504,14 @@ def _apply_audio_fade(gui, position_ms: int):
     if duration_ms <= 0:
         return
     pos_s = position_ms / 1000.0
+    fade_cache = getattr(gui, "_last_applied_audio_fade", None)
+    if not isinstance(fade_cache, dict):
+        fade_cache = {}
+        try:
+            gui._last_applied_audio_fade = fade_cache
+        except Exception:
+            pass
+    player_id = id(gui.media_player)
     # When a Music Layer exists, the dubbed sidecar is a composed render of
     # TTS + music.  Its per-track levels have already been baked into the WAV
     # by the shared mixer.  Applying the TS1 slider/fade to the whole sidecar
@@ -538,22 +547,35 @@ def _apply_audio_fade(gui, position_ms: int):
         if getattr(gui.media_player, "_native_audio_active", False) and hasattr(gui.media_player, "set_track_gain"):
             linear_gain = max(0.0, min(2.0, effective / 100.0))
             is_muted = bool(meta.get("_muted", False)) or (hasattr(gui, "_is_audio_track_muted") and gui._is_audio_track_muted(track_name))
+            gain_state = (round(linear_gain, 4), bool(is_muted))
             if track_name == "A2 Music" and hasattr(gui, "_music_audio_tracks"):
                 for m_track in gui._music_audio_tracks():
                     m_id = str(m_track.get("id") or m_track.get("path", "A2 Music"))
-                    gui.media_player.set_track_gain(m_id, linear_gain, is_muted)
+                    cache_key = (player_id, "gain", m_id)
+                    if fade_cache.get(cache_key) != gain_state:
+                        gui.media_player.set_track_gain(m_id, linear_gain, is_muted)
+                        fade_cache[cache_key] = gain_state
             else:
-                gui.media_player.set_track_gain(track_name, linear_gain, is_muted)
+                cache_key = (player_id, "gain", track_name)
+                if fade_cache.get(cache_key) != gain_state:
+                    gui.media_player.set_track_gain(track_name, linear_gain, is_muted)
+                    fade_cache[cache_key] = gain_state
 
         if track_name == "A1 Audio":
             if hasattr(gui.media_player, "set_original_volume"):
-                gui.media_player.set_original_volume(effective)
+                vol_val = round(effective, 2)
+                cache_key = (player_id, "orig")
+                if fade_cache.get(cache_key) != vol_val:
+                    gui.media_player.set_original_volume(effective)
+                    fade_cache[cache_key] = vol_val
         elif track_name == "TS1":
             if hasattr(gui.media_player, "set_dubbed_volume"):
-                if has_composed_dubbed_sidecar:
-                    gui.media_player.set_dubbed_volume(100.0)
-                else:
-                    gui.media_player.set_dubbed_volume(effective)
+                target_dub_vol = 100.0 if has_composed_dubbed_sidecar else effective
+                dub_val = round(target_dub_vol, 2)
+                cache_key = (player_id, "dub")
+                if fade_cache.get(cache_key) != dub_val:
+                    gui.media_player.set_dubbed_volume(target_dub_vol)
+                    fade_cache[cache_key] = dub_val
 
 
 def _find_audio_track(gui, name: str):

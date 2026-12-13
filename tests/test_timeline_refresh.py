@@ -149,6 +149,7 @@ class TimelineRefreshTests(unittest.TestCase):
         timeline.show()
         self.app.processEvents()
         with patch.object(timeline, "_draw_track_layers", wraps=timeline._draw_track_layers) as draw:
+            timeline._invalidate_viewport_cache()
             timeline.viewport().repaint()
             self.assertLess(draw.call_count, 10)
             self.assertGreater(draw.call_count, 0)

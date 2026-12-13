@@ -7192,6 +7192,12 @@ class VideoTranslatorGUI(QMainWindow):
         time_seconds = float(position_ms if position_ms is not None else self.media_player.position()) / 1000.0
         tracked = []
         for track in self.timeline._timeline.tracks:
+            track_type = str(getattr(getattr(track, "type", ""), "value", getattr(track, "type", ""))).lower()
+            track_name = str(getattr(track, "name", "") or "")
+            if track_type in {"subtitle", "dub_subtitle", "audio"}:
+                continue
+            if track_type == "video" and not track_name.startswith(("L1", "B1", "M1", "T1")):
+                continue
             for layer in track.layers:
                 layer_type = str(getattr(getattr(layer, "type", ""), "value", getattr(layer, "type", ""))).lower()
                 is_logo = layer_type == "image" and str(getattr(track, "name", "")) == "L1 Logo"

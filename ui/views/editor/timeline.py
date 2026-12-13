@@ -1,5 +1,6 @@
 import math
 import os
+from collections import OrderedDict
 from contextlib import contextmanager
 from bisect import bisect_right
 from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
@@ -123,10 +124,22 @@ class EditorTimeline(QGraphicsView):
         self._waveform_samples: list[float] = []
         self._waveform_duration_s = 0.0
         self._waveform_pixmap_cache: tuple | None = None  # tuple: (key, QPixmap)
+        self._waveform_tile_cache: OrderedDict = OrderedDict()
         self._video_thumbnails: list[tuple[float, object]] = []
         self._thumbnail_signature: list[tuple[float, int]] = []
         self._thumbnails_pixmap_cache: tuple | None = None  # tuple: (key, QPixmap)
+        self._thumbnails_tile_cache: OrderedDict = OrderedDict()
+        self._TILE_CACHE_WIDTH = 1024
+        self._TILE_CACHE_MAX_ENTRIES = 8
         self._video_time_warps: list[dict] = []
+        self._warp_timeline_spans_cache: list[dict] | None = None
+        self._content_revision = 0
+        self._viewport_backing_cache: tuple | None = None
+        self._last_cursor_shape = None
+        self._font_ruler = QFont("Segoe UI", 9)
+        self._font_bar_label = QFont("Segoe UI", 8)
+        self._font_badge_bold = QFont("Segoe UI", 7, QFont.Bold)
+        self._font_lock_bold = QFont("Segoe UI", 8, QFont.Bold)
         self._has_add_btn = False
         self._voice_sync_mode: str = "Smart"
         self._playhead_follow_animation = QPropertyAnimation(self.horizontalScrollBar(), b"value", self)
@@ -187,10 +200,13 @@ class EditorTimeline(QGraphicsView):
         self._waveform_samples = []
         self._waveform_duration_s = 0.0
         self._waveform_pixmap_cache = None
+        self._waveform_tile_cache.clear()
         self._video_thumbnails = []
         self._thumbnail_signature = []
         self._thumbnails_pixmap_cache = None
+        self._thumbnails_tile_cache.clear()
         self._video_time_warps = []
+        self._warp_timeline_spans_cache = None
         self._duration = 0.0
         self._duration_explicit = False
         self._base_video_duration = 0.0
@@ -203,7 +219,17 @@ class EditorTimeline(QGraphicsView):
             self._return_to_playhead_button.hide()
         if hasattr(self, "horizontalScrollBar"):
             self.horizontalScrollBar().setValue(0)
+        self._invalidate_viewport_cache()
         self._init_default_tracks()
+
+    def _invalidate_viewport_cache(self) -> None:
+        self._content_revision += 1
+        self._viewport_backing_cache = None
+
+    def _set_cursor_if_changed(self, cursor_shape) -> None:
+        if self._last_cursor_shape != cursor_shape:
+            self._last_cursor_shape = cursor_shape
+            self.setCursor(cursor_shape)
 
 
     def is_track_shown_on_timeline(self, track) -> bool:
@@ -228,8 +254,12 @@ class EditorTimeline(QGraphicsView):
         if updated == self._video_time_warps:
             return
         self._video_time_warps = updated
+        self._warp_timeline_spans_cache = None
         self._waveform_pixmap_cache = None
+        self._waveform_tile_cache.clear()
         self._thumbnails_pixmap_cache = None
+        self._thumbnails_tile_cache.clear()
+        self._invalidate_viewport_cache()
         # Time mapping changes the ribbons/media drawings; cue geometry is
         # updated separately by set_segments. Preserve its overlap cache.
         self.viewport().update()
@@ -238,9 +268,12 @@ class EditorTimeline(QGraphicsView):
         return list(self._video_time_warps)
 
     def compute_warp_timeline_spans(self) -> list[dict]:
+        if self._warp_timeline_spans_cache is not None:
+            return list(self._warp_timeline_spans_cache)
         from app.services.time_warp_service import TimeWarpService
         warps = getattr(self, "_video_time_warps", [])
         if not warps:
+            self._warp_timeline_spans_cache = []
             return []
         spans = []
         for span in TimeWarpService.compile_plan(warps):
@@ -253,7 +286,8 @@ class EditorTimeline(QGraphicsView):
                 "duration": dur, "speed": speed_val, "badge_text": badge_text,
                 "segment_index": w.get("segment_index"),
             })
-        return spans
+        self._warp_timeline_spans_cache = spans
+        return list(spans)
 
     # ---- Legacy API (drop-in replacement for existing TimelineWidget) ----
 
@@ -326,6 +360,7 @@ class EditorTimeline(QGraphicsView):
                         layer.end = self._duration
 
         self._ensure_tracks_populated()
+        self._invalidate_viewport_cache()
         self._redraw()
 
     def segment_index_for_layer_id(self, layer_id: str) -> int:
@@ -361,12 +396,17 @@ class EditorTimeline(QGraphicsView):
                     layer.dub_text = str(segment.get("dubbing_vi") or segment.get("tts_text") or layer.text)
                 layer.metadata["_seg_dict"] = {key: value for key, value in segment.items() if key != "text"}
                 layer.metadata["_tts_dirty"] = bool(segment.get("_tts_dirty", False))
+                self._invalidate_viewport_cache()
                 self.viewport().update()
                 return True
         return False
 
     def set_highlighted_speaker(self, speaker: str = "") -> None:
-        self._highlighted_speaker = str(speaker or "").strip()
+        new_speaker = str(speaker or "").strip()
+        if new_speaker == self._highlighted_speaker:
+            return
+        self._highlighted_speaker = new_speaker
+        self._invalidate_viewport_cache()
         self.viewport().update()
 
     def _ensure_tracks_populated(self):
@@ -441,7 +481,9 @@ class EditorTimeline(QGraphicsView):
                             prev_end = 0.0
                         if prev_end <= 0 or abs(prev_end - old_dur) < 0.05:
                             layer.end = self._duration
+        self._warp_timeline_spans_cache = None
         self._ensure_tracks_populated()
+        self._invalidate_viewport_cache()
         self._redraw()
 
     set_duration = set_duration_ms
@@ -451,10 +493,12 @@ class EditorTimeline(QGraphicsView):
         if self._playing:
             # Playback is review mode. Never carry an in-progress segment
             # drag/resize into it; seeking remains handled separately below.
+            if self._drag_state is not None:
+                self._invalidate_viewport_cache()
             self._drag_state = None
             self._selection_drag = None
             self._manual_subtitle_selection = False
-            self.setCursor(Qt.ArrowCursor)
+            self._set_cursor_if_changed(Qt.ArrowCursor)
         if not playing:
             self._manual_navigation_active = False
             self._return_to_playhead_button.hide()
@@ -487,6 +531,7 @@ class EditorTimeline(QGraphicsView):
             if current_track is None:
                 self._selected_layer_id = ""
                 self._manual_subtitle_selection = False
+                self._invalidate_viewport_cache()
             elif current_track.type not in (
                 LayerType.SUBTITLE,
                 LayerType.DUB_SUBTITLE,
@@ -502,6 +547,7 @@ class EditorTimeline(QGraphicsView):
                     return
                 self._selected_layer_id = lid
                 self._last_active_request = (index, lid, self._manual_subtitle_selection)
+                self._invalidate_viewport_cache()
                 self.viewport().update()
                 return
 
@@ -541,6 +587,8 @@ class EditorTimeline(QGraphicsView):
         self._waveform_samples = normalized_samples
         self._waveform_duration_s = duration_s
         self._waveform_pixmap_cache = None
+        self._waveform_tile_cache.clear()
+        self._invalidate_viewport_cache()
         self.viewport().update()
 
     def set_waveform(self, *args, **kwargs) -> None:
@@ -563,6 +611,8 @@ class EditorTimeline(QGraphicsView):
         self._video_thumbnails = normalized
         self._thumbnail_signature = signature
         self._thumbnails_pixmap_cache = None
+        self._thumbnails_tile_cache.clear()
+        self._invalidate_viewport_cache()
         self.viewport().update()
 
     def set_video_source(self, path: str, duration_s: float) -> None:
@@ -808,18 +858,32 @@ class EditorTimeline(QGraphicsView):
         fit_pps = viewport_w / max(1.0, self._duration)
         return max(0.001, min(float(self.MIN_PPS), fit_pps))
 
-    def zoom_in(self) -> None:
-        new_pps = min(float(self.MAX_PPS), self.pixels_per_second * 1.25)
-        self.pixels_per_second = round(new_pps, 4) if new_pps < 1.0 else max(1, int(round(new_pps)))
-        self._redraw()
+    def _apply_zoom(self, new_pps: float, *, anchor_x: float | None = None, scroll_to_zero: bool = False) -> None:
+        old_pps = max(0.001, float(self.pixels_per_second))
+        sb = self.horizontalScrollBar() if hasattr(self, "horizontalScrollBar") else None
+        anchor_time = 0.0
+        if anchor_x is not None and sb is not None:
+            anchor_time = max(0.0, (float(anchor_x) + sb.value() - self.CONTENT_LEFT_PAD) / old_pps)
+        self.pixels_per_second = new_pps
+        self._refresh_scene_bounds_for_viewport()
+        if sb is not None:
+            if scroll_to_zero:
+                sb.setValue(0)
+            elif anchor_x is not None:
+                target_scroll = int(round(self.CONTENT_LEFT_PAD + anchor_time * float(self.pixels_per_second) - float(anchor_x)))
+                sb.setValue(max(sb.minimum(), min(target_scroll, sb.maximum())))
         self.zoomChanged.emit(self.zoom_percent())
 
-    def zoom_out(self) -> None:
+    def zoom_in(self, *, anchor_x: float | None = None) -> None:
+        new_pps = min(float(self.MAX_PPS), self.pixels_per_second * 1.25)
+        new_pps = round(new_pps, 4) if new_pps < 1.0 else max(1, int(round(new_pps)))
+        self._apply_zoom(new_pps, anchor_x=anchor_x)
+
+    def zoom_out(self, *, anchor_x: float | None = None) -> None:
         min_pps = self._effective_min_pps()
         new_pps = max(min_pps, self.pixels_per_second * 0.8)
-        self.pixels_per_second = round(new_pps, 4) if new_pps < 1.0 else max(1, int(round(new_pps)))
-        self._redraw()
-        self.zoomChanged.emit(self.zoom_percent())
+        new_pps = round(new_pps, 4) if new_pps < 1.0 else max(1, int(round(new_pps)))
+        self._apply_zoom(new_pps, anchor_x=anchor_x)
 
     def fit_timeline(self) -> None:
         if self._duration > 0.0:
@@ -827,10 +891,10 @@ class EditorTimeline(QGraphicsView):
             viewport_w = (viewport.width() - self.CONTENT_LEFT_PAD - 50) if viewport else 800
             viewport_w = max(200, viewport_w)
             target_pps = max(0.001, min(float(self.MAX_PPS), viewport_w / self._duration))
-            self.pixels_per_second = round(target_pps, 4) if target_pps < 1.0 else max(1, int(round(target_pps)))
-            self.horizontalScrollBar().setValue(0)
-        self._redraw()
-        self.zoomChanged.emit(self.zoom_percent())
+            new_pps = round(target_pps, 4) if target_pps < 1.0 else max(1, int(round(target_pps)))
+            self._apply_zoom(new_pps, scroll_to_zero=True)
+        else:
+            self._apply_zoom(self.pixels_per_second)
 
     def toggle_fit_or_reset_zoom(self) -> None:
         if self._duration <= 0.0:
@@ -847,9 +911,7 @@ class EditorTimeline(QGraphicsView):
             self.fit_timeline()
 
     def reset_zoom(self) -> None:
-        self.pixels_per_second = self.DEFAULT_PPS
-        self._redraw()
-        self.zoomChanged.emit(100)
+        self._apply_zoom(self.DEFAULT_PPS)
 
     def zoom_percent(self) -> int:
         return max(1, int(round(self.pixels_per_second / self.DEFAULT_PPS * 100)))
@@ -860,6 +922,7 @@ class EditorTimeline(QGraphicsView):
         self._manual_subtitle_selection = bool(
             layer_id and track is not None and self._is_subtitle_track(track)
         )
+        self._invalidate_viewport_cache()
         self.viewport().update()
 
     def reveal_position(self, seconds: float, layer_id: str = "") -> None:
@@ -923,6 +986,7 @@ class EditorTimeline(QGraphicsView):
 
     def refresh_track_appearance(self):
         """Refresh badges/labels without discarding cue geometry."""
+        self._invalidate_viewport_cache()
         self.layoutChanged.emit()
         self.viewport().update()
 
@@ -938,6 +1002,7 @@ class EditorTimeline(QGraphicsView):
             return
         if not self._timeline:
             return
+        self._invalidate_viewport_cache()
         if changed_tracks is None:
             self._overlap_layout_cache.clear()
             self._overlap_row_assignments.clear()
@@ -988,6 +1053,7 @@ class EditorTimeline(QGraphicsView):
         view_w = self.viewport().width() if self.viewport() else 800
         scene_w = max(self.CONTENT_LEFT_PAD + content_w + 50, view_w)
         self._scene.setSceneRect(0, 0, scene_w, total_h)
+        self._invalidate_viewport_cache()
         self.viewport().update()
 
     def _compute_duration(self, timeline: Timeline) -> float:
@@ -1003,6 +1069,22 @@ class EditorTimeline(QGraphicsView):
         self._overlap_layout_cache.clear()
         for track in self._timeline.tracks:
             self._track_heights[track.id] = self._compute_track_height(track)
+
+    @staticmethod
+    def _layer_effective_end(layer) -> float:
+        try:
+            layer_end = float(getattr(layer, "end", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            layer_end = 0.0
+        meta = getattr(layer, "metadata", None)
+        if isinstance(meta, dict):
+            raw_ae = meta.get("_audio_end")
+            if raw_ae is not None:
+                try:
+                    layer_end = max(layer_end, float(raw_ae))
+                except (TypeError, ValueError):
+                    pass
+        return layer_end
 
     def _track_overlap_layout(self, track):
         cached_layout = self._overlap_layout_cache.get(track.id)
@@ -1026,19 +1108,7 @@ class EditorTimeline(QGraphicsView):
             prefix_max_ends: list[float] = []
             max_end = float("-inf")
             for layer in visible_layers_sorted:
-                try:
-                    layer_end = float(getattr(layer, "end", 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    layer_end = 0.0
-                meta = getattr(layer, "metadata", None)
-                if isinstance(meta, dict):
-                    raw_ae = meta.get("_audio_end")
-                    if raw_ae is not None:
-                        try:
-                            layer_end = max(layer_end, float(raw_ae))
-                        except (TypeError, ValueError):
-                            pass
-                max_end = max(max_end, layer_end)
+                max_end = max(max_end, self._layer_effective_end(layer))
                 prefix_max_ends.append(max_end)
             cached_layout = (
                 layer_row_by_id,
@@ -1306,6 +1376,38 @@ class EditorTimeline(QGraphicsView):
         except (TypeError, ValueError):
             return 0
 
+    def _compute_row_neighbor_bounds(self, track, layer, row: int) -> tuple[float | None, float | None]:
+        """Compute (prev_end, next_start) on ``row`` relative to ``layer``'s current span."""
+        if track is None or layer is None:
+            return None, None
+        overlap_stack = self._should_overlap_stack(track)
+        if not overlap_stack and self._uses_layer_rows(track):
+            return None, None
+        visible = [item for item in track.layers if item.visible and item is not layer]
+        if overlap_stack:
+            row_map = self._overlap_row_assignments.get(str(track.id), {})
+            if str(getattr(layer, "id", "")) not in row_map:
+                self._compute_overlap_rows([*visible, layer], track_id=track.id)
+                row_map = self._overlap_row_assignments.get(str(track.id), {})
+            neighbors = [item for item in visible if row_map.get(str(getattr(item, "id", ""))) == row]
+        else:
+            neighbors = visible
+
+        original_start = float(getattr(layer, "start", 0.0) or 0.0)
+        original_end = float(self._get_effective_layer_end(layer))
+        prev_end = None
+        next_start = None
+        for item in neighbors:
+            item_start = float(getattr(item, "start", 0.0) or 0.0)
+            item_end = float(self._get_effective_layer_end(item))
+            if item_end <= original_start + 0.001:
+                if item_end > 0.0 and (prev_end is None or item_end > prev_end):
+                    prev_end = item_end
+            elif item_start >= original_end - 0.001:
+                if next_start is None or item_start < next_start:
+                    next_start = item_start
+        return prev_end, next_start
+
     def _clamp_layer_resize(self, track, layer, edge: str, value: float) -> float:
         """Keep an edited layer inside its current row's neighbors.
 
@@ -1316,13 +1418,8 @@ class EditorTimeline(QGraphicsView):
         self._snap_guide_time = None
         if track is None:
             return value
-        visible = [item for item in track.layers if item.visible]
-        row_map = self._overlap_row_assignments.get(str(track.id), {})
-        if self._should_overlap_stack(track):
-            if str(getattr(layer, "id", "")) not in row_map:
-                self._compute_overlap_rows(visible, track_id=track.id)
-                row_map = self._overlap_row_assignments.get(str(track.id), {})
-        elif self._uses_layer_rows(track):
+        overlap_stack = self._should_overlap_stack(track)
+        if not overlap_stack and self._uses_layer_rows(track):
             # Each overlay row is independent, so it has no same-row
             # neighbors to constrain against.
             threshold = getattr(self, "SNAP_THRESHOLD", 0.05)
@@ -1330,28 +1427,67 @@ class EditorTimeline(QGraphicsView):
                 self._snap_guide_time = self._playhead
                 return self._playhead
             return value
+
+        drag = getattr(self, "_drag_state", None)
+        used_cached_bounds = False
+        prev_end = None
+        next_start = None
+        if (
+            isinstance(drag, dict)
+            and str(drag.get("track_id", "") or "") == str(getattr(track, "id", "") or "")
+            and str(drag.get("layer_id", "") or "") == str(getattr(layer, "id", "") or "")
+            and "prev_end" in drag
+        ):
+            row = self._drag_pinned_row(track, layer)
+            if not overlap_stack:
+                row = 0
+            if row is not None and drag.get("bounds_row") == row:
+                used_cached_bounds = True
+                prev_end = drag["prev_end"]
+                next_start = drag["next_start"]
+
+        if used_cached_bounds:
+            if edge == "left":
+                left_boundary = max(0.0, prev_end) if prev_end is not None else 0.0
+            else:
+                right_boundary = min(self._duration, next_start) if next_start is not None else self._duration
         else:
-            # A normal single-row track (including legacy layer tracks) uses
-            # one collision row for all visible layers.
-            row_map = {str(getattr(item, "id", "")): 0 for item in visible}
-        row = self._drag_pinned_row(track, layer)
-        if row is None:
-            row = row_map.get(str(getattr(layer, "id", "")))
-        if row is None:
-            threshold = getattr(self, "SNAP_THRESHOLD", 0.05)
-            if abs(value - self._playhead) <= threshold:
-                self._snap_guide_time = self._playhead
-                return self._playhead
-            return value
-        neighbors = [item for item in visible
-                     if item is not layer and row_map.get(str(getattr(item, "id", ""))) == row]
+            visible = [item for item in track.layers if item.visible]
+            row_map = self._overlap_row_assignments.get(str(track.id), {})
+            if overlap_stack:
+                if str(getattr(layer, "id", "")) not in row_map:
+                    self._compute_overlap_rows(visible, track_id=track.id)
+                    row_map = self._overlap_row_assignments.get(str(track.id), {})
+            else:
+                # A normal single-row track (including legacy layer tracks) uses
+                # one collision row for all visible layers.
+                row_map = {str(getattr(item, "id", "")): 0 for item in visible}
+            row = self._drag_pinned_row(track, layer)
+            if row is None:
+                row = row_map.get(str(getattr(layer, "id", "")))
+            if row is None:
+                threshold = getattr(self, "SNAP_THRESHOLD", 0.05)
+                if abs(value - self._playhead) <= threshold:
+                    self._snap_guide_time = self._playhead
+                    return self._playhead
+                return value
+            neighbors = [item for item in visible
+                         if item is not layer and row_map.get(str(getattr(item, "id", ""))) == row]
+            if edge == "left":
+                left_boundary = max(
+                    (float(getattr(item, "end", 0.0) or 0.0) for item in neighbors
+                     if float(getattr(item, "end", 0.0) or 0.0) <= float(layer.start) + 0.001),
+                    default=0.0,
+                )
+            else:
+                right_boundary = min(
+                    (float(getattr(item, "start", self._duration) or self._duration) for item in neighbors
+                     if float(getattr(item, "start", self._duration) or self._duration) >= float(layer.end) - 0.001),
+                    default=self._duration,
+                )
+
         threshold = getattr(self, "SNAP_THRESHOLD", 0.05)
         if edge == "left":
-            left_boundary = max(
-                (float(getattr(item, "end", 0.0) or 0.0) for item in neighbors
-                 if float(getattr(item, "end", 0.0) or 0.0) <= float(layer.start) + 0.001),
-                default=0.0,
-            )
             snaps = []
             if abs(value - self._playhead) <= threshold:
                 snaps.append((abs(value - self._playhead), self._playhead))
@@ -1368,11 +1504,6 @@ class EditorTimeline(QGraphicsView):
                 self._snap_guide_time = None
             return clamped
 
-        right_boundary = min(
-            (float(getattr(item, "start", self._duration) or self._duration) for item in neighbors
-             if float(getattr(item, "start", self._duration) or self._duration) >= float(layer.end) - 0.001),
-            default=self._duration,
-        )
         snaps = []
         if abs(value - self._playhead) <= threshold:
             snaps.append((abs(value - self._playhead), self._playhead))
@@ -1460,18 +1591,8 @@ class EditorTimeline(QGraphicsView):
         self._snap_guide_time = None
         if track is None:
             return start
-        visible = [item for item in track.layers if item.visible and item is not layer]
-        row_map = self._overlap_row_assignments.get(str(track.id), {})
-        if self._should_overlap_stack(track):
-            if str(getattr(layer, "id", "")) not in row_map:
-                self._compute_overlap_rows([*visible, layer], track_id=track.id)
-                row_map = self._overlap_row_assignments.get(str(track.id), {})
-            row = self._drag_pinned_row(track, layer)
-            if row is None:
-                row = row_map.get(str(getattr(layer, "id", "")))
-            visible = [item for item in visible
-                       if row_map.get(str(getattr(item, "id", ""))) == row]
-        elif self._uses_layer_rows(track):
+        overlap_stack = self._should_overlap_stack(track)
+        if not overlap_stack and self._uses_layer_rows(track):
             threshold = getattr(self, "SNAP_THRESHOLD", 0.05)
             duration = max(self.MIN_DUR, end - start)
             snaps = []
@@ -1484,28 +1605,61 @@ class EditorTimeline(QGraphicsView):
                 self._snap_guide_time = snaps[0][2]
                 return max(0.0, snaps[0][1])
             return start
-        else:
-            # Single-row tracks constrain against every visible neighbor.
-            pass
+
         duration = max(self.MIN_DUR, end - start)
-        original_start = float(getattr(layer, "start", start) or start)
-        original_end = float(getattr(layer, "end", end) or end)
         lower = 0.0
         upper = self._duration - duration
         prev_end = None
         next_start = None
-        for item in visible:
-            item_start = float(getattr(item, "start", 0.0) or 0.0)
-            item_end = float(self._get_effective_layer_end(item))
-            if item_end <= original_start + 0.001:
-                if item_end > lower:
-                    lower = item_end
-                    prev_end = item_end
-            elif item_start >= original_end - 0.001:
-                cand_upper = item_start - duration
-                if cand_upper < upper:
-                    upper = cand_upper
-                    next_start = item_start
+
+        drag = getattr(self, "_drag_state", None)
+        used_cached_bounds = False
+        if (
+            isinstance(drag, dict)
+            and str(drag.get("track_id", "") or "") == str(getattr(track, "id", "") or "")
+            and str(drag.get("layer_id", "") or "") == str(getattr(layer, "id", "") or "")
+            and "prev_end" in drag
+        ):
+            row = self._drag_pinned_row(track, layer)
+            if not overlap_stack:
+                row = 0
+            if row is not None and drag.get("bounds_row") == row:
+                used_cached_bounds = True
+                cached_prev = drag["prev_end"]
+                cached_next = drag["next_start"]
+                if cached_prev is not None and cached_prev > lower:
+                    lower = cached_prev
+                    prev_end = cached_prev
+                if cached_next is not None and (cached_next - duration) < upper:
+                    upper = cached_next - duration
+                    next_start = cached_next
+
+        if not used_cached_bounds:
+            visible = [item for item in track.layers if item.visible and item is not layer]
+            row_map = self._overlap_row_assignments.get(str(track.id), {})
+            if overlap_stack:
+                if str(getattr(layer, "id", "")) not in row_map:
+                    self._compute_overlap_rows([*visible, layer], track_id=track.id)
+                    row_map = self._overlap_row_assignments.get(str(track.id), {})
+                row = self._drag_pinned_row(track, layer)
+                if row is None:
+                    row = row_map.get(str(getattr(layer, "id", "")))
+                visible = [item for item in visible
+                           if row_map.get(str(getattr(item, "id", ""))) == row]
+            original_start = float(getattr(layer, "start", start) or start)
+            original_end = float(getattr(layer, "end", end) or end)
+            for item in visible:
+                item_start = float(getattr(item, "start", 0.0) or 0.0)
+                item_end = float(self._get_effective_layer_end(item))
+                if item_end <= original_start + 0.001:
+                    if item_end > lower:
+                        lower = item_end
+                        prev_end = item_end
+                elif item_start >= original_end - 0.001:
+                    cand_upper = item_start - duration
+                    if cand_upper < upper:
+                        upper = cand_upper
+                        next_start = item_start
 
         threshold = getattr(self, "SNAP_THRESHOLD", 0.05)
         snaps = []
@@ -1548,6 +1702,37 @@ class EditorTimeline(QGraphicsView):
 
         return clamped
 
+    def _paint_static_content(
+        self,
+        painter: QPainter,
+        tracks,
+        scroll_x: int,
+        scroll_y: int,
+        view_w: int,
+        view_h: int,
+    ) -> None:
+        y = self.RULER_HEIGHT - scroll_y
+
+        for track in tracks:
+            th = self._track_heights.get(track.id, self.TRACK_DEFAULT_H)
+            if y + th >= 0 and y <= view_h:
+                self._draw_track_body(painter, track, scroll_x, y, th)
+                self._draw_track_layers(painter, track, scroll_x, y, th)
+            y += th
+
+        # Draw magnetic snap visual guide line right before playhead
+        if self._drag_mode in ("move", "resize_left", "resize_right") and self._snap_guide_time is not None:
+            snap_raw_x = int(self._snap_guide_time * self.pixels_per_second)
+            snap_x = self.CONTENT_LEFT_PAD + snap_raw_x - scroll_x
+            if 0 <= snap_x <= view_w:
+                h = max(self.viewport().height() if self.viewport() else 0, int(self._scene.height()) if self._scene else 0)
+                painter.setPen(QPen(QColor("#6ee7d6"), 1, Qt.DashLine))
+                painter.drawLine(int(snap_x), 28, int(snap_x), int(h))
+
+        # Draw the sticky ruler LAST so it stays on top of any
+        # scrolled tracks that might overlap the ruler area.
+        self._draw_ruler_sticky(painter, scroll_x, view_w)
+
     def paintEvent(self, event):
         if self._data_only:
             return
@@ -1564,35 +1749,51 @@ class EditorTimeline(QGraphicsView):
         # the viewport while the ruler stays sticky at the top.
         scroll_y = self.verticalScrollBar().value()
         view_w = self.viewport().width()
-
-        y = self.RULER_HEIGHT - scroll_y
-
         view_h = self.viewport().height()
-        for track in tracks:
-            th = self._track_heights.get(track.id, self.TRACK_DEFAULT_H)
-            if y + th >= 0 and y <= view_h:
-                self._draw_track_body(painter, track, scroll_x, y, th)
-                self._draw_track_layers(painter, track, scroll_x, y, th)
-            y += th
 
-        # Draw magnetic snap visual guide line right before playhead
-        if self._drag_mode in ("move", "resize_left", "resize_right") and self._snap_guide_time is not None:
-            snap_raw_x = int(self._snap_guide_time * self.pixels_per_second)
-            snap_x = self.CONTENT_LEFT_PAD + snap_raw_x - scroll_x
-            left = 0
-            right = view_w
-            if left <= snap_x <= right:
-                h = max(self.viewport().height() if self.viewport() else 0, int(self._scene.height()) if self._scene else 0)
-                painter.setPen(QPen(QColor("#6ee7d6"), 1, Qt.DashLine))
-                painter.drawLine(int(snap_x), 28, int(snap_x), int(h))
+        if self._drag_state is None and self._explicit_drag_mode is None and view_w > 0 and view_h > 0:
+            dpr = float(self.viewport().devicePixelRatioF() or 1.0)
+            cache_key = (
+                view_w,
+                view_h,
+                round(dpr, 2),
+                scroll_x,
+                scroll_y,
+                round(float(self.pixels_per_second), 4),
+                self._content_revision,
+                self._selected_layer_id,
+                self._highlighted_speaker,
+                self._voice_sync_mode,
+                len(tracks),
+                tuple(
+                    (
+                        t.id,
+                        len(t.layers),
+                        t.locked,
+                        t.visible,
+                        self._track_heights.get(t.id, self.TRACK_DEFAULT_H),
+                    )
+                    for t in tracks
+                ),
+            )
+            if self._viewport_backing_cache is not None and self._viewport_backing_cache[0] == cache_key:
+                backing = self._viewport_backing_cache[1]
+            else:
+                backing = QPixmap(max(1, int(round(view_w * dpr))), max(1, int(round(view_h * dpr))))
+                backing.setDevicePixelRatio(dpr)
+                backing.fill(QColor("#0d1220"))
+                bp = QPainter(backing)
+                bp.setRenderHint(QPainter.Antialiasing, True)
+                self._paint_static_content(bp, tracks, scroll_x, scroll_y, view_w, view_h)
+                bp.end()
+                self._viewport_backing_cache = (cache_key, backing)
+            painter.drawPixmap(0, 0, backing)
+        else:
+            self._paint_static_content(painter, tracks, scroll_x, scroll_y, view_w, view_h)
 
-        # Playhead spans the full scene height (uses scene coords)
+        # Playhead and selection range draw cleanly on top of the backing buffer
         self._draw_selection_range(painter, scroll_x)
         self._draw_playhead(painter, scroll_x)
-
-        # Draw the sticky ruler LAST so it stays on top of any
-        # scrolled tracks that might overlap the ruler area.
-        self._draw_ruler_sticky(painter, scroll_x, view_w)
 
         painter.end()
 
@@ -1604,8 +1805,7 @@ class EditorTimeline(QGraphicsView):
         painter.setPen(QColor("#35506f"))
         painter.drawLine(0, ruler_y + self.RULER_HEIGHT - 1, view_w, ruler_y + self.RULER_HEIGHT - 1)
 
-        font = QFont("Segoe UI", 9)
-        painter.setFont(font)
+        painter.setFont(self._font_ruler)
         major_interval = self._tick_interval()
 
         pps = max(0.001, self.pixels_per_second)
@@ -1839,6 +2039,7 @@ class EditorTimeline(QGraphicsView):
                     force_subtitle_track=is_subtitle_track_name,
                     hide_label=(track.type == LayerType.AUDIO),
                     force_secondary_track=(track_name == "TS2"), locked=locked,
+                    voice_status=voice_status,
                 )
             # V1/A1 visuals are precomputed when media is opened. Drawing
             # uses only the cached data and clips to the current viewport, so
@@ -1926,36 +2127,77 @@ class EditorTimeline(QGraphicsView):
             painter.drawPixmap(vis_l, int(y), pix, vis_l - x, 0, vis_r - vis_l, int(h))
             return
 
-        # Fallback for extreme zoom w > 8192
-        center_y = y + h / 2.0
-        max_amp = max(2.0, (h - 8.0) / 2.0)
-        painter.save()
-        painter.setClipRect(QRectF(vis_l, y, vis_r - vis_l, h))
-        painter.setPen(QPen(QColor("#248d82"), 1))
-        painter.drawLine(vis_l, int(center_y), vis_r, int(center_y))
+        # Tiled LRU cache for extreme zoom w > 8192
+        tile_w_max = int(self._TILE_CACHE_WIDTH)
+        w_int = max(1, int(w))
+        h_int = max(1, int(h))
+        local_l = max(0, int(vis_l - x))
+        local_r = min(w_int, int(vis_r - x))
+        if local_r <= local_l:
+            return
 
-        waveform_gradient = QLinearGradient(0, y, 0, y + h)
-        waveform_gradient.setColorAt(0.0, QColor(18, 108, 102, 135))
-        waveform_gradient.setColorAt(0.5, QColor(41, 151, 136, 185))
-        waveform_gradient.setColorAt(1.0, QColor(8, 67, 76, 155))
-        soft_pen = QPen(QBrush(waveform_gradient), 3)
-        soft_pen.setCapStyle(Qt.RoundCap)
-        detail_pen = QPen(QColor("#083946"), 1)
-        detail_pen.setCapStyle(Qt.RoundCap)
+        first_tile = local_l // tile_w_max
+        last_tile = (local_r - 1) // tile_w_max
+        pps_key = round(float(self.pixels_per_second), 3)
+        n_samples = len(samples)
 
-        strokes = []
-        for pixel_x in range(vis_l, vis_r, 2):
-            time_s = ((pixel_x - x) / max(1, w)) * duration_s
-            index = min(len(samples) - 1, max(0, int((time_s / duration_s) * len(samples))))
-            amplitude = samples[index] * max_amp
-            strokes.append((pixel_x, int(center_y - amplitude), int(center_y + amplitude)))
-        painter.setPen(soft_pen)
-        for pixel_x, top_y, bottom_y in strokes:
-            painter.drawLine(pixel_x, top_y, pixel_x, bottom_y)
-        painter.setPen(detail_pen)
-        for pixel_x, top_y, bottom_y in strokes:
-            painter.drawLine(pixel_x, top_y, pixel_x, bottom_y)
-        painter.restore()
+        for tile_idx in range(first_tile, last_tile + 1):
+            tile_start = tile_idx * tile_w_max
+            tile_end = min(w_int, tile_start + tile_w_max)
+            tile_w = max(1, tile_end - tile_start)
+            tile_key = (tile_idx, int(w), int(h), pps_key, n_samples, id(samples))
+
+            if tile_key in self._waveform_tile_cache:
+                tile_pix = self._waveform_tile_cache[tile_key]
+                self._waveform_tile_cache.move_to_end(tile_key)
+            else:
+                tile_pix = QPixmap(tile_w, h_int)
+                tile_pix.fill(Qt.transparent)
+                p = QPainter(tile_pix)
+                center_y = h_int / 2.0
+                max_amp = max(2.0, (h_int - 8.0) / 2.0)
+                p.setPen(QPen(QColor("#248d82"), 1))
+                p.drawLine(0, int(center_y), tile_w, int(center_y))
+
+                waveform_gradient = QLinearGradient(0, 0, 0, h_int)
+                waveform_gradient.setColorAt(0.0, QColor(18, 108, 102, 135))
+                waveform_gradient.setColorAt(0.5, QColor(41, 151, 136, 185))
+                waveform_gradient.setColorAt(1.0, QColor(8, 67, 76, 155))
+                soft_pen = QPen(QBrush(waveform_gradient), 3)
+                soft_pen.setCapStyle(Qt.RoundCap)
+                detail_pen = QPen(QColor("#083946"), 1)
+                detail_pen.setCapStyle(Qt.RoundCap)
+
+                strokes = []
+                for local_x in range(tile_start + (tile_start % 2), tile_end, 2):
+                    time_s = (local_x / max(1, w)) * duration_s
+                    index = min(n_samples - 1, max(0, int((time_s / duration_s) * n_samples)))
+                    amplitude = samples[index] * max_amp
+                    strokes.append((local_x - tile_start, int(center_y - amplitude), int(center_y + amplitude)))
+                p.setPen(soft_pen)
+                for tx, top_y, bottom_y in strokes:
+                    p.drawLine(tx, top_y, tx, bottom_y)
+                p.setPen(detail_pen)
+                for tx, top_y, bottom_y in strokes:
+                    p.drawLine(tx, top_y, tx, bottom_y)
+                p.end()
+
+                self._waveform_tile_cache[tile_key] = tile_pix
+                while len(self._waveform_tile_cache) > self._TILE_CACHE_MAX_ENTRIES:
+                    self._waveform_tile_cache.popitem(last=False)
+
+            slice_l = max(local_l, tile_start)
+            slice_r = min(local_r, tile_end)
+            if slice_r > slice_l:
+                painter.drawPixmap(
+                    int(x + slice_l),
+                    int(y),
+                    tile_pix,
+                    int(slice_l - tile_start),
+                    0,
+                    int(slice_r - slice_l),
+                    int(h),
+                )
 
     def _draw_video_thumbnails(self, painter: QPainter, *args, **kwargs) -> None:
         if len(args) == 6:
@@ -2044,54 +2286,97 @@ class EditorTimeline(QGraphicsView):
             painter.drawPixmap(vis_l, int(y), pix, vis_l - x, 0, vis_r - vis_l, int(h))
             return
 
-        # Fallback for extreme zoom w > 8192
-        target_h = max(12, int(h - 8))
-        painter.save()
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        painter.setClipRect(QRectF(vis_l, y, vis_r - vis_l, h))
-        for index, (timestamp_s, pixmap) in enumerate(thumbnails):
-            block_end_s = (
-                thumbnails[index + 1][0]
-                if index + 1 < len(thumbnails)
-                else self._duration
-            )
-            block_left = x + int(timestamp_s * self.pixels_per_second)
-            block_right = x + int(block_end_s * self.pixels_per_second)
-            if block_right <= vis_l or block_left >= vis_r:
-                continue
-            source_w = max(1, int(pixmap.width()))
-            source_h = max(1, int(pixmap.height()))
-            max_tile_w = max(48, source_w * 2)
-            tile_left = block_left
-            while tile_left < block_right:
-                tile_right = min(block_right, tile_left + max_tile_w)
-                if tile_right > vis_l and tile_left < vis_r:
-                    target_w = max(1, tile_right - tile_left)
-                    target_ratio = target_w / max(1, target_h)
-                    source_ratio = source_w / source_h
-                    if source_ratio > target_ratio:
-                        crop_h = source_h
-                        crop_w = crop_h * target_ratio
-                        crop_x = (source_w - crop_w) / 2.0
-                        crop_y = 0.0
-                    else:
-                        crop_w = source_w
-                        crop_h = crop_w / target_ratio
-                        crop_x = 0.0
-                        crop_y = (source_h - crop_h) / 2.0
-                    rect = QRectF(tile_left, y + 4, target_w, target_h)
-                    painter.drawPixmap(rect, pixmap, QRectF(crop_x, crop_y, crop_w, crop_h))
-                tile_left = tile_right
-            if vis_l < block_right < vis_r:
-                fade_w = 14
-                edge_fade = QLinearGradient(block_right - fade_w, 0, block_right + fade_w, 0)
-                edge_fade.setColorAt(0.0, QColor(10, 18, 30, 0))
-                edge_fade.setColorAt(0.5, QColor(10, 18, 30, 44))
-                edge_fade.setColorAt(1.0, QColor(10, 18, 30, 0))
-                painter.fillRect(QRectF(block_right - fade_w, y + 4, fade_w * 2, target_h), QBrush(edge_fade))
-                painter.setPen(QPen(QColor(207, 232, 239, 42), 1))
-                painter.drawLine(block_right, int(y + 4), block_right, int(y + 4 + target_h))
-        painter.restore()
+        # Tiled LRU cache for extreme zoom w > 8192
+        tile_w_max = int(self._TILE_CACHE_WIDTH)
+        w_int = max(1, int(w))
+        h_int = max(1, int(h))
+        local_l = max(0, int(vis_l - x))
+        local_r = min(w_int, int(vis_r - x))
+        if local_r <= local_l:
+            return
+
+        target_h = max(12, int(h_int - 8))
+        first_tile = local_l // tile_w_max
+        last_tile = (local_r - 1) // tile_w_max
+        pps_val = float(self.pixels_per_second)
+        pps_key = round(pps_val, 3)
+        n_thumbs = len(thumbnails)
+
+        for tile_idx in range(first_tile, last_tile + 1):
+            tile_start = tile_idx * tile_w_max
+            tile_end = min(w_int, tile_start + tile_w_max)
+            tile_w = max(1, tile_end - tile_start)
+            tile_key = (tile_idx, int(w), int(h), pps_key, n_thumbs, id(thumbnails))
+
+            if tile_key in self._thumbnails_tile_cache:
+                tile_pix = self._thumbnails_tile_cache[tile_key]
+                self._thumbnails_tile_cache.move_to_end(tile_key)
+            else:
+                tile_pix = QPixmap(tile_w, h_int)
+                tile_pix.fill(Qt.transparent)
+                p = QPainter(tile_pix)
+                p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                for index, (timestamp_s, pixmap) in enumerate(thumbnails):
+                    block_end_s = (
+                        thumbnails[index + 1][0]
+                        if index + 1 < n_thumbs
+                        else self._duration
+                    )
+                    block_left = int(timestamp_s * pps_val)
+                    block_right = int(block_end_s * pps_val)
+                    if block_right <= tile_start - 14 or block_left >= tile_end:
+                        continue
+                    source_w = max(1, int(pixmap.width()))
+                    source_h = max(1, int(pixmap.height()))
+                    max_tile_w = max(48, source_w * 2)
+                    tile_left = block_left
+                    while tile_left < block_right:
+                        tile_right = min(block_right, tile_left + max_tile_w)
+                        if tile_right > tile_start and tile_left < tile_end:
+                            target_w = max(1, tile_right - tile_left)
+                            target_ratio = target_w / max(1, target_h)
+                            source_ratio = source_w / source_h
+                            if source_ratio > target_ratio:
+                                crop_h = source_h
+                                crop_w = crop_h * target_ratio
+                                crop_x = (source_w - crop_w) / 2.0
+                                crop_y = 0.0
+                            else:
+                                crop_w = source_w
+                                crop_h = crop_w / target_ratio
+                                crop_x = 0.0
+                                crop_y = (source_h - crop_h) / 2.0
+                            rect = QRectF(tile_left - tile_start, 4, target_w, target_h)
+                            p.drawPixmap(rect, pixmap, QRectF(crop_x, crop_y, crop_w, crop_h))
+                        tile_left = tile_right
+                    local_block_right = block_right - tile_start
+                    if 0 < local_block_right < tile_w:
+                        fade_w = 14
+                        edge_fade = QLinearGradient(local_block_right - fade_w, 0, local_block_right + fade_w, 0)
+                        edge_fade.setColorAt(0.0, QColor(10, 18, 30, 0))
+                        edge_fade.setColorAt(0.5, QColor(10, 18, 30, 44))
+                        edge_fade.setColorAt(1.0, QColor(10, 18, 30, 0))
+                        p.fillRect(QRectF(local_block_right - fade_w, 4, fade_w * 2, target_h), QBrush(edge_fade))
+                        p.setPen(QPen(QColor(207, 232, 239, 42), 1))
+                        p.drawLine(local_block_right, 4, local_block_right, 4 + target_h)
+                p.end()
+
+                self._thumbnails_tile_cache[tile_key] = tile_pix
+                while len(self._thumbnails_tile_cache) > self._TILE_CACHE_MAX_ENTRIES:
+                    self._thumbnails_tile_cache.popitem(last=False)
+
+            slice_l = max(local_l, tile_start)
+            slice_r = min(local_r, tile_end)
+            if slice_r > slice_l:
+                painter.drawPixmap(
+                    int(x + slice_l),
+                    int(y),
+                    tile_pix,
+                    int(slice_l - tile_start),
+                    0,
+                    int(slice_r - slice_l),
+                    int(h),
+                )
 
     def _draw_video_timewarp_overlays(
         self, painter: QPainter, x: int, y: float, w: int, h: float, view_w: int
@@ -2151,8 +2436,7 @@ class EditorTimeline(QGraphicsView):
 
             if px_w >= 26:
                 badge_text = span["badge_text"]
-                font = QFont("Segoe UI", 7, QFont.Bold)
-                painter.setFont(font)
+                painter.setFont(self._font_badge_bold)
                 text_rect = painter.fontMetrics().boundingRect(badge_text)
                 pill_w = text_rect.width() + 8
                 pill_h = 15
@@ -2175,7 +2459,7 @@ class EditorTimeline(QGraphicsView):
 
         painter.restore()
 
-    def _draw_standard_layer_bar(self, painter, layer, x, y, w, h, view_w, is_selected, is_overflow_row: bool = False, force_subtitle_color: bool = False, force_subtitle_track: bool = False, hide_label: bool = False, force_secondary_track: bool = False, locked: bool = False):
+    def _draw_standard_layer_bar(self, painter, layer, x, y, w, h, view_w, is_selected, is_overflow_row: bool = False, force_subtitle_color: bool = False, force_subtitle_track: bool = False, hide_label: bool = False, force_secondary_track: bool = False, locked: bool = False, voice_status=None):
         # Every subtitle bar (DubSubtitleLayer, SubtitleLayer, or any
         # layer drawn on the TS1 track) uses the exact same fill +
         # border constants so the track reads as one uniform subtitle
@@ -2256,7 +2540,9 @@ class EditorTimeline(QGraphicsView):
             extended_duration = float(getattr(layer, "extended_duration", 0.0) or 0.0)
 
         # Assessment and timeline must agree on already-fitted/timeline-priority voices.
-        excess_voice = layer_voice_timing_status(layer, self._voice_sync_mode)["overflow"]
+        if voice_status is None:
+            voice_status = layer_voice_timing_status(layer, self._voice_sync_mode)
+        excess_voice = voice_status["overflow"]
 
         rect = QRectF(x, y, w, h)
         path = QPainterPath()
@@ -2307,8 +2593,7 @@ class EditorTimeline(QGraphicsView):
             # Draw icon/duration on extended tail
             if w_ext >= 24:
                 painter.setPen(fg_color)
-                font_ext = QFont("Segoe UI", 7, QFont.Bold)
-                painter.setFont(font_ext)
+                painter.setFont(self._font_badge_bold)
                 painter.drawText(ext_rect, Qt.AlignCenter, badge_text)
         elif excess_voice > 0.05:
             w_overflow = int(round(excess_voice * self.pixels_per_second))
@@ -2339,8 +2624,7 @@ class EditorTimeline(QGraphicsView):
                 # Badge text inside the overflow tail
                 if w_overflow >= 22:
                     painter.setPen(QColor("#fde68a"))
-                    font_overflow = QFont("Segoe UI", 7, QFont.Bold)
-                    painter.setFont(font_overflow)
+                    painter.setFont(self._font_badge_bold)
                     badge_text = f"⚡ +{excess_voice:.1f}s" if w_overflow >= 45 else f"+{excess_voice:.1f}s"
                     painter.drawText(overflow_rect, Qt.AlignCenter, badge_text)
         else:
@@ -2350,8 +2634,7 @@ class EditorTimeline(QGraphicsView):
 
         if w > 40 and not hide_label:
             painter.setPen(QColor("#ffffff"))
-            font = QFont("Segoe UI", 8)
-            painter.setFont(font)
+            painter.setFont(self._font_bar_label)
             if getattr(layer, "type", None) in (LayerType.SUBTITLE, LayerType.DUB_SUBTITLE):
                 # Default: show dub_text (the voice-spoken text) on the
                 # timeline bar so the user sees what the dub voice is
@@ -2390,8 +2673,7 @@ class EditorTimeline(QGraphicsView):
         if is_tts_dirty and w >= 28:
             painter.save()
             painter.setPen(QColor("#fbbf24"))
-            badge_font = QFont("Segoe UI", 8, QFont.Bold)
-            painter.setFont(badge_font)
+            painter.setFont(self._font_lock_bold)
             badge_x = x + w_base - 15 if w_ext > 4 else x + w - 15
             badge_rect = QRectF(badge_x, y, 14, h)
             painter.drawText(badge_rect, Qt.AlignCenter, "⚡")
@@ -2463,8 +2745,7 @@ class EditorTimeline(QGraphicsView):
         painter.drawRect(rect)
 
         painter.setPen(QColor("#b8a8c8"))
-        font = QFont("Segoe UI", 8)
-        painter.setFont(font)
+        painter.setFont(self._font_bar_label)
         label = layer.name or "Blur"
         inset = self._lock_label_inset(x, w, h, self.viewport().width()) if locked else 0
         painter.drawText(QRectF(max(x, 0) + 4 + inset if locked else x + 4, y, max(w - 8 - inset, 0), h),
@@ -2510,7 +2791,7 @@ class EditorTimeline(QGraphicsView):
             painter.drawArc(QRectF(gx + 1, gy - 6, 6, 8), 0, 180 * 16)
             painter.drawRoundedRect(QRectF(gx, gy - 1, 8, 7), 1, 1)
             if inset > 23:
-                painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
+                painter.setFont(self._font_lock_bold)
                 painter.drawText(badge.adjusted(18, 0, -3, 0), Qt.AlignVCenter | Qt.AlignLeft, t("Locked"))
         painter.restore()
 
@@ -2562,6 +2843,43 @@ class EditorTimeline(QGraphicsView):
         """Get the effective end time for a layer."""
         return float(layer.end)
 
+    def _overlap_candidates_in_row(
+        self,
+        track,
+        pos_x: float,
+        click_y: float,
+        track_y: int,
+        margin: int,
+        scroll_x: int,
+        pps: float,
+        min_bar_w: int,
+    ) -> list:
+        (
+            layer_row_by_id,
+            num_rows,
+            visible_layers_sorted,
+            sorted_starts,
+            prefix_max_ends,
+        ) = self._track_overlap_layout(track)
+        num_rows = max(1, num_rows)
+        row = -1
+        cursor = track_y + margin
+        for r in range(num_rows):
+            if cursor <= click_y <= cursor + self.CHILD_TRACK_H:
+                row = r
+                break
+            cursor += self.CHILD_TRACK_H
+        if row < 0:
+            return []
+        mouse_time = (float(pos_x) + scroll_x - self.CONTENT_LEFT_PAD) / pps
+        pad_sec = (max(min_bar_w, self.HANDLE_W) + 8.0) / pps
+        first = bisect_right(prefix_max_ends, max(0.0, mouse_time - pad_sec))
+        last = bisect_right(sorted_starts, max(0.0, mouse_time + pad_sec))
+        return [
+            l for l in visible_layers_sorted[first:last]
+            if layer_row_by_id.get(str(getattr(l, "id", "")), 0) == row
+        ]
+
     def _hit_test_edge(self, pos, scroll_x: int, scroll_y: int = 0):
         """Return ('left'|'right', layer_id) if pos is near a bar edge,
         or ('body', layer_id) if inside the bar, or (None, '')."""
@@ -2577,42 +2895,25 @@ class EditorTimeline(QGraphicsView):
             if not (y <= click_y <= y + th):
                 y += th
                 continue
-            visible_layers = [l for l in track.layers if l.visible]
-            num_layers = max(1, len(visible_layers))
-            uses_layer_rows = self._uses_layer_rows(track)
             overlap_stack = self._should_overlap_stack(track)
-            layers_in_row = []
-            if overlap_stack and num_layers > 1:
-                cached_layout = self._overlap_layout_cache.get(track.id)
-                if cached_layout is not None:
-                    (layer_row_by_id, num_rows, visible_layers_sorted, sorted_starts, prefix_max_ends) = cached_layout
-                else:
-                    visible_layers_sorted = sorted(visible_layers, key=lambda l: float(getattr(l, "start", 0.0)))
-                    layer_rows, num_rows = self._compute_overlap_rows(visible_layers_sorted, track_id=track.id)
-                    layer_row_by_id = {str(getattr(l, "id", "")): r for l, r in zip(visible_layers_sorted, layer_rows)}
-                row_slots = []
-                cursor = y + margin
-                for r in range(num_rows):
-                    row_slots.append((cursor, self.CHILD_TRACK_H))
-                    cursor += self.CHILD_TRACK_H
-                row = -1
-                for r, (slot_y, slot_h) in enumerate(row_slots):
-                    if slot_y <= click_y <= slot_y + slot_h:
-                        row = r
-                        break
-                if row < 0:
-                    return None, ""
-                layers_in_row = [l for l in visible_layers_sorted if layer_row_by_id.get(str(getattr(l, "id", "")), 0) == row]
-            elif uses_layer_rows and num_layers > 1:
-                row_h = (th - margin * 2) / num_layers
-                rel_y = click_y - y - margin
-                row = max(0, min(int(rel_y / row_h), num_layers - 1))
-                layers_in_row = [visible_layers[row]]
-            else:
-                layers_in_row = [layer for layer in track.layers if layer.visible]
-
             pps = max(0.001, self.pixels_per_second)
             min_bar_w = 1 if pps < 30.0 else 20
+            if overlap_stack:
+                layers_in_row = self._overlap_candidates_in_row(
+                    track, pos.x(), click_y, y, margin, scroll_x, pps, min_bar_w
+                )
+            else:
+                visible_layers = [l for l in track.layers if l.visible]
+                num_layers = max(1, len(visible_layers))
+                uses_layer_rows = self._uses_layer_rows(track)
+                if uses_layer_rows and num_layers > 1:
+                    row_h = (th - margin * 2) / num_layers
+                    rel_y = click_y - y - margin
+                    row = max(0, min(int(rel_y / row_h), num_layers - 1))
+                    layers_in_row = [visible_layers[row]]
+                else:
+                    layers_in_row = visible_layers
+
             for layer in layers_in_row:
                 lx = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
                 lw = max(int(round(layer.duration * pps)), min_bar_w)
@@ -2709,23 +3010,33 @@ class EditorTimeline(QGraphicsView):
                         event.accept()
                         return
                     if bool(getattr(layer, "locked", False)) or layer.type == LayerType.BACKGROUND:
-                        self._selected_layer_id = lid
+                        if self._selected_layer_id != lid:
+                            self._selected_layer_id = lid
+                            self._invalidate_viewport_cache()
                         self.layerSelected.emit(lid)
                         self.viewport().update()
                         event.accept()
                         return
                     effective_end = self._get_effective_layer_end(layer)
+                    row_idx = self._layer_row_index(track, layer)
+                    prev_end, next_start = self._compute_row_neighbor_bounds(track, layer, row_idx)
                     self._drag_state = {
                         "type": f"resize_{edge}",
                         "layer_id": lid,
                         "track_id": str(getattr(track, "id", "") or ""),
-                        "row_index": self._layer_row_index(track, layer),
+                        "track": track,
+                        "layer": layer,
+                        "row_index": row_idx,
+                        "bounds_row": row_idx,
+                        "prev_end": prev_end,
+                        "next_start": next_start,
                         "start_time": float(layer.start),
                         "end_time": float(effective_end),
                         "layer_start_x": float(self.CONTENT_LEFT_PAD + int(layer.start * self.pixels_per_second) - scroll_x),
                     }
-                    setattr(layer, "row_index", self._drag_state["row_index"])
+                    setattr(layer, "row_index", row_idx)
                     self._selected_layer_id = lid
+                    self._invalidate_viewport_cache()
                     self.layerSelected.emit(lid)
                     idx = self.segment_index_for_layer_id(lid)
                     if idx >= 0:
@@ -2742,12 +3053,15 @@ class EditorTimeline(QGraphicsView):
                     event.accept()
                     return
                 if bool(getattr(layer, "locked", False)) or layer.type == LayerType.BACKGROUND:
-                    self._selected_layer_id = lid
+                    if self._selected_layer_id != lid:
+                        self._selected_layer_id = lid
+                        self._invalidate_viewport_cache()
                     self.layerSelected.emit(lid)
                     self.viewport().update()
                     event.accept()
                     return
                 self._selected_layer_id = lid
+                self._invalidate_viewport_cache()
                 self.layerSelected.emit(lid)
                 idx = self.segment_index_for_layer_id(lid)
                 if idx >= 0:
@@ -2756,18 +3070,25 @@ class EditorTimeline(QGraphicsView):
                         idx, float(layer.start), float(self._get_effective_layer_end(layer))
                     )
                     self.segmentSelected.emit(idx)
+                row_idx = self._layer_row_index(track, layer)
+                prev_end, next_start = self._compute_row_neighbor_bounds(track, layer, row_idx)
                 self._drag_state = {
                     "type": "move",
                     "layer_id": lid,
                     "track_id": str(getattr(track, "id", "") or ""),
-                    "row_index": self._layer_row_index(track, layer),
+                    "track": track,
+                    "layer": layer,
+                    "row_index": row_idx,
+                    "bounds_row": row_idx,
+                    "prev_end": prev_end,
+                    "next_start": next_start,
                     "anchor_time": self._pos_to_time(pos.x(), scroll_x),
                     "start_time": float(layer.start),
                     "end_time": float(self._get_effective_layer_end(layer)),
                     "anchor_y": pos.y() + scroll_y,
-                    "initial_row": self._layer_row_index(track, layer),
+                    "initial_row": row_idx,
                 }
-                setattr(layer, "row_index", self._drag_state["row_index"])
+                setattr(layer, "row_index", row_idx)
                 self.viewport().update()
                 event.accept()
                 return
@@ -2807,7 +3128,7 @@ class EditorTimeline(QGraphicsView):
             self._drag_state = None
             self._snap_guide_time = None
             self._overlap_layout_cache.clear()
-            self.setCursor(Qt.ArrowCursor)
+            self._set_cursor_if_changed(Qt.ArrowCursor)
             lid = drag["layer_id"]
             track, layer = self._find_layer_by_id(lid)
             if layer and str(getattr(track, "id", "") or "") == str(drag.get("track_id", "") or ""):
@@ -2825,6 +3146,7 @@ class EditorTimeline(QGraphicsView):
                     self.segmentTimingChanged.emit(idx, start, end)
             self._overlap_layout_cache.clear()
             self._snap_guide_time = None
+            self._invalidate_viewport_cache()
             self.viewport().update()
             self.update()
         super().mouseReleaseEvent(event)
@@ -2842,7 +3164,7 @@ class EditorTimeline(QGraphicsView):
                     self.set_playhead(t)
                     self.seekRequested.emit(t)
                     self.seekRequestedMs.emit(int(t * 1000))
-            self.setCursor(Qt.ArrowCursor)
+            self._set_cursor_if_changed(Qt.ArrowCursor)
             event.accept()
             return
 
@@ -2850,7 +3172,10 @@ class EditorTimeline(QGraphicsView):
             drag = self._drag_state
             t = self._pos_to_time(pos.x(), scroll_x)
             t = max(0.0, min(t, self._duration))
-            track, layer = self._find_layer_by_id(drag["layer_id"])
+            track = drag.get("track")
+            layer = drag.get("layer")
+            if track is None or layer is None:
+                track, layer = self._find_layer_by_id(drag["layer_id"])
             if layer and str(getattr(track, "id", "") or "") == str(drag.get("track_id", "") or ""):
                 if not hasattr(layer, "row_index"):
                     meta_row = (getattr(layer, "metadata", None) or {}).get("row_index") if isinstance(getattr(layer, "metadata", None), dict) else None
@@ -2913,43 +3238,57 @@ class EditorTimeline(QGraphicsView):
                 start_changed = layer.start != old_start
                 if not row_changed and not start_changed and layer.end == old_end:
                     if self._snap_guide_time != old_snap_guide:
+                        self._invalidate_viewport_cache()
                         self.viewport().update()
                     event.accept()
                     return
 
                 if row_changed:
                     self._overlap_layout_cache.clear()
+                    new_row = getattr(layer, "row_index", 0)
+                    prev_end, next_start = self._compute_row_neighbor_bounds(track, layer, new_row)
+                    drag["bounds_row"] = new_row
+                    drag["prev_end"] = prev_end
+                    drag["next_start"] = next_start
+                    drag.pop("_sorted_idx", None)
                 else:
                     entry = self._overlap_layout_cache.get(track.id)
                     if entry is not None:
-                        sub_row_map, max_rows, sorted_layers, sorted_starts, _ = entry
-                        if start_changed:
-                            sorted_layers = sorted(sorted_layers, key=lambda l: float(getattr(l, "start", 0.0) or 0.0))
-                            sorted_starts = [float(getattr(l, "start", 0.0) or 0.0) for l in sorted_layers]
-                        prefix_max_ends = []
-                        max_end = float("-inf")
-                        for l in sorted_layers:
+                        _sub_row_map, _max_rows, sorted_layers, sorted_starts, prefix_max_ends = entry
+                        cur_idx = drag.get("_sorted_idx")
+                        if not (isinstance(cur_idx, int) and 0 <= cur_idx < len(sorted_layers) and sorted_layers[cur_idx] is layer):
                             try:
-                                layer_end = float(getattr(l, "end", 0.0) or 0.0)
-                            except (TypeError, ValueError):
-                                layer_end = 0.0
-                            meta = getattr(l, "metadata", None)
-                            if isinstance(meta, dict):
-                                raw_ae = meta.get("_audio_end")
-                                if raw_ae is not None:
-                                    try:
-                                        layer_end = max(layer_end, float(raw_ae))
-                                    except (TypeError, ValueError):
-                                        pass
-                            max_end = max(max_end, layer_end)
-                            prefix_max_ends.append(max_end)
-                        self._overlap_layout_cache[track.id] = (
-                            sub_row_map,
-                            max_rows,
-                            sorted_layers,
-                            sorted_starts,
-                            prefix_max_ends,
-                        )
+                                cur_idx = sorted_layers.index(layer)
+                            except ValueError:
+                                cur_idx = -1
+                        if cur_idx >= 0:
+                            old_idx = cur_idx
+                            new_idx = cur_idx
+                            if start_changed:
+                                new_start_val = float(getattr(layer, "start", 0.0) or 0.0)
+                                sorted_starts[cur_idx] = new_start_val
+                                while new_idx > 0 and sorted_starts[new_idx - 1] > new_start_val:
+                                    sorted_starts[new_idx], sorted_starts[new_idx - 1] = sorted_starts[new_idx - 1], sorted_starts[new_idx]
+                                    sorted_layers[new_idx], sorted_layers[new_idx - 1] = sorted_layers[new_idx - 1], sorted_layers[new_idx]
+                                    new_idx -= 1
+                                n_len = len(sorted_layers)
+                                while new_idx + 1 < n_len and sorted_starts[new_idx + 1] < new_start_val:
+                                    sorted_starts[new_idx], sorted_starts[new_idx + 1] = sorted_starts[new_idx + 1], sorted_starts[new_idx]
+                                    sorted_layers[new_idx], sorted_layers[new_idx + 1] = sorted_layers[new_idx + 1], sorted_layers[new_idx]
+                                    new_idx += 1
+                            drag["_sorted_idx"] = new_idx
+                            k_start = min(old_idx, new_idx)
+                            k_end_forced = max(old_idx, new_idx)
+                            max_end = prefix_max_ends[k_start - 1] if k_start > 0 else float("-inf")
+                            for k in range(k_start, len(sorted_layers)):
+                                old_val = prefix_max_ends[k]
+                                max_end = max(max_end, self._layer_effective_end(sorted_layers[k]))
+                                prefix_max_ends[k] = max_end
+                                if k > k_end_forced and max_end == old_val:
+                                    break
+                        else:
+                            self._overlap_layout_cache.pop(track.id, None)
+                self._invalidate_viewport_cache()
                 self.viewport().update()
             event.accept()
             return
@@ -2971,7 +3310,7 @@ class EditorTimeline(QGraphicsView):
                     elif pos.x() > vw - 30:
                         max_scroll = self.horizontalScrollBar().maximum()
                         self.horizontalScrollBar().setValue(min(max_scroll, scroll_x + 40))
-                self.setCursor(Qt.ArrowCursor)
+                self._set_cursor_if_changed(Qt.ArrowCursor)
                 event.accept()
                 return
             else:
@@ -2990,17 +3329,17 @@ class EditorTimeline(QGraphicsView):
                         elif abs(t - anchor) >= self.MIN_DUR:
                             self.set_selection_range(anchor, t)
                             self._selection_drag["changed"] = True
-                self.setCursor(Qt.ArrowCursor)
+                self._set_cursor_if_changed(Qt.ArrowCursor)
                 event.accept()
                 return
 
         edge, lid = self._hit_test_edge(pos, scroll_x, scroll_y)
         if lid and edge in ("left", "right"):
-            self.setCursor(Qt.SizeHorCursor)
+            self._set_cursor_if_changed(Qt.SizeHorCursor)
         elif lid and edge == "body":
-            self.setCursor(Qt.SizeAllCursor)
+            self._set_cursor_if_changed(Qt.SizeAllCursor)
         else:
-            self.setCursor(Qt.ArrowCursor)
+            self._set_cursor_if_changed(Qt.ArrowCursor)
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event) -> None:
@@ -3023,10 +3362,12 @@ class EditorTimeline(QGraphicsView):
     def wheelEvent(self, event) -> None:
         if event.modifiers() & Qt.ControlModifier:
             delta = event.angleDelta().y()
+            anchor_x = float(event.position().x())
             if delta > 0:
-                self.zoom_in()
+                self.zoom_in(anchor_x=anchor_x)
             elif delta < 0:
-                self.zoom_out()
+                self.zoom_out(anchor_x=anchor_x)
+            event.accept()
         else:
             super().wheelEvent(event)
 
@@ -3075,41 +3416,22 @@ class EditorTimeline(QGraphicsView):
             if not (y <= click_y <= y + th):
                 y += th
                 continue
-            visible_layers = [l for l in track.layers if l.visible]
-            num_layers = max(1, len(visible_layers))
-            uses_layer_rows = self._uses_layer_rows(track)
             overlap_stack = self._should_overlap_stack(track)
             pps = max(0.001, self.pixels_per_second)
             min_bar_w = 1 if pps < 30.0 else 20
-            if overlap_stack and num_layers > 1:
-                cached_layout = self._overlap_layout_cache.get(track.id)
-                if cached_layout is not None:
-                    (layer_row_by_id, num_rows, visible_layers_sorted, sorted_starts, prefix_max_ends) = cached_layout
-                else:
-                    visible_layers_sorted = sorted(visible_layers, key=lambda l: float(getattr(l, "start", 0.0)))
-                    layer_rows, num_rows = self._compute_overlap_rows(visible_layers_sorted, track_id=track.id)
-                    layer_row_by_id = {str(getattr(l, "id", "")): r for l, r in zip(visible_layers_sorted, layer_rows)}
-                num_rows = max(1, num_rows)
-                row_slots: list[tuple[int, int]] = []
-                cursor = y + margin
-                for r in range(num_rows):
-                    row_slots.append((cursor, self.CHILD_TRACK_H))
-                    cursor += self.CHILD_TRACK_H
-                row = -1
-                for r, (slot_y, slot_h) in enumerate(row_slots):
-                    if slot_y <= click_y <= slot_y + slot_h:
-                        row = r
-                        break
-                if row < 0:
-                    return ""
-                for layer in visible_layers_sorted:
-                    if layer_row_by_id.get(str(getattr(layer, "id", "")), 0) != row:
-                        continue
+            if overlap_stack:
+                candidates = self._overlap_candidates_in_row(
+                    track, pos.x(), click_y, y, margin, scroll_x, pps, min_bar_w
+                )
+                for layer in candidates:
                     lx = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
                     lw = max(int(round(layer.duration * pps)), min_bar_w)
                     if lx - 4 <= pos.x() <= lx + lw + 4:
                         return layer.id
                 return ""
+            visible_layers = [l for l in track.layers if l.visible]
+            num_layers = max(1, len(visible_layers))
+            uses_layer_rows = self._uses_layer_rows(track)
             if uses_layer_rows and num_layers > 1:
                 row_h = (th - margin * 2) / num_layers
                 rel_y = click_y - y - margin
