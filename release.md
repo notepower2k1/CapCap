@@ -13,8 +13,6 @@ Các thay đổi sau bản 9.3.0.
 - **Đánh giá phần xử lý còn thiếu** — Bổ sung cảnh báo câu thiếu bản dịch, bản dịch rỗng, câu có thể chưa dịch và vùng nghi có lời nói nhưng chưa được chép lại. Kết quả để người dùng tham khảo, không chặn xuất video.
 - **Xóa metadata nguồn khi xuất** — Có thể bỏ thông tin mô tả kế thừa như tiêu đề, tác giả, bình luận và chương. Mặc định tắt, lưu lựa chọn theo project.
 - **Hướng dẫn tương tác Anh/Việt** — Xem hướng dẫn ngay trong app, tìm vị trí chức năng và làm nổi bật thành phần cần thao tác.
-- **Supporter và chuông thông báo** — Kích hoạt bằng key theo thiết bị, xem thời hạn và nhận thông báo cập nhật hoặc tin từ admin. Supporter có thể gửi yêu cầu hỗ trợ, tùy chọn đính kèm log để điều tra lỗi.
-- **Tin nhắn riêng từ admin** — Nhận thông tin theo mã thiết bị, kể cả khi chưa kích hoạt Supporter.
 
 ## 2. Cải tiến
 
