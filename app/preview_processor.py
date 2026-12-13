@@ -245,6 +245,7 @@ def mux_audio_into_video_for_preview(
     video_quality: str = "medium",
     on_progress=None,
     audio_quality=None,
+    strip_source_metadata: bool = False,
 ) -> str:
     """Create a video by replacing audio.
 
@@ -297,6 +298,7 @@ def mux_audio_into_video_for_preview(
         cmd += ["-vf", vf]
 
     is_temp_mux = os.path.basename(str(output_video_path)).startswith(("final_mux_", "preview_mux_"))
+    metadata_args = ["-map_metadata", "-1", "-map_chapters", "-1"] if strip_source_metadata else []
 
     if needs_encode:
         base_cmd = list(cmd)
@@ -313,6 +315,7 @@ def mux_audio_into_video_for_preview(
                 "-movflags",
                 "+faststart",
             ]
+        base_cmd += metadata_args
         _run_ffmpeg_with_h264_fallback(
             ffmpeg,
             base_cmd,
@@ -335,6 +338,7 @@ def mux_audio_into_video_for_preview(
                 "-movflags",
                 "+faststart",
             ]
+        cmd += metadata_args
         cmd += [output_video_path]
         try:
             _run_ffmpeg_command_with_progress(cmd, total_duration=total_duration, on_progress=on_progress)

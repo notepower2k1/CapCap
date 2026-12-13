@@ -206,6 +206,11 @@ def _preferred_h264_encoder_args(ffmpeg_path: str, fast: bool = False, video_qua
     return preferred_args(ffmpeg_path, fast=fast, video_quality=video_quality, probe=_ffmpeg_supports_encoder)
 
 
+def _metadata_export_args(strip_source_metadata: bool) -> list[str]:
+    """Return FFmpeg args that strip container/stream descriptive tags while keeping technical side data."""
+    return ['-map_metadata', '-1', '-map_chapters', '-1'] if strip_source_metadata else []
+
+
 def _escape_path_for_filter(path):
     return escape_quoted_filter_path(path)
 
@@ -1847,7 +1852,7 @@ def _append_text_image_filter_parts(filter_parts, current_label, text_image_laye
     return current_label
 
 
-def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blur_region=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, *, audio_quality=None):
+def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blur_region=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, *, audio_quality=None, strip_source_metadata=False):
     """Burn subtitles into video using an already-prepared ASS file."""
     print(f"[FFmpeg] embed_ass_subtitles called with mask_regions={mask_regions}, logo_layers={logo_layers}, video_quality={video_quality}")
     ffmpeg = _ffmpeg_path(ffmpeg_path)
@@ -1925,6 +1930,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
             video_quality=video_quality,
             video_time_warps=video_time_warps,
             order=order, ordered_mask_chain=ordered_mask_chain, audio_quality=audio_quality,
+            strip_source_metadata=strip_source_metadata,
         )
     else:
         # Simple filter chain (no logos)
@@ -2013,6 +2019,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
             *video_encoder_args,
             *audio_codec_args,
             '-movflags', '+faststart',
+            *_metadata_export_args(strip_source_metadata),
         ]
         # FFmpeg holds the single decoded RGBA frame in memory (repeatlast=1 default).
         insert_at = command.index('-map')
@@ -2120,7 +2127,7 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
                                  scale_chain, blur_chain, mask_chain,
                                  output_fps, video_filter_state, text_ass_path="", text_image_layers=None,
                                  source_width=None, source_height=None, audio_gain_db=0.0,
-                                 video_quality="medium", video_time_warps=None, order=(), ordered_mask_chain="", audio_quality=None):
+                                 video_quality="medium", video_time_warps=None, order=(), ordered_mask_chain="", audio_quality=None, strip_source_metadata=False):
     """Build FFmpeg command with logo overlay using filter_complex."""
     
     # Start building the command with video input
@@ -2245,6 +2252,7 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
         *video_encoder_args,
         *audio_codec_args,
         '-movflags', '+faststart',
+        *_metadata_export_args(strip_source_metadata),
     ]
     try:
         gain_db = float(audio_gain_db or 0.0)
@@ -2337,7 +2345,8 @@ def embed_subtitles(video_path, srt_path, output_path,
                     video_time_warps=None,
                     on_progress=None,
                     *,
-                    audio_quality=None):
+                    audio_quality=None,
+                    strip_source_metadata=False):
     """Burn subtitles into video using a properly-styled ASS file.
 
     Workflow:
@@ -2404,6 +2413,7 @@ def embed_subtitles(video_path, srt_path, output_path,
         video_time_warps=video_time_warps,
         audio_quality=audio_quality,
         on_progress=on_progress,
+        strip_source_metadata=strip_source_metadata,
     )
 
     # Step 4: clean up temp ASS

@@ -191,6 +191,14 @@ class VideoTranslatorGUI(QMainWindow):
         self._editor_highlight_state = {}
         self.runtime_log_received.connect(self._append_runtime_log_entry)
         self.workspace_root = workspace_root()
+        try:
+            try:
+                from utils.display_utils import install_selection_wheel_guard
+            except ImportError:
+                from ui.utils.display_utils import install_selection_wheel_guard
+            install_selection_wheel_guard(QApplication.instance())
+        except Exception:
+            pass
         self._cleanup_temp_root()
         self.project_service = ProjectService(self.workspace_root)
         self.project_bridge = GUIProjectBridge(self.project_service)
@@ -277,7 +285,7 @@ class VideoTranslatorGUI(QMainWindow):
         self._filter_preview_blur_was_checked = False
         self._filter_preview_ocr_was_editable = False
         self._suspend_ocr_overlay = False
-        self._ocr_overlay_visible = True
+        self._ocr_overlay_visible = False
         self._ocr_translator_active = False
         self._ocr_translator_rect = (0.2, 0.2, 0.6, 0.25)
         self._ocr_translator_capture_worker = None
@@ -992,10 +1000,10 @@ class VideoTranslatorGUI(QMainWindow):
                 self.audio_source_combo.blockSignals(False)
         if engine != previous:
             # A new OCR project needs the crop editor immediately. Existing
-            # projects with completed OCR remain unobstructed until the user
-            # explicitly reopens the region tool.
-            if engine == "ocr" and not self.current_segments and not self.transcript_text.toPlainText().strip():
-                self._ocr_overlay_visible = True
+            # projects or non-OCR engines keep the overlay OFF until the user
+            # explicitly opens the region tool.
+            has_transcript = bool(self.current_segments or self.transcript_text.toPlainText().strip())
+            self._ocr_overlay_visible = (engine == "ocr" and not has_transcript)
             timeline = getattr(self, "timeline", None)
             if timeline is not None:
                 timeline.clear_selection_range()
@@ -3143,6 +3151,27 @@ class VideoTranslatorGUI(QMainWindow):
             self._preview_audio_track_switching = False
         self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True)
 
+    def _is_path_from_other_project(self, candidate: str) -> bool:
+        if not candidate:
+            return False
+        project_service = getattr(self, "project_service", None)
+        projects_root = getattr(project_service, "projects_root", None)
+        current_state = getattr(self, "current_project_state", None)
+        current_root = getattr(current_state, "project_root", None)
+        if not isinstance(projects_root, str) or not projects_root.strip():
+            return False
+        if not isinstance(current_root, str) or not current_root.strip():
+            return False
+        try:
+            cand_abs = os.path.normcase(os.path.abspath(candidate))
+            projects_abs = os.path.normcase(os.path.abspath(projects_root))
+            current_abs = os.path.normcase(os.path.abspath(current_root))
+            if os.path.commonpath([cand_abs, projects_abs]) != projects_abs:
+                return False
+            return os.path.commonpath([cand_abs, current_abs]) != current_abs
+        except (ValueError, OSError):
+            return False
+
     def _resolve_preview_original_audio_path(self) -> str:
         """Resolve the original audio file path (separate from source video).
 
@@ -3164,7 +3193,7 @@ class VideoTranslatorGUI(QMainWindow):
             if not candidate:
                 continue
             normalized = self._normalize_local_file_path(candidate)
-            if normalized and os.path.exists(normalized):
+            if normalized and not self._is_path_from_other_project(normalized) and os.path.exists(normalized):
                 self.last_extracted_audio = normalized
                 self.processed_artifacts["extracted_audio"] = normalized
                 self.processed_artifacts["audio_extracted"] = normalized
@@ -4270,6 +4299,9 @@ class VideoTranslatorGUI(QMainWindow):
         if not state:
             return
         self.current_segment_models = self.project_bridge.persist_transcription(state, raw_segments, srt_path)
+        review = getattr(self, "result_review_controller", None)
+        if review is not None:
+            review.changed()
 
     def persist_translation_project_data(self, translated_segments, srt_path=""):
         state = self.ensure_current_project()
@@ -4288,6 +4320,9 @@ class VideoTranslatorGUI(QMainWindow):
             if provider:
                 state.set_setting("translation_provider", provider)
             self.project_service.save_project(state)
+        review = getattr(self, "result_review_controller", None)
+        if review is not None:
+            review.changed()
 
     def build_current_translation_signature(self, source_segments=None):
         base_segments = list(source_segments or self.current_segments or [])
@@ -4972,7 +5007,7 @@ class VideoTranslatorGUI(QMainWindow):
             self._update_ocr_overlay()
             if (
                 bool(getattr(self, "_filter_preview_ocr_was_editable", False))
-                and os.getenv("TRANSCRIPTION_ENGINE", _default_asr_engine()).strip().lower() == "ocr"
+                and bool(getattr(self, "_ocr_overlay_visible", False))
             ):
                 overlay.set_editable(True)
                 overlay.sync_to_view()
@@ -5008,26 +5043,24 @@ class VideoTranslatorGUI(QMainWindow):
         overlay = getattr(self, "ocr_region_overlay", None)
         if overlay is None:
             return
-        is_ocr = os.getenv("TRANSCRIPTION_ENGINE", _default_asr_engine()).strip().lower() == "ocr"
         alternate_ocr_active = bool(getattr(self, "_alternate_ocr_range_pending", None))
+        show_overlay = bool(alternate_ocr_active or getattr(self, "_ocr_overlay_visible", False))
         btn = getattr(self, "ocr_region_btn", None)
         if btn:
-            btn.setVisible(is_ocr)
+            btn.setVisible(True)
             btn.blockSignals(True)
-            btn.setChecked(bool(getattr(self, "_ocr_overlay_visible", True)))
+            btn.setChecked(show_overlay)
             btn.blockSignals(False)
-        if not is_ocr and not alternate_ocr_active:
-            overlay._requested_visible = False
-            overlay.hide()
-            overlay.set_editable(False)
-        else:
-            overlay._requested_visible = bool(alternate_ocr_active or getattr(self, "_ocr_overlay_visible", True))
-            if bool(alternate_ocr_active or getattr(self, "_ocr_overlay_visible", True)):
-                overlay.set_editable(True)
+        overlay._requested_visible = show_overlay
+        if show_overlay:
+            overlay.set_editable(True)
+            if not getattr(overlay, "_is_suppressed", lambda: False)():
                 overlay.sync_to_view()
-            else:
-                overlay.set_editable(False)
-                overlay.hide()
+        else:
+            overlay.set_editable(False)
+            overlay.hide()
+        if hasattr(overlay, "_update_button"):
+            overlay._update_button()
 
     def toggle_ocr_overlay_visibility(self, checked: bool):
         self._ocr_overlay_visible = bool(checked)
@@ -5642,17 +5675,14 @@ class VideoTranslatorGUI(QMainWindow):
         card = getattr(self, "speaker_diarization_card", None)
         if checkbox is None:
             return
-        engine = self.get_transcription_engine()
-        available = engine != "ocr"
-        checkbox.setEnabled(available)
-        checkbox.setVisible(available)
+        checkbox.setVisible(True)
         if card is not None:
-            card.setVisible(available)
+            card.setVisible(True)
         if hint is not None:
-            hint.setVisible(available)
+            hint.setVisible(True)
+        checkbox.setEnabled(not bool(getattr(getattr(self, "character_controller", None), "busy", False)))
         checkbox.setToolTip(
-            t("Automatically detect speakers offline with Nemotron-3. Available for audio transcription only.")
-            if available else t("Speaker diarization is unavailable when Video (OCR) is selected.")
+            t("Automatically detect speakers offline with Nemotron-3 using the source video's audio track.")
         )
 
     def get_source_language_code(self):
@@ -10403,9 +10433,20 @@ class VideoTranslatorGUI(QMainWindow):
             f"[Range Transcription] Running {engine_name} for {start:.3f}s–{end:.3f}s "
             f"({mode}; {settings_summary})."
         )
+        state = getattr(self, "current_project_state", None)
+        artifacts = (state.artifacts or {}) if state else {}
+        existing_audio = str(artifacts.get("extracted_audio") or artifacts.get("audio_extracted") or "")
+        try:
+            from utils.settings_utils import get_asr_filter_settings
+        except ImportError:
+            from ui.utils.settings_utils import get_asr_filter_settings
+        asr_options = get_asr_filter_settings(self.settings)
         worker = AlternateRangeTranscriptionWorker(
             video_path, start, end, engine_name, model, language,
             ocr_region=ocr_region, ocr_fps=ocr_fps, ocr_backend=ocr_backend,
+            asr_options=asr_options,
+            existing_audio_path=existing_audio,
+            ocr_quality=config.get("ocr_quality"),
         )
         # Keep the QThread parented and referenced until its native finished
         # signal fires.  Clearing the only reference from the worker's custom
@@ -10416,10 +10457,15 @@ class VideoTranslatorGUI(QMainWindow):
         if action_button is not None:
             action_button.setEnabled(False)
             action_button.setText(t("Running…"))
+        def _on_progress(pct, _msg=""):
+            if action_button is not None:
+                action_button.setText(t("Running… {pct}%", pct=max(0, min(100, int(pct)))))
         def finished(segments, error):
             if action_button is not None:
                 action_button.setEnabled(True)
                 self._update_alt_transcribe_button_label()
+            if error == "canceled":
+                return
             if error:
                 QMessageBox.warning(
                     self, t("Transcribe Selected Range"),
@@ -10441,6 +10487,7 @@ class VideoTranslatorGUI(QMainWindow):
             # the native QThread has actually finished and been released.
             self._update_alt_transcribe_button_label()
             worker.deleteLater()
+        worker.progress.connect(_on_progress)
         worker.completed.connect(finished)
         worker.finished.connect(cleanup_worker)
         worker.start()
@@ -10546,9 +10593,36 @@ class VideoTranslatorGUI(QMainWindow):
         ocr_backend_note.setStyleSheet("color: #888888; font-size: 11px; margin-top: 2px; margin-bottom: 4px;")
         ocr_layout.addWidget(ocr_backend_note)
 
+        ocr_layout.addWidget(QLabel(t("OCR sampling rate"), ocr_box))
+        ocr_fps_combo = QComboBox(ocr_box)
+        ocr_fps_combo.addItem("Use Settings default", "settings")
+        ocr_fps_combo.addItem("1 FPS (lighter)", "1")
+        ocr_fps_combo.addItem("1.5 FPS", "1.5")
+        ocr_fps_combo.addItem("2 FPS", "2")
+        ocr_fps_combo.addItem("3 FPS", "3")
+        ocr_fps_combo.addItem("4 FPS (short flashes)", "4")
+        current_fps = str(os.getenv("OCR_SAMPLING_FPS") or "auto").strip().lower()
+        fps_index = ocr_fps_combo.findData(current_fps)
+        ocr_fps_combo.setCurrentIndex(fps_index if fps_index >= 0 else 0)
+        ocr_layout.addWidget(ocr_fps_combo)
+
+        ocr_quality_label = QLabel(t("RapidOCR quality"), ocr_box)
+        ocr_quality_combo = QComboBox(ocr_box)
+        ocr_quality_combo.addItem(t("Standard (Default)"), "standard")
+        ocr_quality_combo.addItem(t("Balanced"), "balanced")
+        ocr_quality_combo.addItem(t("Fast"), "fast")
+        current_ocr_quality = str(os.getenv("OCR_QUALITY", "standard") or "standard").strip().lower()
+        quality_index = ocr_quality_combo.findData(current_ocr_quality)
+        ocr_quality_combo.setCurrentIndex(quality_index if quality_index >= 0 else 0)
+        ocr_layout.addWidget(ocr_quality_label)
+        ocr_layout.addWidget(ocr_quality_combo)
+
         def update_ocr_backend_note():
             backend = str(ocr_backend_combo.currentData() or "rapidocr").strip().lower()
             is_winocr = backend in ("winocr", "windows", "windows_ocr")
+            is_rapidocr = backend == "rapidocr"
+            ocr_quality_label.setVisible(is_rapidocr)
+            ocr_quality_combo.setVisible(is_rapidocr)
             if is_winocr:
                 try:
                     from app.ocr_processor import get_windows_ocr_languages
@@ -10567,18 +10641,6 @@ class VideoTranslatorGUI(QMainWindow):
         ocr_backend_combo.currentIndexChanged.connect(update_ocr_backend_note)
         update_ocr_backend_note()
 
-        ocr_layout.addWidget(QLabel(t("OCR sampling rate"), ocr_box))
-        ocr_fps_combo = QComboBox(ocr_box)
-        ocr_fps_combo.addItem("Use Settings default", "settings")
-        ocr_fps_combo.addItem("1 FPS (lighter)", "1")
-        ocr_fps_combo.addItem("1.5 FPS", "1.5")
-        ocr_fps_combo.addItem("2 FPS", "2")
-        ocr_fps_combo.addItem("3 FPS", "3")
-        ocr_fps_combo.addItem("4 FPS (short flashes)", "4")
-        current_fps = str(os.getenv("OCR_SAMPLING_FPS") or "auto").strip().lower()
-        fps_index = ocr_fps_combo.findData(current_fps)
-        ocr_fps_combo.setCurrentIndex(fps_index if fps_index >= 0 else 0)
-        ocr_layout.addWidget(ocr_fps_combo)
         ocr_hint = QLabel(t("After continuing, adjust the current OCR region on the preview, then click Run OCR."), ocr_box)
         ocr_hint.setWordWrap(True)
         ocr_hint.setObjectName("helperLabel")
@@ -10642,9 +10704,31 @@ class VideoTranslatorGUI(QMainWindow):
             "ocr_backend": str(ocr_backend_combo.currentData() or "rapidocr"),
             "ocr_region": str(os.getenv("OCR_SUBTITLE_REGION") or "bottom").strip().lower(),
             "ocr_fps": None if fps_value == "settings" else float(fps_value),
+            "ocr_quality": str(ocr_quality_combo.currentData() or "standard"),
         }
 
+    def open_hybrid_transcript_dialog(self):
+        video_path = self.video_path_edit.text().strip()
+        if not video_path or not os.path.isfile(video_path):
+            QMessageBox.warning(self, t("Hybrid OCR + STT"), t("Please load a video first."))
+            return
+        if getattr(self, "_pipeline_active", False):
+            return
+        if not self.current_segments:
+            QMessageBox.information(self, t("Hybrid OCR + STT"), t("Create or import a transcript first."))
+            return
+        if self._preview_is_playing():
+            self.media_player.pause()
+        try:
+            from ui.widgets.hybrid_transcript_dialog import HybridTranscriptDialog
+        except ImportError:
+            from widgets.hybrid_transcript_dialog import HybridTranscriptDialog
+        dialog = HybridTranscriptDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
     def _apply_alternate_range_transcript(self, segments, start, end, mode):
+        self._single_line_split_cache = None
         fresh = [
             {"start": max(float(start), float(seg.get("start", start))), "end": min(float(end), float(seg.get("end", end))), "text": str(seg.get("text", "")).strip()}
             for seg in list(segments or []) if str(seg.get("text", "")).strip()
@@ -10670,6 +10754,14 @@ class VideoTranslatorGUI(QMainWindow):
         self._sync_hidden_translated_text_from_segments()
         self.apply_segments_to_timeline()
         self.persist_current_timeline_project_data()
+        state = getattr(self, "current_project_state", None)
+        if state is not None:
+            state.set_setting("translation_signature", "")
+            state.set_setting("voice_signature", "")
+            self.project_service.save_project(state)
+            review = getattr(self, "result_review_controller", None)
+            if review is not None:
+                review.changed()
         self.schedule_live_subtitle_preview_refresh()
         self.refresh_ui_state()
         self.log(f"[Range Transcription] Added {len(fresh)} alternate-engine segment(s).")
@@ -12831,8 +12923,7 @@ class VideoTranslatorGUI(QMainWindow):
         overlay = getattr(self, "ocr_region_overlay", None)
         if overlay is None:
             return
-        engine = os.getenv("TRANSCRIPTION_ENGINE", _default_asr_engine())
-        if not checked or engine != "ocr":
+        if not checked:
             overlay.hide()
             overlay.set_editable(False)
             self.ocr_region_btn.setStyleSheet("QPushButton { color: #6ee7d6; font-weight: bold; font-size: 10px; padding: 0; }")
@@ -15270,6 +15361,10 @@ class VideoTranslatorGUI(QMainWindow):
             self.batch_fit_voice_btn.setEnabled(has_segs)
         if hasattr(self, "revert_all_freezes_btn"):
             self.revert_all_freezes_btn.setEnabled(has_warps or has_segs)
+        if hasattr(self, "hybrid_compare_btn"):
+            self.hybrid_compare_btn.setEnabled(
+                bool(v_ok and bool(self.current_segments) and not getattr(self, "_pipeline_active", False))
+            )
         if hasattr(self, "_refresh_audio_inspector_dub_voice_buttons"):
             self._refresh_audio_inspector_dub_voice_buttons()
         generated_mode = not self.using_existing_audio_source()
@@ -15534,7 +15629,7 @@ class VideoTranslatorGUI(QMainWindow):
         if mime_data.hasUrls():
             for url in mime_data.urls():
                 local_path = url.toLocalFile()
-                if local_path and os.path.splitext(local_path)[1].lower() in {".mp4", ".mkv", ".avi", ".mov"}:
+                if local_path and os.path.splitext(local_path)[1].lower() in {".mp4", ".mkv", ".avi", ".mov", ".webm"}:
                     event.acceptProposedAction()
                     return
         event.ignore()
@@ -15546,29 +15641,8 @@ class VideoTranslatorGUI(QMainWindow):
             return
         for url in mime_data.urls():
             local_path = url.toLocalFile()
-            if local_path and os.path.splitext(local_path)[1].lower() in {".mp4", ".mkv", ".avi", ".mov"}:
-                self.ensure_media_backend_ready()
-                self.video_path_edit.setText(local_path)
-                self.media_player.setSource(QUrl.fromLocalFile(local_path))
-                self.refresh_video_dimensions(local_path)
-                self.play_btn.setText(t("Play"))
-                self.timeline.set_segments([])
-                self.timeline.set_playing(False)
-                self.current_segments = []
-                self.current_translated_segments = []
-                self.video_time_warps = []
-                self._preview_has_warps = False
-                self._active_freeze_warp = None
-                self._completed_freeze_warps = set()
-                self.current_segment_models = []
-                self.current_translated_segment_models = []
-                self.current_project_state = self.ensure_current_project()
-                self._allow_post_pipeline_preview_assets = False
-                self.load_project_context(self.current_project_state)
-                self.media_player.pause()
-                self.media_player.setPosition(0)
-                self.refresh_ui_state()
-                self.sync_live_subtitle_preview()
+            if local_path and os.path.splitext(local_path)[1].lower() in {".mp4", ".mkv", ".avi", ".mov", ".webm"}:
+                self.load_video_project(local_path)
                 event.acceptProposedAction()
                 return
         event.ignore()
@@ -17467,6 +17541,8 @@ class VideoTranslatorGUI(QMainWindow):
             refresh_timer = getattr(self, "_music_preview_refresh_timer", None)
             if refresh_timer is not None:
                 refresh_timer.stop()
+            if hasattr(self, "_run_deferred_startup_stage1"):
+                self._run_deferred_startup_stage1()
             self.current_project_state = None
             self.processed_artifacts = {}
             self.last_extracted_audio = ""
@@ -17778,6 +17854,14 @@ def _relaunch_launcher(existing_window=None):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     apply_application_dark_theme(app)
+    try:
+        try:
+            from utils.display_utils import install_selection_wheel_guard
+        except ImportError:
+            from ui.utils.display_utils import install_selection_wheel_guard
+        install_selection_wheel_guard(QApplication.instance())
+    except Exception:
+        pass
     window = VideoTranslatorGUI()
     window.show()
     sys.exit(app.exec())

@@ -237,6 +237,72 @@ class TestOcrEnhancements(unittest.TestCase):
         blank = np.zeros((h, w, 3), dtype=np.uint8)
         self.assertTrue(ocr_processor._is_blank_region(blank))
 
+    @staticmethod
+    def _rect_box(x0, y0, x1, y1):
+        return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+
+    def test_sanitize_ocr_line_drops_pure_symbols(self):
+        for symbol_only in ("€", "「」", "■ +", "« »"):
+            self.assertEqual(ocr_processor._sanitize_ocr_line(symbol_only), "")
+        self.assertEqual(ocr_processor._sanitize_ocr_line("嗯"), "嗯")
+        self.assertEqual(ocr_processor._sanitize_ocr_line("OK"), "OK")
+        self.assertEqual(ocr_processor._sanitize_ocr_line("1"), "1")
+
+    def test_ocr_frame_drops_edge_slivers_and_noise(self):
+        image = np.zeros((100, 400, 3), dtype=np.uint8)
+        engine = MagicMock()
+        engine.return_value = MagicMock(
+            txts=["4.", "11", "1", "t", "话被王世平挑白了"],
+            boxes=[
+                self._rect_box(10, 0, 30, 4),    # h=4px micro-sliver (Rule A)
+                self._rect_box(40, 0, 70, 18),   # y=[0,18] non-alpha '11' (Rule B)
+                self._rect_box(80, 0, 100, 43),  # y=[0,43] low-score '1' (Rule C)
+                self._rect_box(120, 0, 140, 13), # y=[0,13] low-score edge sliver + tiny vs 44px box
+                self._rect_box(50, 35, 350, 79), # real 44px subtitle box
+            ],
+            scores=[0.95, 0.90, 0.65, 0.70, 0.96],
+        )
+        self.assertEqual(ocr_processor.ocr_frame(engine, image), ["话被王世平挑白了"])
+
+        # Explicit check for y=[0,13] low-score '4.' alone
+        engine.return_value = MagicMock(
+            txts=["4."],
+            boxes=[self._rect_box(10, 0, 30, 13)],
+            scores=[0.70],
+        )
+        self.assertEqual(ocr_processor.ocr_frame(engine, image), [])
+
+    def test_ocr_frame_preserves_valid_short_and_tight_crop_subtitles(self):
+        image_100 = np.zeros((100, 400, 3), dtype=np.uint8)
+        for text in ("嗯", "OK", "1"):
+            engine = MagicMock()
+            engine.return_value = MagicMock(
+                txts=[text],
+                boxes=[self._rect_box(180, 30, 220, 70)],
+                scores=[0.92],
+            )
+            self.assertEqual(ocr_processor.ocr_frame(engine, image_100), [text])
+
+        tight_crop = np.zeros((50, 400, 3), dtype=np.uint8)
+        engine = MagicMock()
+        engine.return_value = MagicMock(
+            txts=["她怎么知道的"],
+            boxes=[self._rect_box(50, 0, 350, 38)],
+            scores=[0.95],
+        )
+        self.assertEqual(ocr_processor.ocr_frame(engine, tight_crop), ["她怎么知道的"])
+
+    def test_ocr_frame_without_boxes_or_scores_compatibility(self):
+        image = np.zeros((80, 300, 3), dtype=np.uint8)
+
+        win_engine = MagicMock()
+        win_engine.return_value = ocr_processor.WindowsMediaOcrResult(["、嗯", "€", "你好世界"])
+        self.assertEqual(ocr_processor.ocr_frame(win_engine, image), ["嗯", "你好世界"])
+
+        mock_engine = MagicMock()
+        mock_engine.return_value = MagicMock(txts=["OK", "「」", "再见"])
+        self.assertEqual(ocr_processor.ocr_frame(mock_engine, image), ["OK", "再见"])
+
 
 if __name__ == "__main__":
     unittest.main()

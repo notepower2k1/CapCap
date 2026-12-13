@@ -246,8 +246,11 @@ class SubtitleRegionController(QObject):
         if layer:
             if layer is not self.selected() or self.geometry(layer) != job.original:
                 return
-        elif (self.gui.get_transcription_engine() != "ocr"
-              or self.overlay._drag_mode or self.overlay._norm.getRect() != job.original):
+        elif (
+            (self.gui.get_transcription_engine() != "ocr" and not bool(getattr(self.gui, "_ocr_overlay_visible", False)))
+            or self.overlay._drag_mode
+            or self.overlay._norm.getRect() != job.original
+        ):
             return
         if not crop:
             message = t("OCR unavailable. Select manually.") if error else t("No clear subtitles. Select manually.")

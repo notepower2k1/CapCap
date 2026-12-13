@@ -104,6 +104,7 @@ _OCR_WATERMARK_PATTERNS = [
     re.compile(r"专店"),
 ]
 _OCR_STRIP_PUNCTUATION = " -_.,;:!?|/\\[]{}()<>'\"`~，。！？；：、“”‘’（）【】《》…—·．、"
+_OCR_HAS_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 _OCR_RADICAL_REPLACEMENTS = (
     ("亻尔", "你"),
     ("亻故", "做"),
@@ -566,7 +567,7 @@ def _sanitize_ocr_line(text: str) -> str:
     for r_from, r_to in _OCR_RADICAL_REPLACEMENTS:
         cleaned = cleaned.replace(r_from, r_to)
     cleaned = " ".join(cleaned.split()).strip(_OCR_STRIP_PUNCTUATION)
-    if not cleaned:
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
         return ""
 
     # Preserve short and ASCII text. "OK", names, numbers, single-word
@@ -635,6 +636,92 @@ def _is_blank_region(image):
     return lap_var < 25.0
 
 
+def _filter_ocr_result_texts(result, crop_height: int) -> list[str]:
+    """Sanitize OCR texts and suppress edge-sliver noise using box geometry and scores."""
+    txts = list(getattr(result, "txts", None) or [])
+    if not txts:
+        return []
+
+    boxes = getattr(result, "boxes", None)
+    scores = getattr(result, "scores", None)
+
+    if not isinstance(boxes, (list, tuple, np.ndarray)) or crop_height <= 0:
+        return [c for c in (_sanitize_ocr_line(t) for t in txts) if c]
+    try:
+        if len(boxes) != len(txts):
+            return [c for c in (_sanitize_ocr_line(t) for t in txts) if c]
+    except TypeError:
+        return [c for c in (_sanitize_ocr_line(t) for t in txts) if c]
+
+    scores_list = [None] * len(txts)
+    if isinstance(scores, (list, tuple, np.ndarray)):
+        try:
+            if len(scores) == len(txts):
+                parsed_scores = []
+                for s in scores:
+                    if isinstance(s, bool):
+                        parsed_scores.append(None)
+                    else:
+                        try:
+                            parsed_scores.append(float(s))
+                        except (TypeError, ValueError):
+                            parsed_scores.append(None)
+                scores_list = parsed_scores
+        except TypeError:
+            pass
+
+    items = []
+    for raw_text, box, score in zip(txts, boxes, scores_list):
+        cleaned = _sanitize_ocr_line(raw_text)
+        y0 = y1 = bh = None
+        try:
+            arr = np.asarray(box, dtype=np.float32)
+            if arr.ndim == 2 and arr.shape[1] >= 2:
+                y0 = float(arr[:, 1].min())
+                y1 = float(arr[:, 1].max())
+                bh = max(0.0, y1 - y0)
+        except (TypeError, ValueError):
+            pass
+        items.append((cleaned, y0, y1, bh, score))
+
+    max_bh = max(
+        (bh for cleaned, _y0, _y1, bh, _score in items if cleaned and bh is not None),
+        default=0.0,
+    )
+
+    kept = []
+    for cleaned, y0, y1, bh, score in items:
+        if not cleaned:
+            continue
+        if bh is None:
+            kept.append(cleaned)
+            continue
+        # Rule A: micro-sliver
+        if bh < 10.0:
+            continue
+        touches_edge = (y0 <= 1.5) or (y1 >= crop_height - 1.5)
+        # Rule B: edge-clipped sliver
+        if touches_edge and crop_height >= 36 and bh < max(18.0, crop_height * 0.30):
+            if (
+                (score is not None and score < 0.85)
+                or (max_bh >= bh * 1.8)
+                or (len(cleaned) <= 2 and not _OCR_HAS_CJK_RE.search(cleaned) and not cleaned.isalpha())
+            ):
+                continue
+        # Rule C: edge-touching low-confidence 1-2 char non-word
+        if (
+            touches_edge
+            and len(cleaned) <= 2
+            and score is not None
+            and score < 0.72
+            and not (cleaned.isalpha() and len(cleaned) >= 2)
+        ):
+            continue
+        kept.append(cleaned)
+
+    return kept
+
+
 def ocr_frame(engine, image, profiling=None, *, detector_size=None):
     """OCR one frame and optionally accumulate lightweight aggregate timings."""
     preprocess_started = time.perf_counter()
@@ -670,11 +757,7 @@ def ocr_frame(engine, image, profiling=None, *, detector_size=None):
         profiling["ocr_inference_samples"].append(inference_elapsed)
 
     postprocess_started = time.perf_counter()
-    texts = []
-    for raw_text in (getattr(result, "txts", []) or []):
-        cleaned = _sanitize_ocr_line(raw_text)
-        if cleaned:
-            texts.append(cleaned)
+    texts = _filter_ocr_result_texts(result, image.shape[0])
     if profiling is not None:
         profiling["postprocess"] += time.perf_counter() - postprocess_started
     return texts

@@ -323,7 +323,13 @@ if __name__ == "__main__":
 
     from PySide6.QtGui import QIcon
     from runtime_paths import asset_path
-    from utils.display_utils import build_contrasting_window_icon, install_dialog_icon_filter
+    from utils.display_utils import (
+        build_contrasting_window_icon,
+        install_dialog_icon_filter,
+        install_selection_wheel_guard,
+    )
+
+    install_selection_wheel_guard(app)
 
     app_icon_path = asset_path("capcap.ico")
     if not os.path.exists(app_icon_path):

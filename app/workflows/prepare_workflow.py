@@ -496,14 +496,16 @@ class PrepareWorkflow:
                  "-ar", "16000", "-ac", "1", audio_output_path],
                 capture_output=True, **subprocess_hidden_kwargs(),
             )
-            project_state.set_artifact("extracted_audio", audio_output_path)
-            project_state.set_step_status("extract_audio", "completed")
+            if os.path.isfile(audio_output_path) and os.path.getsize(audio_output_path) > 0:
+                project_state.set_artifact("extracted_audio", audio_output_path)
+                project_state.set_step_status("extract_audio", "completed")
+            else:
+                project_state.set_step_status("extract_audio", "skipped")
             self.project_service.save_project(project_state)
 
             print("--- Step 2: Extracting subtitles via OCR ---")
             _report_step("transcription")
             transcribe_started = time.perf_counter()
-            project_state.set_step_status("extract_audio", "skipped")
             project_state.set_step_status("transcribe", "running")
             self.project_service.save_project(project_state)
             ocr_region = (os.getenv("OCR_SUBTITLE_REGION") or "bottom").strip().lower()
@@ -562,6 +564,22 @@ class PrepareWorkflow:
                     os.path.join("analysis", "transcript_segments.json"),
                     segment_models,
                 )
+            if os.path.isfile(audio_output_path) and os.path.getsize(audio_output_path) > 0 and reuse_saved_analysis:
+                from services import SpeakerDiarizationService
+                diarization_sig = self._speaker_diarization_signature(audio_output_path, SpeakerDiarizationService.cache_key())
+                cached_turns_path = project_state.artifacts.get("speaker_diarization", "")
+                if (
+                    project_state.settings.get("speaker_diarization_signature") == diarization_sig
+                    and cached_turns_path
+                    and os.path.exists(cached_turns_path)
+                ):
+                    speaker_turns = self.project_service.load_json_artifact(project_state, "speaker_diarization", default=[]) or []
+                    if speaker_turns:
+                        raw_segments = self._apply_speaker_labels(raw_segments, speaker_turns)
+                        segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
+                        self.project_service.save_json_artifact(project_state, "transcript_raw", os.path.join("analysis", "transcript_raw.json"), raw_segments)
+                        self.project_service.save_segment_artifact(project_state, "transcript_segments", os.path.join("analysis", "transcript_segments.json"), segment_models)
+                        print(f"[OCR] Reused {len(speaker_turns)} saved speaker turns onto OCR subtitles.")
             project_state.set_step_status("transcribe", "completed")
             project_state.set_setting("transcription_engine", "ocr")
             self.project_service.save_project(project_state)

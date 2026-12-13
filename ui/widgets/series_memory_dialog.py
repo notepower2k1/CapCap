@@ -4,13 +4,14 @@ from copy import deepcopy
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
+    QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
-from i18n import t
+from i18n import qt_label, t
 from services.character_workspace import guidance, source_signature, with_speakers
 from services.series_memory import (SeriesMemoryStore, apply_memory, binding_for, current_mapping,
-                                   language_key, publish_profiles, speaker_readiness, suggest_links)
+                                   language_key, normalize_aliases, publish_profiles, speaker_readiness, suggest_links)
 from ui.help import bind_help, create_help_button
+from widgets.series_consistency_panel import SeriesConsistencyPanel
 
 
 NEW_CHARACTER = "__new_character__"
@@ -69,11 +70,19 @@ class SeriesMemoryDialog(QDialog):
         self.setStyleSheet(
             "QDialog, QWidget#seriesPane { background: #101826; color: #e6eef9; }"
             "QLabel { color: #d8e5f5; }"
-            "QTableWidget, QPlainTextEdit { background: #142132; color: #e6eef9;"
+            "QTableWidget, QTreeWidget, QPlainTextEdit { background: #142132; color: #e6eef9;"
             " border: 1px solid #30465f; selection-background-color: #285578; }"
             "QHeaderView::section { background: #203249; color: #d8e5f5; padding: 5px; border: 0; }"
             "QToolButton { color: #9fb3ca; background: transparent; border: 0; padding: 6px 0; }"
             "QPushButton#mainActionBtn:disabled { background: #203249; color: #8294a9; border: 0; }"
+            "QTabWidget::pane { border: 1px solid #30465f; background: #101826; }"
+            "QTabBar::tab { background: #142132; color: #9fb3ca; padding: 7px 14px;"
+            " border: 1px solid #30465f; border-bottom: 0; }"
+            "QTabBar::tab:selected { background: #203249; color: #e6eef9; }"
+            "QTabBar::tab:disabled { color: #5b6d82; }"
+            "QGroupBox { border: 1px solid #30465f; border-radius: 4px; margin-top: 8px;"
+            " padding-top: 14px; font-weight: bold; color: #e6eef9; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
         )
         outer = QVBoxLayout(self)
         bind_help(self, "series_memory.dialog")
@@ -91,26 +100,30 @@ class SeriesMemoryDialog(QDialog):
         self.help_btn = create_help_button(self, "series_memory.dialog")
         bar.addWidget(self.help_btn)
         outer.addLayout(bar)
+        self.tabs = QTabWidget()
+        self.episode_tab = QWidget()
+        self.episode_tab.setObjectName("seriesPane")
+        ep_layout = QVBoxLayout(self.episode_tab)
         self.active_label = QLabel()
         self.active_label.setTextFormat(Qt.PlainText)
-        outer.addWidget(self.active_label)
+        ep_layout.addWidget(self.active_label)
         helper = QLabel(t("Choose a series, check who each character is, then use it for this episode. Updating the shared memory is a separate action."))
         helper.setWordWrap(True)
         helper.setObjectName("helperLabel")
-        outer.addWidget(helper)
+        ep_layout.addWidget(helper)
         self.voice_status = QLabel()
         self.voice_status.setWordWrap(True)
         self.voice_status.setTextFormat(Qt.PlainText)
         self.voice_status.setObjectName("helperLabel")
-        outer.addWidget(self.voice_status)
+        ep_layout.addWidget(self.voice_status)
         self.requirements = QLabel()
         self.requirements.setWordWrap(True)
         self.requirements.setTextFormat(Qt.PlainText)
         self.requirements.setObjectName("helperLabel")
-        outer.addWidget(self.requirements)
+        ep_layout.addWidget(self.requirements)
         self.detection_button = QPushButton(self.detection_label())
         self.detection_button.clicked.connect(self.request_speakers)
-        outer.addWidget(self.detection_button)
+        ep_layout.addWidget(self.detection_button)
         links = QWidget()
         links.setObjectName("seriesPane")
         links_layout = QVBoxLayout(links)
@@ -127,13 +140,13 @@ class SeriesMemoryDialog(QDialog):
         self.preview.setReadOnly(True)
         self.preview.setMinimumHeight(85)
         links_layout.addWidget(self.preview, 1)
-        outer.addWidget(links, 1)
+        ep_layout.addWidget(links, 1)
         self.optional_toggle = QToolButton()
         self.optional_toggle.setText(t("Terminology and shared rules (optional)"))
         self.optional_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.optional_toggle.setCheckable(True)
         self.optional_toggle.setArrowType(Qt.RightArrow)
-        outer.addWidget(self.optional_toggle)
+        ep_layout.addWidget(self.optional_toggle)
         shared = QWidget()
         shared.setObjectName("seriesPane")
         shared_layout = QVBoxLayout(shared)
@@ -146,9 +159,20 @@ class SeriesMemoryDialog(QDialog):
         form.addRow(t("Series name"), self.name)
         form.addRow(t("Shared rules"), self.notes)
         shared_layout.addLayout(form)
+        shared_layout.addWidget(QLabel(t("Character names and accepted variants")))
+        self.character_aliases = QTableWidget(0, 2)
+        self.character_aliases.setHorizontalHeaderLabels(
+            [t("Canonical name"), t("Accepted names / variants (optional)")]
+        )
+        self.character_aliases.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.character_aliases.verticalHeader().setVisible(False)
+        self.character_aliases.setMinimumHeight(80)
+        shared_layout.addWidget(self.character_aliases, 1)
         shared_layout.addWidget(QLabel(t("Preferred terminology")))
-        self.terms = QTableWidget(0, 2)
-        self.terms.setHorizontalHeaderLabels([t("Original term"), t("Preferred translation")])
+        self.terms = QTableWidget(0, 3)
+        self.terms.setHorizontalHeaderLabels(
+            [t("Original term"), t("Preferred translation"), t("Accepted variants (optional)")]
+        )
         self.terms.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.terms.verticalHeader().setVisible(False)
         self.terms.setMinimumHeight(90)
@@ -171,7 +195,11 @@ class SeriesMemoryDialog(QDialog):
         self.optional_panel.setMaximumHeight(270)
         self.optional_panel.hide()
         self.optional_toggle.toggled.connect(self.toggle_optional)
-        outer.addWidget(self.optional_panel)
+        ep_layout.addWidget(self.optional_panel)
+        self.tabs.addTab(self.episode_tab, qt_label("Episode & rules"))
+        self.consistency_panel = SeriesConsistencyPanel(self)
+        self.tabs.addTab(self.consistency_panel, qt_label("Consistency & Find/Replace"))
+        outer.addWidget(self.tabs, 1)
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
@@ -198,6 +226,7 @@ class SeriesMemoryDialog(QDialog):
         outer.addLayout(actions)
         self.name.textChanged.connect(self.update_preview)
         self.notes.textChanged.connect(self.update_preview)
+        self.character_aliases.itemChanged.connect(self.update_preview)
         self.terms.itemChanged.connect(self.update_preview)
         from controllers.series_voice_controller import SeriesVoiceController
         self.voice = SeriesVoiceController(self)
@@ -279,6 +308,19 @@ class SeriesMemoryDialog(QDialog):
             for row, term in enumerate(terms):
                 for column, key in enumerate(("source", "translation")):
                     self.terms.setItem(row, column, QTableWidgetItem(term[key]))
+                self.terms.setItem(row, 2, QTableWidgetItem(", ".join(term.get("aliases") or [])))
+            if self.series:
+                chars = list((self.series.get("characters") or {}).items())
+                self.character_aliases.setRowCount(len(chars))
+                for row, (char_id, profile) in enumerate(chars):
+                    name_item = QTableWidgetItem(str(profile.get("name") or ""))
+                    name_item.setData(Qt.UserRole, char_id)
+                    self.character_aliases.setItem(row, 0, name_item)
+                    self.character_aliases.setItem(
+                        row, 1, QTableWidgetItem(", ".join(profile.get("aliases") or []))
+                    )
+            else:
+                self.character_aliases.setRowCount(0)
             self.links.setRowCount(0)
             self.combos = {}
             self.suggested_links = {}
@@ -328,6 +370,10 @@ class SeriesMemoryDialog(QDialog):
             self.loading = False
         self.voice.refresh()
         self.render_preview()
+        self.consistency_panel.set_series(self.series)
+        self.tabs.setTabEnabled(1, self.series is not None)
+        if self.series is None and self.tabs.currentIndex() == 1:
+            self.tabs.setCurrentIndex(0)
 
     def draft(self):
         data = deepcopy(self.series)
@@ -335,12 +381,87 @@ class SeriesMemoryDialog(QDialog):
         data["notes"] = self.notes.toPlainText().strip()
         data["glossary"] = []
         for row in range(self.terms.rowCount()):
-            values = [self.terms.item(row, column).text().strip() if self.terms.item(row, column) else "" for column in range(2)]
+            values = [self.terms.item(row, column).text().strip() if self.terms.item(row, column) else "" for column in range(3)]
             if any(values):
-                if not all(values):
+                if not values[0] or not values[1]:
                     raise ValueError("Fill in both the original term and its translation.")
-                data["glossary"].append(dict(source=values[0], translation=values[1]))
+                entry = dict(source=values[0], translation=values[1])
+                aliases = normalize_aliases(values[2], exclude=values[1])
+                if aliases:
+                    entry["aliases"] = aliases
+                data["glossary"].append(entry)
+        for row in range(self.character_aliases.rowCount()):
+            item0 = self.character_aliases.item(row, 0)
+            if item0 is None:
+                continue
+            char_id = item0.data(Qt.UserRole)
+            if not char_id or char_id not in data["characters"]:
+                continue
+            profile = data["characters"][char_id]
+            canon_name = item0.text().strip()
+            if canon_name:
+                profile["name"] = canon_name
+            elif "name" in profile:
+                profile["name"] = ""
+            item1 = self.character_aliases.item(row, 1)
+            alias_text = item1.text().strip() if item1 is not None else ""
+            aliases = normalize_aliases(alias_text, exclude=profile.get("name", ""))
+            if aliases:
+                profile["aliases"] = aliases
+            elif "aliases" in profile and profile["aliases"] == []:
+                pass
+            else:
+                profile.pop("aliases", None)
         return data
+
+    def add_accepted_variant(self, target_type: str, target_key: str, variant: str) -> bool:
+        if not self.series:
+            return False
+        variant_text = str(variant or "").strip()
+        if not variant_text:
+            return False
+        updated = False
+        if target_type == "character":
+            for row in range(self.character_aliases.rowCount()):
+                item0 = self.character_aliases.item(row, 0)
+                if item0 is None or item0.data(Qt.UserRole) != target_key:
+                    continue
+                canon = item0.text().strip()
+                item1 = self.character_aliases.item(row, 1)
+                existing = normalize_aliases(item1.text() if item1 is not None else "", exclude=canon)
+                merged = normalize_aliases([*existing, variant_text], exclude=canon)
+                if len(merged) <= len(existing):
+                    return False
+                if item1 is None:
+                    item1 = QTableWidgetItem()
+                    self.character_aliases.setItem(row, 1, item1)
+                item1.setText(", ".join(merged))
+                updated = True
+                break
+        elif target_type == "glossary":
+            key_cf = str(target_key or "").strip().casefold()
+            for row in range(self.terms.rowCount()):
+                item0 = self.terms.item(row, 0)
+                if item0 is None or item0.text().strip().casefold() != key_cf:
+                    continue
+                item1 = self.terms.item(row, 1)
+                translation = item1.text().strip() if item1 is not None else ""
+                item2 = self.terms.item(row, 2)
+                existing = normalize_aliases(item2.text() if item2 is not None else "", exclude=translation)
+                merged = normalize_aliases([*existing, variant_text], exclude=translation)
+                if len(merged) <= len(existing):
+                    return False
+                if item2 is None:
+                    item2 = QTableWidgetItem()
+                    self.terms.setItem(row, 2, item2)
+                item2.setText(", ".join(merged))
+                updated = True
+                break
+        if not updated:
+            return False
+        self.optional_toggle.setChecked(True)
+        self.render_preview()
+        return True
 
     def shared_dirty(self):
         if self.series is None:
@@ -397,11 +518,11 @@ class SeriesMemoryDialog(QDialog):
             notes.append(t("{missing}/{total} cues have no speaker label. Character addressing rules cannot be applied reliably to those cues.",
                            missing=readiness["missing"], total=readiness["total"]))
         if is_ocr:
-            notes.append(t("OCR subtitles: assign speaker labels in Review & edit, or use only terminology and shared rules."))
+            notes.append(t("OCR subtitles: you can detect speakers from the video's audio track, assign labels manually in Review & edit, or use only terminology and shared rules."))
         if readiness["unlinked"] and self.series:
             notes.append(t("{count} speakers in this episode have no series character selected.", count=len(readiness["unlinked"])))
         self.requirements.setText("\n".join(notes))
-        self.detection_button.setVisible(bool(readiness["total"] and readiness["missing"] and not is_ocr))
+        self.detection_button.setVisible(bool(readiness["total"] and readiness["missing"]))
         self.detection_button.setText(self.detection_label())
         self.detection_button.setToolTip(t("Optional: reruns speaker detection for the entire episode. You can instead label the missing cues manually."))
         self.apply_button.setEnabled(self.series is not None and bool(readiness["total"]))
@@ -438,8 +559,6 @@ class SeriesMemoryDialog(QDialog):
     def request_speakers(self):
         try:
             self.check_project()
-            if self.gui.get_transcription_engine() == "ocr":
-                raise ValueError("OCR subtitles: assign speaker labels in Review & edit, or use only terminology and shared rules.")
             # Close first so the existing analysis popup can own the UI. Nothing
             # is applied and no character-context analysis is requested here.
             self.close_for_review(lambda: self.controller.run(speakers=True, context=False))
@@ -457,7 +576,7 @@ class SeriesMemoryDialog(QDialog):
             message.setText(t("{count} speakers have no series character selected. Only the selected characters will receive saved profiles and addressing rules.",
                               count=len(readiness["unlinked"])))
         detect = None
-        if readiness["missing"] and self.gui.get_transcription_engine() != "ocr":
+        if readiness["missing"]:
             detect = message.addButton(self.detection_label(), QMessageBox.ActionRole)
             detect.setToolTip(t("Optional: reruns speaker detection for the entire episode. You can instead label the missing cues manually."))
         edit = message.addButton(t("Edit speaker labels"), QMessageBox.ActionRole) if readiness["missing"] else None

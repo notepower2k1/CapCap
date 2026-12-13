@@ -20,6 +20,32 @@ def language_key(language):
     return str(language or "").strip().lower().replace("_", "-").split("-", 1)[0]
 
 
+def _norm_key(value):
+    return " ".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
+
+
+def normalize_aliases(values, *, exclude="") -> list[str]:
+    if values is None:
+        return []
+    if isinstance(values, str):
+        raw_items = re.split(r"[,;\n]+", values)
+    else:
+        raw_items = list(values)
+    excluded = _norm_key(exclude)
+    result = []
+    seen = set()
+    for item in raw_items:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        key = _norm_key(text)
+        if not key or key == excluded or key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return result
+
+
 def _id(value):
     try:
         return UUID(str(value)).hex
@@ -65,11 +91,26 @@ class SeriesMemoryStore:
             if key in seen_terms:
                 raise ValueError("Each original term must appear only once.")
             seen_terms.add(key)
+            if "aliases" in term:
+                aliases = term["aliases"]
+                if not isinstance(aliases, list) or any(not isinstance(a, str) or not a.strip() for a in aliases):
+                    raise ValueError("Invalid series terminology aliases.")
+                alias_keys = {_norm_key(a) for a in aliases}
+                if len(alias_keys) != len(aliases) or _norm_key(term["translation"]) in alias_keys:
+                    raise ValueError("Duplicate or conflicting terminology alias.")
         for character, profile in data["characters"].items():
             if _id(character) != character or not isinstance(profile, dict):
                 raise ValueError("Invalid series character.")
             if any(not isinstance(profile.get(key, ""), str) for key in PROFILE_FIELDS):
                 raise ValueError("Invalid series character profile.")
+            if "aliases" in profile:
+                aliases = profile["aliases"]
+                if not isinstance(aliases, list) or any(not isinstance(a, str) or not a.strip() for a in aliases):
+                    raise ValueError("Invalid series character aliases.")
+                alias_keys = {_norm_key(a) for a in aliases}
+                canon_key = _norm_key(profile.get("name", ""))
+                if len(alias_keys) != len(aliases) or (canon_key and canon_key in alias_keys):
+                    raise ValueError("Duplicate character alias.")
             samples = profile.get("voice_samples", [])
             if "voice_samples" in profile:
                 from services.speaker_identity import MAX_SAMPLES, valid_sample
@@ -175,19 +216,19 @@ def current_mapping(binding, series, cues, source_language, target_language):
 
 def suggest_links(workspace, series):
     """Suggest unique names only; the caller must obtain user confirmation."""
-    def name_key(value):
-        return " ".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
-
     names = {}
     for character, profile in series["characters"].items():
-        key = name_key(profile.get("name"))
-        if key:
-            names.setdefault(key, []).append(character)
+        for raw in [profile.get("name"), *(profile.get("aliases") or ())]:
+            key = _norm_key(raw)
+            if key:
+                bucket = names.setdefault(key, [])
+                if character not in bucket:
+                    bucket.append(character)
     suggestions = {}
     for speaker, profile in workspace.get("profiles", {}).items():
-        key = name_key(profile.get("name"))
+        key = _norm_key(profile.get("name"))
         generic = re.fullmatch(r"(?:speaker|character|nhân vật)[\s_\-]*\d+|unknown|unassigned|chưa xác định", key)
-        if not key or key == name_key(speaker) or generic:
+        if not key or key == _norm_key(speaker) or generic:
             continue
         matches = names.get(key, [])
         if len(matches) == 1:
@@ -270,7 +311,12 @@ def apply_memory(workspace, series, binding, cues, source_language, target_langu
     common = []
     if series["notes"].strip():
         common.append(series["notes"].strip())
-    common.extend(f'{term["source"]} -> {term["translation"]}' for term in series["glossary"])
+    for term in series["glossary"]:
+        aliases = term.get("aliases") or []
+        if aliases:
+            common.append(f'{term["source"]} -> {term["translation"]} ({", ".join(aliases)})')
+        else:
+            common.append(f'{term["source"]} -> {term["translation"]}')
     data["series_memory"] = {"id": series["id"], "name": series["name"], "revision": series["revision"],
                              "guidance": "\n".join(common), "source_signature": binding["source_signature"],
                              "target_language": language_key(target_language), "shared_only": shared_only}

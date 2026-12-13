@@ -73,7 +73,8 @@ def _capture(gui):
         export=dict(subtitle_style=gui.get_subtitle_export_style(), output_quality=gui.get_output_quality_key(),
             output_fps=gui.get_output_fps_key(), output_ratio=gui.get_output_ratio_key(), output_scale_mode=gui.get_output_scale_mode_key(),
             output_fill_focus_x=fx, output_fill_focus_y=fy, video_filter_state=gui.get_video_filter_state(),
-            video_quality=str(gui.settings.value("export_video_quality", "medium") or "medium")),
+            video_quality=str(gui.settings.value("export_video_quality", "medium") or "medium"),
+            strip_source_metadata=bool((getattr(getattr(gui, "current_project_state", None), "settings", None) or {}).get("strip_source_metadata", False))),
         use_existing_audio=gui.using_existing_audio_source(), existing_audio_path=gui.resolve_selected_audio_path() if gui.using_existing_audio_source() else "",
         output_dir=gui.final_output_folder_edit.text().strip())
 
@@ -120,6 +121,8 @@ def restore(gui, config, *, refresh=True):
     overlay=getattr(gui,"ocr_region_overlay",None)
     if overlay is not None:
         overlay._load_rect()
+    if getattr(gui, "current_project_state", None) is not None and "strip_source_metadata" in (config.get("export") or {}):
+        gui.current_project_state.set_setting("strip_source_metadata", bool(config["export"]["strip_source_metadata"]))
     if not refresh:
         return
     gui.refresh_voice_catalog_combos()

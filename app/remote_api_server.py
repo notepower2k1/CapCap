@@ -499,6 +499,7 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
             video_filter_state=dict(payload.get("video_filter_state") or {}),
             original_audio_gain_db=float(payload.get("original_audio_gain_db", 0.0) or 0.0),
             audio_quality=payload.get("audio_quality"),
+            strip_source_metadata=(None if "strip_source_metadata" not in payload else bool(payload.get("strip_source_metadata"))),
             project_state_path=str(payload.get("project_state_path", "") or ""),
             project_temp_dir=str(payload.get("project_temp_dir", "") or ""),
         )

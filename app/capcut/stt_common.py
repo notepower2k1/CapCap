@@ -32,17 +32,27 @@ def normalize_language(language: str) -> str:
     return LANGUAGES[base]
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    text = str(exc or "").lower()
+    return "ret=3100" in text or "rate limit" in text
+
+
 def query_common_stt(device, session, audio: dict, duration_ms: int, language: str, *, timeout=None, poll_interval=1.0):
     device = device.to_dict()
     timeout = float(timeout if timeout is not None else min(600, max(120, duration_ms / 1000 * 1.5)))
     babi = {"feature_entrance": "editor", "feature_entrance_detail": "editor-elements-captions-subtitle_recognition",
             "feature_key": "subtitle_recognition", "scenario": "video_editor"}
-    caption = {"adjust_endtime": 200, "audio": audio["vid"], "audio_type": "vid", "caption_type": 0,
-               "client_request_id": str(uuid.uuid4()), "duration": duration_ms, "enable_cache": True,
-               "enter_from": "asr", "language": normalize_language(language), "max_lines": 1,
-               "md5": audio["md5"], "pack_options": {"need_attribute": True}, "words_per_line": 15,
-               "songs_info": [{"end_time": max(0, duration_ms - 10), "id": "", "start_time": 0}],
-               "use_translation": False}
+    selected_language = normalize_language(language)
+    caption = {
+        "adjust_endtime": 200, "audio": audio["vid"], "audio_type": "vid", "caption_type": 0,
+        "client_request_id": str(uuid.uuid4()), "duration": duration_ms, "enable_cache": True,
+        "enter_from": "asr", "max_lines": 1,
+        "md5": audio["md5"], "pack_options": {"need_attribute": True}, "words_per_line": 15,
+        "songs_info": [{"end_time": max(0, duration_ms - 10), "id": "", "start_time": 0}],
+        "use_translation": False,
+    }
+    if selected_language != "auto":
+        caption["language"] = selected_language
     body = {"bind_id": str(uuid.uuid4()).upper(), "can_queue": True, "enter_from": "asr", "tasks": [{
             "context": str(uuid.uuid4()), "payload": compact_json({"cap_json": caption}),
             "req_key": "cc_audio_subtitle_asr", "task_version": "v3"}]}
@@ -61,14 +71,27 @@ def query_common_stt(device, session, audio: dict, duration_ms: int, language: s
     if not job or not token:
         raise RuntimeError("CapCut STT common create: missing id or token")
     bind_id = tasks[0].get("bind_id") or (created.get("data") or {}).get("bind_id") or ""
-    started, polls = time.monotonic(), 0
-    print(f"[CapCut STT] Common task started job={job} language={caption['language']} audio_seconds={duration_ms / 1000:.2f} timeout={timeout:.0f}s", flush=True)
+    started, polls, rate_limit_hits = time.monotonic(), 0, 0
+    print(f"[CapCut STT] Common task started job={job} language={selected_language} audio_seconds={duration_ms / 1000:.2f} timeout={timeout:.0f}s", flush=True)
     while time.monotonic() - started < timeout:
         remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
             break
-        result = post("/lv/v1/common_task/query", {"tasks": [{"bind_id": bind_id, "id": job, "token": token,
-                      "req_key": "cc_audio_subtitle_asr", "task_version": "v3"}]}, include_region=False, request_timeout=min(60, remaining))
+        try:
+            result = post("/lv/v1/common_task/query", {"tasks": [{"bind_id": bind_id, "id": job, "token": token,
+                          "req_key": "cc_audio_subtitle_asr", "task_version": "v3"}]}, include_region=False, request_timeout=min(60, remaining))
+        except RuntimeError as exc:
+            if not _is_rate_limit_error(exc) or rate_limit_hits >= 5:
+                raise
+            rate_limit_hits += 1
+            remaining_after = timeout - (time.monotonic() - started)
+            if remaining_after <= 0:
+                break
+            delay = min(max(2.0, poll_interval * 2.0) * rate_limit_hits, 8.0, remaining_after)
+            print(f"[CapCut STT] Common task query rate-limited job={job} attempt={rate_limit_hits}/5 backoff={delay:.1f}s", flush=True)
+            time.sleep(delay)
+            continue
+        rate_limit_hits = 0
         polls += 1
         task = matching_task(result, job)
         check_task_failure(task, "STT", job)
@@ -82,4 +105,4 @@ def query_common_stt(device, session, audio: dict, duration_ms: int, language: s
         if polls == 1 or polls % 15 == 0:
             print(f"[CapCut STT] Common task pending job={job} elapsed={time.monotonic() - started:.2f}s polls={polls} status={status or 'missing'}", flush=True)
         time.sleep(min(max(0.05, poll_interval), max(0, timeout - (time.monotonic() - started))))
-    raise TimeoutError(f"CapCut STT common task timed out after {timeout:.0f}s (job={job}, polls={polls}, language={caption['language']})")
+    raise TimeoutError(f"CapCut STT common task timed out after {timeout:.0f}s (job={job}, polls={polls}, language={selected_language})")

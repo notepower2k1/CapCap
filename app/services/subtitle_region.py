@@ -39,7 +39,7 @@ class Line:
         return (self.top + self.bottom) / 2
 
 
-def choose_region(lines, samples):
+def _choose_region_with_bounds(lines, samples):
     # Score each baseline by distinct frames, not the number of words on it.
     candidates = []
     for anchor in lines:
@@ -80,11 +80,59 @@ def choose_region(lines, samples):
                      for other in nearby)]
     # Allow for longer, unsampled lines without cropping individual words.
     margin = max(0., min(.10, min(min(l.left, 1-l.right) for l in nearby) - .045))
-    top = max(0., min(l.top for l in nearby) - height * .4)
-    bottom = min(1., max(l.bottom for l in nearby) + height * .4)
+    raw_top = min(l.top for l in nearby)
+    raw_bottom = max(l.bottom for l in nearby)
+    top = max(0., raw_top - height * .4)
+    bottom = min(1., raw_bottom + height * .4)
     if bottom - top > .32:
         return None
-    return tuple(round(v, 4) for v in (margin, top, 1-2*margin, bottom-top))
+    region = tuple(round(v, 4) for v in (margin, top, 1-2*margin, bottom-top))
+    return region, raw_top, raw_bottom
+
+
+def choose_region(lines, samples):
+    res = _choose_region_with_bounds(lines, samples)
+    return res[0] if res else None
+
+
+def _find_bright_edge(row_luma, indices):
+    seen_dark = False
+    dark_min = 255.0
+    for r in indices:
+        luma = float(row_luma[r])
+        if luma <= 14.0:
+            seen_dark = True
+            dark_min = min(dark_min, luma)
+        elif seen_dark and luma >= max(20.0, dark_min + 18.0):
+            return r
+    return None
+
+
+def clamp_region_to_letterbox(region, raw_top, raw_bottom, row_luma):
+    """Clamp vertical padding so subtitle regions in dark letterbox bars do not bleed into the scene."""
+    if row_luma is None or len(row_luma) < 16:
+        return region
+    H = len(row_luma)
+    x, top, w, reg_h = region
+    bottom = top + reg_h
+
+    r_top = max(0, int(top * H))
+    r_raw_top = min(H - 1, max(r_top, int(round(raw_top * H))))
+    if r_raw_top > r_top + 1:
+        edge = _find_bright_edge(row_luma, range(r_raw_top, r_top - 1, -1))
+        if edge is not None:
+            top = min(raw_top, (edge + 2) / H)
+
+    r_bottom = min(H - 1, int(round(bottom * H)))
+    r_raw_bottom = max(0, min(r_bottom, int(raw_bottom * H)))
+    if r_bottom > r_raw_bottom + 1:
+        edge = _find_bright_edge(row_luma, range(r_raw_bottom, r_bottom + 1))
+        if edge is not None:
+            bottom = max(raw_bottom, (edge - 1) / H)
+
+    if bottom <= top:
+        return region
+    return tuple(round(v, 4) for v in (x, top, w, bottom - top))
 
 
 def frame_lines(image, boxes, frame):
@@ -113,6 +161,7 @@ def frame_lines(image, boxes, frame):
 
 def detect_region(path, cancelled=lambda: False):
     import cv2
+    import numpy as np
     from ocr_processor import _open_video, _load_ocr_engine, _get_lock
 
     cap = _open_video(path)
@@ -122,6 +171,7 @@ def detect_region(path, cancelled=lambda: False):
             return None
         engine = _load_ocr_engine(backend="rapidocr")
         lines, samples = [], 0
+        row_luma_sum, row_luma_count = None, 0
         for batch in sample_batches(count, cap.get(cv2.CAP_PROP_FPS)):
             for index in batch:
                 if cancelled():
@@ -135,14 +185,26 @@ def detect_region(path, cancelled=lambda: False):
                 scale = 960 / max(image.shape[:2])
                 if scale < 1:
                     image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                gray_row = (cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image).mean(axis=1)
+                if row_luma_sum is None:
+                    row_luma_sum = gray_row.astype(np.float64, copy=True)
+                    row_luma_count = 1
+                elif len(row_luma_sum) == len(gray_row):
+                    row_luma_sum += gray_row
+                    row_luma_count += 1
                 # RapidOCR reuses mutable preprocessing buffers across calls.
                 with _get_lock():
                     if cancelled():
                         return None
                     boxes = engine.text_det(image).boxes
                 lines.extend(frame_lines(image, boxes, index))
-            region = choose_region(lines, samples)
-            if region:
+            chosen = _choose_region_with_bounds(lines, samples)
+            if chosen is not None:
+                region, raw_top, raw_bottom = chosen
+                if row_luma_count > 0:
+                    region = clamp_region_to_letterbox(
+                        region, raw_top, raw_bottom, row_luma_sum / row_luma_count
+                    )
                 return region
         return None
     finally:

@@ -9,6 +9,7 @@ import time
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -38,14 +39,15 @@ class ExportSummaryDialog(QDialog):
         "low": "Low: Faster export and smaller files, with some loss of fine detail.",
     }
 
-    def __init__(self, parent, summary_text: str):
+    def __init__(self, parent, summary_text: str, *, strip_source_metadata: bool = False):
         super().__init__(parent)
         if hasattr(parent, "light_window_icon") and parent.light_window_icon and not parent.light_window_icon.isNull():
             self.setWindowIcon(parent.light_window_icon)
-        self.setWindowTitle("Export Summary")
+        self.setWindowTitle(t("Export Summary"))
         self.setMinimumWidth(500)
-        self.setMinimumHeight(540)
+        self.setMinimumHeight(580)
         self.selected_quality = "medium"
+        self.strip_source_metadata = bool(strip_source_metadata)
         self._init_ui(summary_text)
         self._apply_styles()
 
@@ -54,11 +56,11 @@ class ExportSummaryDialog(QDialog):
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(12)
 
-        title = QLabel("Review Export Details")
+        title = QLabel(t("Review Export Details"))
         title.setObjectName("dialogTitle")
         layout.addWidget(title)
 
-        subtitle = QLabel("Review details and choose video compression quality before starting.")
+        subtitle = QLabel(t("Review details and choose video compression quality before starting."))
         subtitle.setObjectName("dialogSubtitle")
         layout.addWidget(subtitle)
 
@@ -69,13 +71,13 @@ class ExportSummaryDialog(QDialog):
         layout.addWidget(self.text_edit, stretch=1)
 
         # Quality selector section
-        quality_label = QLabel("Video Quality / Compression:")
+        quality_label = QLabel(t("Video Quality / Compression:"))
         quality_label.setObjectName("fieldLabel")
         layout.addWidget(quality_label)
 
         self.quality_combo = QComboBox()
-        self.quality_combo.addItem("Balanced (Recommended)", "medium")
-        self.quality_combo.addItem("Low (Fastest - Smallest File Size)", "low")
+        self.quality_combo.addItem(t("Balanced (Recommended)"), "medium")
+        self.quality_combo.addItem(t("Low (Fastest - Smallest File Size)"), "low")
 
         settings = QSettings("CapCap", "CapCap")
         saved_quality = str(settings.value("export_video_quality", "medium")).strip().lower()
@@ -93,6 +95,18 @@ class ExportSummaryDialog(QDialog):
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
 
+        self.strip_metadata_cb = QCheckBox(t("Strip source metadata"))
+        self.strip_metadata_cb.setChecked(self.strip_source_metadata)
+        self.strip_metadata_cb.toggled.connect(self._on_strip_metadata_toggled)
+        layout.addWidget(self.strip_metadata_cb)
+
+        self.strip_metadata_hint = QLabel(
+            t("Removes inherited source tags (title, author, comment, creation time, chapters) while keeping technical display metadata such as rotation and color info.")
+        )
+        self.strip_metadata_hint.setObjectName("metaHint")
+        self.strip_metadata_hint.setWordWrap(True)
+        layout.addWidget(self.strip_metadata_hint)
+
         self.quality_combo.currentIndexChanged.connect(self._on_quality_changed)
         self._on_quality_changed()
 
@@ -100,17 +114,20 @@ class ExportSummaryDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.addStretch()
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton(t("Cancel"))
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
 
-        start_btn = QPushButton("Start Export")
+        start_btn = QPushButton(t("Start Export"))
         start_btn.setObjectName("primaryBtn")
         start_btn.setDefault(True)
         start_btn.clicked.connect(self._on_start)
         btn_row.addWidget(start_btn)
 
         layout.addLayout(btn_row)
+
+    def _on_strip_metadata_toggled(self, checked: bool):
+        self.strip_source_metadata = bool(checked)
 
     def _on_quality_changed(self):
         quality = self.quality_combo.currentData() or "medium"
@@ -148,6 +165,17 @@ class ExportSummaryDialog(QDialog):
                 color: #38bdf8;
                 font-size: 12px;
                 line-height: 1.4;
+            }
+            QCheckBox {
+                color: #e2e8f0;
+                font-size: 13px;
+                font-weight: 600;
+                spacing: 8px;
+            }
+            QLabel#metaHint {
+                color: #94a3b8;
+                font-size: 11px;
+                padding-left: 22px;
             }
             QTextEdit {
                 background: #1e293b;
@@ -805,9 +833,15 @@ class PreviewController:
             f"{t('Layers')}: {self._active_export_layer_summary()}",
         ])
 
-        dialog = ExportSummaryDialog(self.gui, "\n".join(summary_lines))
+        state = getattr(self.gui, "current_project_state", None)
+        initial_strip = bool((getattr(state, "settings", None) or {}).get("strip_source_metadata", False))
+        dialog = ExportSummaryDialog(self.gui, "\n".join(summary_lines), strip_source_metadata=initial_strip)
         if dialog.exec() == QDialog.Accepted:
-            return dialog.selected_quality
+            if state is not None and hasattr(state, "set_setting"):
+                state.set_setting("strip_source_metadata", bool(dialog.strip_source_metadata))
+                if hasattr(self.gui, "project_service") and self.gui.project_service is not None:
+                    self.gui.project_service.save_project(state)
+            return dialog.selected_quality, bool(dialog.strip_source_metadata)
         return None
 
     def _check_audio_freshness(self, audio_path: str) -> bool:
@@ -1159,14 +1193,15 @@ class PreviewController:
         if chosen_dir:
             self.gui.final_output_folder_edit.setText(chosen_dir)
 
-        chosen_quality = self._confirm_export_summary(
+        confirmation = self._confirm_export_summary(
             video_path=video_path,
             output_path=output_path,
             mode=mode,
             audio_path=chosen_audio,
         )
-        if not chosen_quality:
+        if not confirmation:
             return
+        chosen_quality, strip_source_metadata = confirmation
 
         # Persist timeline data before export so mask/logo layers are available
         if hasattr(self.gui, "persist_current_timeline_project_data"):
@@ -1208,6 +1243,7 @@ class PreviewController:
             project_temp_dir=self.gui.get_project_temp_dir("export"),
             video_quality=chosen_quality,
             audio_quality=audio_quality,
+            strip_source_metadata=strip_source_metadata,
             parent=self.gui,
         )
         self.gui.export_thread.progress.connect(self.gui.on_export_progress)

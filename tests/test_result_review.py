@@ -171,3 +171,160 @@ class ResultReviewTests(unittest.TestCase):
         self.assertEqual(progress[-1], ("resources", 1, 1))
         self.assertEqual({step[0] for step in progress}, {"subtitles", "voice", "layers", "resources"})
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["source.mp4"])
+
+    def test_missing_whole_translation_reports_single_attention_item_on_transcript(self):
+        self.snapshot.update(
+            transcript=[
+                dict(start=0., end=2., text="First source cue"),
+                dict(start=2., end=4., text="Second source cue"),
+            ],
+            primary=[
+                dict(start=0., end=2., text="First source cue"),
+                dict(start=2., end=4., text="Second source cue"),
+            ],
+            has_translation=False,
+            translation_expected=True,
+            source_language="en",
+            target_language="vi",
+        )
+        issues = evaluate(self.snapshot)["issues"]
+        translation_issues = [i for i in issues if i["code"].startswith("missing_translation") or i["code"] in {"empty_translation", "possible_untranslated"}]
+        self.assertEqual(len(translation_issues), 1)
+        issue = translation_issues[0]
+        self.assertEqual(issue["code"], "missing_translation_track")
+        self.assertEqual(issue["severity"], "attention")
+        self.assertEqual(issue["target"]["kind"], "transcript")
+        self.assertEqual(issue["params"]["count"], 2)
+
+    def test_missing_individual_cue_and_empty_translation_report_attention_with_excerpt(self):
+        self.snapshot.update(
+            transcript=[
+                dict(start=0., end=2., text="First spoken sentence"),
+                dict(start=3., end=5., text="Missing second sentence"),
+                dict(start=6., end=8., text="Third spoken sentence"),
+            ],
+            primary=[
+                dict(start=0., end=2., text="Câu đầu tiên"),
+                dict(start=6., end=8., text="   "),
+            ],
+            has_translation=True,
+            translation_expected=True,
+            source_language="en",
+            target_language="vi",
+        )
+        issues = evaluate(self.snapshot)["issues"]
+        missing = [i for i in issues if i["code"] == "missing_translation"]
+        empty = [i for i in issues if i["code"] == "empty_translation"]
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0]["severity"], "attention")
+        self.assertEqual(missing[0]["target"]["kind"], "transcript")
+        self.assertEqual(missing[0]["params"]["excerpt"], "Missing second sentence")
+        self.assertEqual(len(empty), 1)
+        self.assertEqual(empty[0]["severity"], "attention")
+        self.assertEqual(empty[0]["target"]["kind"], "primary")
+        self.assertEqual(empty[0]["params"]["excerpt"], "Third spoken sentence")
+
+    def test_untranslated_english_and_cjk_left_in_translation_are_flagged_as_suggestions(self):
+        # Untranslated English sentence left in vi translation
+        self.snapshot.update(
+            transcript=[dict(start=0., end=4., text="This sentence was never translated into Vietnamese.")],
+            primary=[dict(start=0., end=4., text="This sentence was never translated into Vietnamese.")],
+            has_translation=True,
+            translation_expected=True,
+            source_language="en",
+            target_language="vi",
+        )
+        issues = [i for i in evaluate(self.snapshot)["issues"] if i["code"] == "possible_untranslated"]
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["severity"], "suggestion")
+
+        # Full CJK and partial CJK left in vi / en translations
+        for src_lang, tgt_lang, src_text, tgt_text in (
+            ("zh", "vi", "今天天气非常好我们去公园吧", "今天天气非常好我们去公园吧"),
+            ("zh", "vi", "今天天气非常好", "Hôm nay 天气非常 tốt"),
+            ("zh", "en", "今天天气非常好", "Today 天气非常 good"),
+        ):
+            with self.subTest(src_lang=src_lang, tgt_lang=tgt_lang, tgt_text=tgt_text):
+                self.snapshot.update(
+                    transcript=[dict(start=0., end=4., text=src_text)],
+                    primary=[dict(start=0., end=4., text=tgt_text)],
+                    has_translation=True,
+                    translation_expected=True,
+                    source_language=src_lang,
+                    target_language=tgt_lang,
+                )
+                found = [i for i in evaluate(self.snapshot)["issues"] if i["code"] == "possible_untranslated"]
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]["severity"], "suggestion")
+
+    def test_proper_nouns_numbers_markers_and_tech_terms_are_not_flagged_untranslated(self):
+        kept_terms = [
+            "iPhone 16 Pro Max",
+            "New York City",
+            "123,456 USD",
+            "OK",
+            "Python FastAPI Docker Kubernetes",
+            "[music]",
+        ]
+        for text in kept_terms:
+            with self.subTest(text=text):
+                self.snapshot.update(
+                    transcript=[dict(start=0., end=4., text=text)],
+                    primary=[dict(start=0., end=4., text=text)],
+                    has_translation=True,
+                    translation_expected=True,
+                    source_language="en",
+                    target_language="vi",
+                )
+                self.assertNotIn("possible_untranslated", self.codes())
+
+    def test_untranslated_placeholder_and_mode_or_same_language_guards(self):
+        self.snapshot.update(
+            transcript=[dict(start=0., end=3., text="Hello world")],
+            primary=[dict(start=0., end=3., text="[UNTRANSLATED] hello")],
+            has_translation=True,
+            translation_expected=True,
+            source_language="en",
+            target_language="vi",
+        )
+        flagged = [i for i in evaluate(self.snapshot)["issues"] if i["code"] == "possible_untranslated"]
+        self.assertEqual(len(flagged), 1)
+        self.assertEqual(flagged[0]["severity"], "suggestion")
+
+        # Original-subtitle mode (translation_expected=False) -> not flagged
+        self.snapshot.update(
+            transcript=[dict(start=0., end=4., text="This sentence was never translated into Vietnamese.")],
+            primary=[dict(start=0., end=4., text="This sentence was never translated into Vietnamese.")],
+            has_translation=False,
+            translation_expected=False,
+            source_language="en",
+            target_language="vi",
+        )
+        self.assertEqual(
+            [c for c in self.codes() if c in {"missing_translation_track", "missing_translation", "empty_translation", "possible_untranslated"}],
+            [],
+        )
+
+        # Same source and target language -> not flagged
+        self.snapshot.update(
+            has_translation=True,
+            translation_expected=True,
+            source_language="en",
+            target_language="en",
+        )
+        self.assertNotIn("possible_untranslated", self.codes())
+
+    def test_single_line_split_cues_overlapping_one_transcript_cue_are_not_missing(self):
+        self.snapshot.update(
+            transcript=[dict(start=0., end=4., text="This is a long sentence that gets split.")],
+            primary=[
+                dict(start=0., end=2., text="Đây là một câu dài"),
+                dict(start=2., end=4., text="đã được tách ra."),
+            ],
+            has_translation=True,
+            translation_expected=True,
+            source_language="en",
+            target_language="vi",
+        )
+        codes = set(self.codes())
+        self.assertFalse(codes & {"missing_translation_track", "missing_translation", "empty_translation", "possible_untranslated"})

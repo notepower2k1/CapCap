@@ -16,6 +16,12 @@ from app.services.result_review import VERSION, GROUPS, cue_key, evaluate, finge
 from app.voice_timing_status import layer_voice_timing_status
 from ui.widgets.result_review_dialog import CATEGORIES, ResultReviewDialog
 
+try:
+    from services.gui_project_bridge import uses_original_subtitles
+except ImportError:
+    def uses_original_subtitles(_state):
+        return False
+
 
 class _Signals(QObject):
     progress = Signal(str, str, int, int)
@@ -175,6 +181,18 @@ class ResultReviewController(QObject):
         voice_file = gui.resolve_selected_audio_path() if external_voice else gui._resolve_preview_voice_only_audio_path()
         tts_enabled = bool(not external_voice and not state.settings.get("tts_skipped") and not gui._is_audio_track_muted("A2 Dub") and
             (voice_file or any(row.get("_wav_path") for row in rows) or state.steps.get("generate_tts") in {"done", "completed"}))
+        transcript = [
+            dict((k, deepcopy(row[k])) for k in ("start", "end", "text") if k in row)
+            for row in (getattr(gui, "current_segments", None) or [])
+        ]
+        has_translation = bool(getattr(gui, "current_translated_segments", None))
+        translation_expected = bool(
+            transcript
+            and not uses_original_subtitles(state)
+            and not (state and state.settings.get("recap_project") and not has_translation)
+        )
+        src_lang = str(gui.get_source_language_code() if hasattr(gui, "get_source_language_code") else "").strip().lower()
+        tgt_lang = str(gui.get_target_language_code() if hasattr(gui, "get_target_language_code") else "").strip().lower()
         data = dict(root=self.project_root(), video=gui.video_path_edit.text().strip(),
             duration=float(model.duration), canvas=canvas, source_size=source,
             geometry=dict(mode=gui.get_output_scale_mode_key(), focus=gui.get_output_fill_focus(), layout=layout),
@@ -182,6 +200,8 @@ class ResultReviewController(QObject):
             secondary_visible=bool(primary_visible and cfg["mode"] == "bilingual"),
             language=gui.get_target_language_code() if gui.current_translated_segments else gui.get_source_language_code(),
             secondary_language=cfg["language"],
+            transcript=transcript, source_language=src_lang, target_language=tgt_lang,
+            has_translation=has_translation, translation_expected=translation_expected,
             styles=deepcopy(cfg["styles"]), layers=layers, tts_enabled=tts_enabled,
             voice_status=voice_status, voice_sync_mode=sync_mode,
             subtitle_font_scale=float(getattr(gui, "subtitle_export_font_scale", 1.)),
@@ -416,6 +436,23 @@ class ResultReviewController(QObject):
                 gui.timeline.select_layer(layer_id)
                 gui.on_timeline_segment_selected(index)
             gui.timeline.reveal_position(seconds, layer_id)
+        elif target.get("kind") == "transcript":
+            seconds = seek(target.get("start", 0.0))
+            index = target.get("index")
+            rows = gui.get_active_segments()
+            if (not getattr(gui, "current_translated_segments", None)
+                    and isinstance(index, int) and 0 <= index < len(rows)):
+                layer_id = next((lid for lid, cue_index in gui.timeline._segment_indices.items()
+                                 if cue_index == index), "")
+                if hasattr(gui, "show_subtitle_inspector_details"):
+                    gui.show_subtitle_inspector_details()
+                gui.timeline.select_layer(layer_id)
+                gui.on_timeline_segment_selected(index)
+                gui.timeline.reveal_position(seconds, layer_id)
+            else:
+                if hasattr(gui, "show_subtitle_inspector_details"):
+                    gui.show_subtitle_inspector_details()
+                gui.timeline.reveal_position(seconds)
 
     def navigation_changed(self):
         if self.dialog is not None:

@@ -698,6 +698,9 @@ def browse_video(gui):
     file_path, _ = QFileDialog.getOpenFileName(gui, t("Open Video"), "", t("Video Files (*.mp4 *.mkv *.avi *.mov)"))
     if not file_path:
         return
+    if hasattr(gui, "load_video_project") and callable(gui.load_video_project):
+        gui.load_video_project(file_path)
+        return
 
     if hasattr(gui, "ensure_media_backend_ready"):
         gui.ensure_media_backend_ready()

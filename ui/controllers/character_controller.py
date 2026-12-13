@@ -1,8 +1,9 @@
 from copy import deepcopy
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal, Qt
-from PySide6.QtWidgets import QCheckBox, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from i18n import t, qt_label
 from services.character_workspace import analyze_characters, cue_key, load_workspace, save_workspace, speaker_of, with_speakers
@@ -32,9 +33,18 @@ class CharacterAnalysisWorker(QThread):
             if self.speakers:
                 self.progress.emit(t("Detecting speakers"), 0, 1)
                 audio = self.audio
-                if not Path(audio).is_file():
-                    Path(audio).parent.mkdir(parents=True, exist_ok=True)
-                    if not FFmpegAdapter().extract_audio(self.video, audio):
+                audio_path = Path(audio)
+                if not audio_path.is_file() or (audio_path.stat().st_size == 0 and bool(self.video)):
+                    if self.video and Path(self.video).is_file():
+                        try:
+                            from video_processor import _has_audio_stream
+                        except ImportError:
+                            from app.video_processor import _has_audio_stream
+                        if not _has_audio_stream(self.video):
+                            raise RuntimeError(t("The source video has no audio track for speaker detection. Assign speaker labels manually instead."))
+                    audio_path.parent.mkdir(parents=True, exist_ok=True)
+                    ok = FFmpegAdapter().extract_audio(self.video, audio)
+                    if not ok or not (audio_path.is_file() and audio_path.stat().st_size > 0):
                         raise RuntimeError(t("Audio extraction failed."))
                 turns = SpeakerDiarizationService().diarize(audio)
                 self.cues = PrepareWorkflow._apply_speaker_labels(self.cues, turns)
@@ -112,6 +122,168 @@ class CharacterController(QObject):
                 return True
         return False
 
+    def busy_project_roots(self) -> set[str]:
+        def _norm(path) -> str:
+            return os.path.normcase(os.path.abspath(str(path))) if path else ""
+
+        roots: set[str] = set()
+        own_root = _norm(self.root())
+        if own_root and (
+            self.busy
+            or self.processing_running()
+            or getattr(self.gui, "_pipeline_active", False)
+        ):
+            roots.add(own_root)
+        if QApplication.instance() is not None:
+            thread_names = (
+                "voice_thread",
+                "prepare_workflow_thread",
+                "export_thread",
+                "transcription_thread",
+                "translation_thread",
+                "vocal_thread",
+                "extraction_thread",
+            )
+            for window in QApplication.topLevelWidgets():
+                if not isinstance(window, QMainWindow):
+                    continue
+                state = getattr(window, "current_project_state", None)
+                proj_root = _norm(getattr(state, "project_root", "") or "")
+                if not proj_root:
+                    continue
+                if getattr(window, "_pipeline_active", False) or any(
+                    isinstance(worker := getattr(window, name, None), QThread) and worker.isRunning()
+                    for name in thread_names
+                ):
+                    roots.add(proj_root)
+        return roots
+
+    def _save_project_state(self, state) -> None:
+        if state is None:
+            return
+        project_service = getattr(self.gui, "project_service", None)
+        if project_service is not None and hasattr(project_service, "save_project"):
+            project_service.save_project(state)
+
+    def _sync_open_episode_translation_ui(self, rows: list[dict], *, after_persist=None) -> None:
+        if hasattr(self.gui, "_sync_segment_models_from_current_segments"):
+            self.gui._sync_segment_models_from_current_segments()
+        if hasattr(self.gui, "_sync_hidden_translated_text_from_segments"):
+            self.gui._sync_hidden_translated_text_from_segments()
+        if hasattr(self.gui, "apply_segments_to_timeline"):
+            self.gui.apply_segments_to_timeline()
+        if hasattr(self.gui, "_regenerate_translated_srt_from_segments"):
+            self.gui._regenerate_translated_srt_from_segments()
+        else:
+            srt_path = str(getattr(self.gui, "last_translated_srt_path", "") or "").strip()
+            if srt_path:
+                from subtitle_builder import generate_srt
+                generate_srt(rows, srt_path)
+        if hasattr(self.gui, "persist_translation_project_data"):
+            self.gui.persist_translation_project_data(
+                rows, str(getattr(self.gui, "last_translated_srt_path", "") or "")
+            )
+        if hasattr(self.gui, "persist_current_timeline_project_data"):
+            self.gui.persist_current_timeline_project_data()
+        if after_persist is not None:
+            after_persist()
+        if hasattr(self.gui, "sync_segment_editor_rows"):
+            self.gui.sync_segment_editor_rows()
+        if hasattr(self.gui, "schedule_live_subtitle_preview_refresh"):
+            self.gui.schedule_live_subtitle_preview_refresh()
+        if hasattr(self.gui, "refresh_ui_state"):
+            self.gui.refresh_ui_state()
+        review = getattr(self.gui, "result_review_controller", None)
+        if review is not None and hasattr(review, "changed"):
+            review.changed()
+
+    @staticmethod
+    def _restore_episode_settings(state, pre_settings: dict) -> None:
+        for key in (
+            "voice_signature",
+            "translation_signature",
+            "character_voice_dirty_cues",
+            "queue_processing_ready",
+        ):
+            if key not in pre_settings or pre_settings[key] is None:
+                state.settings.pop(key, None)
+            else:
+                state.set_setting(key, deepcopy(pre_settings[key]))
+        if hasattr(state, "touch"):
+            state.touch()
+
+    def apply_open_episode_translations(
+        self, cue_replacements: dict[int, str], *, mark_tts_dirty: bool = True
+    ) -> str:
+        rows = deepcopy(list(getattr(self.gui, "current_translated_segments", None) or []))
+        replacements = {int(k): str(v) for k, v in (cue_replacements or {}).items()}
+        updated_indices: set[int] = set()
+        dirty_groups = set()
+        for idx, new_text in replacements.items():
+            if not (0 <= idx < len(rows)):
+                continue
+            row = rows[idx]
+            row["text"] = new_text
+            for alias in ("subtitle_vi", "final_text"):
+                if alias in row:
+                    row[alias] = new_text
+            row["tts_text"] = new_text
+            row.pop("dubbing_vi", None)
+            if "manual_highlights" in row:
+                row["manual_highlights"] = [
+                    val for val in (row["manual_highlights"] or [])
+                    if val.casefold() in new_text.casefold()
+                ]
+            updated_indices.add(idx)
+            if row.get("tts_group_id"):
+                dirty_groups.add(row["tts_group_id"])
+        if mark_tts_dirty:
+            for idx, row in enumerate(rows):
+                if idx in updated_indices or (
+                    row.get("tts_group_id") and row.get("tts_group_id") in dirty_groups
+                ):
+                    row["_tts_dirty"] = True
+                    row["voice_edited"] = False
+                    row.pop("_wav_path", None)
+                    row.pop("pre_speed_ratio", None)
+                    if isinstance(row.get("metadata"), dict):
+                        row["metadata"].pop("_wav_path", None)
+        self.gui.current_translated_segments = rows
+        self.gui._single_line_split_cache = None
+        state = getattr(self.gui, "current_project_state", None)
+        if state is not None:
+            state.set_setting("voice_signature", "")
+            existing_dirty = set(state.settings.get("character_voice_dirty_cues", []) or [])
+            state.set_setting("character_voice_dirty_cues", sorted(existing_dirty | updated_indices))
+            if state.mode in {"voice", "both"} and state.settings.get("queue_processing_ready") is True:
+                state.set_setting("queue_processing_ready", False)
+        self.gui._voiceover_force_refresh = True
+        self._sync_open_episode_translation_ui(
+            rows,
+            after_persist=lambda: self._save_project_state(state),
+        )
+        from services.series_consistency import translation_digest
+        return translation_digest(rows)
+
+    def restore_open_episode_translations(self, entry: dict) -> bool:
+        rows = deepcopy(entry.get("pre_translated") or [])
+        self.gui.current_translated_segments = rows
+        self.gui._single_line_split_cache = None
+        self.gui._voiceover_force_refresh = True
+        pre_settings = entry.get("pre_settings") or {}
+        state = getattr(self.gui, "current_project_state", None)
+        if state is not None:
+            self._restore_episode_settings(state, pre_settings)
+
+        def _finalize_restore() -> None:
+            if state is not None:
+                # Re-apply saved settings because persistence helpers may recompute translation_signature.
+                self._restore_episode_settings(state, pre_settings)
+                self._save_project_state(state)
+
+        self._sync_open_episode_translation_ui(rows, after_persist=_finalize_restore)
+        return True
+
     def refresh(self, *_):
         if not hasattr(self, "summary"):
             return
@@ -163,14 +335,21 @@ class CharacterController(QObject):
         self.open_button.setToolTip(reason)
         self.run_button.setEnabled(
             ready and bool(self.root()) and has_transcript
-            and ((self.gui.speaker_diarization_cb.isChecked() and self.gui.get_transcription_engine() != "ocr")
+            and (self.gui.speaker_diarization_cb.isChecked()
                  or self.gui.character_context_cb.isChecked())
         )
         self.open_button.setEnabled(ready and bool(self.root()) and has_transcript)
         self.series_button.setEnabled(ready and bool(self.root()) and has_transcript)
         self.series_button.setToolTip(reason or t("Transcript → speaker labels → confirm characters → use for this episode. Re-analyzing context is optional."))
-        audio_transcript = self.gui.get_transcription_engine() != "ocr"
-        self.gui.speaker_diarization_cb.setEnabled(not self.busy and audio_transcript)
+        self.gui.speaker_diarization_cb.setEnabled(not self.busy)
+        if self.gui.get_transcription_engine() == "ocr":
+            self.gui.speaker_diarization_cb.setToolTip(
+                t("Detects speakers from the source video's audio track and maps labels onto OCR subtitles. Requires an audio track.")
+            )
+        else:
+            self.gui.speaker_diarization_cb.setToolTip(
+                t("Detects speakers offline with Nemotron-3 from the source video's audio track.")
+            )
         self.gui.character_context_cb.setEnabled(not self.busy)
 
     def options_changed(self, *_):
@@ -208,7 +387,7 @@ class CharacterController(QObject):
             return
         cues = self.gui.current_segments or []
         speakers = self.gui.speaker_diarization_cb.isChecked() if speakers is None else speakers
-        speakers = bool(speakers and self.gui.get_transcription_engine() != "ocr")
+        speakers = bool(speakers)
         context = self.gui.character_context_cb.isChecked() if context is None else context
         if not speakers and not context:
             return
@@ -269,6 +448,8 @@ class CharacterController(QObject):
             from services.speaker_diarization_service import SpeakerDiarizationService
             from workflows.prepare_workflow import PrepareWorkflow
             state = self.gui.current_project_state
+            if Path(worker.audio).is_file() and Path(worker.audio).stat().st_size > 0:
+                self.gui.project_service.update_artifact(state, "extracted_audio", str(worker.audio), save=False)
             self.gui.project_service.save_json_artifact(
                 state, "speaker_diarization", "analysis/speaker_diarization.json", result["turns"],
             )

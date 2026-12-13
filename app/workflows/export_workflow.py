@@ -126,6 +126,7 @@ class ExportWorkflow:
         video_quality="medium",
         on_progress=None,
         audio_quality=None,
+        strip_source_metadata: bool = False,
     ):
         print(f"[Export] _export_subtitle_video: mask_regions={mask_regions}, logo_layers={logo_layers}")
         print(f"[Export] ass_path={ass_path}, exists={os.path.exists(ass_path) if ass_path else False}")
@@ -155,6 +156,7 @@ class ExportWorkflow:
                 video_quality=video_quality,
                 video_time_warps=warps,
                 on_progress=on_progress,
+                strip_source_metadata=strip_source_metadata,
             )
         else:
             ok = self.engine_runtime.embed_subtitles(
@@ -179,6 +181,7 @@ class ExportWorkflow:
                 video_quality=video_quality,
                 video_time_warps=warps,
                 on_progress=on_progress,
+                strip_source_metadata=strip_source_metadata,
             )
         if not ok:
             raise RuntimeError("Failed to burn subtitles into the output video.")
@@ -570,6 +573,7 @@ class ExportWorkflow:
         on_progress=None,
         video_quality: str = "medium",
         audio_quality=None,
+        strip_source_metadata: bool | None = None,
     ) -> str:
         subtitle_style = subtitle_style or {}
         from app.subtitle_presentation import KEY, config
@@ -614,6 +618,12 @@ class ExportWorkflow:
         )
 
         state = self._load_state(project_state_path)
+        effective_strip_metadata = (
+            bool(state.settings.get("strip_source_metadata", False))
+            if (strip_source_metadata is None and state)
+            else bool(strip_source_metadata)
+        )
+        print(f"[Export] strip_source_metadata={effective_strip_metadata}")
         self._mark_started(state)
         self._emit_progress(on_progress, 5, "Preparing final export...")
         
@@ -673,6 +683,7 @@ class ExportWorkflow:
                     video_quality=video_quality,
                     audio_quality=audio_quality,
                     on_progress=_sub_prog_s,
+                    strip_source_metadata=effective_strip_metadata,
                 )
             elif mode == "voice":
                 video_for_mux = video_path
@@ -714,6 +725,7 @@ class ExportWorkflow:
                     video_quality=video_quality,
                     on_progress=_mux_prog_v if callable(on_progress) else None,
                     audio_quality=audio_quality,
+                    strip_source_metadata=(effective_strip_metadata if voice_output == output_path else False),
                 )
                 if voice_output != output_path:
                     def _sub_prog_v(pct, msg):
@@ -738,6 +750,7 @@ class ExportWorkflow:
                         text_image_layers=text_image_layers,
                         video_quality=video_quality,
                         on_progress=_sub_prog_v,
+                        strip_source_metadata=effective_strip_metadata,
                     )
             elif mode == "both":
                 video_for_mux = video_path
@@ -796,6 +809,7 @@ class ExportWorkflow:
                     text_image_layers=text_image_layers,
                     video_quality=video_quality,
                     on_progress=_sub_prog_b,
+                    strip_source_metadata=effective_strip_metadata,
                 )
             else:
                 raise ValueError(f"Unsupported export mode: {mode}")

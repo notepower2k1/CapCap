@@ -157,6 +157,7 @@ class WorkflowRuntime:
         on_progress: callable = None,
         video_quality: str = "medium",
         audio_quality=None,
+        strip_source_metadata: bool | None = None,
     ) -> str:
         return self.export_workflow.run(
             video_path=video_path,
@@ -179,6 +180,7 @@ class WorkflowRuntime:
             on_progress=on_progress,
             video_quality=video_quality,
             audio_quality=audio_quality,
+            strip_source_metadata=strip_source_metadata,
         )
 
     def project_state_path(self, state) -> str:

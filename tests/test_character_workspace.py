@@ -194,12 +194,13 @@ def test_analysis_choices_survive_busy_and_ocr_availability_refresh(tmp_path):
     gui.character_context_cb.setChecked(True)
     controller.busy = True
     controller.refresh()
+    assert not gui.speaker_diarization_cb.isEnabled()
     assert gui.speaker_diarization_cb.isChecked()
     assert gui.character_context_cb.isChecked()
     controller.busy = False
     gui.get_transcription_engine = lambda: "ocr"
     controller.refresh()
-    assert not gui.speaker_diarization_cb.isEnabled()
+    assert gui.speaker_diarization_cb.isEnabled()
     assert gui.speaker_diarization_cb.isChecked()
     saved = gui.project_service.load_project(str(Path(gui.current_project_state.project_root) / "project.json"))
     assert saved.settings["character_analysis_options"] == {"speakers": True, "context": True}
@@ -417,3 +418,49 @@ def test_editor_discard_does_not_change_project_and_merge_removes_both_direction
     assert {cue["speaker"] for cue in second.cues} == {"SPEAKER_00", "SPEAKER_01"}
     second.reject()
     gui.deleteLater()
+
+
+def test_ocr_mode_runs_speaker_detection_worker(tmp_path):
+    gui, controller, dialog = editor_for(tmp_path)
+    dialog.reject()
+    gui.current_segments = [{"start": 0, "end": 1, "text": "OCR line"}]
+    gui.get_transcription_engine = lambda: "ocr"
+    gui.ensure_current_project = lambda: gui.current_project_state
+    gui._detected_speaker_ids = lambda: []
+    panel = controller.build_panel()
+    with patch("ui.controllers.character_controller.CharacterAnalysisWorker") as worker_cls:
+        controller.run(speakers=True, context=False)
+    worker_cls.assert_called_once()
+    assert worker_cls.call_args.args[3] is True
+    if controller.dialog is not None:
+        controller.dialog.close()
+        controller.dialog.deleteLater()
+    panel.deleteLater()
+    gui.deleteLater()
+
+
+def test_worker_reports_clear_error_when_source_video_has_no_audio(tmp_path):
+    from i18n import t
+
+    video_file = tmp_path / "silent.mp4"
+    video_file.write_bytes(b"fake video")
+    missing_wav = tmp_path / "missing.wav"
+    captured = []
+    worker = CharacterAnalysisWorker(
+        cues=[{"start": 0, "end": 1, "text": "OCR line"}],
+        video=str(video_file),
+        audio=str(missing_wav),
+        speakers=True,
+        context=False,
+        source_lang="zh",
+        target_lang="vi",
+        provider="",
+        parent=None,
+    )
+    worker.completed.connect(lambda result, rows, error: captured.append((result, rows, error)))
+    with patch("video_processor._has_audio_stream", return_value=False):
+        worker.run()
+    assert len(captured) == 1
+    result, _rows, error = captured[0]
+    assert result is None
+    assert t("The source video has no audio track for speaker detection. Assign speaker labels manually instead.") in error

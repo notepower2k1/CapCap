@@ -384,4 +384,81 @@ def apply_application_dark_theme(target):
         pass
 
 
+def install_selection_wheel_guard(app):
+    """Disable accidental wheel selection changes on combo boxes and tab bars.
+
+    Forwards wheel events to the nearest enclosing QAbstractScrollArea within
+    the same window while leaving spin boxes, sliders, scrollbars, and open
+    dropdown popups untouched.
+    """
+    if app is None:
+        return None
+    existing = getattr(app, "_capcap_selection_wheel_guard", None)
+    if existing is not None:
+        return existing
+
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtWidgets import (
+        QAbstractScrollArea,
+        QApplication,
+        QComboBox,
+        QLineEdit,
+        QTabBar,
+    )
+
+    class _SelectionWheelGuard(QObject):
+        def eventFilter(self, watched, event):
+            try:
+                if event is None or event.type() != QEvent.Type.Wheel:
+                    return False
+
+                blocked_widget = None
+                if isinstance(watched, (QComboBox, QTabBar)):
+                    blocked_widget = watched
+                elif isinstance(watched, QLineEdit):
+                    parent_widget = watched.parentWidget()
+                    if isinstance(parent_widget, QComboBox) and watched is parent_widget.lineEdit():
+                        blocked_widget = parent_widget
+
+                if blocked_widget is None:
+                    return False
+
+                event.ignore()
+
+                first_scroll_area = None
+                scrollable_match = None
+                if not blocked_widget.isWindow():
+                    parent = blocked_widget.parentWidget()
+                    while parent is not None:
+                        if isinstance(parent, QAbstractScrollArea):
+                            if first_scroll_area is None:
+                                first_scroll_area = parent
+                            vbar = parent.verticalScrollBar()
+                            hbar = parent.horizontalScrollBar()
+                            can_vscroll = vbar is not None and vbar.maximum() > vbar.minimum()
+                            can_hscroll = hbar is not None and hbar.maximum() > hbar.minimum()
+                            if can_vscroll or can_hscroll:
+                                scrollable_match = parent
+                                break
+                        if parent.isWindow():
+                            break
+                        parent = parent.parentWidget()
+
+                target_scroll = scrollable_match or first_scroll_area
+                if target_scroll is not None:
+                    viewport = target_scroll.viewport()
+                    if viewport is not None:
+                        QApplication.sendEvent(viewport, event)
+
+                return True
+            except RuntimeError:
+                return False
+
+    guard = _SelectionWheelGuard(parent=app)
+    app.installEventFilter(guard)
+    app._capcap_selection_wheel_guard = guard
+    return guard
+
+
+
 

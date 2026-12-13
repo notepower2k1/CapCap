@@ -163,6 +163,7 @@ class AlternateRangeTranscriptionWorker(QThread):
     # Do not shadow QThread.finished.  The native signal is needed to retain
     # and safely dispose of the worker only after run() has actually exited.
     completed = Signal(list, str)
+    progress = Signal(int, str)
 
     def __init__(
         self,
@@ -177,6 +178,9 @@ class AlternateRangeTranscriptionWorker(QThread):
         ocr_fps=None,
         ocr_backend="rapidocr",
         asr_options=None,
+        existing_audio_path="",
+        ocr_quality=None,
+        full_video=False,
     ):
         super().__init__()
         self.video_path, self.start_time, self.end_time = video_path, float(start), float(end)
@@ -186,78 +190,190 @@ class AlternateRangeTranscriptionWorker(QThread):
         self.ocr_fps = float(ocr_fps) if ocr_fps is not None else None
         self.ocr_backend = str(ocr_backend or "rapidocr").strip().lower()
         self.asr_options = dict(asr_options) if isinstance(asr_options, dict) else asr_options
+        self.existing_audio_path = str(existing_audio_path or "")
+        self.ocr_quality = str(ocr_quality).strip().lower() if ocr_quality else None
+        self.full_video = bool(full_video)
+
+    def _prepare_audio_slice(self) -> tuple[str, bool]:
+        import tempfile
+        from uuid import uuid4
+
+        has_existing = (
+            bool(self.existing_audio_path)
+            and os.path.isfile(self.existing_audio_path)
+            and os.path.getsize(self.existing_audio_path) > 0
+        )
+        if self.full_video and has_existing:
+            return self.existing_audio_path, False
+
+        if not self.full_video and has_existing:
+            tmp_wav = ""
+            try:
+                import soundfile as sf
+
+                info = sf.info(self.existing_audio_path)
+                if info.samplerate > 0 and info.frames > 0:
+                    start_frame = max(0, int(self.start_time * info.samplerate))
+                    stop_frame = min(info.frames, int(self.end_time * info.samplerate))
+                    if stop_frame > start_frame:
+                        data, sr = sf.read(
+                            self.existing_audio_path,
+                            start=start_frame,
+                            stop=stop_frame,
+                            dtype="float32",
+                        )
+                        if getattr(data, "ndim", 1) > 1:
+                            data = data.mean(axis=1)
+                        fd, tmp_wav = tempfile.mkstemp(prefix="capcap_range_", suffix=".wav")
+                        os.close(fd)
+                        sf.write(tmp_wav, data, sr)
+                        return tmp_wav, True
+            except Exception:
+                if tmp_wav:
+                    try:
+                        os.remove(tmp_wav)
+                    except OSError:
+                        pass
+
+        temp_audio = os.path.join(tempfile.gettempdir(), f"capcap_range_{uuid4().hex[:8]}.wav")
+        ffmpeg = bin_path("ffmpeg", "ffmpeg.exe")
+        if self.full_video:
+            cmd = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", self.video_path,
+                "-vn", "-ac", "1", "-ar", "16000", temp_audio,
+            ]
+        else:
+            cmd = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", str(self.start_time),
+                "-t", str(max(0.1, self.end_time - self.start_time)), "-i", self.video_path,
+                "-vn", "-ac", "1", "-ar", "16000", temp_audio,
+            ]
+        try:
+            subprocess.run(cmd, check=True, **subprocess_hidden_kwargs())
+        except Exception:
+            try:
+                os.remove(temp_audio)
+            except OSError:
+                pass
+            raise
+        return temp_audio, True
 
     def run(self):
         temp_audio = ""
+        delete_temp_audio = False
+        segments = []
         try:
+            if self.isInterruptionRequested():
+                self.completed.emit([], "canceled")
+                return
+
             engine = EngineRuntime()
             if self.engine_name == "ocr":
-                segments = engine.transcribe_video_ocr(
-                    self.video_path,
-                    region=self.ocr_region,
-                    fps=self.ocr_fps,
-                    start_seconds=self.start_time,
-                    end_seconds=self.end_time,
-                    language=self.language,
-                    ocr_backend=self.ocr_backend,
-                )
-            elif self.engine_name == "sensevoice":
-                import tempfile
-                temp_audio = os.path.join(tempfile.gettempdir(), f"capcap_range_{int(self.start_time * 1000)}_{int(self.end_time * 1000)}.wav")
-                ffmpeg = bin_path("ffmpeg", "ffmpeg.exe")
-                subprocess.run([
-                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", str(self.start_time),
-                    "-t", str(max(0.1, self.end_time - self.start_time)), "-i", self.video_path,
-                    "-vn", "-ac", "1", "-ar", "16000", temp_audio,
-                ], check=True, **subprocess_hidden_kwargs())
-                from runtime_paths import models_path
-                sensevoice_model_dir = models_path("sensevoice")
-                segments = engine.transcribe_audio_sensevoice(temp_audio, sensevoice_model_dir, language=self.language)
-            elif self.engine_name == "capcut":
-                import tempfile
-                temp_audio = os.path.join(tempfile.gettempdir(), f"capcap_range_{int(self.start_time * 1000)}_{int(self.end_time * 1000)}.wav")
-                ffmpeg = bin_path("ffmpeg", "ffmpeg.exe")
-                subprocess.run([
-                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", str(self.start_time),
-                    "-t", str(max(0.1, self.end_time - self.start_time)), "-i", self.video_path,
-                    "-vn", "-ac", "1", "-ar", "16000", temp_audio,
-                ], check=True, **subprocess_hidden_kwargs())
-                segments = engine.transcribe_audio_capcut(temp_audio, language=self.language)
-            else:
+                prev_ocr_quality = os.environ.get("OCR_QUALITY")
+                if self.ocr_quality:
+                    os.environ["OCR_QUALITY"] = self.ocr_quality
                 try:
-                    from asr_options import normalize_asr_options
-                except ImportError:
-                    from app.asr_options import normalize_asr_options
-                asr_options = normalize_asr_options(self.asr_options)
-                import tempfile
-                temp_audio = os.path.join(tempfile.gettempdir(), f"capcap_range_{int(self.start_time * 1000)}_{int(self.end_time * 1000)}.wav")
-                ffmpeg = bin_path("ffmpeg", "ffmpeg.exe")
-                subprocess.run([
-                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", str(self.start_time),
-                    "-t", str(max(0.1, self.end_time - self.start_time)), "-i", self.video_path,
-                    "-vn", "-ac", "1", "-ar", "16000", temp_audio,
-                ], check=True, **subprocess_hidden_kwargs())
-                segments = engine.transcribe_audio(
-                    temp_audio,
-                    self.model_path,
-                    language=self.language,
-                    asr_options=asr_options,
-                )
-            if temp_audio:
+                    def _on_ocr_prog(pct: int, msg: str = "", detail: str = ""):
+                        self.progress.emit(int(pct), str(detail or msg or "Running OCR..."))
+
+                    segments = engine.transcribe_video_ocr(
+                        self.video_path,
+                        region=self.ocr_region,
+                        fps=self.ocr_fps,
+                        start_seconds=None if self.full_video else self.start_time,
+                        end_seconds=None if self.full_video else self.end_time,
+                        language=self.language,
+                        ocr_backend=self.ocr_backend,
+                        on_progress=_on_ocr_prog,
+                    )
+                finally:
+                    if self.ocr_quality:
+                        if prev_ocr_quality is None:
+                            os.environ.pop("OCR_QUALITY", None)
+                        else:
+                            os.environ["OCR_QUALITY"] = prev_ocr_quality
+
+                if self.isInterruptionRequested():
+                    self.completed.emit([], "canceled")
+                    return
+            else:
+                self.progress.emit(10, "Preparing audio...")
+                work_audio, delete_temp_audio = self._prepare_audio_slice()
+                if delete_temp_audio:
+                    temp_audio = work_audio
+
+                if self.isInterruptionRequested():
+                    self.completed.emit([], "canceled")
+                    return
+
+                self.progress.emit(30, f"Transcribing with {self.engine_name}...")
+
+                def _on_audio_prog(pct: int, msg: str = ""):
+                    self.progress.emit(
+                        int(30 + (pct / 100.0) * 55),
+                        str(msg or f"{self.engine_name}..."),
+                    )
+
+                if self.engine_name == "sensevoice":
+                    from runtime_paths import models_path
+                    sensevoice_model_dir = models_path("sensevoice")
+                    segments = engine.transcribe_audio_sensevoice(
+                        work_audio,
+                        sensevoice_model_dir,
+                        language=self.language,
+                        on_progress=_on_audio_prog,
+                    )
+                elif self.engine_name == "capcut":
+                    segments = engine.transcribe_audio_capcut(
+                        work_audio,
+                        language=self.language,
+                        on_progress=_on_audio_prog,
+                    )
+                else:
+                    try:
+                        from asr_options import normalize_asr_options
+                    except ImportError:
+                        from app.asr_options import normalize_asr_options
+                    asr_options = normalize_asr_options(self.asr_options)
+                    segments = engine.transcribe_audio(
+                        work_audio,
+                        self.model_path,
+                        language=self.language,
+                        asr_options=asr_options,
+                        on_progress=_on_audio_prog,
+                    )
+
+                if self.isInterruptionRequested():
+                    self.completed.emit([], "canceled")
+                    return
+
+                self.progress.emit(85, "Aligning subtitle timing...")
                 from services.speech_timing import SpeechTiming
 
-                segments = SpeechTiming(temp_audio).align(segments)
-                for segment in segments:
-                    for item in (segment, *(segment.get("words") or [])):
-                        item["start"] = float(item.get("start", 0.0)) + self.start_time
-                        item["end"] = float(item.get("end", 0.0)) + self.start_time
-            self.completed.emit(list(segments or []), "")
+                segments = SpeechTiming(work_audio).align(segments)
+                if not self.full_video:
+                    for segment in segments:
+                        for item in (segment, *(segment.get("words") or [])):
+                            item["start"] = float(item.get("start", 0.0)) + self.start_time
+                            item["end"] = float(item.get("end", 0.0)) + self.start_time
+
+            source_tag = "ocr" if self.engine_name == "ocr" else "stt"
+            segments = list(segments or [])
+            for seg in segments:
+                if isinstance(seg, dict):
+                    seg.setdefault("source", source_tag)
+
+            self.progress.emit(100, "Complete.")
+            self.completed.emit(segments, "")
         except Exception as exc:
             self.completed.emit([], str(exc))
         finally:
-            if temp_audio:
-                try: os.remove(temp_audio)
-                except OSError: pass
+            if delete_temp_audio and temp_audio:
+                try:
+                    os.remove(temp_audio)
+                except OSError:
+                    pass
 
 
 class TranslationWorker(QThread):
@@ -1310,7 +1426,7 @@ class FinalExportWorker(QThread):
     finished = Signal(str, str)
     progress = Signal(int, str)
 
-    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None):
+    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None, strip_source_metadata: bool = False):
         super().__init__(parent)
         self.workspace_root = workspace_root
         self.video_path = video_path
@@ -1332,6 +1448,7 @@ class FinalExportWorker(QThread):
         self.project_temp_dir = project_temp_dir
         self.video_quality = video_quality
         self.audio_quality = audio_quality
+        self.strip_source_metadata = bool(strip_source_metadata)
 
     def run(self):
         try:
@@ -1362,6 +1479,7 @@ class FinalExportWorker(QThread):
                         "project_temp_dir": self.project_temp_dir,
                         "video_quality": self.video_quality,
                         "audio_quality": self.audio_quality,
+                        "strip_source_metadata": self.strip_source_metadata,
                     },
                     timeout=18000,
                 )
@@ -1391,6 +1509,7 @@ class FinalExportWorker(QThread):
                     on_progress=self.progress.emit,
                     video_quality=self.video_quality,
                     audio_quality=self.audio_quality,
+                    strip_source_metadata=self.strip_source_metadata,
                 )
                 self.finished.emit(output_path, "")
         except Exception as exc:

@@ -265,3 +265,68 @@ class ResultReviewUiTests(unittest.TestCase):
         track.visible = False
         snapshot = review.snapshot(full=True)
         self.assertNotIn(layer.id, [row["id"] for row in snapshot["layers"]])
+
+    def test_translation_completeness_and_untranslated_findings_navigate_persist_stale_and_clear(self):
+        gui = self.editor()
+        src_idx = gui.lang_whisper_combo.findData("en")
+        tgt_idx = gui.lang_target_combo.findData("vi")
+        self.assertGreaterEqual(src_idx, 0)
+        self.assertGreaterEqual(tgt_idx, 0)
+        gui.lang_whisper_combo.setCurrentIndex(src_idx)
+        gui.lang_target_combo.setCurrentIndex(tgt_idx)
+
+        gui.current_segments = [
+            dict(start=1.2, end=3.2, text="First English sentence."),
+            dict(start=4.0, end=8.0, text="This sentence was never translated at all."),
+        ]
+        gui.persist_transcription_project_data(gui.current_segments)
+        gui.current_translated_segments = [
+            dict(start=4.0, end=8.0, text="This sentence was never translated at all."),
+        ]
+        gui.apply_segments_to_timeline()
+
+        review = gui.result_review_controller
+        review.start()
+        self.finish(review)
+        review.open_details()
+        dialog = review.dialog
+
+        by_code = {issue["code"]: issue for issue in review.report["issues"]}
+        self.assertIn("missing_translation", by_code)
+        self.assertEqual(by_code["missing_translation"]["severity"], "attention")
+        self.assertEqual(by_code["missing_translation"]["target"]["kind"], "transcript")
+        self.assertIn("possible_untranslated", by_code)
+        self.assertEqual(by_code["possible_untranslated"]["severity"], "suggestion")
+
+        model_codes = [f["code"] for item in dialog.model.issues for f in item["findings"]]
+        self.assertIn("missing_translation", model_codes)
+        self.assertIn("possible_untranslated", model_codes)
+
+        missing_row = next(
+            row for row, item in enumerate(dialog.model.issues)
+            if any(f["code"] == "missing_translation" for f in item["findings"])
+        )
+        dialog.table.selectRow(missing_row)
+        self.assertEqual(dialog.selected()["target"]["kind"], "transcript")
+        with patch.object(gui, "set_position") as seek:
+            dialog.go_button.click()
+            seek.assert_called_with(1200)
+            review.navigate(dialog.selected())
+            seek.assert_called_with(1200)
+
+        gui.current_translated_segments = [
+            dict(start=1.2, end=3.2, text="Câu tiếng Anh đầu tiên."),
+            dict(start=4.0, end=8.0, text="Câu này đã được dịch hoàn chỉnh."),
+        ]
+        gui.apply_segments_to_timeline()
+        gui.persist_translation_project_data(gui.current_translated_segments)
+        self.assertTrue(review.timer.isActive())
+        review.check_stale()
+        self.assertTrue(review.stale)
+
+        review.start()
+        self.finish(review)
+        remaining_codes = {issue["code"] for issue in review.report["issues"]}
+        self.assertNotIn("missing_translation", remaining_codes)
+        self.assertNotIn("possible_untranslated", remaining_codes)
+        self.assertFalse(review.stale)

@@ -155,6 +155,58 @@ class SpeechResponseTests(ClockTests):
             with self.subTest(detail=detail):
                 self.assertNotIn("private", safe_detail(detail))
 
+    def test_chinese_and_auto_use_common_task_and_capcut_device_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audio = Path(directory) / "audio.wav"
+            audio.touch()
+            for language in ("zh", "zh-CN", "zh-TW", "auto"):
+                with self.subTest(language=language):
+                    self.assertEqual(stt._build_stt_device(language).aid, stt.DEFAULT_DEVICE["aid"])
+                    self.assertNotEqual(stt._build_stt_device(language).aid, "3704")
+                    with patch.object(stt, "_probe_duration_seconds", return_value=2), \
+                         patch.object(stt, "_direct_upload_credentials", return_value={}) as credentials, \
+                         patch.object(stt, "_recognize_chunk", return_value=[{"text": "ok", "start_time": 0, "end_time": 500}]):
+                        stt.transcribe_audio_capcut(str(audio), language=language)
+                    self.assertTrue(credentials.call_args.kwargs["common_task"])
+
+    def test_common_stt_handles_zh_and_omits_language_for_auto(self):
+        session_zh = self.session([self.created(), self.task(payload={"utterances": []})])
+        stt_common.query_common_stt(stt.DeviceConfig.from_dict(stt.DEFAULT_DEVICE), session_zh,
+                                    {"vid": "media", "md5": "checksum"}, 5000, "zh")
+        body_zh = json.loads(session_zh.post.call_args_list[0].kwargs["data"])
+        caption_zh = json.loads(body_zh["tasks"][0]["payload"])["cap_json"]
+        self.assertEqual(caption_zh["language"], "zh-CN")
+
+        session_auto = self.session([self.created()] + [self.task("processing")] * 2)
+        with self.assertRaisesRegex(TimeoutError, "language=auto"):
+            stt_common.query_common_stt(stt.DeviceConfig.from_dict(stt.DEFAULT_DEVICE), session_auto,
+                                        {"vid": "media", "md5": "checksum"}, 5000, "auto", timeout=2)
+        body_auto = json.loads(session_auto.post.call_args_list[0].kwargs["data"])
+        caption_auto = json.loads(body_auto["tasks"][0]["payload"])["cap_json"]
+        self.assertNotIn("language", caption_auto)
+
+    def test_common_stt_retries_rate_limit_3100_without_resubmitting_and_still_fails_other_errors(self):
+        session_ok = self.session([
+            self.created(),
+            {"ret": 3100, "errmsg": "task rate limit"},
+            self.task(payload={"utterances": [{"text": "你好"}]}),
+        ])
+        items = stt_common.query_common_stt(stt.DeviceConfig.from_dict(stt.DEFAULT_DEVICE), session_ok,
+                                            {"vid": "media", "md5": "checksum"}, 5000, "zh")
+        self.assertEqual(items, [{"text": "你好"}])
+        self.assertEqual(session_ok.post.call_count, 3)
+        self.assertEqual(sum("/common_task/new" in call.args[0] for call in session_ok.post.call_args_list), 1)
+        self.assertEqual(sum("/common_task/query" in call.args[0] for call in session_ok.post.call_args_list), 2)
+        self.assertGreaterEqual(self.now, 2.0)
+
+        self.now = 0.0
+        session_err = self.session([self.created(), {"ret": 1014, "errmsg": "system busy"}])
+        with self.assertRaisesRegex(RuntimeError, "ret=1014"):
+            stt_common.query_common_stt(stt.DeviceConfig.from_dict(stt.DEFAULT_DEVICE), session_err,
+                                        {"vid": "media", "md5": "checksum"}, 5000, "zh")
+        self.assertEqual(self.now, 0)
+        self.assertEqual(session_err.post.call_count, 2)
+
 
 class VoiceAndWordTests(unittest.TestCase):
     def test_common_upload_uses_service_domain_and_commits_media_vid_and_checksum(self):

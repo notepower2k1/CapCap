@@ -521,13 +521,13 @@ def test_ocr_readiness_offers_manual_labels_and_disables_empty_shared_rules(tmp_
     gui.current_segments = [dict(text="OCR text", start=0, end=1)]
     dialog = SeriesMemoryDialog(controller)
     dialog.selector.setCurrentIndex(dialog.selector.findData(series["id"]))
-    assert dialog.detection_button.isHidden()
+    assert not dialog.detection_button.isHidden()
 
     def inspect_message():
         from i18n import t
         box = APP.activeModalWidget()
         labels = {button.text(): button for button in box.buttons()}
-        assert t("Detect speakers for this episode") not in labels
+        assert t("Detect speakers for this episode") in labels
         assert not labels[t("Only terminology and shared rules")].isEnabled()
         labels[t("Edit speaker labels")].click()
 

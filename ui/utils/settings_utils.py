@@ -140,13 +140,13 @@ def save_user_settings(gui):
     s.setValue("audio_folder", gui.audio_folder_edit.text())
     s.setValue("srt_output_folder", gui.srt_output_folder_edit.text())
     s.setValue("voice_output_folder", gui.voice_output_folder_edit.text())
-    s.setValue("audio_source", gui.audio_source_edit.text())
     # Speaker diarization choices are intentionally session-local and not cached.
     s.remove("speaker_diarization")
     s.remove("speaker_diarization_num_speakers")
-    s.setValue("background_audio", gui.bg_music_edit.text())
-    s.setValue("mixed_audio", gui.mixed_audio_edit.text())
-    for key in ("use_existing_audio", "keep_audio", "keep_timeline"):
+    for key in (
+        "audio_source", "background_audio", "mixed_audio",
+        "use_existing_audio", "keep_audio", "keep_timeline",
+    ):
         s.remove(key)
     if hasattr(gui, "anchor_inspector_cb"):
         s.setValue("anchor_inspector", gui.anchor_inspector_cb.isChecked())
@@ -216,9 +216,8 @@ def load_user_settings(gui):
     gui.audio_folder_edit.setText(s.value("audio_folder", gui.audio_folder_edit.text()))
     gui.srt_output_folder_edit.setText(s.value("srt_output_folder", gui.srt_output_folder_edit.text()))
     gui.voice_output_folder_edit.setText(s.value("voice_output_folder", gui.voice_output_folder_edit.text()))
-    gui.audio_source_edit.setText(s.value("audio_source", gui.audio_source_edit.text()))
-    gui.bg_music_edit.setText(s.value("background_audio", gui.bg_music_edit.text()))
-    gui.mixed_audio_edit.setText(s.value("mixed_audio", gui.mixed_audio_edit.text()))
+    for key in ("audio_source", "background_audio", "mixed_audio"):
+        s.remove(key)
     for env_k, s_k, def_v in (
         ("CAPCUT_BACKEND", "capcut_backend", "web"),
         ("CAPCUT_PC_PATH", "capcut_pc_path", ""),

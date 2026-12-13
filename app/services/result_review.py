@@ -9,7 +9,7 @@ import re
 import shutil
 from app.voice_timing_status import voice_timing_status
 
-VERSION = 2
+VERSION = 3
 GROUPS = ("subtitles", "voice", "layers", "resources")
 DEFAULT_LIMITS = dict(min_duration=.6, max_cps=20., max_cjk_cps=12., critical_cps_factor=1.5,
                       overlap=.05, voice_speed=1.5,
@@ -17,7 +17,8 @@ DEFAULT_LIMITS = dict(min_duration=.6, max_cps=20., max_cjk_cps=12., critical_cp
 ATTENTION_CODES = {"invalid_timing", "past_end", "empty_text", "empty_track", "stale_voice",
                    "missing_voice", "voice_overlap", "voice_past_end", "off_canvas",
                    "invalid_layer_timing", "unused_layer", "empty_layer", "missing_file",
-                   "output_access", "disk_space", "text_overflow"}
+                   "output_access", "disk_space", "text_overflow",
+                   "missing_translation_track", "missing_translation", "empty_translation"}
 
 
 def fingerprint(snapshot):
@@ -38,13 +39,184 @@ def _number(value, default=0.):
         return default
 
 
+def _excerpt(text, limit=60):
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+
+
+def _base_lang(code):
+    return re.split(r"[-_]", str(code or "").strip().lower())[0] if code else ""
+
+
+_MARKER_RE = re.compile(
+    r"\[[^\]]+\]|\([^)]+\)|♪[^♪]*♪|https?://\S+|(?<!\w)[@#]\w+(?:[.-]\w+)*"
+)
+_LATIN_TARGETS = {
+    "vi", "en", "fr", "es", "de", "pt", "it", "id", "ms", "tl",
+    "nl", "pl", "tr", "sv", "no", "da", "fi", "cs", "ro", "hu",
+}
+_NON_LATIN_SCRIPTS = (
+    re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]"),  # CJK
+    re.compile(r"[\u3040-\u30ff]"),              # Kana
+    re.compile(r"[\uac00-\ud7af]"),              # Hangul
+    re.compile(r"[\u0400-\u04ff]"),              # Cyrillic
+    re.compile(r"[\u0e00-\u0e7f]"),              # Thai
+    re.compile(r"[\u0600-\u06ff]"),              # Arabic
+    re.compile(r"[\u0900-\u097f]"),              # Devanagari
+)
+_VI_DIACRITICS_RE = re.compile(
+    r"[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]"
+)
+
+
+def _is_suspicious_untranslated(src_text, tgt_text, src_lang="", tgt_lang=""):
+    src_str = str(src_text or "")
+    tgt_str = str(tgt_text or "")
+    src_base = _base_lang(src_lang)
+    tgt_base = _base_lang(tgt_lang)
+    if src_base and tgt_base and src_base != "auto" and src_base == tgt_base:
+        return False
+
+    for pattern in (r"\[untranslated\]", r"\buntranslated\b", r"\btodo\b"):
+        if re.search(pattern, tgt_str, re.IGNORECASE) and not re.search(pattern, src_str, re.IGNORECASE):
+            return True
+    if "???" in tgt_str and "???" not in src_str:
+        return True
+
+    src_clean = _MARKER_RE.sub(" ", src_str).strip()
+    tgt_clean = _MARKER_RE.sub(" ", tgt_str).strip()
+    alpha_count = sum(1 for ch in tgt_clean if ch.isalpha())
+    if alpha_count < 2:
+        return False
+
+    if tgt_base in _LATIN_TARGETS:
+        overlap_count = sum(
+            len(pat.findall(tgt_clean))
+            for pat in _NON_LATIN_SCRIPTS
+            if pat.search(src_clean)
+        )
+        if overlap_count >= 3 or (overlap_count >= 2 and overlap_count / max(1, alpha_count) >= 0.4):
+            return True
+
+    if tgt_base == "vi" and src_base != "vi" and _VI_DIACRITICS_RE.search(tgt_clean):
+        return False
+
+    src_norm = re.sub(r"[\W_]+", " ", src_clean.lower(), flags=re.UNICODE).strip()
+    tgt_norm = re.sub(r"[\W_]+", " ", tgt_clean.lower(), flags=re.UNICODE).strip()
+
+    raw_words = re.findall(r"[^\W\d_]{2,}", tgt_clean, flags=re.UNICODE)
+    if len(raw_words) < 4 or alpha_count < 18:
+        return False
+
+    tail_words = raw_words[1:]
+    if sum(1 for w in tail_words if w.islower()) / max(1, len(tail_words)) < 0.5:
+        return False
+
+    if src_norm == tgt_norm:
+        return True
+
+    src_words = set(re.findall(r"[^\W\d_]+", src_norm))
+    tgt_words = set(re.findall(r"[^\W\d_]+", tgt_norm))
+    union = src_words | tgt_words
+    jaccard = len(src_words & tgt_words) / len(union) if union else 0.0
+    length_ratio = len(tgt_norm) / max(1, len(src_norm))
+    return jaccard >= 0.85 and 0.85 <= length_ratio <= 1.15
+
+
+def _check_translation_completeness(snapshot, add, check, target_for):
+    transcript = snapshot.get("transcript")
+    if not isinstance(transcript, list) or not transcript or not snapshot.get("translation_expected", True):
+        return
+
+    non_empty = [
+        (t_idx, row, _number(row.get("start"), 0.0), _number(row.get("end"), 0.0), str(row.get("text", "")).strip())
+        for t_idx, row in enumerate(transcript)
+        if str(row.get("text", "")).strip()
+    ]
+    if not non_empty:
+        return
+
+    if snapshot.get("has_translation") is False:
+        first_idx, _, first_start, _, _ = non_empty[0]
+        add(
+            "subtitles",
+            "missing_translation_track",
+            "Translation is missing",
+            "{count} transcript cue(s) have no translation yet.",
+            dict(kind="transcript", index=first_idx, start=first_start),
+            count=len(non_empty),
+        )
+        return
+
+    primary = snapshot.get("primary", [])
+    primary_cues = [
+        (p_idx, p_row, _number(p_row.get("start"), -1.0), _number(p_row.get("end"), -1.0), str(p_row.get("text", "")).strip())
+        for p_idx, p_row in enumerate(primary)
+    ]
+    seen_empty = set()
+    seen_untranslated = set()
+    src_lang = snapshot.get("source_language", "")
+    tgt_lang = snapshot.get("target_language", "")
+
+    for t_idx, t_row, t_start, t_end, t_text in non_empty:
+        check()
+        matched = [
+            p for p in primary_cues
+            if (min(t_end, p[3]) - max(t_start, p[2]) > 0.02)
+            or ((t_end <= t_start or p[3] <= p[2]) and abs(p[2] - t_start) <= 0.15)
+        ]
+        if not matched and len(transcript) == len(primary) and t_idx < len(primary_cues):
+            candidate = primary_cues[t_idx]
+            if abs(candidate[2] - t_start) <= 0.5:
+                matched = [candidate]
+
+        if not matched:
+            add(
+                "subtitles",
+                "missing_translation",
+                "Subtitle cue is missing from translation",
+                'Transcript #{cue} has no matching translated subtitle: "{excerpt}"',
+                dict(kind="transcript", index=t_idx, start=t_start),
+                cue=t_idx + 1,
+                excerpt=_excerpt(t_text),
+            )
+            continue
+
+        combined_tgt = " ".join(p_text for _, _, _, _, p_text in matched if p_text).strip()
+        p_idx, p_row, _, _, _ = matched[0]
+        if not combined_tgt:
+            if p_idx not in seen_empty:
+                seen_empty.add(p_idx)
+                add(
+                    "subtitles",
+                    "empty_translation",
+                    "Translated subtitle is empty",
+                    'Transcript #{cue} has source text, but the translation is empty: "{excerpt}"',
+                    target_for(p_row, "primary", p_idx),
+                    cue=t_idx + 1,
+                    excerpt=_excerpt(t_text),
+                )
+        elif p_idx not in seen_untranslated and _is_suspicious_untranslated(t_text, combined_tgt, src_lang, tgt_lang):
+            seen_untranslated.add(p_idx)
+            add(
+                "subtitles",
+                "possible_untranslated",
+                "Subtitle may still be untranslated",
+                'Translation closely matches transcript #{cue} or retains source-script text ("{excerpt}"). Proper nouns, numbers, and technical terms can be kept intentionally.',
+                target_for(p_row, "primary", p_idx),
+                severity="suggestion",
+                cue=t_idx + 1,
+                excerpt=_excerpt(t_text),
+            )
+
+
 def group_issues(issues):
     """One navigable item per cue/layer, with every finding retained."""
     groups = {}
     for issue in issues:
         target = issue.get("target", {})
         kind = target.get("kind")
-        if kind in {"primary", "secondary"}:
+        if kind in {"primary", "secondary", "transcript"}:
             key = (kind, target.get("index"))
         elif kind == "layer":
             key = (kind, target.get("id"))
@@ -146,6 +318,7 @@ def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False, m
                 add("subtitles", "overlap", "Subtitles overlap on the same track",
                     "Overlap of about {seconds:.2f}s. This can be intentional.", target, seconds=min(end, previous_end)-start)
             previous_end = max(previous_end, end)
+    _check_translation_completeness(snapshot, add, check, target_for)
     tick("subtitles", total, total)
 
     rows = snapshot.get("primary", []) if snapshot.get("tts_enabled") else []

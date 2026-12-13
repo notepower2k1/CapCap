@@ -29,6 +29,10 @@ def location(issue):
         name = t("Main subtitles" if target["kind"] == "primary" else "Secondary subtitles")
         if "index" in target:
             name += f" #{target['index']+1}"
+    elif target.get("kind") == "transcript":
+        name = t("Transcript")
+        if "index" in target:
+            name += f" #{target['index']+1}"
     else:
         name = target.get("name") or t(CATEGORIES[issue["category"]])
     if "start" in target:

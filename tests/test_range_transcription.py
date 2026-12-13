@@ -1,7 +1,13 @@
 import os
 import sys
+import tempfile
+import threading
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import numpy as np
+import soundfile as sf
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 APP_DIR = os.path.join(PROJECT_ROOT, "app")
@@ -144,6 +150,192 @@ class TestAlternateRangeTranscriptionWorker(unittest.TestCase):
         self.assertEqual(results[0][0][0]["words"], [{"text": "CapCut", "start": 12.5, "end": 13.2},
                          {"text": "text", "start": 13.2, "end": 14.0}])
         self.assertAlmostEqual(results[0][0][0]["end"], 14.0)
+
+    @patch("worker_adapters.processing_workers.EngineRuntime")
+    @patch("worker_adapters.processing_workers.subprocess.run")
+    def test_full_video_reuses_existing_audio_without_ffmpeg(self, mock_subprocess, mock_engine_cls):
+        mock_engine = MagicMock()
+        mock_engine_cls.return_value = mock_engine
+        mock_engine.transcribe_audio.return_value = [
+            {"start": 0.2, "end": 0.8, "text": "Full video cue"},
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav = Path(tmpdir) / "existing.wav"
+            sf.write(str(wav), np.zeros(16000, dtype=np.float32), 16000)
+
+            worker = AlternateRangeTranscriptionWorker(
+                "video.mp4",
+                0.0,
+                0.0,
+                "whisper",
+                "small",
+                "en",
+                existing_audio_path=str(wav),
+                full_video=True,
+            )
+            results = []
+            worker.completed.connect(lambda segs, err: results.append((segs, err)))
+            worker.run()
+
+            mock_subprocess.assert_not_called()
+            mock_engine.transcribe_audio.assert_called_once()
+            self.assertEqual(mock_engine.transcribe_audio.call_args.args[0], str(wav))
+            self.assertEqual(len(results), 1)
+            segs, err = results[0]
+            self.assertEqual(err, "")
+            self.assertEqual(len(segs), 1)
+            self.assertAlmostEqual(segs[0]["start"], 0.2)
+            self.assertAlmostEqual(segs[0]["end"], 0.8)
+            self.assertEqual(segs[0]["source"], "stt")
+            self.assertTrue(wav.is_file())
+
+    @patch("worker_adapters.processing_workers.EngineRuntime")
+    @patch("worker_adapters.processing_workers.subprocess.run")
+    def test_range_mode_slices_existing_wav_with_soundfile_without_ffmpeg(self, mock_subprocess, mock_engine_cls):
+        captured = {}
+
+        def _fake_transcribe(audio_path, *args, **kwargs):
+            info = sf.info(audio_path)
+            captured["slice_path"] = audio_path
+            captured["duration"] = info.duration
+            captured["samplerate"] = info.samplerate
+            return [
+                {
+                    "start": 0.1,
+                    "end": 0.7,
+                    "text": "Sliced cue",
+                    "words": [
+                        {"text": "Sliced", "start": 0.1, "end": 0.4},
+                        {"text": "cue", "start": 0.4, "end": 0.7},
+                    ],
+                }
+            ]
+
+        mock_engine = MagicMock()
+        mock_engine_cls.return_value = mock_engine
+        mock_engine.transcribe_audio.side_effect = _fake_transcribe
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav = Path(tmpdir) / "source.wav"
+            sf.write(str(wav), np.zeros(int(2.5 * 16000), dtype=np.float32), 16000)
+
+            worker = AlternateRangeTranscriptionWorker(
+                "video.mp4",
+                0.5,
+                1.5,
+                "whisper",
+                "small",
+                "en",
+                existing_audio_path=str(wav),
+                full_video=False,
+            )
+            results = []
+            worker.completed.connect(lambda segs, err: results.append((segs, err)))
+            worker.run()
+
+            mock_subprocess.assert_not_called()
+            mock_engine.transcribe_audio.assert_called_once()
+            self.assertNotEqual(captured["slice_path"], str(wav))
+            self.assertEqual(captured["samplerate"], 16000)
+            self.assertAlmostEqual(captured["duration"], 1.0, places=2)
+
+            self.assertEqual(len(results), 1)
+            segs, err = results[0]
+            self.assertEqual(err, "")
+            self.assertAlmostEqual(segs[0]["start"], 0.6)
+            self.assertAlmostEqual(segs[0]["end"], 1.2)
+            self.assertAlmostEqual(segs[0]["words"][0]["start"], 0.6)
+            self.assertAlmostEqual(segs[0]["words"][0]["end"], 0.9)
+            self.assertAlmostEqual(segs[0]["words"][1]["start"], 0.9)
+            self.assertAlmostEqual(segs[0]["words"][1]["end"], 1.2)
+
+            self.assertTrue(wav.is_file())
+            self.assertFalse(os.path.exists(captured["slice_path"]))
+
+    @patch("worker_adapters.processing_workers.EngineRuntime")
+    @patch("worker_adapters.processing_workers.subprocess.run")
+    def test_cooperative_cancel_emits_canceled(self, mock_subprocess, mock_engine_cls):
+        # 1) Immediate pre-run cancellation check
+        worker = AlternateRangeTranscriptionWorker(
+            "video.mp4", 0.0, 0.0, "whisper", "small", "en", full_video=True
+        )
+        results = []
+        worker.completed.connect(lambda segs, err: results.append((segs, err)))
+        with patch.object(worker, "isInterruptionRequested", return_value=True):
+            worker.requestInterruption()
+            worker.run()
+
+        self.assertEqual(results, [([], "canceled")])
+        mock_engine_cls.assert_not_called()
+        mock_subprocess.assert_not_called()
+
+        # 2) Real QThread cooperative cancellation during transcription
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav = Path(tmpdir) / "audio.wav"
+            sf.write(str(wav), np.zeros(16000, dtype=np.float32), 16000)
+
+            threaded_worker = AlternateRangeTranscriptionWorker(
+                "video.mp4",
+                0.0,
+                0.0,
+                "whisper",
+                "small",
+                "en",
+                existing_audio_path=str(wav),
+                full_video=True,
+            )
+            started = threading.Event()
+
+            def _cancel_in_flight(*args, **kwargs):
+                started.set()
+                threaded_worker.requestInterruption()
+                return [{"start": 0.1, "end": 0.5, "text": "ignored"}]
+
+            mock_engine = MagicMock()
+            mock_engine_cls.return_value = mock_engine
+            mock_engine.transcribe_audio.side_effect = _cancel_in_flight
+
+            thread_results = []
+            threaded_worker.completed.connect(lambda segs, err: thread_results.append((segs, err)))
+            threaded_worker.start()
+            self.assertTrue(started.wait(timeout=3.0))
+            self.assertTrue(threaded_worker.wait(5000))
+            app.processEvents()
+
+            self.assertEqual(thread_results, [([], "canceled")])
+            mock_subprocess.assert_not_called()
+
+    @patch("worker_adapters.processing_workers.EngineRuntime")
+    def test_ocr_quality_env_restored_after_ocr(self, mock_engine_cls):
+        seen_quality = []
+
+        def _fake_ocr(*args, **kwargs):
+            seen_quality.append(os.environ.get("OCR_QUALITY"))
+            return [{"start": 0.0, "end": 1.0, "text": "OCR line"}]
+
+        mock_engine = MagicMock()
+        mock_engine_cls.return_value = mock_engine
+        mock_engine.transcribe_video_ocr.side_effect = _fake_ocr
+
+        with patch.dict(os.environ, {"OCR_QUALITY": "standard"}, clear=False):
+            worker = AlternateRangeTranscriptionWorker(
+                "video.mp4",
+                0.0,
+                0.0,
+                "ocr",
+                ocr_quality="fast",
+                full_video=True,
+            )
+            results = []
+            worker.completed.connect(lambda segs, err: results.append((segs, err)))
+            worker.run()
+
+            self.assertEqual(seen_quality, ["fast"])
+            self.assertEqual(os.environ.get("OCR_QUALITY"), "standard")
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0][1], "")
+            self.assertEqual(results[0][0][0]["source"], "ocr")
 
 
 class TestOcrProcessorBackendSelection(unittest.TestCase):

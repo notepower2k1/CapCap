@@ -489,6 +489,17 @@ def build_start_group(gui, left_layout):
     gui.subtitle_presentation_card = presentation_card
     language_layout.addWidget(presentation_card)
 
+    hybrid_card, hybrid_layout = _section_card()
+    hybrid_layout.addWidget(_section_title("Hybrid OCR + STT"))
+    hybrid_hint = QLabel(t("Compare OCR and speech recognition side by side to recover missed dialogue and filter out on-screen text."))
+    hybrid_hint.setObjectName("helperLabel")
+    hybrid_hint.setWordWrap(True)
+    hybrid_layout.addWidget(hybrid_hint)
+    gui.hybrid_compare_btn = QPushButton(t("Compare OCR + STT"))
+    gui.hybrid_compare_btn.clicked.connect(lambda: gui.open_hybrid_transcript_dialog())
+    hybrid_layout.addWidget(gui.hybrid_compare_btn)
+    language_layout.addWidget(hybrid_card)
+
     gui.voice_section_card = gui.workflow_page_containers["voice"]
     gui.voice_engine_combo = QComboBox()
     gui.voice_engine_combo.addItem("Piper Voice", "piper")

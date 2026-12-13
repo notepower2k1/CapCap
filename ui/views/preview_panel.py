@@ -193,9 +193,25 @@ class OcrRegionOverlay(QWidget):
                     view.destroyed.connect(self._on_target_view_destroyed)
                 except Exception:
                     pass
-            if view.window():
-                self._main_window = view.window()
-                self._main_window.installEventFilter(self)
+            self._resolve_main_window()
+
+    def _resolve_main_window(self):
+        view = getattr(self, "_target_view", None)
+        if view is not None and _is_valid_qobject(view):
+            win = view.window()
+            if win is not None and win is not self._main_window:
+                old = self._main_window
+                if old is not None and _is_valid_qobject(old):
+                    try:
+                        old.removeEventFilter(self)
+                    except Exception:
+                        pass
+                self._main_window = win
+                try:
+                    win.installEventFilter(self)
+                except Exception:
+                    pass
+        return self._main_window
 
     def _on_target_view_destroyed(self):
         self._target_view = None
@@ -221,7 +237,7 @@ class OcrRegionOverlay(QWidget):
         self.update()
 
     def _update_button(self):
-        w = self._main_window
+        w = self._resolve_main_window()
         if w is None:
             return
         btn = getattr(w, "ocr_region_btn", None)
@@ -242,9 +258,7 @@ class OcrRegionOverlay(QWidget):
     def _is_suppressed(self) -> bool:
         if getattr(self, "_suppressed", False):
             return True
-        w = self._main_window
-        if w is None and self._target_view is not None:
-            w = self._target_view.window()
+        w = self._resolve_main_window()
         if w is not None:
             if bool(getattr(w, "_suspend_ocr_overlay", False)):
                 return True
@@ -279,13 +293,12 @@ class OcrRegionOverlay(QWidget):
     def _is_requested_visible(self) -> bool:
         if self._is_suppressed():
             return False
-        w = self._main_window
-        if w is None and self._target_view is not None:
-            w = self._target_view.window()
-            if w is not None:
-                self._main_window = w
-                self._main_window.installEventFilter(self)
-        if w is not None and not bool(getattr(w, "_ocr_overlay_visible", True)):
+        w = self._resolve_main_window()
+        if (
+            w is not None
+            and not bool(getattr(w, "_ocr_overlay_visible", False))
+            and not bool(getattr(w, "_alternate_ocr_range_pending", None))
+        ):
             return False
         if hasattr(self, "_requested_visible"):
             return bool(self._requested_visible)
@@ -335,16 +348,8 @@ class OcrRegionOverlay(QWidget):
         if app is not None and (app.activePopupWidget() is not None or app.activeModalWidget() is not None):
             self.hide()
             return
-        if self._main_window is None and self._target_view.window() is not None:
-            self._main_window = self._target_view.window()
-            self._main_window.installEventFilter(self)
+        self._resolve_main_window()
         if self._is_suppressed() or not self._is_requested_visible():
-            self.hide()
-            return
-        cpu_mode = os.getenv("CAPCAP_DEVICE", "cuda").strip().lower() == "cpu"
-        engine = os.getenv("TRANSCRIPTION_ENGINE", "sensevoice" if cpu_mode else "whisper").strip().lower()
-        alternate_ocr_active = bool(getattr(self._main_window, "_alternate_ocr_range_pending", None))
-        if engine != "ocr" and not alternate_ocr_active:
             self.hide()
             return
         self._load_rect()
@@ -1297,6 +1302,7 @@ def build_preview_panel(gui):
     gui.blur_add_btn = QPushButton()
     gui.ocr_region_btn = QPushButton()
     gui.ocr_region_btn.setCheckable(True)
+    gui.ocr_region_btn.setChecked(False)
     gui.ocr_translator_btn = QPushButton("OCR Translate")
     gui.ocr_translator_btn.setCheckable(True)
     _set_preview_icon_button(gui.play_btn, os.path.join(icons_dir, "play.svg"), "Play or pause preview")
@@ -1315,7 +1321,6 @@ def build_preview_panel(gui):
     gui.ocr_region_btn.setToolTip(t("Show or hide OCR region. Right-click to detect again."))
     gui.ocr_region_btn.setFixedSize(38, 38)
     gui.ocr_region_btn.setStyleSheet("QPushButton { color: #6ee7d6; font-weight: bold; font-size: 10px; padding: 0; }")
-    gui.ocr_region_btn.hide()
     gui.ocr_translator_btn.setFixedSize(92, 38)
     gui.ocr_translator_btn.setToolTip("Capture and translate visual text from the current video frame")
     gui.ocr_translator_btn.setStyleSheet(

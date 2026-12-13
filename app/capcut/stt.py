@@ -89,8 +89,14 @@ def _probe_duration_seconds(media_path: str) -> float:
     return 0.0
 
 
+def _use_common_task(language="auto") -> bool:
+    """Route all languages (including zh/auto) through CapCut's common_task ASR flow."""
+    normalize_language(language)
+    return True
+
+
 def _build_stt_device(language="auto") -> DeviceConfig:
-    if normalize_language(language).split("-")[0] not in {"auto", "zh"}:
+    if _use_common_task(language):
         values = dict(DEFAULT_DEVICE)
         if get_capcut_backend() == "pc":
             values.update(device_platform="windows", device_type="pc", device_brand="pc", channel="capcutpc_0", os_version=platform.version())
@@ -322,6 +328,9 @@ def _is_transient_stt_error(exc):
     if isinstance(exc, requests.HTTPError):
         response = exc.response
         return response is not None and response.status_code in {408, 429, 500, 502, 503, 504}
+    if isinstance(exc, RuntimeError):
+        text = str(exc).lower()
+        return "ret=3100" in text or "rate limit" in text
     return isinstance(exc, (TimeoutError, requests.Timeout, requests.ConnectionError))
 
 
@@ -329,7 +338,7 @@ def _recognize_chunk(audio_path, temp_dir, label, device, session, creds, start,
     print(f"[CapCut STT] Chunk start chunk={label} start={start:.2f}s duration={duration:.2f}s", flush=True)
     chunk_file = Path(temp_dir) / f"{label}.mp3"
     _extract_chunk_mp3(audio_path, str(chunk_file), start, duration)
-    common_task = normalize_language(language).split("-")[0] not in {"auto", "zh"}
+    common_task = _use_common_task(language)
     for attempt in range(1, 3):
         try:
             print(f"[CapCut STT] Uploading chunk={label} attempt={attempt}/2 duration={duration:.2f}s", flush=True)
@@ -656,7 +665,7 @@ def transcribe_audio_capcut(
     _emit_progress(on_progress, 5, "CapCut STT: Connecting to cloud...", "[CapCut STT Progress] Connecting (5%)")
 
     language = normalize_language(language)
-    common_task = language.split("-")[0] not in {"auto", "zh"}
+    common_task = _use_common_task(language)
     print(f"[CapCut STT] language={language} flow={'common_task' if common_task else 'direct'}", flush=True)
     base_device = _build_stt_device(language)
     session = create_capcut_session(base_device.to_dict())

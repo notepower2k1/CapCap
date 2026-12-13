@@ -5,7 +5,14 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from services.subtitle_region import Line, choose_region, detect_region, frame_lines, sample_batches
+from services.subtitle_region import (
+    Line,
+    choose_region,
+    clamp_region_to_letterbox,
+    detect_region,
+    frame_lines,
+    sample_batches,
+)
 
 
 def test_sample_ends_before_early_exit_and_keep_midpoints():
@@ -64,3 +71,74 @@ def test_sampling_bounded_releases_capture_and_skips_recognition():
         assert detect_region("fixture", lambda: True) is None
         assert cap.release.call_count == 2
         assert cap.read.call_count == 20
+
+
+def test_clamp_bottom_letterbox_prevents_bright_scene_bleed():
+    H = 536
+    bar_start = int(round(0.91 * H))
+    row_luma = np.full(H, 55.0, dtype=np.float64)
+    row_luma[bar_start:] = 2.0
+    region = (0.1, 0.8907, 0.8, 0.0943)  # bottom = 0.9850
+    clamped = clamp_region_to_letterbox(region, raw_top=0.9160, raw_bottom=0.9600, row_luma=row_luma)
+    x, top, w, reg_h = clamped
+    assert (x, w) == (0.1, 0.8)
+    assert 0.91 <= top <= 0.9160
+    assert round(top + reg_h, 4) == 0.9850
+
+
+def test_clamp_top_letterbox_prevents_bright_scene_bleed():
+    H = 540
+    bar_end = int(0.12 * H) + 1
+    row_luma = np.full(H, 60.0, dtype=np.float64)
+    row_luma[:bar_end] = 2.0
+    region = (0.1, 0.016, 0.8, 0.124)  # bottom = 0.140
+    clamped = clamp_region_to_letterbox(region, raw_top=0.04, raw_bottom=0.10, row_luma=row_luma)
+    x, top, w, reg_h = clamped
+    assert (x, top, w) == (0.1, 0.016, 0.8)
+    assert 0.10 <= round(top + reg_h, 4) <= 0.12
+
+
+def test_clamp_uniform_non_letterbox_unchanged():
+    region = (0.1, 0.81, 0.8, 0.09)
+    bright = np.full(540, 55.0, dtype=np.float64)
+    dark = np.full(540, 5.0, dtype=np.float64)
+    assert clamp_region_to_letterbox(region, raw_top=0.83, raw_bottom=0.88, row_luma=bright) == region
+    assert clamp_region_to_letterbox(region, raw_top=0.83, raw_bottom=0.88, row_luma=dark) == region
+
+
+def test_detect_region_clamps_letterbox_padding_end_to_end():
+    import cv2
+
+    cap, engine = MagicMock(), MagicMock()
+    cap.get.side_effect = lambda prop: 200 if prop == cv2.CAP_PROP_FRAME_COUNT else 30.0
+    frame = np.full((576, 1032, 3), 55, dtype=np.uint8)
+    frame[524:, :] = 2  # letterbox bar starts at 524/576 = 0.9097
+    cap.read.return_value = True, frame
+
+    widths = [180, 320, 240, 410, 290, 360, 210, 390, 260, 340]
+    call_idx = {"i": 0}
+
+    def fake_text_det(image):
+        h, w = image.shape[:2]  # resized to (536, 960)
+        width = widths[call_idx["i"] % len(widths)]
+        call_idx["i"] += 1
+        x1 = (w - width) / 2
+        x2 = (w + width) / 2
+        y1 = 0.9160 * h
+        y2 = 0.9580 * h
+        result = MagicMock()
+        result.boxes = [np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)]
+        return result
+
+    engine.text_det.side_effect = fake_text_det
+    with patch("ocr_processor._open_video", return_value=cap), patch(
+            "ocr_processor._load_ocr_engine", return_value=engine), patch(
+            "services.subtitle_region.clamp_region_to_letterbox",
+            wraps=clamp_region_to_letterbox) as spy_clamp:
+        region = detect_region("fixture")
+    spy_clamp.assert_called_once()
+    assert region is not None
+    _, top, _, reg_h = region
+    assert 0.9097 <= top <= 0.9160
+    assert round(top + reg_h, 4) == round(0.9580 + (0.9580 - 0.9160) * 0.4, 4)
+    cap.release.assert_called_once()

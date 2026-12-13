@@ -2799,6 +2799,155 @@ class TestRuntimeBugfixes(unittest.TestCase):
         # Ensure set_setting was NOT called - layout mode is not cached into project.json
         proj.set_setting.assert_not_called()
 
+    def test_project_audio_paths_are_not_persisted_or_restored_from_global_qsettings(self):
+        from unittest.mock import MagicMock
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QComboBox, QLineEdit, QCheckBox, QRadioButton
+        from ui.utils.settings_utils import save_user_settings, load_user_settings
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ini_path = os.path.join(tmp_dir, "test_audio_bleed_settings.ini")
+            video_file = Path(tmp_dir) / "sample_video.mp4"
+            video_file.write_bytes(b"mp4")
+            settings = QSettings(ini_path, QSettings.IniFormat)
+
+            class MockGUI:
+                pass
+
+            gui = MockGUI()
+            gui.settings = settings
+            gui.output_mode_combo = QComboBox()
+            gui.output_mode_combo.addItem("Vietnamese subtitles + voice")
+            gui.lang_whisper_combo = QComboBox()
+            gui.final_output_folder_edit = QLineEdit("C:/out")
+            gui.audio_folder_edit = QLineEdit("C:/audio")
+            gui.srt_output_folder_edit = QLineEdit("C:/srt")
+            gui.voice_output_folder_edit = QLineEdit("C:/voice")
+            gui.audio_source_edit = QLineEdit("C:/proj_a/source/extracted_audio.wav")
+            gui.bg_music_edit = QLineEdit("C:/proj_a/bg.wav")
+            gui.mixed_audio_edit = QLineEdit("C:/proj_a/mixed.wav")
+            gui.video_path_edit = QLineEdit(str(video_file))
+            gui.auto_preview_frame_cb = QCheckBox()
+            gui.keep_timeline_cb = QCheckBox()
+            gui.use_generated_audio_radio = QRadioButton()
+            gui.use_existing_audio_radio = QRadioButton()
+            gui.on_advanced_toggled = MagicMock()
+            gui.on_audio_source_mode_changed = MagicMock()
+            gui.on_subtitle_preset_changed = MagicMock()
+            gui.update_subtitle_preview_style = MagicMock()
+            gui.on_output_mode_changed = MagicMock()
+            gui.refresh_ui_state = MagicMock()
+
+            save_user_settings(gui)
+            for key in ("audio_source", "background_audio", "mixed_audio"):
+                self.assertFalse(settings.contains(key), f"{key} should not be persisted in global QSettings")
+
+            settings.setValue("audio_source", "C:/legacy/extracted_audio.wav")
+            settings.setValue("background_audio", "C:/legacy/bg.wav")
+            settings.setValue("mixed_audio", "C:/legacy/mixed.wav")
+            settings.sync()
+
+            gui.audio_source_edit.clear()
+            gui.bg_music_edit.clear()
+            gui.mixed_audio_edit.clear()
+
+            load_user_settings(gui)
+
+            self.assertEqual(gui.audio_source_edit.text(), "")
+            self.assertEqual(gui.bg_music_edit.text(), "")
+            self.assertEqual(gui.mixed_audio_edit.text(), "")
+            for key in ("audio_source", "background_audio", "mixed_audio"):
+                self.assertFalse(settings.contains(key), f"legacy {key} should be removed from global QSettings")
+
+    def test_resolve_preview_original_audio_rejects_other_project_audio_and_falls_back_to_source_video(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from ui.main_window import VideoTranslatorGUI
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            projects = tmp_path / "projects"
+            proj_a_source = projects / "proj_a" / "source"
+            proj_a_source.mkdir(parents=True)
+            other_audio = proj_a_source / "extracted_audio.wav"
+            other_audio.write_bytes(b"RIFF")
+
+            proj_b = projects / "proj_b"
+            proj_b.mkdir(parents=True)
+            video_b = tmp_path / "video_b.mp4"
+            video_b.write_bytes(b"mp4")
+
+            gui = MagicMock()
+            gui.workspace_root = str(tmp_path)
+            gui.project_service = SimpleNamespace(projects_root=str(projects))
+            gui.current_project_state = SimpleNamespace(project_root=str(proj_b), artifacts={})
+            gui.processed_artifacts = {}
+            gui.last_extracted_audio = ""
+            gui.get_project_temp_path = lambda *parts: ""
+            gui.audio_source_edit.text.return_value = str(other_audio)
+            gui._resolve_preview_original_video_path.return_value = str(video_b)
+            gui._normalize_local_file_path.side_effect = (
+                lambda p: VideoTranslatorGUI._normalize_local_file_path(gui, p)
+            )
+            gui._is_path_from_other_project.side_effect = (
+                lambda c: VideoTranslatorGUI._is_path_from_other_project(gui, c)
+            )
+
+            resolved = VideoTranslatorGUI._resolve_preview_original_audio_path(gui)
+            self.assertEqual(resolved, str(video_b))
+
+    def test_load_video_project_runs_deferred_startup_stage1_before_project_context(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from PySide6.QtCore import QTimer
+        from ui.main_window import VideoTranslatorGUI
+
+        call_log = []
+        gui = MagicMock()
+        gui.performance_mode = False
+        gui._media_backend_ready = True
+        gui._loading_overlay.isVisible.return_value = False
+        gui.video_view.video_source_width = 1920
+        gui.video_view.video_source_height = 1080
+        gui.project_service.projects_root = "."
+        gui.project_service._build_project_id.return_value = "not-a-saved-project"
+        gui.ensure_current_project.return_value = SimpleNamespace(
+            settings={}, set_setting=MagicMock(),
+        )
+        gui._run_deferred_startup_stage1.side_effect = lambda: call_log.append("stage1")
+        gui.load_project_context.side_effect = lambda _state: call_log.append("context")
+
+        with patch.object(QTimer, "singleShot", side_effect=lambda *_args: None), \
+                patch("views.launcher.LauncherWindow.add_recent"):
+            VideoTranslatorGUI.load_video_project(gui, "video.mp4")
+
+        self.assertIn("stage1", call_log)
+        self.assertIn("context", call_log)
+        self.assertLess(call_log.index("stage1"), call_log.index("context"))
+
+    def test_drop_event_and_browse_video_delegate_to_load_video_project(self):
+        from unittest.mock import MagicMock, patch
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWidgets import QFileDialog
+        from ui.main_window import VideoTranslatorGUI
+        from ui.utils.media_utils import browse_video
+
+        gui = MagicMock()
+        event = MagicMock()
+        mime_data = MagicMock()
+        mime_data.hasUrls.return_value = True
+        mime_data.urls.return_value = [QUrl.fromLocalFile("C:/videos/demo.mp4")]
+        event.mimeData.return_value = mime_data
+
+        VideoTranslatorGUI.dropEvent(gui, event)
+        gui.load_video_project.assert_called_once_with("C:/videos/demo.mp4")
+        event.acceptProposedAction.assert_called_once_with()
+
+        gui2 = MagicMock()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=("C:/videos/demo2.mp4", "")):
+            browse_video(gui2)
+        gui2.load_video_project.assert_called_once_with("C:/videos/demo2.mp4")
+
 
 if __name__ == "__main__":
     unittest.main()
