@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+for directory in (ROOT, ROOT / "app"):
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
 from app.services.result_review import (
     ATTENTION_CODES,
     VERSION,

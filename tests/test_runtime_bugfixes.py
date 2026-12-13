@@ -541,6 +541,8 @@ class TestRuntimeBugfixes(unittest.TestCase):
         mock_gui.video_view = MagicMock()
         mock_gui._logo_overlay_track = "existing_track"
         mock_gui._logo_overlay_layer = "existing_layer"
+        from PySide6.QtWidgets import QComboBox
+        mock_gui.export_audio_quality_combo = QComboBox()
         mock_state = MagicMock()
         mock_state.settings = {}
         mock_gui.project_bridge.load_context.return_value = {
@@ -973,6 +975,7 @@ class TestRuntimeBugfixes(unittest.TestCase):
             }
         ]
         gui.last_voice_vi_path = ""
+        gui.timeline = MagicMock()
         editor = MagicMock()
         editor.toPlainText.return_value = "New translated text"
 
@@ -1232,8 +1235,9 @@ class TestRuntimeBugfixes(unittest.TestCase):
             self.assertEqual(gui.output_ratio_combo.currentData(), "16:9")
             self.assertEqual(gui.output_scale_mode_combo.currentData(), "fill")
             self.assertEqual(gui.audio_handling_combo.currentData(), "clean")
-            self.assertFalse(gui.speaker_diarization_cb.isChecked())
-            self.assertEqual(gui.speaker_diarization_speakers_combo.currentData(), -1)
+            # Global preferences must leave the project's analysis choice intact.
+            self.assertTrue(gui.speaker_diarization_cb.isChecked())
+            self.assertEqual(gui.speaker_diarization_speakers_combo.currentData(), 2)
 
     def test_canvas_and_audio_handling_settings_persistence(self):
         from unittest.mock import MagicMock
@@ -1768,6 +1772,7 @@ class TestRuntimeBugfixes(unittest.TestCase):
         mock_gui.voice_catalog_entries_all = []
         mock_gui.timeline = None
         mock_gui.has_active_overlay_layers.return_value = False
+        mock_gui._selected_logo_layer.return_value = (None, None)
         mock_gui.using_existing_audio_source.return_value = False
         del mock_gui._optional_layer_controls_ready
         self.assertFalse(hasattr(mock_gui, "_optional_layer_controls_ready"))
@@ -2076,12 +2081,15 @@ class TestRuntimeBugfixes(unittest.TestCase):
         mock_worker.isFinished.return_value = False
 
         mock_window = MagicMock()
-        mock_window.exec.return_value = QDialog.Accepted
+        mock_window.result.return_value = QDialog.Accepted
         mock_window.selected_video = "test_video.mp4"
         mock_window._cache_worker = mock_worker
 
-        with patch("ui.views.launcher.LauncherWindow", return_value=mock_window):
+        with patch("ui.views.launcher.LauncherWindow", return_value=mock_window), \
+                patch("PySide6.QtCore.QEventLoop") as event_loop:
             res = show_launcher(None)
+            mock_window.finished.connect.assert_called_once_with(event_loop.return_value.quit)
+            event_loop.return_value.exec.assert_called_once()
             self.assertEqual(res, "test_video.mp4")
             mock_worker.requestInterruption.assert_not_called()
             self.assertIn(mock_worker, _stale_launcher_workers)
@@ -2094,11 +2102,12 @@ class TestRuntimeBugfixes(unittest.TestCase):
         mock_worker_rej = MagicMock()
         mock_worker_rej.isRunning.return_value = True
         mock_window_rej = MagicMock()
-        mock_window_rej.exec.return_value = QDialog.Rejected
+        mock_window_rej.result.return_value = QDialog.Rejected
         mock_window_rej.selected_video = ""
         mock_window_rej._cache_worker = mock_worker_rej
 
-        with patch("ui.views.launcher.LauncherWindow", return_value=mock_window_rej):
+        with patch("ui.views.launcher.LauncherWindow", return_value=mock_window_rej), \
+                patch("PySide6.QtCore.QEventLoop"):
             res = show_launcher(None)
             self.assertEqual(res, "")
             mock_worker_rej.requestInterruption.assert_called_once()
@@ -2259,15 +2268,15 @@ class TestRuntimeBugfixes(unittest.TestCase):
         timeline.viewport = MagicMock(return_value=mock_viewport)
         timeline.pixels_per_second = 100.0  # 100 px/sec => 1ms = 0.1px
 
-        # 1. When not playing: every set_playhead should trigger update()
+        # 1. Seeking repaints only when the displayed pixel changes.
         timeline._playing = False
         timeline.set_playhead(1.0)
         self.assertEqual(mock_viewport.update.call_count, 1)
         mock_viewport.update.reset_mock()
 
-        # Repeated call with same position still updates when paused/seeking
+        # Repeated seeks at the same pixel do not require another repaint.
         timeline.set_playhead(1.0)
-        self.assertEqual(mock_viewport.update.call_count, 1)
+        self.assertEqual(mock_viewport.update.call_count, 0)
         mock_viewport.update.reset_mock()
 
         # 2. When playing:
@@ -2414,6 +2423,7 @@ class TestRuntimeBugfixes(unittest.TestCase):
             wf = VoiceWorkflow(tmpdir)
             wf.engine_runtime = MagicMock()
             wf._probe_wav_duration_seconds = MagicMock(return_value=2.0)
+            wf.engine_runtime.trim_tts_boundary_silence.side_effect = lambda **kw: kw["input_wav_path"]
             wf.engine_runtime.change_wav_speed.side_effect = lambda input_wav_path, output_wav_path, speed_ratio: output_wav_path
 
             wav_path = os.path.join(tmpdir, "seg_0000.wav")
@@ -2723,7 +2733,7 @@ class TestRuntimeBugfixes(unittest.TestCase):
             settings={}, set_setting=MagicMock(),
         )
         callbacks = []
-        with patch.object(QTimer, "singleShot", side_effect=lambda delay, cb: callbacks.append((delay, cb))), \
+        with patch.object(QTimer, "singleShot", side_effect=lambda delay, *args: callbacks.append((delay, args[-1]))), \
                 patch("views.launcher.LauncherWindow.add_recent"):
             VideoTranslatorGUI.load_video_project(gui, "first.mp4")
             gui.last_extracted_audio = "first.wav"
@@ -2735,7 +2745,7 @@ class TestRuntimeBugfixes(unittest.TestCase):
             self.assertEqual(gui.last_voice_vi_path, "")
             self.assertTrue(gui._project_audio_switching)
             self.assertTrue(all(call.args[0].isEmpty() for call in gui.media_player.setSource.call_args_list))
-            previous, current = [cb for delay, cb in callbacks if delay == 50]
+            previous, current = [cb for delay, cb in callbacks if delay == 20]
             previous()
             gui.sync_preview_audio_track_to_output.assert_not_called()
             current()
