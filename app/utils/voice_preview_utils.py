@@ -60,6 +60,10 @@ def segment_cache_key(
     # fingerprint so stale TTS cache entries cannot survive a dictionary edit.
     payload = f"{voice_name}|{provider_speed:.3f}|{normalizer_signature}|{text.strip()}"
     voice_key = str(voice_name or "").lower()
+    from vietnamese_tts_context import cache_tag
+    context_version = cache_tag(text, voice_name)
+    if context_version:
+        payload += "|" + context_version
     if voice_key.startswith(("capcut:", "edge:", "edgetts:", "elevenlabs:", "omnivoice:", "vieneu:", "vieneu_clone:")) or voice_key.endswith("neural"):
         payload += "|native-pcm"
     if str(voice_name).startswith("omnivoice:"):

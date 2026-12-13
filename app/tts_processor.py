@@ -97,19 +97,14 @@ def merge_normalizer_dictionaries(series_dict, project_dict) -> dict:
     return merged
 
 
-def apply_pronunciation_dictionary(text: str, normalizer_dictionary=None) -> str:
-    """Apply pronunciation dictionary replacements in a single non-cascading pass."""
-    raw_text = str(text or "")
-    value = " ".join(raw_text.replace("\n", " ").split()).strip()
-    if not value:
-        return ""
+def _pronunciation_pattern(normalizer_dictionary):
     canonical = _canonical_normalizer_dictionary(normalizer_dictionary)
     lookup = {}
     for bucket in ("acronyms", "non_vietnamese_words"):
         for row in canonical.get(bucket, []):
             lookup[row["key"].casefold()] = row["value"]
     if not lookup:
-        return raw_text
+        return None, lookup
     keys = sorted(lookup.keys(), key=len, reverse=True)
     parts = []
     for key in keys:
@@ -118,6 +113,17 @@ def apply_pronunciation_dictionary(text: str, normalizer_dictionary=None) -> str
         suffix = r"(?!\w)" if (key[-1].isalnum() or key[-1] == "_") else ""
         parts.append(f"{prefix}{esc}{suffix}")
     pattern = re.compile("|".join(parts), flags=re.IGNORECASE | re.UNICODE)
+    return pattern, lookup
+
+
+def apply_pronunciation_dictionary(text: str, normalizer_dictionary=None) -> str:
+    """Apply pronunciation dictionary replacements in a single non-cascading pass."""
+    raw_text = str(text or "")
+    if not raw_text.strip():
+        return ""
+    pattern, lookup = _pronunciation_pattern(normalizer_dictionary)
+    if pattern is None:
+        return raw_text
     return pattern.sub(
         lambda m: lookup.get(m.group(0).casefold(), lookup.get(m.group(0).lower(), m.group(0))),
         raw_text,
@@ -384,7 +390,26 @@ def normalize_text_for_tts(
     if normalizer is False:
         return value
     try:
-        normalized = normalizer.normalize(value)
+        from vietnamese_tts_context import contextual_text
+        processor = getattr(normalizer, "processor", None)
+        def normalize_fragment(fragment):
+            if callable(getattr(processor, "number_to_words", None)):
+                fragment = contextual_text(fragment, processor.number_to_words)
+            return normalizer.normalize(fragment.strip()) if fragment.strip() else ""
+
+        pattern, lookup = _pronunciation_pattern(normalizer_dictionary)
+        if pattern is None or contextual_text(value) == value:
+            normalized = normalize_fragment(value)
+        else:
+            # User pronunciations are final. Keep them out of numeric rules
+            # and the library's dictionary so replacements cannot cascade.
+            pieces, previous = [], 0
+            for match in pattern.finditer(value):
+                pieces.append(normalize_fragment(value[previous:match.start()]))
+                pieces.append(lookup[match[0].casefold()])
+                previous = match.end()
+            pieces.append(normalize_fragment(value[previous:]))
+            normalized = " ".join(piece for piece in pieces if piece)
         return " ".join(str(normalized or "").replace("\n", " ").split()).strip() or value
     except Exception:
         return value

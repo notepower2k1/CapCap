@@ -310,6 +310,13 @@ class ProjectService:
             [str(voice_name or "").strip()]
             + [str((seg or {}).get("voice_name") or "").strip() for seg in segments]
         ))
+        from vietnamese_tts_context import cache_tag
+        context_versions = [
+            cache_tag(_segment_voice_text(seg), str((seg or {}).get("voice_name") or voice_name))
+            for seg in segments
+        ]
+        if any(context_versions):
+            payload["tts_context_versions"] = context_versions
         from .reading_rhythm import prefers_reading_rhythm
         if prefers_reading_rhythm(timing_sync_mode):
             payload["auto_extend_video"] = bool(auto_extend_video)
