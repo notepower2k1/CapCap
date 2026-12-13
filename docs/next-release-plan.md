@@ -2,7 +2,7 @@
 
 Ngày cập nhật 13/12/2026
 
-Chưa chốt phiên bản hoặc ngày phát hành tiếp theo. Các mục đã đánh dấu hoàn thành phản ánh tiến độ trong mã nguồn. Trạng thái phát hành được theo dõi riêng.
+Các chức năng đã hoàn thành dưới đây được tổng hợp cho bản 9.4.0 ngày 13/12/2026. Xem [ghi chú phát hành](releases/9.4.0.md). Các mục chưa đánh dấu hoàn thành tiếp tục được theo dõi cho các đợt sau.
 
 ## Tiến độ và việc tiếp theo
 

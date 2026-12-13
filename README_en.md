@@ -23,6 +23,16 @@
 
 ---
 
+## New in 9.4.0
+
+* Compare OCR with speech transcription, detect subtitle regions, and work with multiple text regions.
+* Check names, find and replace across episodes, and share pronunciation dictionaries within a series.
+* Smoother timelines, three RapidOCR quality levels, and improved Vietnamese numeric readings in Piper.
+* Interactive in-app guides, Supporter keys, and a notification bell.
+* [Read the full release notes](docs/releases/9.4.0.md).
+
+---
+
 ## ✨ Highlights
 
 * **[Video Layout](docs/video-layout.md):** Hook + subtitles, title + part, cinematic frames; solid/image/blur backgrounds, rounded corners and shadows saved with the project.

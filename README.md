@@ -23,6 +23,16 @@
 
 ---
 
+## Mới trong 9.4.0
+
+* Kết hợp OCR và chép lời, tự tìm vùng phụ đề và hỗ trợ nhiều vùng chữ.
+* Kiểm tra tên, tìm/thay thế và dùng chung từ điển phát âm giữa các tập.
+* Timeline mượt hơn, RapidOCR có ba mức chất lượng và Piper cải thiện cách đọc tiếng Việt.
+* Hướng dẫn tương tác trong app, key Supporter và chuông thông báo.
+* [Xem đầy đủ tính năng mới, cải tiến và sửa lỗi](docs/releases/9.4.0.md).
+
+---
+
 ## ✨ Điểm nổi bật
 
 * **[Bố cục video](docs/video-layout.md):** Hook + phụ đề, tiêu đề + part, khung điện ảnh; nền màu/ảnh/nền mờ, bo góc và đổ bóng, lưu theo project.
