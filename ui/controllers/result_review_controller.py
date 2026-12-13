@@ -193,7 +193,15 @@ class ResultReviewController(QObject):
         )
         src_lang = str(gui.get_source_language_code() if hasattr(gui, "get_source_language_code") else "").strip().lower()
         tgt_lang = str(gui.get_target_language_code() if hasattr(gui, "get_target_language_code") else "").strip().lower()
-        data = dict(root=self.project_root(), video=gui.video_path_edit.text().strip(),
+        source_audio = ""
+        try:
+            source_audio = str(gui._resolve_preview_original_audio_path() or "")
+        except Exception:
+            source_audio = ""
+        if not source_audio and state is not None:
+            artifacts = getattr(state, "artifacts", {}) or {}
+            source_audio = str(artifacts.get("extracted_audio") or artifacts.get("audio_extracted") or "")
+        data = dict(root=self.project_root(), video=gui.video_path_edit.text().strip(), source_audio=source_audio,
             duration=float(model.duration), canvas=canvas, source_size=source,
             geometry=dict(mode=gui.get_output_scale_mode_key(), focus=gui.get_output_fill_focus(), layout=layout),
             primary=rows, secondary=secondary, primary_visible=primary_visible,
@@ -453,6 +461,15 @@ class ResultReviewController(QObject):
                 if hasattr(gui, "show_subtitle_inspector_details"):
                     gui.show_subtitle_inspector_details()
                 gui.timeline.reveal_position(seconds)
+        elif target.get("kind") == "missed_speech":
+            start = seek(target.get("start", 0.0))
+            try:
+                end = float(target.get("end", start) or start)
+            except (TypeError, ValueError):
+                end = start
+            if end > start and hasattr(gui.timeline, "set_selection_range"):
+                gui.timeline.set_selection_range(start, end)
+            gui.timeline.reveal_position(start)
 
     def navigation_changed(self):
         if self.dialog is not None:

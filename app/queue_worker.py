@@ -98,6 +98,11 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
         generate_srt(segments,subtitle_path)
         bridge.persist_translation(state,context["current_segment_models"],segments,subtitle_path)
         from tts_processor import normalizer_dictionary_fingerprint
+        from services.series_memory import resolve_project_pronunciation_dictionary
+        resolved_dictionary, _ = resolve_project_pronunciation_dictionary(
+            str(getattr(service, "workspace_root", "") or Path(state.project_root).parent.parent),
+            state,
+        )
         signature_segments=group_voice_segments(segments)
         for seg in signature_segments:
             assignment=assignments.get(seg.get("speaker",""),{}) or {}
@@ -108,7 +113,7 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
             timing_sync_mode=config["voice"].get("timing_sync_mode","off"),
             auto_extend_video=auto_extend,
             model_id=config["voice"].get("elevenlabs_model_id"),language_code=config["voice"].get("target_language"),
-            normalizer_signature=normalizer_dictionary_fingerprint(state.settings.get("normalizer_dictionary",{}))))
+            normalizer_signature=normalizer_dictionary_fingerprint(resolved_dictionary)))
         service.save_project(state)
         context=bridge.load_context(state)
     if mode in {"voice","both"} and not existing_audio and not Path(generated).is_file():

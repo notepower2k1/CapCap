@@ -169,6 +169,15 @@ def _active_runs_to_spans(
     return spans
 
 
+def _speech_rms_threshold(rms_values: Any) -> float:
+    """Estimate a speech-activity RMS threshold from the 10th-percentile noise floor."""
+    import numpy as np
+
+    arr = np.asarray(rms_values, dtype="float32")
+    noise_floor = float(np.percentile(arr, 10)) if arr.size else 0.0
+    return max(0.012, min(0.06, noise_floor * 2.2))
+
+
 def _extract_audio_speech_intervals(
     audio_path: str,
     frame_ms: int = 30,
@@ -193,8 +202,7 @@ def _extract_audio_speech_intervals(
 
         frames = samples[: n_frames * step].reshape(n_frames, step)
         rms = np.sqrt(np.mean(frames ** 2, axis=1))
-        median_rms = float(np.median(rms)) if rms.size else 0.0
-        thresh = max(0.012, median_rms * 2.5)
+        thresh = _speech_rms_threshold(rms)
         active = rms >= thresh
 
         raw_spans = _active_runs_to_spans(active, step, sr)
@@ -251,8 +259,7 @@ def _extract_audio_speech_intervals_for_spans(
                     blocks = chunk[: n_blocks * step].reshape(n_blocks, step)
                     sample_rms.append(np.sqrt(np.mean(blocks ** 2, axis=1)))
 
-                median_rms = float(np.median(np.concatenate(sample_rms))) if sample_rms else 0.0
-                thresh = max(0.012, median_rms * 2.5)
+                thresh = _speech_rms_threshold(np.concatenate(sample_rms)) if sample_rms else 0.012
 
                 merged_spans = _merge_intervals(spans, gap=0.4)
                 padded_spans = _merge_intervals(

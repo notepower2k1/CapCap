@@ -25,6 +25,11 @@ def item_details(item):
 
 def location(issue):
     target = issue.get("target", {})
+    def _mmss(val):
+        sec = max(0, int(round(float(val or 0))))
+        return f"{sec // 60:02d}:{sec % 60:02d}"
+    if target.get("kind") == "missed_speech":
+        return f"{t('Missed speech')} · {_mmss(target.get('start', 0))}–{_mmss(target.get('end', 0))}"
     if target.get("kind") in {"primary", "secondary"}:
         name = t("Main subtitles" if target["kind"] == "primary" else "Secondary subtitles")
         if "index" in target:

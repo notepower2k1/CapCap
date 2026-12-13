@@ -84,7 +84,7 @@ def show_normalizer_dict_dialog(gui):
     project_name = str(getattr(state, "project_id", "") or "current project")
     hint = QLabel(
         t(
-            "Project: {project_name}\nEntries affect Piper pronunciation only; translated subtitle text is not changed.",
+            "Project: {project_name}\nEntries affect TTS pronunciation for all engines; translated subtitle text is not changed.",
             project_name=project_name,
         ),
         dialog,
@@ -92,6 +92,29 @@ def show_normalizer_dict_dialog(gui):
     hint.setStyleSheet("color: #9fb3ca; font-size: 12px;")
     hint.setWordWrap(True)
     layout.addWidget(hint)
+
+    series_name = ""
+    try:
+        try:
+            from services.series_memory import resolve_project_pronunciation_dictionary
+        except ImportError:
+            from app.services.series_memory import resolve_project_pronunciation_dictionary
+        _merged_dict, series_name = resolve_project_pronunciation_dictionary(
+            getattr(gui, "workspace_root", ""), state
+        )
+    except Exception:
+        series_name = ""
+    if series_name:
+        series_note = QLabel(
+            t(
+                "Inheriting rules from series '{series_name}'. Entries here override matching series rules.",
+                series_name=series_name,
+            ),
+            dialog,
+        )
+        series_note.setStyleSheet("color: #9fb3ca; font-size: 12px;")
+        series_note.setWordWrap(True)
+        layout.addWidget(series_note)
 
     from PySide6.QtWidgets import QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView
     tabs = QTabWidget(dialog)

@@ -289,6 +289,42 @@ class TestCompareOcrAndStt:
         mock_full_wav.assert_not_called()
         mock_span_wav.assert_not_called()
 
+    def test_dialogue_dense_audio_does_not_misclassify_spoken_ocr_as_screen_text(self, tmp_path):
+        sr = 16000
+        duration = 6.0
+        n_samples = int(round(duration * sr))
+        samples = np.zeros(n_samples, dtype=np.float32)
+        t_axis = np.arange(n_samples, dtype=np.float32) / float(sr)
+        tone = np.sin(2.0 * np.pi * 440.0 * t_axis)
+
+        for start_s, end_s, amp in ((0.2, 3.8, 0.20), (4.0, 4.6, 0.08)):
+            i0 = int(round(start_s * sr))
+            i1 = int(round(end_s * sr))
+            samples[i0:i1] = amp * tone[i0:i1]
+
+        wav = tmp_path / "dense_dialogue.wav"
+        sf.write(str(wav), samples, sr)
+
+        ocr_segments = [
+            {"start": 0.2, "end": 3.8, "text": "今天大家都在这里"},
+            {"start": 4.0, "end": 4.6, "text": "学长好"},
+            {"start": 5.0, "end": 5.6, "text": "CHAPTER 1"},
+        ]
+        stt_segments = [
+            {"start": 0.2, "end": 3.8, "text": "今天大家都在这里"},
+        ]
+
+        result = compare_ocr_and_stt(
+            ocr_segments,
+            stt_segments,
+            audio_path=str(wav),
+            primary_source="ocr",
+        )
+
+        by_text = {c["ocr_text"]: c for c in result["clusters"]}
+        assert by_text["学长好"]["group"] == "ocr_only_speech"
+        assert by_text["CHAPTER 1"]["group"] == "ocr_only_screen"
+
 
 class TestMergeAndCacheHelpers:
     def _build_clusters(self, tmp_path):
@@ -409,6 +445,7 @@ class _DummyHybridHost(QWidget):
         self.current_segments = deepcopy(initial_segments)
         self.current_translated_segments = deepcopy(translated_segments)
         self.set_position = MagicMock()
+        self.add_timed_text_layers = MagicMock(return_value=1)
         self.result_review_controller = MagicMock()
         self.settings = MagicMock()
         self.settings.value.return_value = "rapidocr"
@@ -512,6 +549,16 @@ class TestHybridTranscriptDialogUI:
             dialog.apply_custom_btn.click()
             assert dialog.custom_texts[selected_cid] == "Edited speech cue"
             assert dialog.choices[selected_cid] == "custom"
+
+            # Add screen text as Text Layers button is enabled and forwards skipped screen cues
+            assert dialog.add_screen_text_layers_btn.isEnabled() is True
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+                dialog.add_screen_text_layers_btn.click()
+            gui.add_timed_text_layers.assert_called_once()
+            forwarded_cues = gui.add_timed_text_layers.call_args.args[0]
+            assert len(forwarded_cues) == 1
+            assert forwarded_cues[0]["text"] == "CHAPTER 1"
+            assert "1" in dialog.run_status.text()
 
             # Apply to transcript -> writes backup, updates segments, invalidates signatures, notifies review
             assert dialog.restore_btn.isEnabled() is False

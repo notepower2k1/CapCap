@@ -14,6 +14,7 @@ from app.layers.text import TextLayer
 from app.layers.sync_bridge import find_or_create_track
 from ui.controllers.result_review_controller import ResultReviewController
 from ui.views.editor.timeline import EditorTimeline
+from ui.widgets.result_review_dialog import location
 
 
 class ResultReviewUiTests(unittest.TestCase):
@@ -330,3 +331,30 @@ class ResultReviewUiTests(unittest.TestCase):
         self.assertNotIn("missing_translation", remaining_codes)
         self.assertNotIn("possible_untranslated", remaining_codes)
         self.assertFalse(review.stale)
+
+    def test_missed_speech_location_formatting_and_timeline_navigation(self):
+        issue = {
+            "category": "subtitles",
+            "code": "missed_speech",
+            "severity": "suggestion",
+            "title": "Possible missed speech",
+            "detail": "Detected about {seconds:.1f}s of speech ({start} – {end}) with no transcript cue. Listen to verify or re-transcribe this range.",
+            "params": {"seconds": 3.6, "start": "00:12", "end": "00:16"},
+            "target": {"kind": "missed_speech", "start": 12.2, "end": 15.8},
+        }
+        from i18n import t
+        loc = location(issue)
+        self.assertEqual(loc, f"{t('Missed speech')} · 00:12–00:16")
+
+        gui = self.editor()
+        review = gui.result_review_controller
+        snapshot = review.snapshot()
+        self.assertIn("source_audio", snapshot)
+
+        with patch.object(gui, "set_position") as seek, \
+                patch.object(gui.timeline, "set_selection_range") as set_sel, \
+                patch.object(gui.timeline, "reveal_position") as reveal:
+            review.navigate(issue)
+            seek.assert_called_once_with(12200)
+            set_sel.assert_called_once_with(12.2, 15.8)
+            reveal.assert_called_once_with(12.2)

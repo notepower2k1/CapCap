@@ -95,6 +95,112 @@ def choose_region(lines, samples):
     return res[0] if res else None
 
 
+def _position_label(rect) -> str:
+    x, y, w, h = rect
+    cx = x + w / 2
+    cy = y + h / 2
+    v = "Top" if cy < 0.35 else ("Bottom" if cy >= 0.55 else "Middle")
+    h_bucket = "left" if cx < 0.38 else ("right" if cx > 0.62 else "center")
+    if v == "Middle" and h_bucket == "center":
+        return "Middle"
+    return f"{v} {h_bucket}"
+
+
+def choose_region_candidates(lines, samples, *, max_candidates: int = 3) -> list[dict]:
+    if not lines or samples < 3 or max_candidates <= 0:
+        return []
+    raw_candidates = []
+    for anchor in lines:
+        band = [
+            line for line in lines
+            if abs(line.center - anchor.center) <= max(.009, anchor.height * .55)
+            and .55 <= line.height / anchor.height <= 1.8
+        ]
+        frames = {line.frame for line in band}
+        if len(frames) < max(2, samples // 5):
+            continue
+        widths = [l.right - l.left for l in band]
+        if max(widths) - min(widths) < max(.034, median(widths) * .12):
+            continue
+        offset = median(abs((l.left + l.right) / 2 - .5) for l in band)
+        if offset > .45:
+            continue
+        center = median(l.center for l in band)
+        height = median(l.height for l in band)
+        cx = median((l.left + l.right) / 2 for l in band)
+        score = len(frames) * (1 - offset * 0.8) * (1.25 if anchor.center >= .55 else 1)
+        raw_candidates.append((score, band, center, height, offset, cx))
+    if not raw_candidates:
+        return []
+    raw_candidates.sort(key=lambda item: -item[0])
+
+    accepted_bounds = []
+    results = []
+    for score, band, center, height, offset, cx in raw_candidates:
+        band_left = min(l.left for l in band)
+        band_right = max(l.right for l in band)
+        frames = {l.frame for l in band}
+        if any(
+            (
+                abs(center - a_center) <= 0.85 * max(height, a_height)
+                and max(0.0, min(band_right, a_right) - max(band_left, a_left))
+                >= 0.30 * max(0.01, min(band_right - band_left, a_right - a_left))
+            )
+            or (
+                abs(center - a_center) <= 1.8 * max(height, a_height)
+                and len(frames & a_frames) >= 0.5 * min(len(frames), len(a_frames))
+                and abs(cx - a_cx) <= 0.15
+            )
+            for a_center, a_height, a_left, a_right, a_frames, a_cx in accepted_bounds
+        ):
+            continue
+        nearby = [
+            l for l in lines
+            if l.frame in frames
+            and abs(l.center - center) <= height * 1.85
+            and .6 <= l.height / height <= 1.6
+            and l.right > band_left - 0.12
+            and l.left < band_right + 0.12
+        ]
+        nearby = [
+            l for l in nearby
+            if abs(l.center - center) <= .55 * height
+            or any(other.frame != l.frame and abs(other.center - l.center) < .5 * height for other in nearby)
+        ]
+        if not nearby:
+            continue
+        raw_top = min(l.top for l in nearby)
+        raw_bottom = max(l.bottom for l in nearby)
+        top = max(0., raw_top - height * .4)
+        bottom = min(1., raw_bottom + height * .4)
+        if bottom - top > .32:
+            continue
+        if offset <= 0.24:
+            margin = max(0., min(.10, min(min(l.left, 1 - l.right) for l in nearby) - .045))
+            ocr_rect = tuple(round(v, 4) for v in (margin, top, 1 - 2 * margin, bottom - top))
+        else:
+            ox = max(0., min(l.left for l in nearby) - .03)
+            oright = min(1., max(l.right for l in nearby) + .03)
+            ocr_rect = tuple(round(v, 4) for v in (ox, top, max(.01, oright - ox), bottom - top))
+        bx = max(0., band_left - .015)
+        br = min(1., band_right + .015)
+        bt = max(0., raw_top - height * .20)
+        bb = min(1., raw_bottom + height * .20)
+        blur_rect = tuple(round(v, 4) for v in (bx, bt, max(.01, br - bx), max(.01, bb - bt)))
+        accepted_bounds.append((center, height, band_left, band_right, frames, cx))
+        results.append({
+            "ocr_rect": ocr_rect,
+            "blur_rect": blur_rect,
+            "raw_top": raw_top,
+            "raw_bottom": raw_bottom,
+            "score": round(score, 4),
+            "label": _position_label(ocr_rect),
+        })
+        if len(results) >= max_candidates:
+            break
+    return results
+
+
 def _find_bright_edge(row_luma, indices):
     seen_dark = False
     dark_min = 255.0
@@ -159,7 +265,7 @@ def frame_lines(image, boxes, frame):
     return [line for line in merged if line.right-line.left >= .075]
 
 
-def detect_region(path, cancelled=lambda: False):
+def _scan_video_batches(path, cancelled, on_batch, default):
     import cv2
     import numpy as np
     from ocr_processor import _open_video, _load_ocr_engine, _get_lock
@@ -168,14 +274,15 @@ def detect_region(path, cancelled=lambda: False):
     try:
         count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         if count < 3 or cancelled():
-            return None
+            return default
         engine = _load_ocr_engine(backend="rapidocr")
         lines, samples = [], 0
         row_luma_sum, row_luma_count = None, 0
+        best_result = default
         for batch in sample_batches(count, cap.get(cv2.CAP_PROP_FPS)):
             for index in batch:
                 if cancelled():
-                    return None
+                    return default
                 if not cap.set(cv2.CAP_PROP_POS_FRAMES, index):
                     continue
                 ok, image = cap.read()
@@ -195,17 +302,46 @@ def detect_region(path, cancelled=lambda: False):
                 # RapidOCR reuses mutable preprocessing buffers across calls.
                 with _get_lock():
                     if cancelled():
-                        return None
+                        return default
                     boxes = engine.text_det(image).boxes
                 lines.extend(frame_lines(image, boxes, index))
-            chosen = _choose_region_with_bounds(lines, samples)
-            if chosen is not None:
-                region, raw_top, raw_bottom = chosen
-                if row_luma_count > 0:
-                    region = clamp_region_to_letterbox(
-                        region, raw_top, raw_bottom, row_luma_sum / row_luma_count
-                    )
-                return region
-        return None
+            mean_luma = row_luma_sum / row_luma_count if row_luma_count > 0 else None
+            done, result = on_batch(lines, samples, mean_luma)
+            if result:
+                best_result = result
+            if done:
+                return result
+        return best_result
     finally:
         cap.release()
+
+
+def detect_region(path, cancelled=lambda: False):
+    def _select(lines, samples, mean_luma):
+        chosen = _choose_region_with_bounds(lines, samples)
+        if chosen is None:
+            return False, None
+        region, raw_top, raw_bottom = chosen
+        if mean_luma is not None:
+            region = clamp_region_to_letterbox(region, raw_top, raw_bottom, mean_luma)
+        return True, region
+
+    return _scan_video_batches(path, cancelled, _select, None)
+
+
+def detect_region_candidates(path, cancelled=lambda: False, *, max_candidates: int = 3) -> list[dict]:
+    def _select(lines, samples, mean_luma):
+        candidates = choose_region_candidates(lines, samples, max_candidates=max_candidates)
+        if not candidates or len(lines) < 3:
+            return False, []
+        if mean_luma is not None:
+            for c in candidates:
+                c["ocr_rect"] = clamp_region_to_letterbox(
+                    c["ocr_rect"], c["raw_top"], c["raw_bottom"], mean_luma
+                )
+                c["blur_rect"] = clamp_region_to_letterbox(
+                    c["blur_rect"], c["raw_top"], c["raw_bottom"], mean_luma
+                )
+        return len(candidates) >= 2, candidates
+
+    return _scan_video_batches(path, cancelled, _select, [])

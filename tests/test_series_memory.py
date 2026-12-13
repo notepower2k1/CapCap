@@ -681,3 +681,59 @@ def test_previous_detection_is_labeled_as_optional_rerun_and_hidden_when_complet
     assert complete.detection_button.isHidden()
     complete.accept()
     gui.close()
+
+
+def test_ui_series_pronunciation_dictionary_loads_edits_and_saves(tmp_path):
+    from i18n import t
+
+    store, series, _ = saved_series(tmp_path)
+    gui, controller, dialog = make_dialog(tmp_path)
+    dialog.selector.setCurrentIndex(dialog.selector.findData(series["id"]))
+
+    assert dialog.tabs.isTabEnabled(2) is True
+    assert dialog.shared_dirty() is False
+    assert dialog.pron_acronyms.rowCount() == 0
+    assert dialog.pron_words.rowCount() == 0
+
+    dialog._add_pronunciation_row(dialog.pron_acronyms)
+    dialog.pron_acronyms.item(0, 0).setText("CEO")
+    dialog.pron_acronyms.item(0, 1).setText("xi i ô")
+    dialog._add_pronunciation_row(dialog.pron_words)
+    dialog.pron_words.item(0, 0).setText("Tokyo")
+    dialog.pron_words.item(0, 1).setText("Tô ki ô")
+    assert dialog.shared_dirty() is True
+
+    with patch("tts_processor.reset_vietnamese_normalizer_cache") as mock_reset:
+        dialog.save_pronunciation_btn.click()
+
+    mock_reset.assert_called_once()
+    assert gui._voiceover_force_refresh is True
+    assert gui._pending_voice_signature == ""
+    gui.refresh_ui_state.assert_called()
+    assert dialog.status.text() == t("Series pronunciation dictionary saved.")
+
+    saved = store.load(series["id"])
+    assert saved["pronunciation_dictionary"] == {
+        "acronyms": [{"acronym": "CEO", "transliteration": "xi i ô"}],
+        "non_vietnamese_words": [{"original": "Tokyo", "transliteration": "Tô ki ô"}],
+    }
+    assert dialog.shared_dirty() is False
+
+    # Reopen dialog and confirm saved rules populate tab 2 cleanly
+    dialog.accept()
+    reopened = SeriesMemoryDialog(controller)
+    reopened.selector.setCurrentIndex(reopened.selector.findData(series["id"]))
+    assert reopened.pron_acronyms.rowCount() == 1
+    assert reopened.pron_acronyms.item(0, 0).text() == "CEO"
+    assert reopened.pron_acronyms.item(0, 1).text() == "xi i ô"
+    assert reopened.pron_words.rowCount() == 1
+    assert reopened.pron_words.item(0, 0).text() == "Tokyo"
+    assert reopened.pron_words.item(0, 1).text() == "Tô ki ô"
+    assert reopened.shared_dirty() is False
+
+    reopened.selector.setCurrentIndex(0)
+    assert reopened.tabs.isTabEnabled(2) is False
+    assert reopened.pron_acronyms.rowCount() == 0
+    assert reopened.pron_words.rowCount() == 0
+    reopened.accept()
+    gui.close()

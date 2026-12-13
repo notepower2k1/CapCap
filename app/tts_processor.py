@@ -80,6 +80,50 @@ def _canonical_normalizer_dictionary(dictionary) -> dict:
     }
 
 
+def merge_normalizer_dictionaries(series_dict, project_dict) -> dict:
+    """Merge series and project pronunciation dictionaries (project entries override)."""
+    canonical_series = _canonical_normalizer_dictionary(series_dict)
+    canonical_project = _canonical_normalizer_dictionary(project_dict)
+    merged = {}
+    for bucket in ("acronyms", "non_vietnamese_words"):
+        by_key = {}
+        for item in canonical_series.get(bucket, []):
+            by_key[item["key"]] = item["value"]
+        for item in canonical_project.get(bucket, []):
+            by_key[item["key"]] = item["value"]
+        rows = [{"key": k, "value": v} for k, v in by_key.items()]
+        rows.sort(key=lambda item: (len(item["key"]), item["key"], item["value"]))
+        merged[bucket] = rows
+    return merged
+
+
+def apply_pronunciation_dictionary(text: str, normalizer_dictionary=None) -> str:
+    """Apply pronunciation dictionary replacements in a single non-cascading pass."""
+    raw_text = str(text or "")
+    value = " ".join(raw_text.replace("\n", " ").split()).strip()
+    if not value:
+        return ""
+    canonical = _canonical_normalizer_dictionary(normalizer_dictionary)
+    lookup = {}
+    for bucket in ("acronyms", "non_vietnamese_words"):
+        for row in canonical.get(bucket, []):
+            lookup[row["key"].casefold()] = row["value"]
+    if not lookup:
+        return raw_text
+    keys = sorted(lookup.keys(), key=len, reverse=True)
+    parts = []
+    for key in keys:
+        esc = re.escape(key)
+        prefix = r"(?<!\w)" if (key[0].isalnum() or key[0] == "_") else ""
+        suffix = r"(?!\w)" if (key[-1].isalnum() or key[-1] == "_") else ""
+        parts.append(f"{prefix}{esc}{suffix}")
+    pattern = re.compile("|".join(parts), flags=re.IGNORECASE | re.UNICODE)
+    return pattern.sub(
+        lambda m: lookup.get(m.group(0).casefold(), lookup.get(m.group(0).lower(), m.group(0))),
+        raw_text,
+    )
+
+
 def normalizer_dictionary_fingerprint(dictionary=None) -> str:
     """Return a stable cache key for a project's pronunciation dictionary."""
     payload = json.dumps(
@@ -326,12 +370,15 @@ def normalize_text_for_tts(
     value = " ".join(str(text or "").replace("\n", " ").split()).strip()
     if not value:
         return ""
-    if str(provider or "").strip().lower() != "piper":
-        return value
-    # vietnormalizer is deliberately Vietnamese-specific. English Piper
-    # voices should receive the translated text unchanged.
-    if not str(language or "vi").strip().lower().startswith("vi"):
-        return value
+    is_piper_vi = (
+        str(provider or "").strip().lower() == "piper"
+        and str(language or "vi").strip().lower().startswith("vi")
+    )
+    if not is_piper_vi:
+        # Non-Piper and non-Vietnamese voices bypass vietnormalizer, so apply
+        # the project/series pronunciation dictionary directly.
+        substituted = apply_pronunciation_dictionary(value, normalizer_dictionary)
+        return " ".join(str(substituted or "").replace("\n", " ").split()).strip() or value
 
     normalizer = _get_vietnamese_normalizer(normalizer_dictionary)
     if normalizer is False:
@@ -674,17 +721,18 @@ def synthesize_text_to_wav_16k_mono(
     voice_to_search = str(voice).strip()
     model_to_use = str(model_id or os.getenv("ELEVENLABS_MODEL", "eleven_turbo_v2_5") or "eleven_turbo_v2_5").strip()
     lang_to_use = language_code or language
+    spoken_text = apply_pronunciation_dictionary(text, normalizer_dictionary) if normalizer_dictionary else text
 
     if voice_to_search.startswith("omnivoice:"):
         from engines.omnivoice_tts import synthesize_omnivoice_wav_16k_mono
-        return synthesize_omnivoice_wav_16k_mono(text=text, wav_path=wav_path, voice=voice_to_search,
+        return synthesize_omnivoice_wav_16k_mono(text=spoken_text, wav_path=wav_path, voice=voice_to_search,
             language=lang_to_use, speed=speed, on_progress=on_progress)
 
     # Fast path for VieNeu voices
     if voice_to_search.startswith(("vieneu:", "vieneu_clone:")):
         from vieneu_tts import vieneu_synthesize_wav_16k_mono
         return vieneu_synthesize_wav_16k_mono(
-            text=text,
+            text=spoken_text,
             wav_path=wav_path,
             voice_id=voice_to_search,
             speed=speed,
@@ -699,7 +747,7 @@ def synthesize_text_to_wav_16k_mono(
         except ImportError:
             from capcut import synthesize_capcut_tts_wav_16k_mono
         return synthesize_capcut_tts_wav_16k_mono(
-            text=text,
+            text=spoken_text,
             wav_path=wav_path,
             voice_id=voice_to_search,
             speed=speed,
@@ -721,7 +769,7 @@ def synthesize_text_to_wav_16k_mono(
         except ImportError:
             from engines.elevenlabs_tts import synthesize_elevenlabs_tts_wav_16k_mono
         return synthesize_elevenlabs_tts_wav_16k_mono(
-            text=text,
+            text=spoken_text,
             wav_path=wav_path,
             voice_id=raw_voice_id,
             api_key=api_key,
@@ -797,7 +845,7 @@ def synthesize_text_to_wav_16k_mono(
         edge_rate_percent = int(round((speed_value - 1.0) * 100.0))
         edge_rate = f"{edge_rate_percent:+d}%"
         return edge_tts_to_wav(
-            text=text,
+            text=spoken_text,
             wav_path=wav_path,
             voice=provider_voice or "vi-VN-HoaiMyNeural",
             rate=edge_rate,
@@ -806,7 +854,7 @@ def synthesize_text_to_wav_16k_mono(
     elif provider == "vieneu":
         from vieneu_tts import vieneu_synthesize_wav_16k_mono
         return vieneu_synthesize_wav_16k_mono(
-            text=text,
+            text=spoken_text,
             wav_path=wav_path,
             voice_id=provider_voice or voice_entry.get("id", voice_to_search),
             speed=speed,
@@ -825,7 +873,7 @@ def synthesize_text_to_wav_16k_mono(
         except ImportError:
             from engines.elevenlabs_tts import synthesize_elevenlabs_tts_wav_16k_mono
         return synthesize_elevenlabs_tts_wav_16k_mono(
-            text=text,
+            text=spoken_text,
             wav_path=wav_path,
             voice_id=provider_voice,
             api_key=api_key,

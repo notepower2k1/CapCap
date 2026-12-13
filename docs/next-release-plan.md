@@ -1,6 +1,6 @@
 # Kế hoạch phát triển sau CapCap 9.3.0
 
-Ngày cập nhật 12/12/2026
+Ngày cập nhật 13/12/2026
 
 Chưa chốt phiên bản hoặc ngày phát hành tiếp theo. Các mục đã đánh dấu hoàn thành phản ánh tiến độ trong mã nguồn. Trạng thái phát hành được theo dõi riêng.
 
@@ -8,13 +8,16 @@ Chưa chốt phiên bản hoặc ngày phát hành tiếp theo. Các mục đã 
 
 | Chức năng | Trạng thái | Việc tiếp theo |
 | --- | --- | --- |
-| Tự tìm vùng phụ đề cho OCR và Blur | Đã commit `d529f43` | Kiểm tra thêm video có nhiều vùng chữ khi có mẫu mới |
+| Tự tìm vùng phụ đề cho OCR và Blur (gồm đa vùng & Blur ôm khít) | Đã triển khai và kiểm thử trên `main` | Kiểm tra thêm video có nhiều vùng chữ khi có mẫu mới |
 | Tối ưu RapidOCR và chọn chất lượng | Đã commit `158f68c` | Đo trên GPU khác trước khi mở rộng cách chia việc giữa GPU và CPU |
-| Cảnh báo câu thiếu, rỗng hoặc có thể chưa dịch | Có code và kiểm thử, chưa commit | Kiểm tra trạng thái báo cáo sau khi sửa và dịch lại |
-| Xóa metadata nguồn khi xuất | Có code và kiểm thử, chưa commit | Kiểm tra xuất thực tế qua hàng đợi Performance |
-| Kiểm tra tên nhân vật và thay thế toàn series | Chưa triển khai | Đề xuất làm tiếp sau khi chốt hai mục chưa commit |
+| Cảnh báo câu thiếu, rỗng hoặc có thể chưa dịch | Đã triển khai và kiểm thử trên `main` | Kiểm tra trạng thái báo cáo sau khi sửa và dịch lại |
+| Xóa metadata nguồn khi xuất | Đã triển khai và kiểm thử trên `main` | Kiểm tra xuất thực tế qua hàng đợi Performance |
+| Kiểm tra tên nhân vật và thay thế toàn series | Đã triển khai và kiểm thử trên `main` | Theo dõi phản hồi người dùng trên các series nhiều tập |
 | Nhận diện ngôn ngữ trước khi chép lời | Đã thử Whisper Tiny INT8, tạm hoãn tích hợp | Bổ sung mẫu lời nói tự nhiên và video có nhạc nền |
-| Phát hiện thoại bị bỏ sót, kết hợp OCR với STT, TTS theo cảm xúc | Đang lên kế hoạch | Nghiên cứu ở đợt 2 |
+| Phát hiện thoại bị bỏ sót | Đã triển khai và kiểm thử trên `main` | Tinh chỉnh ngưỡng VAD trên video nhiều nhạc nền khi có mẫu mới |
+| Kết hợp OCR với STT (Hybrid OCR + STT & tùy chọn TextLayer cho chữ màn hình) | Đã triển khai và kiểm thử trên `main` | Kiểm chứng thêm trên video thực tế nhiều chữ tiêu đề |
+| Từ điển phát âm theo series (mọi engine TTS) | Đã triển khai và kiểm thử trên `main` | Bổ sung từ điển mẫu nếu cần khi mở rộng engine mới |
+| TTS theo cảm xúc (Emotion-aware TTS) | Đang lên kế hoạch | Thiết kế chỉ dẫn cảm xúc và kiểm tra chi phí/cache ở đợt tiếp theo |
 
 Các thay đổi khác đã commit sau 9.3.0 gồm đóng gói model so giọng (`1c335d1`), hướng dẫn tương tác song ngữ (`a6ac1f5`), kích hoạt Supporter, chuông thông báo, hỗ trợ ưu tiên và tin nhắn riêng theo thiết bị (`bed7984`, `0c671ca`, `d233e5d`, `2247f9e`).
 
@@ -116,20 +119,20 @@ Hai chức năng nên phát triển chung vì dùng cùng bộ tên chuẩn, quy
 
 #### Kiểm tra đồng nhất tên
 
-- [ ] Mở rộng Bộ nhớ series với tên chuẩn và các tên gọi/biến thể được chấp nhận.
-- [ ] Đối chiếu bản dịch với tên và thuật ngữ đã lưu.
-- [ ] Liệt kê cách dịch đáng nghi cùng project, câu thoại và vị trí để kiểm tra.
-- [ ] Cho người dùng duyệt; không tự coi mọi tên khác nhau hoặc cách gọi khác nhau là lỗi.
+- [x] Mở rộng Bộ nhớ series với tên chuẩn và các tên gọi/biến thể được chấp nhận.
+- [x] Đối chiếu bản dịch với tên và thuật ngữ đã lưu.
+- [x] Liệt kê cách dịch đáng nghi cùng project, câu thoại và vị trí để kiểm tra.
+- [x] Cho người dùng duyệt; không tự coi mọi tên khác nhau hoặc cách gọi khác nhau là lỗi.
 
 #### Find & Replace toàn series
 
-- [ ] Chỉ tìm trong các project đã liên kết với series được chọn.
-- [ ] Cho xem trước kết quả theo từng tập, chọn câu/project rồi mới áp dụng.
-- [ ] Xác định rõ phạm vi thay thế, trước hết là nội dung phụ đề đã dịch; không thay trực tiếp video gốc.
-- [ ] Có bản sao để khôi phục khi sửa sai.
-- [ ] Đánh dấu các câu bị thay đổi cần tạo lại TTS và cập nhật trạng thái đánh giá liên quan.
-- [ ] Xử lý project đang mở hoặc đang chạy để tránh ghi đè dữ liệu mới hơn trên UI/worker.
-- [ ] Tách rõ cập nhật quy tắc trong bộ nhớ chung và áp dụng thay thế vào các bản dịch đã tồn tại.
+- [x] Chỉ tìm trong các project đã liên kết với series được chọn.
+- [x] Cho xem trước kết quả theo từng tập, chọn câu/project rồi mới áp dụng.
+- [x] Xác định rõ phạm vi thay thế, trước hết là nội dung phụ đề đã dịch; không thay trực tiếp video gốc.
+- [x] Có bản sao để khôi phục khi sửa sai.
+- [x] Đánh dấu các câu bị thay đổi cần tạo lại TTS và cập nhật trạng thái đánh giá liên quan.
+- [x] Xử lý project đang mở hoặc đang chạy để tránh ghi đè dữ liệu mới hơn trên UI/worker.
+- [x] Tách rõ cập nhật quy tắc trong bộ nhớ chung và áp dụng thay thế vào các bản dịch đã tồn tại.
 
 **UI đề xuất:** đặt trong popup Bộ nhớ series, không thêm tab riêng. Chốt thêm cách tìm khớp từ/cụm từ, phân biệt hoa thường và biến thể trước khi triển khai.
 
@@ -160,16 +163,17 @@ Việc nhập metadata mới và sửa metadata của dự án CapCut nằm ngo�
 
 ### 6. Phát hiện đoạn thoại bị bỏ sót
 
-- [ ] Đối chiếu vùng có giọng nói với khoảng thời gian transcript đã bao phủ.
-- [ ] Đánh dấu vùng nghi thiếu để người dùng nghe và xác nhận.
-- [ ] Thử nghiệm với nhạc có lời, tiếng nền, thoại ngắn và thoại chồng nhau để đánh giá báo nhầm.
-- [ ] Đưa cảnh báo vào Đánh giá kết quả; không tự thêm lời thoại chỉ từ tín hiệu VAD.
+- [x] Đối chiếu vùng có giọng nói với khoảng thời gian transcript đã bao phủ.
+- [x] Đánh dấu vùng nghi thiếu để người dùng nghe và xác nhận.
+- [x] Thử nghiệm với nhạc có lời, tiếng nền, thoại ngắn và thoại chồng nhau để đánh giá báo nhầm.
+- [x] Đưa cảnh báo vào Đánh giá kết quả; không tự thêm lời thoại chỉ từ tín hiệu VAD.
 
 ### 7. Hybrid OCR + STT
 
-- [ ] Bắt đầu bằng đối chiếu kết quả hai nguồn, hiển thị điểm khác biệt và cho duyệt phần cần bổ sung.
-- [ ] Thiết kế cách căn thời gian và giữ nguồn gốc của từng câu trước khi tự hợp nhất.
-- [ ] Xử lý phụ đề trên hình khác lời nói, chữ tiêu đề, nhiều ngôn ngữ và câu trùng lặp.
+- [x] Bắt đầu bằng đối chiếu kết quả hai nguồn, hiển thị điểm khác biệt và cho duyệt phần cần bổ sung.
+- [x] Thiết kế cách căn thời gian và giữ nguồn gốc của từng câu trước khi tự hợp nhất.
+- [x] Xử lý phụ đề trên hình khác lời nói, chữ tiêu đề, nhiều ngôn ngữ và câu trùng lặp.
+- [x] Hỗ trợ chuyển chữ trên màn hình đã bỏ qua thành `TextLayer` theo thời gian trên track `T1 Text` (tùy chọn, không tạo TTS).
 - [ ] Đo chất lượng, thời gian xử lý và tài nguyên trước khi quyết định bật tự động.
 
 **Phạm vi ban đầu:** trợ giúp đối chiếu và duyệt; chưa mặc định OCR hoặc STT luôn là nguồn đúng.
@@ -186,22 +190,22 @@ Việc nhập metadata mới và sửa metadata của dự án CapCut nằm ngo�
 
 ### Nhiều vùng chữ và kích thước Blur
 
-- Cân nhắc cho chọn một trong nhiều vùng OCR đề xuất trước khi hỗ trợ quét nhiều vùng đồng thời.
-- Thử dùng khung bao chữ thực tế cộng khoảng đệm cho Blur để che ít hình hơn, trong khi OCR vẫn giữ chiều rộng dự phòng.
-- Với chữ giới thiệu, tiêu đề hoặc chú thích ngoài lời thoại, nghiên cứu dịch thành Text Layer theo thời gian và che chữ gốc bằng Mask hoặc Blur. Không tự tạo TTS cho phần chữ này.
+- [x] Cho chọn một trong nhiều vùng OCR đề xuất khi phát hiện đa vùng phụ đề.
+- [x] Dùng khung bao chữ thực tế cộng khoảng đệm cho Blur để che ít hình hơn, trong khi OCR vẫn giữ chiều rộng dự phòng.
+- [x] Với chữ giới thiệu, tiêu đề hoặc chú thích ngoài lời thoại trong Hybrid OCR + STT, cho phép tạo `TextLayer` theo thời gian trên `T1 Text` mà không tạo TTS.
 
 ### Nhận dạng lại đoạn được chọn
 
-- Chọn một khoảng thời gian và chạy lại STT bằng engine hiện tại hoặc engine khác.
-- Xem kết quả trước khi thay thế; giữ phần còn lại của transcript.
-- Cập nhật các dữ liệu phụ thuộc: nhãn speaker, bản dịch, TTS, ngữ cảnh và trạng thái đánh giá khi cần.
-- Hỗ trợ sửa những vùng nghi thiếu được phát hiện ở đợt 2.
+- [ ] Chọn một khoảng thời gian và chạy lại STT bằng engine hiện tại hoặc engine khác.
+- [ ] Xem kết quả trước khi thay thế; giữ phần còn lại của transcript.
+- [ ] Cập nhật các dữ liệu phụ thuộc: nhãn speaker, bản dịch, TTS, ngữ cảnh và trạng thái đánh giá khi cần.
+- [ ] Hỗ trợ sửa những vùng nghi thiếu được phát hiện ở đợt 2.
 
 ### Từ điển phát âm theo series
 
-- Mở rộng từ từ điển Piper riêng của project hiện có sang quy tắc phát âm dùng chung giữa các tập.
-- Giữ chữ hiển thị độc lập với chữ/chỉ dẫn đưa vào TTS.
-- Thiết kế theo khả năng từng engine; chỉ vô hiệu cache của câu bị ảnh hưởng.
+- [x] Mở rộng từ từ điển riêng của project sang quy tắc phát âm dùng chung giữa các tập trong Bộ nhớ series (ghi đè theo mục ở cấp project).
+- [x] Giữ chữ hiển thị phụ đề độc lập với văn bản chuẩn hóa đưa vào TTS.
+- [x] Áp dụng cho tất cả các engine TTS (Piper, Edge, CapCut, ElevenLabs, OmniVoice, VieNeu) và cập nhật chữ ký cache TTS khi từ điển đổi.
 
 ## Nguyên tắc triển khai và kiểm chứng
 

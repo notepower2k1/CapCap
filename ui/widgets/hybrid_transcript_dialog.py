@@ -306,6 +306,9 @@ class HybridTranscriptDialog(QDialog):
             self.edit_ocr_region_btn = QPushButton(t("Edit OCR region"), self)
             self.edit_ocr_region_btn.clicked.connect(self._open_ocr_region_editor)
             ocr_region_row.addWidget(self.edit_ocr_region_btn)
+            self.detect_ocr_region_btn = QPushButton(t("Find subtitle region"), self)
+            self.detect_ocr_region_btn.clicked.connect(self._detect_ocr_region)
+            ocr_region_row.addWidget(self.detect_ocr_region_btn)
             ocr_region_row.addStretch()
             runner_layout.addLayout(ocr_region_row)
 
@@ -456,6 +459,10 @@ class HybridTranscriptDialog(QDialog):
         self.summary_label.setWordWrap(True)
         footer.addWidget(self.summary_label, 1)
 
+        self.add_screen_text_layers_btn = QPushButton(t("Add screen text as Text Layers"), self)
+        self.add_screen_text_layers_btn.clicked.connect(self.add_screen_text_to_layers)
+        footer.addWidget(self.add_screen_text_layers_btn)
+
         self.restore_btn = QPushButton(t("Restore previous transcript"), self)
         self.restore_btn.clicked.connect(self.restore_backup)
         footer.addWidget(self.restore_btn)
@@ -592,6 +599,7 @@ class HybridTranscriptDialog(QDialog):
             self.recompute_comparison()
         else:
             self.apply_btn.setEnabled(False)
+            self.add_screen_text_layers_btn.setEnabled(False)
             self.play_clip_btn.setEnabled(False)
             self.apply_custom_btn.setEnabled(False)
             self.run_status.setText(
@@ -665,6 +673,14 @@ class HybridTranscriptDialog(QDialog):
         self._stop_clip_playback(release=True)
         if hasattr(self.gui, "toggle_ocr_overlay_visibility"):
             self.gui.toggle_ocr_overlay_visibility(True)
+        self.reject()
+
+    def _detect_ocr_region(self) -> None:
+        self._stop_clip_playback(release=True)
+        if hasattr(self.gui, "toggle_ocr_overlay_visibility"):
+            self.gui.toggle_ocr_overlay_visibility(True)
+        if hasattr(self.gui, "subtitle_region_controller"):
+            QTimer.singleShot(0, lambda: self.gui.subtitle_region_controller.start(interactive=True))
         self.reject()
 
     def current_preset(self) -> str:
@@ -1299,6 +1315,7 @@ class HybridTranscriptDialog(QDialog):
         if merged is None or self.comparison is None:
             self.summary_label.setText("")
             self.apply_btn.setEnabled(False)
+            self.add_screen_text_layers_btn.setEnabled(False)
             return
         clusters = self.comparison.get("clusters", [])
         review_count = sum(
@@ -1318,6 +1335,42 @@ class HybridTranscriptDialog(QDialog):
             )
         )
         self.apply_btn.setEnabled(bool(merged.get("segments")))
+        self.add_screen_text_layers_btn.setEnabled(
+            bool(merged.get("screen_text_segments")) and hasattr(self.gui, "add_timed_text_layers")
+        )
+
+    def add_screen_text_to_layers(self) -> None:
+        merged = self._current_merged()
+        screen_cues = list((merged or {}).get("screen_text_segments") or [])
+        if not screen_cues or not hasattr(self.gui, "add_timed_text_layers"):
+            return
+        preview_lines = [
+            f"• {_format_time_range(c.get('start', 0.0), c.get('end', 0.0))}  {str(c.get('text', '')).strip()}"
+            for c in screen_cues[:6]
+        ]
+        if len(screen_cues) > 6:
+            preview_lines.append(f"... (+{len(screen_cues) - 6})")
+        prompt = (
+            t(
+                "Create {count} timed Text Layer(s) on track T1 Text for the skipped on-screen cues (no TTS)?",
+                count=len(screen_cues),
+            )
+            + "\n\n"
+            + "\n".join(preview_lines)
+            + "\n\n"
+            + t("Click 'Apply to transcript' afterwards if you also want them removed from the main subtitle track.")
+        )
+        reply = QMessageBox.question(
+            self,
+            t("Add screen text as Text Layers"),
+            prompt,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        created = int(self.gui.add_timed_text_layers(screen_cues) or 0)
+        self.run_status.setText(t("Added {count} timed Text Layer(s) on track T1 Text.", count=created))
 
     def _apply_segments_to_project(
         self,

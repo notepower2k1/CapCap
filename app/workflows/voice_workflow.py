@@ -132,7 +132,33 @@ class VoiceWorkflow:
     def _normalizer_dictionary_from_state(state) -> dict:
         settings = getattr(state, "settings", {}) if state is not None else {}
         value = settings.get("normalizer_dictionary", {}) if isinstance(settings, dict) else {}
-        return dict(value) if isinstance(value, dict) else {}
+        fallback = dict(value) if isinstance(value, dict) else {}
+        project_root = getattr(state, "project_root", "") if state is not None else ""
+        if not project_root:
+            return fallback
+        from pathlib import Path
+        project_path = Path(project_root)
+        candidates = []
+        if project_path.parent.name == "projects":
+            candidates.append(str(project_path.parent.parent))
+        else:
+            if (project_path.parent / "series_memory").is_dir():
+                candidates.append(str(project_path.parent))
+            if (project_path.parent.parent / "series_memory").is_dir():
+                candidates.append(str(project_path.parent.parent))
+            candidates.append(str(project_path.parent))
+        ws_root = candidates[0] if candidates else ""
+        if not ws_root:
+            return fallback
+        try:
+            try:
+                from services.series_memory import resolve_project_pronunciation_dictionary
+            except ImportError:
+                from app.services.series_memory import resolve_project_pronunciation_dictionary
+            resolved, _ = resolve_project_pronunciation_dictionary(ws_root, state)
+            return resolved
+        except Exception:
+            return fallback
 
     @staticmethod
     def _normalizer_signature(dictionary) -> str:

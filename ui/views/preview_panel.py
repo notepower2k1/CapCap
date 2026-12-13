@@ -1321,6 +1321,12 @@ def build_preview_panel(gui):
     gui.ocr_region_btn.setToolTip(t("Show or hide OCR region. Right-click to detect again."))
     gui.ocr_region_btn.setFixedSize(38, 38)
     gui.ocr_region_btn.setStyleSheet("QPushButton { color: #6ee7d6; font-weight: bold; font-size: 10px; padding: 0; }")
+    gui.ocr_detect_btn = QPushButton(t("Find region"))
+    gui.ocr_detect_btn.setFixedHeight(38)
+    gui.ocr_detect_btn.setMinimumWidth(68)
+    gui.ocr_detect_btn.setToolTip(t("Detect subtitle regions automatically (supports multiple regions)"))
+    gui.ocr_detect_btn.setStyleSheet("QPushButton { color: #93c5fd; font-weight: bold; font-size: 10px; padding: 0 6px; }")
+    gui.ocr_detect_btn.setVisible(False)
     gui.ocr_translator_btn.setFixedSize(92, 38)
     gui.ocr_translator_btn.setToolTip("Capture and translate visual text from the current video frame")
     gui.ocr_translator_btn.setStyleSheet(
@@ -1394,6 +1400,7 @@ def build_preview_panel(gui):
     blur_group.addWidget(gui.add_text_btn)
     blur_group.addWidget(gui.add_background_btn)
     blur_group.addWidget(gui.ocr_region_btn)
+    blur_group.addWidget(gui.ocr_detect_btn)
     blur_group.addWidget(gui.ocr_translator_btn)
 
     # Vertical Layer Toolbar (beside the inspector in portrait mode)

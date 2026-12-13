@@ -7,9 +7,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from app.voice_timing_status import voice_timing_status
 
-VERSION = 3
+VERSION = 4
 GROUPS = ("subtitles", "voice", "layers", "resources")
 DEFAULT_LIMITS = dict(min_duration=.6, max_cps=20., max_cjk_cps=12., critical_cps_factor=1.5,
                       overlap=.05, voice_speed=1.5,
@@ -210,6 +211,179 @@ def _check_translation_completeness(snapshot, add, check, target_for):
             )
 
 
+def _fmt_mmss(seconds: float) -> str:
+    total = int(round(max(0.0, _number(seconds))))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _merge_spans(spans: list[tuple[float, float]], gap: float = 0.0) -> list[tuple[float, float]]:
+    valid = sorted((s, e) for s, e in spans if e > s)
+    if not valid:
+        return []
+    merged = [valid[0]]
+    for start, end in valid[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + gap:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _find_missed_speech_gaps(
+    vad_segments,
+    transcript_segments,
+    *,
+    merge_gap: float = 0.40,
+    cover_pad: float = 0.35,
+    min_gap_duration: float = 1.20,
+    max_gaps: int = 50,
+) -> list[tuple[float, float]]:
+    vad_raw: list[tuple[float, float]] = []
+    for seg in vad_segments or ():
+        if isinstance(seg, dict):
+            start = _number(seg.get("start"), -1.0)
+            end = _number(seg.get("end"), -1.0)
+        elif isinstance(seg, (tuple, list)) and len(seg) >= 2:
+            start = _number(seg[0], -1.0)
+            end = _number(seg[1], -1.0)
+        else:
+            continue
+        if start >= 0.0 and end > start:
+            vad_raw.append((start, end))
+    if not vad_raw:
+        return []
+    vad_merged = _merge_spans(vad_raw, gap=merge_gap)
+
+    covered_raw: list[tuple[float, float]] = []
+    for row in transcript_segments or ():
+        if isinstance(row, dict):
+            start = _number(row.get("start"), -1.0)
+            end = _number(row.get("end"), -1.0)
+        elif isinstance(row, (tuple, list)) and len(row) >= 2:
+            start = _number(row[0], -1.0)
+            end = _number(row[1], -1.0)
+        else:
+            continue
+        if start >= 0.0 and end > start:
+            covered_raw.append((max(0.0, start - cover_pad), end + cover_pad))
+    covered = _merge_spans(covered_raw, gap=0.0)
+
+    gaps: list[tuple[float, float]] = []
+    for vad_start, vad_end in vad_merged:
+        cur = vad_start
+        for cov_start, cov_end in covered:
+            if cov_end <= cur:
+                continue
+            if cov_start >= vad_end:
+                break
+            if cov_start > cur:
+                piece_end = min(cov_start, vad_end)
+                if piece_end - cur >= min_gap_duration:
+                    gaps.append((cur, piece_end))
+            cur = max(cur, cov_end)
+            if cur >= vad_end:
+                break
+        if cur < vad_end and vad_end - cur >= min_gap_duration:
+            gaps.append((cur, vad_end))
+
+    gaps.sort(key=lambda span: (span[0], span[1]))
+    return gaps[:max_gaps]
+
+
+def _load_or_detect_vad_segments(root: Path, audio_path: str, *, canceled=lambda: False) -> list[dict]:
+    if not audio_path or not os.path.isfile(audio_path):
+        return []
+    try:
+        st = os.stat(audio_path)
+    except OSError:
+        return []
+    source_meta = [st.st_size, st.st_mtime_ns]
+
+    cache_path = None
+    if isinstance(root, (str, Path)) and str(root).strip():
+        cache_path = Path(root) / "analysis" / "vad_speech_cache.json"
+
+    if cache_path is not None and cache_path.is_file():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (isinstance(data, dict)
+                    and data.get("version") == 1
+                    and data.get("source") == source_meta
+                    and isinstance(data.get("segments"), list)):
+                return data["segments"]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    try:
+        import soundfile as sf
+        try:
+            from app import vad_processor
+        except ImportError:
+            import vad_processor
+
+        samples, sr = sf.read(audio_path, dtype="float32", always_2d=False)
+        if getattr(samples, "ndim", 1) > 1:
+            samples = samples.mean(axis=1)
+        if sr != 16000 or len(samples) == 0 or canceled():
+            return []
+        segments = vad_processor.get_speech_segments(samples, sr=16000)
+        if not isinstance(segments, list):
+            return []
+        if cache_path is not None:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = json.dumps(
+                    {"version": 1, "source": source_meta, "segments": segments},
+                    ensure_ascii=False,
+                )
+                fd, tmp_name = tempfile.mkstemp(dir=str(cache_path.parent), suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(payload)
+                    os.replace(tmp_name, cache_path)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+        return segments
+    except Exception:
+        return []
+
+
+def _check_missed_speech(snapshot, root, add, check, canceled):
+    transcript = snapshot.get("transcript") or snapshot.get("primary") or []
+    if not transcript:
+        return
+    if "vad_speech_segments" in snapshot and isinstance(snapshot["vad_speech_segments"], list):
+        vad_segments = snapshot["vad_speech_segments"]
+    elif snapshot.get("source_audio"):
+        cache_root = root if snapshot.get("root") else None
+        vad_segments = _load_or_detect_vad_segments(cache_root, str(snapshot["source_audio"]), canceled=canceled)
+    else:
+        return
+    for gap_start, gap_end in _find_missed_speech_gaps(vad_segments, transcript):
+        check()
+        add(
+            "subtitles",
+            "missed_speech",
+            "Possible missed speech",
+            "Detected about {seconds:.1f}s of speech ({start} – {end}) with no transcript cue. Listen to verify or re-transcribe this range.",
+            dict(kind="missed_speech", start=round(gap_start, 3), end=round(gap_end, 3)),
+            severity="suggestion",
+            seconds=gap_end - gap_start,
+            start=_fmt_mmss(gap_start),
+            end=_fmt_mmss(gap_end),
+        )
+
+
 def group_issues(issues):
     """One navigable item per cue/layer, with every finding retained."""
     groups = {}
@@ -319,6 +493,7 @@ def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False, m
                     "Overlap of about {seconds:.2f}s. This can be intentional.", target, seconds=min(end, previous_end)-start)
             previous_end = max(previous_end, end)
     _check_translation_completeness(snapshot, add, check, target_for)
+    _check_missed_speech(snapshot, root, add, check, canceled)
     tick("subtitles", total, total)
 
     rows = snapshot.get("primary", []) if snapshot.get("tts_enabled") else []

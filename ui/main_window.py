@@ -288,6 +288,7 @@ class VideoTranslatorGUI(QMainWindow):
         self._ocr_overlay_visible = False
         self._ocr_translator_active = False
         self._ocr_translator_rect = (0.2, 0.2, 0.6, 0.25)
+        self._ocr_translator_capture_pos = 0.0
         self._ocr_translator_capture_worker = None
         self._ocr_translator_translation_worker = None
         self._play_video_filter_preview_when_ready = False
@@ -4341,6 +4342,22 @@ class VideoTranslatorGUI(QMainWindow):
             style_instruction=self.get_ai_style_instruction(),
         )
 
+    def _effective_normalizer_dictionary(self) -> dict:
+        state = getattr(self, "current_project_state", None)
+        settings = getattr(state, "settings", {}) or {}
+        project_dict = dict(settings.get("normalizer_dictionary", {}) or {}) if isinstance(settings, dict) else {}
+        try:
+            try:
+                from services.series_memory import resolve_project_pronunciation_dictionary
+            except ImportError:
+                from app.services.series_memory import resolve_project_pronunciation_dictionary
+            merged, _series_name = resolve_project_pronunciation_dictionary(
+                getattr(self, "workspace_root", ""), state
+            )
+            return merged
+        except Exception:
+            return project_dict
+
     def build_current_voice_signature(self, segments=None, background_path="", *, model_id=None, language_code=None):
         voice_segments = list(segments or [])
         if not voice_segments:
@@ -4350,9 +4367,8 @@ class VideoTranslatorGUI(QMainWindow):
         normalizer_signature = ""
         try:
             from tts_processor import normalizer_dictionary_fingerprint
-            settings = getattr(self.current_project_state, "settings", {}) or {}
             normalizer_signature = normalizer_dictionary_fingerprint(
-                settings.get("normalizer_dictionary", {})
+                self._effective_normalizer_dictionary()
             )
         except Exception:
             # Signature generation must not prevent a project from opening;
@@ -5051,6 +5067,9 @@ class VideoTranslatorGUI(QMainWindow):
             btn.blockSignals(True)
             btn.setChecked(show_overlay)
             btn.blockSignals(False)
+        detect_btn = getattr(self, "ocr_detect_btn", None)
+        if detect_btn is not None:
+            detect_btn.setVisible(show_overlay)
         overlay._requested_visible = show_overlay
         if show_overlay:
             overlay.set_editable(True)
@@ -9959,6 +9978,96 @@ class VideoTranslatorGUI(QMainWindow):
         except Exception:
             pass
 
+    def add_timed_text_layers(self, cues: list[dict], *, select_last: bool = False) -> int:
+        tl = getattr(getattr(self, "timeline", None), "_timeline", None)
+        if tl is None or not cues:
+            return 0
+        from app.layers.base import LayerType
+        from app.layers.sync_bridge import find_or_create_track
+        from app.layers.text import TextLayer
+
+        text_track = find_or_create_track(tl, "T1 Text", LayerType.TEXT, 80)
+        existing_keys = {
+            (
+                round(float(getattr(layer, "start", 0.0) or 0.0), 2),
+                round(float(getattr(layer, "end", 0.0) or 0.0), 2),
+                str(getattr(layer, "text", "") or "").strip(),
+            )
+            for layer in text_track.layers
+        }
+        created = 0
+        last_layer = None
+        for cue in cues:
+            if not isinstance(cue, dict):
+                continue
+            text = str(cue.get("text", "") or "").strip()
+            start = max(0.0, float(cue.get("start", 0.0) or 0.0))
+            end = float(cue.get("end", start) or start)
+            if not text or end <= start:
+                continue
+            key = (round(start, 2), round(end, 2), text)
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
+            idx = len(text_track.layers)
+            custom_name = str(cue.get("name", "") or "").strip()
+            layer_name = custom_name if custom_name else f"Screen {idx + 1}"
+            layer_x = 0.5
+            raw_x = cue.get("x")
+            if raw_x is not None:
+                try:
+                    layer_x = max(0.05, min(0.95, float(raw_x)))
+                except (TypeError, ValueError):
+                    layer_x = 0.5
+            layer_y = 0.20
+            raw_y = cue.get("y")
+            if raw_y is not None:
+                try:
+                    layer_y = max(0.05, min(0.95, float(raw_y)))
+                except (TypeError, ValueError):
+                    layer_y = 0.20
+            layer = TextLayer(
+                name=layer_name,
+                text=text,
+                start=start,
+                end=end,
+            )
+            layer.font_size = 48
+            layer.font_name = "Segoe UI"
+            layer.font_bold = True
+            layer.transform.x = layer_x
+            layer.transform.y = layer_y
+            layer.z_index = idx
+            text_track.layers.append(layer)
+            last_layer = layer
+            created += 1
+
+        if created > 0:
+            if select_last and last_layer is not None:
+                self.timeline._selected_layer_id = last_layer.id
+            if hasattr(self.timeline, "_track_heights"):
+                self.timeline._track_heights[text_track.id] = text_track.height or 80
+            if getattr(tl, "overlay_order", None) or not hasattr(self.timeline, "redraw_track"):
+                if hasattr(self.timeline, "_redraw"):
+                    self.timeline._redraw()
+            else:
+                self.timeline.redraw_track(text_track)
+            self._timed_layer_preview_signature = None
+            if hasattr(self, "persist_current_timeline_project_data"):
+                self.persist_current_timeline_project_data()
+            if hasattr(self, "schedule_timed_layer_preview_refresh"):
+                self.schedule_timed_layer_preview_refresh()
+            elif hasattr(self, "refresh_timed_layer_preview"):
+                self.refresh_timed_layer_preview()
+            if select_last and last_layer is not None:
+                if hasattr(self, "_show_text_inspector_for_track"):
+                    self._show_text_inspector_for_track(text_track, last_layer)
+                if hasattr(self, "_refresh_text_layer_preview"):
+                    self._refresh_text_layer_preview(last_layer.id)
+            if hasattr(self, "refresh_ui_state"):
+                self.refresh_ui_state()
+        return created
+
     def _sync_hidden_transcript_text_from_segments(self):
         if getattr(self, "_syncing_segment_editor", False):
             return
@@ -12975,6 +13084,7 @@ class VideoTranslatorGUI(QMainWindow):
             return
         position_ms = int(self.media_player.position()) if hasattr(self, "media_player") else 0
         self._ocr_translator_rect = overlay.normalized_rect()
+        self._ocr_translator_capture_pos = max(0.0, position_ms / 1000.0)
         overlay.set_capturing(True)
         worker = OcrTranslatorCaptureWorker(video_path, position_ms / 1000.0, self._ocr_translator_rect)
         self._ocr_translator_capture_worker = worker
@@ -12997,14 +13107,47 @@ class VideoTranslatorGUI(QMainWindow):
         self.log("[OCR Translator] Capture complete.")
         self._show_ocr_translator_dialog(str(text).strip())
 
-    def _show_ocr_translator_dialog(self, original_text):
+    def create_text_layer_from_ocr_translator(self, text: str, *, duration_s: float = 3.0) -> int:
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            return 0
+        start = max(0.0, float(getattr(self, "_ocr_translator_capture_pos", 0.0) or 0.0))
+        tl = getattr(getattr(self, "timeline", None), "_timeline", None)
+        tl_duration = float(getattr(tl, "duration", 0.0) or 0.0)
+        if tl_duration > 0.0:
+            start = min(start, max(0.0, tl_duration - 0.5))
+            end = min(tl_duration, start + max(0.5, float(duration_s)))
+        else:
+            end = start + max(0.5, float(duration_s))
+        if end <= start:
+            end = start + 1.0
+
+        raw_rect = getattr(self, "_ocr_translator_rect", (0.2, 0.2, 0.6, 0.25))
+        try:
+            if not isinstance(raw_rect, (tuple, list)) or len(raw_rect) != 4:
+                raise ValueError("invalid ocr translator rect")
+            rx, ry, rw, rh = (float(v) for v in raw_rect)
+        except (TypeError, ValueError):
+            rx, ry, rw, rh = 0.2, 0.2, 0.6, 0.25
+        cx = max(0.05, min(0.95, rx + rw / 2.0))
+        cy = max(0.05, min(0.95, ry + rh / 2.0))
+
+        created = self.add_timed_text_layers(
+            [{"text": clean_text, "start": start, "end": end, "x": cx, "y": cy}],
+            select_last=True,
+        )
+        if created > 0 and hasattr(self, "log"):
+            self.log(f"[OCR Translator] Created Text Layer on T1 Text ({start:.2f}s-{end:.2f}s).")
+        return created
+
+    def _build_ocr_translator_dialog(self, original_text: str) -> QDialog:
         overlay = getattr(self, "ocr_translator_overlay", None)
         if overlay is not None:
             overlay.hide()
         dialog = QDialog(self)
         dialog.setWindowTitle(t("OCR Translator"))
         dialog.setWindowModality(Qt.WindowModal)
-        dialog.setMinimumSize(520, 390)
+        dialog.setMinimumSize(580, 420)
         dialog.setStyleSheet(
             "QDialog { background: #101826; color: #e6eef9; }"
             "QLabel { color: #b9c8dc; font-weight: 700; }"
@@ -13016,47 +13159,115 @@ class VideoTranslatorGUI(QMainWindow):
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(8)
         layout.addWidget(QLabel(t("Original OCR Text")))
-        original_edit = QTextEdit(); original_edit.setPlainText(original_text); original_edit.setReadOnly(True)
+        original_edit = QTextEdit()
+        original_edit.setPlainText(original_text)
+        original_edit.setReadOnly(True)
         layout.addWidget(original_edit, 1)
         layout.addWidget(QLabel(t("Translated Text")))
-        translated_edit = QTextEdit(); translated_edit.setReadOnly(True); translated_edit.setPlaceholderText(t("Click Translate to translate the captured text."))
+        translated_edit = QTextEdit()
+        translated_edit.setReadOnly(False)
+        translated_edit.setPlaceholderText(t("Click Translate to translate the captured text."))
         layout.addWidget(translated_edit, 1)
-        actions = QHBoxLayout()
+
+        text_actions = QHBoxLayout()
         translate_btn = QPushButton(t("Translate"))
         copy_original_btn = QPushButton(t("Copy Original"))
         copy_translation_btn = QPushButton(t("Copy Translation"))
+        text_actions.addWidget(translate_btn)
+        text_actions.addWidget(copy_original_btn)
+        text_actions.addWidget(copy_translation_btn)
+        text_actions.addStretch(1)
+        layout.addLayout(text_actions)
+
+        bottom_actions = QHBoxLayout()
+        create_text_layer_btn = QPushButton(t("Create Text Layer"))
+        create_text_layer_btn.setToolTip(
+            t("Add the translated text (or original OCR text) as a timed Text Layer on track T1 Text at the captured frame and box position.")
+        )
+        create_text_layer_btn.setStyleSheet(
+            "QPushButton { background: #1f6feb; color: #ffffff; border: 1px solid #388bfd; border-radius: 7px; padding: 7px 14px; font-weight: 700; }"
+            "QPushButton:hover { background: #2b7fff; }"
+            "QPushButton:disabled { color: #718198; background: #182334; border-color: #2b3b52; }"
+        )
         close_btn = QPushButton(t("Close"))
-        actions.addWidget(translate_btn); actions.addWidget(copy_original_btn); actions.addWidget(copy_translation_btn); actions.addStretch(1); actions.addWidget(close_btn)
-        layout.addLayout(actions)
+        bottom_actions.addWidget(create_text_layer_btn)
+        bottom_actions.addStretch(1)
+        bottom_actions.addWidget(close_btn)
+        layout.addLayout(bottom_actions)
 
         def copy_text(edit):
             QApplication.clipboard().setText(edit.toPlainText())
 
+        def _refresh_create_layer_btn():
+            has_timeline = getattr(getattr(self, "timeline", None), "_timeline", None) is not None
+            has_text = bool(translated_edit.toPlainText().strip() or original_edit.toPlainText().strip())
+            create_text_layer_btn.setEnabled(has_timeline and has_text)
+
         def translate():
             if getattr(self, "_ocr_translator_translation_worker", None) is not None:
                 return
-            translate_btn.setEnabled(False); translate_btn.setText(t("Translating..."))
+            translate_btn.setEnabled(False)
+            translate_btn.setText(t("Translating..."))
             worker = OcrTranslatorTranslationWorker(
                 original_text, self.get_source_language_code(), self.get_target_language_code()
             )
             self._ocr_translator_translation_worker = worker
+
             def finished(translated, error):
                 self._ocr_translator_translation_worker = None
-                translate_btn.setEnabled(True); translate_btn.setText(t("Translate"))
+                translate_btn.setEnabled(True)
+                translate_btn.setText(t("Translate"))
                 if error:
                     QMessageBox.warning(dialog, t("OCR Translator"), t("Translation failed.\n\n{error}", error=error))
                     return
                 translated_edit.setPlainText(translated)
                 self.log("[OCR Translator] Translation complete.")
+
             worker.finished.connect(finished)
             worker.finished.connect(worker.deleteLater)
             worker.start()
 
+        def create_text_layer():
+            layer_text = translated_edit.toPlainText().strip() or original_edit.toPlainText().strip()
+            created = self.create_text_layer_from_ocr_translator(layer_text)
+            if created > 0:
+                btn = getattr(self, "ocr_translator_btn", None)
+                if btn is not None and btn.isChecked():
+                    btn.setChecked(False)
+                else:
+                    self._ocr_translator_active = False
+                    if overlay is not None:
+                        overlay.hide()
+                self._ocr_translator_active = False
+                if overlay is not None:
+                    overlay.hide()
+                dialog.accept()
+            else:
+                QMessageBox.information(
+                    dialog,
+                    t("OCR Translator"),
+                    t("Could not create a Text Layer (timeline unavailable or an identical Text Layer already exists)."),
+                )
+
+        translated_edit.textChanged.connect(_refresh_create_layer_btn)
+        _refresh_create_layer_btn()
+
         translate_btn.clicked.connect(translate)
         copy_original_btn.clicked.connect(lambda: copy_text(original_edit))
         copy_translation_btn.clicked.connect(lambda: copy_text(translated_edit))
+        create_text_layer_btn.clicked.connect(create_text_layer)
         close_btn.clicked.connect(dialog.accept)
         dialog.finished.connect(lambda _result: overlay.sync_to_view() if overlay is not None and self._ocr_translator_active else None)
+
+        dialog.original_edit = original_edit
+        dialog.translated_edit = translated_edit
+        dialog.translate_btn = translate_btn
+        dialog.create_text_layer_btn = create_text_layer_btn
+        dialog.close_btn = close_btn
+        return dialog
+
+    def _show_ocr_translator_dialog(self, original_text: str):
+        dialog = self._build_ocr_translator_dialog(original_text)
         dialog.exec()
 
     def on_preview_blur_region_changed(self):
@@ -13980,9 +14191,7 @@ class VideoTranslatorGUI(QMainWindow):
             self.preview_voice_btn.setEnabled(False)
             self.preview_voice_btn.setText(t("..."))
 
-        project_state = getattr(self, "current_project_state", None) or self.ensure_current_project()
-        project_settings = getattr(project_state, "settings", {}) or {}
-        normalizer_dictionary = dict(project_settings.get("normalizer_dictionary", {}) or {})
+        normalizer_dictionary = self._effective_normalizer_dictionary()
         worker = VoiceSamplePreviewWorker(
             self.workspace_root,
             text,
@@ -14061,9 +14270,7 @@ class VideoTranslatorGUI(QMainWindow):
             voice_speed = float(seg.get("voice_speed") or (row.get("voice_speed") if row else None) or self._parse_voice_speed_value() or 1.0)
         except (TypeError, ValueError):
             voice_speed = 1.0
-        project_state = getattr(self, "current_project_state", None) or self.ensure_current_project()
-        project_settings = getattr(project_state, "settings", {}) or {}
-        normalizer_dictionary = dict(project_settings.get("normalizer_dictionary", {}) or {})
+        normalizer_dictionary = self._effective_normalizer_dictionary()
         # The per-segment "Regenerate voice" button was moved to the
         # A2 Dub Track Inspector. Disable that one instead.
         if getattr(self, "audio_inspector_regenerate_voice_btn", None) is not None:
@@ -14595,10 +14802,9 @@ class VideoTranslatorGUI(QMainWindow):
         segs = self.get_active_segments()
         if segs and getattr(self, "current_translated_segments", None):
             if any(s.get("pre_speed_ratio") is None for s in segs):
-                settings = getattr(self.current_project_state, "settings", {}) or {}
                 predict_speed_ratios(
                     segs,
-                    normalizer_dictionary=dict(settings.get("normalizer_dictionary", {}) or {}),
+                    normalizer_dictionary=self._effective_normalizer_dictionary(),
                 )
         with self.timeline.batch_update() if hasattr(self.timeline, "batch_update") else nullcontext():
             self.timeline.set_segments(segs if segs else [])

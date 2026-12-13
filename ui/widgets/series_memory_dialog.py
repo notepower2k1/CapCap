@@ -199,6 +199,61 @@ class SeriesMemoryDialog(QDialog):
         self.tabs.addTab(self.episode_tab, qt_label("Episode & rules"))
         self.consistency_panel = SeriesConsistencyPanel(self)
         self.tabs.addTab(self.consistency_panel, qt_label("Consistency & Find/Replace"))
+        self.pronunciation_tab = QWidget()
+        self.pronunciation_tab.setObjectName("seriesPane")
+        pron_layout = QVBoxLayout(self.pronunciation_tab)
+        pron_helper = QLabel(
+            t("Shared pronunciation rules inherited by episodes linked to this series. Applies to all TTS engines without changing subtitle text.")
+        )
+        pron_helper.setWordWrap(True)
+        pron_helper.setObjectName("helperLabel")
+        pron_layout.addWidget(pron_helper)
+
+        pron_layout.addWidget(QLabel(t("Acronyms")))
+        self.pron_acronyms = QTableWidget(0, 2)
+        self.pron_acronyms.setHorizontalHeaderLabels([t("Acronym"), t("Transliteration")])
+        self.pron_acronyms.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.pron_acronyms.verticalHeader().setVisible(False)
+        self.pron_acronyms.setSelectionBehavior(QTableWidget.SelectRows)
+        self.pron_acronyms.setMinimumHeight(110)
+        pron_layout.addWidget(self.pron_acronyms, 1)
+        acro_bar = QHBoxLayout()
+        add_acro_btn = QPushButton(t("+ Add Row"))
+        add_acro_btn.clicked.connect(lambda: self._add_pronunciation_row(self.pron_acronyms))
+        acro_bar.addWidget(add_acro_btn)
+        remove_acro_btn = QPushButton(t("Remove Selected"))
+        remove_acro_btn.clicked.connect(lambda: self._remove_pronunciation_rows(self.pron_acronyms))
+        acro_bar.addWidget(remove_acro_btn)
+        acro_bar.addStretch()
+        pron_layout.addLayout(acro_bar)
+
+        pron_layout.addWidget(QLabel(t("Non-Vietnamese Words")))
+        self.pron_words = QTableWidget(0, 2)
+        self.pron_words.setHorizontalHeaderLabels([t("Original"), t("Transliteration")])
+        self.pron_words.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.pron_words.verticalHeader().setVisible(False)
+        self.pron_words.setSelectionBehavior(QTableWidget.SelectRows)
+        self.pron_words.setMinimumHeight(110)
+        pron_layout.addWidget(self.pron_words, 1)
+        words_bar = QHBoxLayout()
+        add_word_btn = QPushButton(t("+ Add Row"))
+        add_word_btn.clicked.connect(lambda: self._add_pronunciation_row(self.pron_words))
+        words_bar.addWidget(add_word_btn)
+        remove_word_btn = QPushButton(t("Remove Selected"))
+        remove_word_btn.clicked.connect(lambda: self._remove_pronunciation_rows(self.pron_words))
+        words_bar.addWidget(remove_word_btn)
+        words_bar.addStretch()
+        pron_layout.addLayout(words_bar)
+
+        pron_actions = QHBoxLayout()
+        pron_actions.addStretch()
+        self.save_pronunciation_btn = QPushButton(t("Save pronunciation dictionary"))
+        self.save_pronunciation_btn.setObjectName("mainActionBtn")
+        self.save_pronunciation_btn.clicked.connect(self.save_pronunciation_dictionary)
+        pron_actions.addWidget(self.save_pronunciation_btn)
+        pron_layout.addLayout(pron_actions)
+
+        self.tabs.addTab(self.pronunciation_tab, qt_label("Pronunciation dictionary"))
         outer.addWidget(self.tabs, 1)
         self.status = QLabel()
         self.status.setWordWrap(True)
@@ -321,6 +376,9 @@ class SeriesMemoryDialog(QDialog):
                     )
             else:
                 self.character_aliases.setRowCount(0)
+            self._load_pronunciation_tables(
+                self.series.get("pronunciation_dictionary", {}) if self.series else {}
+            )
             self.links.setRowCount(0)
             self.combos = {}
             self.suggested_links = {}
@@ -365,6 +423,7 @@ class SeriesMemoryDialog(QDialog):
                     self.links.setItem(row, 2, item)
         except (OSError, ValueError, TypeError) as exc:
             self.series = None
+            self._load_pronunciation_tables({})
             self.status.setText(t(str(exc)))
         finally:
             self.loading = False
@@ -372,7 +431,8 @@ class SeriesMemoryDialog(QDialog):
         self.render_preview()
         self.consistency_panel.set_series(self.series)
         self.tabs.setTabEnabled(1, self.series is not None)
-        if self.series is None and self.tabs.currentIndex() == 1:
+        self.tabs.setTabEnabled(2, self.series is not None)
+        if self.series is None and self.tabs.currentIndex() in (1, 2):
             self.tabs.setCurrentIndex(0)
 
     def draft(self):
@@ -412,7 +472,87 @@ class SeriesMemoryDialog(QDialog):
                 pass
             else:
                 profile.pop("aliases", None)
+        pron_dict = self._draft_pronunciation_dictionary()
+        if pron_dict["acronyms"] or pron_dict["non_vietnamese_words"] or "pronunciation_dictionary" in data:
+            data["pronunciation_dictionary"] = pron_dict
         return data
+
+    @staticmethod
+    def _add_pronunciation_row(table: QTableWidget) -> None:
+        row = table.rowCount()
+        table.insertRow(row)
+        table.setItem(row, 0, QTableWidgetItem(""))
+        table.setItem(row, 1, QTableWidgetItem(""))
+        table.scrollToBottom()
+
+    @staticmethod
+    def _remove_pronunciation_rows(table: QTableWidget) -> None:
+        rows = sorted({idx.row() for idx in table.selectedIndexes()}, reverse=True)
+        if not rows and table.currentRow() >= 0:
+            rows = [table.currentRow()]
+        for row in rows:
+            table.removeRow(row)
+
+    def _load_pronunciation_tables(self, dictionary) -> None:
+        mapping = dictionary if isinstance(dictionary, dict) else {}
+        specs = (
+            ("acronyms", self.pron_acronyms, ("acronym", "original", "word", "source", "text", "key")),
+            ("non_vietnamese_words", self.pron_words, ("original", "word", "acronym", "source", "text", "key")),
+        )
+        value_fields = ("transliteration", "pronunciation", "vietnamese_pronunciation", "replacement", "value")
+        for bucket, table, key_fields in specs:
+            entries = mapping.get(bucket, [])
+            if isinstance(entries, dict):
+                entries = [entries]
+            table.setRowCount(0)
+            for entry in entries if isinstance(entries, (list, tuple)) else ():
+                if not isinstance(entry, dict):
+                    continue
+                col_a = next((str(entry.get(k) or "").strip() for k in key_fields if str(entry.get(k) or "").strip()), "")
+                col_b = next((str(entry.get(k) or "").strip() for k in value_fields if str(entry.get(k) or "").strip()), "")
+                if col_a or col_b:
+                    row = table.rowCount()
+                    table.insertRow(row)
+                    table.setItem(row, 0, QTableWidgetItem(col_a))
+                    table.setItem(row, 1, QTableWidgetItem(col_b))
+
+    def _draft_pronunciation_dictionary(self) -> dict:
+        def _collect(table: QTableWidget, col_a: str, col_b: str) -> list[dict]:
+            rows = []
+            for row in range(table.rowCount()):
+                item0 = table.item(row, 0)
+                item1 = table.item(row, 1)
+                a = item0.text().strip() if item0 is not None else ""
+                b = item1.text().strip() if item1 is not None else ""
+                if a and b:
+                    rows.append({col_a: a, col_b: b})
+            return rows
+
+        return {
+            "acronyms": _collect(self.pron_acronyms, "acronym", "transliteration"),
+            "non_vietnamese_words": _collect(self.pron_words, "original", "transliteration"),
+        }
+
+    def save_pronunciation_dictionary(self) -> None:
+        if not self.series:
+            return
+        try:
+            self.check_project()
+            data = self.draft()
+            self.series = self.store.save(data, expected_revision=self.series["revision"])
+            try:
+                from tts_processor import reset_vietnamese_normalizer_cache
+                reset_vietnamese_normalizer_cache()
+            except Exception:
+                pass
+            self.gui._voiceover_force_refresh = True
+            self.gui._pending_voice_signature = ""
+            if hasattr(self.gui, "refresh_ui_state"):
+                self.gui.refresh_ui_state()
+            self.reload(self.series["id"], self.selected_links()[0])
+            self.status.setText(t("Series pronunciation dictionary saved."))
+        except (OSError, ValueError, TypeError) as exc:
+            self.show_error(exc)
 
     def add_accepted_variant(self, target_type: str, target_key: str, variant: str) -> bool:
         if not self.series:

@@ -1,13 +1,22 @@
 """Advisory checks must be deterministic, read-only and independent of AI/export."""
+import json
 from copy import deepcopy
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from app.services.result_review import evaluate, fingerprint
+from app.services.result_review import (
+    ATTENTION_CODES,
+    VERSION,
+    _find_missed_speech_gaps,
+    _load_or_detect_vad_segments,
+    evaluate,
+    fingerprint,
+)
 from app.voice_timing_status import voice_timing_status
 
 
@@ -328,3 +337,80 @@ class ResultReviewTests(unittest.TestCase):
         )
         codes = set(self.codes())
         self.assertFalse(codes & {"missing_translation_track", "missing_translation", "empty_translation", "possible_untranslated"})
+
+    def test_find_missed_speech_gaps_merges_subtracts_and_filters_short_gaps(self):
+        vad = [
+            {"start": 1.0, "end": 2.0},
+            (2.3, 3.5),          # gap 0.3s <= 0.40s -> merged with (1.0, 2.0) to (1.0, 3.5)
+            {"start": 5.0, "end": 7.5},
+            (9.0, 10.0),         # 1.0s < 1.20s -> ignored
+        ]
+        transcript = [
+            {"start": 1.2, "end": 3.2},  # padded to (0.85, 3.55) -> fully covers (1.0, 3.5)
+        ]
+        gaps = _find_missed_speech_gaps(vad, transcript)
+        self.assertEqual(gaps, [(5.0, 7.5)])
+
+        # Capped by max_gaps
+        many_vad = [(float(i * 5), float(i * 5 + 2)) for i in range(60)]
+        self.assertEqual(len(_find_missed_speech_gaps(many_vad, transcript, max_gaps=50)), 50)
+
+    def test_evaluate_flags_uncovered_vad_speech_as_suggestion_and_ignores_short_or_covered(self):
+        self.assertEqual(VERSION, 4)
+        self.assertNotIn("missed_speech", ATTENTION_CODES)
+        self.snapshot.update(
+            duration=20.0,
+            transcript=[dict(start=0.0, end=2.0, text="Hello")],
+            primary=[dict(start=0.0, end=2.0, text="Hello")],
+            has_translation=True,
+            translation_expected=False,
+            vad_speech_segments=[
+                {"start": 0.1, "end": 1.9},    # covered by transcript
+                {"start": 4.0, "end": 4.9},    # 0.9s < 1.20s -> ignored
+                {"start": 10.0, "end": 12.0},  # 2.0s >= 1.20s -> flagged
+            ],
+        )
+        issues = [i for i in evaluate(self.snapshot)["issues"] if i["code"] == "missed_speech"]
+        self.assertEqual(len(issues), 1)
+        issue = issues[0]
+        self.assertEqual(issue["category"], "subtitles")
+        self.assertEqual(issue["severity"], "suggestion")
+        self.assertEqual(issue["target"], {"kind": "missed_speech", "start": 10.0, "end": 12.0})
+        self.assertEqual(issue["params"]["start"], "00:10")
+        self.assertEqual(issue["params"]["end"], "00:12")
+        self.assertAlmostEqual(issue["params"]["seconds"], 2.0, places=3)
+
+    def test_load_or_detect_vad_segments_uses_cache_and_skips_detector_on_hit(self):
+        import numpy as np
+        import soundfile as sf
+
+        audio_path = self.root / "audio_16k.wav"
+        sf.write(str(audio_path), np.zeros(16000, dtype="float32"), 16000)
+        expected = [{"start": 0.2, "end": 0.8}]
+
+        with patch("app.vad_processor.get_speech_segments", return_value=expected) as detect:
+            first = _load_or_detect_vad_segments(self.root, str(audio_path))
+            self.assertEqual(first, expected)
+            self.assertEqual(detect.call_count, 1)
+
+            cache_file = self.root / "analysis" / "vad_speech_cache.json"
+            self.assertTrue(cache_file.is_file())
+            cached_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(cached_payload["version"], 1)
+            self.assertEqual(cached_payload["segments"], expected)
+
+            second = _load_or_detect_vad_segments(self.root, str(audio_path))
+            self.assertEqual(second, expected)
+            self.assertEqual(detect.call_count, 1)
+
+            # Changing source audio invalidates cache
+            sf.write(str(audio_path), np.zeros(32000, dtype="float32"), 16000)
+            third = _load_or_detect_vad_segments(self.root, str(audio_path))
+            self.assertEqual(third, expected)
+            self.assertEqual(detect.call_count, 2)
+
+        # Missing or non-16kHz audio gracefully returns []
+        self.assertEqual(_load_or_detect_vad_segments(self.root, str(self.root / "missing.wav")), [])
+        bad_sr = self.root / "audio_44k.wav"
+        sf.write(str(bad_sr), np.zeros(4410, dtype="float32"), 44100)
+        self.assertEqual(_load_or_detect_vad_segments(self.root, str(bad_sr)), [])

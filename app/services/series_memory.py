@@ -14,6 +14,14 @@ from services.project_service import ProjectService
 
 PROFILE_FIELDS = ("name", "gender", "role", "description")
 RELATION_FIELDS = ("self", "address", "relationship")
+PRONUNCIATION_KEY_FIELDS = ("acronym", "original", "word", "source", "text", "key")
+PRONUNCIATION_VALUE_FIELDS = (
+    "transliteration",
+    "pronunciation",
+    "vietnamese_pronunciation",
+    "replacement",
+    "value",
+)
 
 
 def language_key(language):
@@ -124,6 +132,29 @@ class SeriesMemoryStore:
                     raise ValueError("Invalid series relation target.")
                 if any(not isinstance(rule.get(key, ""), str) for key in RELATION_FIELDS):
                     raise ValueError("Invalid series addressing rule.")
+        if "pronunciation_dictionary" in data and data["pronunciation_dictionary"] is not None:
+            pron_dict = data["pronunciation_dictionary"]
+            if not isinstance(pron_dict, dict):
+                raise ValueError("Invalid series pronunciation dictionary.")
+            for bucket in ("acronyms", "non_vietnamese_words"):
+                if bucket not in pron_dict:
+                    continue
+                entries = pron_dict[bucket]
+                if not isinstance(entries, list):
+                    raise ValueError("Invalid series pronunciation dictionary.")
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        raise ValueError("Invalid series pronunciation dictionary.")
+                    has_key = any(
+                        isinstance(entry.get(field), str) and entry[field].strip()
+                        for field in PRONUNCIATION_KEY_FIELDS
+                    )
+                    has_value = any(
+                        isinstance(entry.get(field), str) and entry[field].strip()
+                        for field in PRONUNCIATION_VALUE_FIELDS
+                    )
+                    if not has_key or not has_value:
+                        raise ValueError("Invalid series pronunciation dictionary.")
         return data
 
     def create(self, name, target_language):
@@ -332,3 +363,43 @@ def applied_guidance(workspace, cues, source_language, target_language):
         return ""
     from services.character_workspace import guidance
     return guidance(workspace)
+
+
+def resolve_project_pronunciation_dictionary(workspace_root, state) -> tuple[dict, str]:
+    """Resolve merged series + project pronunciation dictionary and series name."""
+    raw_settings = getattr(state, "settings", {}) if state is not None else {}
+    settings = raw_settings if isinstance(raw_settings, dict) else {}
+    raw_project_dict = settings.get("normalizer_dictionary")
+    project_dict = dict(raw_project_dict) if isinstance(raw_project_dict, dict) else {}
+
+    series_id = ""
+    binding = settings.get("series_memory_binding", {})
+    if isinstance(binding, dict):
+        series_id = str(binding.get("series_id") or "").strip()
+    if not series_id and state is not None and getattr(state, "project_root", ""):
+        ws_path = Path(state.project_root) / "analysis" / "character_workspace.json"
+        try:
+            ws = json.loads(ws_path.read_text(encoding="utf-8"))
+            if isinstance(ws, dict):
+                series_mem = ws.get("series_memory") or {}
+                if isinstance(series_mem, dict):
+                    series_id = str(series_mem.get("id") or "").strip()
+        except (OSError, ValueError, TypeError):
+            series_id = ""
+
+    series_dict, series_name = {}, ""
+    if series_id and workspace_root:
+        try:
+            series = SeriesMemoryStore(workspace_root).load(series_id)
+            raw_series_dict = series.get("pronunciation_dictionary")
+            series_dict = dict(raw_series_dict) if isinstance(raw_series_dict, dict) else {}
+            series_name = str(series.get("name", "") or "")
+        except (OSError, ValueError, TypeError):
+            series_dict, series_name = {}, ""
+
+    try:
+        from tts_processor import merge_normalizer_dictionaries
+    except ImportError:
+        from app.tts_processor import merge_normalizer_dictionaries
+
+    return merge_normalizer_dictionaries(series_dict, project_dict), series_name
