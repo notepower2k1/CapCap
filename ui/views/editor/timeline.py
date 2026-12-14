@@ -53,7 +53,6 @@ class EditorTimeline(QGraphicsView):
     TRACK_LABEL_H = 24
     TRACK_MIN_H = 32
     TRACK_DEFAULT_H = 56
-    REGION_TRACK_ROW_H = 60
     CHILD_TRACK_H = 48
     CHROME_H = 24
     HANDLE_W = 8
@@ -381,6 +380,43 @@ class EditorTimeline(QGraphicsView):
             except (TypeError, ValueError):
                 pass
         return int(self._segment_indices.get(str(layer_id or ""), -1))
+
+    def update_segment_timing(self, index, segments, *, blur_changed=False) -> bool:
+        """Update an existing TS1 cue in place. Structural changes need set_segments."""
+        if not self._timeline or not 0 <= index < len(segments):
+            return False
+        track = next((t for t in self._timeline.tracks if t.name == "TS1"), None)
+        if not track or len(track.layers) != len(segments):
+            return False
+        pos = next((i for i, item in enumerate(track.layers) if item.metadata.get("_seg_index") == index), None)
+        if pos is None or not isinstance(track.layers[pos], DubSubtitleLayer):
+            return False
+        layer = track.layers[pos]
+        seg = segments[index]
+        start, end = float(seg["start"]), float(seg["end"])
+        if end > self._duration or (self._base_video_duration > 0 and self._duration > self._base_video_duration):
+            return False
+        seg["_seg_index"] = index
+        layer.start, layer.end = start, end
+        layer.metadata["row_index"] = int(seg.get("row_index", 0))
+        layer.metadata["_seg_dict"] = {k: v for k, v in seg.items() if k != "text"}
+        layer.text = str(seg.get("text", ""))
+        layer.dub_text = str(seg.get("dubbing_vi") or seg.get("tts_text") or layer.text)
+        # Preserve the measured voice end even when it exceeds the new cue end.
+        # Layers are stored in chronological order even when cues on
+        # different rows cross. Their canonical segment indices stay fixed.
+        def order(item):
+            return item.start, int(item.metadata.get("_seg_index", 0))
+
+        if ((pos and order(track.layers[pos - 1]) > order(layer)) or
+                (pos + 1 < len(track.layers) and order(track.layers[pos + 1]) < order(layer))):
+            track.layers.pop(pos)
+            track.layers.insert(bisect_right(track.layers, order(layer), key=order), layer)
+        changed = {track.id}
+        if blur_changed:
+            changed.update(t.id for t in self._timeline.tracks if t.name == "B1")
+        self._redraw(changed_tracks=changed)
+        return True
 
     def update_subtitle_segment(self, index: int, segment: dict) -> bool:
         """Refresh one text/voice label without invalidating timing/layout."""
@@ -1005,12 +1041,6 @@ class EditorTimeline(QGraphicsView):
             row = self._track_overlap_layout(track)[0].get(str(layer.id), 0)
             top += 4 + row * self.CHILD_TRACK_H
             height = self.CHILD_TRACK_H - 8
-        elif self._uses_layer_rows(track):
-            visible = [item for item in track.layers if item.visible]
-            row = next(i for i, item in enumerate(visible) if item.id == layer.id)
-            row_height = (height - 8) / len(visible)
-            top += 4 + row * row_height
-            height = row_height - 2
         scroll_y = self.verticalScrollBar()
         visible_top = scroll_y.value() + self.RULER_HEIGHT + 4
         visible_bottom = scroll_y.value() + viewport.height() - 4
@@ -1147,13 +1177,33 @@ class EditorTimeline(QGraphicsView):
             visible_layers_sorted = sorted(
                 visible_layers, key=lambda layer: float(getattr(layer, "start", 0.0))
             )
-            layer_rows, cached_num_rows = self._compute_overlap_rows(visible_layers_sorted, track_id=track.id)
+            if self._is_region_track(track):
+                # Overlay clips have no user-assigned rows. Reuse the
+                # lowest free row even after a previous overlap disappears.
+                from heapq import heappop, heappush
+                busy, free, layer_rows = [], [], []
+                cached_num_rows = 0
+                for layer in visible_layers_sorted:
+                    while busy and busy[0][0] <= layer.start:
+                        heappush(free, heappop(busy)[1])
+                    if free:
+                        row = heappop(free)
+                    else:
+                        row = cached_num_rows
+                        cached_num_rows += 1
+                    layer_rows.append(row)
+                    end = layer.end if layer.end > layer.start else float("inf")
+                    heappush(busy, (end, row))
+            else:
+                layer_rows, cached_num_rows = self._compute_overlap_rows(visible_layers_sorted, track_id=track.id)
             # ``list.index(layer)`` inside the draw loop made subtitle-
             # track painting quadratic. Precompute the assignment once.
             layer_row_by_id = {
                 str(getattr(layer, "id", "")): row
                 for layer, row in zip(visible_layers_sorted, layer_rows)
             }
+            if self._is_region_track(track):
+                self._overlap_row_assignments[str(track.id)] = layer_row_by_id.copy()
             sorted_starts = [float(getattr(layer, "start", 0.0) or 0.0)
                              for layer in visible_layers_sorted]
             prefix_max_ends: list[float] = []
@@ -1172,51 +1222,21 @@ class EditorTimeline(QGraphicsView):
         return cached_layout
 
     def _compute_track_height(self, track) -> int:
-        """Compute a track's height. Region tracks (Blur, Logo, Mask)
-        allocate one full base slot per visible layer. Subtitle and dub tracks (overlap-stacked)
-        use the same CHILD_TRACK_H slot for every row — primary and
-        overlap-child rows are equally small — so the whole track stays
-        compact.
-        """
+        """Size stacked tracks by simultaneous visible clips."""
         base = int(getattr(track, "height", None) or self.TRACK_DEFAULT_H)
-        if self._uses_layer_rows(track):
-            num_layers = max(1, len([l for l in track.layers if l.visible]))
-            # B1, L1, and M1 intentionally share the same compact row
-            # size. Older B1 projects may carry a 100px track height.
-            return self.REGION_TRACK_ROW_H * num_layers
         if self._should_overlap_stack(track):
             num_rows = self._track_overlap_layout(track)[1]
             return self.CHILD_TRACK_H * max(1, num_rows)
         return base
 
     @staticmethod
-    def _is_blur_track(track) -> bool:
-        name = (track.name or "").lower()
-        prefix = name.split(" ")[0] if name else ""
-        if prefix == "b1":
-            return True
-        return any(getattr(l, "type", None) == LayerType.BLUR
-                   for l in getattr(track, "layers", []))
-
-    @classmethod
-    def _uses_layer_rows(cls, track) -> bool:
-        """Whether every visible layer receives its own vertical row.
-
-        B1 has always worked this way. L1, M1, and T1 layers commonly span the
-        full video too, so without the same layout the last painted clip
-        hides every earlier logo/mask layer and they cannot be selected.
-        """
-        if getattr(track, "type", None) in (LayerType.SUBTITLE, LayerType.DUB_SUBTITLE):
+    def _is_region_track(track) -> bool:
+        """Overlay clips can overlap freely; their rows are purely visual."""
+        if track.type in (LayerType.SUBTITLE, LayerType.DUB_SUBTITLE):
             return False
-        if cls._is_blur_track(track):
-            return True
-        name = (getattr(track, "name", "") or "").lower()
-        prefix = name.split(" ")[0] if name else ""
-        if prefix in ("l1", "m1", "t1"):
-            return True
-        return any(
-            getattr(layer, "type", None) in (LayerType.MASK, LayerType.TEXT)
-            for layer in getattr(track, "layers", [])
+        prefix = (track.name or "").lower().split(" ")[0]
+        return prefix in ("b1", "l1", "m1", "t1") or track.type in (
+            LayerType.BLUR, LayerType.MASK, LayerType.TEXT
         )
 
     @staticmethod
@@ -1253,7 +1273,7 @@ class EditorTimeline(QGraphicsView):
             sync_mode = (self._voice_sync_mode or "").strip().lower()
             if sync_mode == "timeline priority":
                 return False
-        return is_subtitle or self._is_dub_track(track)
+        return is_subtitle or self._is_dub_track(track) or self._is_region_track(track)
 
     def _compute_overlap_rows(self, visible_layers, track_id=""):
         """Greedy overlap-aware row assignment.
@@ -1432,7 +1452,7 @@ class EditorTimeline(QGraphicsView):
         if track is None or layer is None:
             return None, None
         overlap_stack = self._should_overlap_stack(track)
-        if not overlap_stack and self._uses_layer_rows(track):
+        if self._is_region_track(track):
             return None, None
         visible = [item for item in track.layers if item.visible and item is not layer]
         if overlap_stack:
@@ -1470,7 +1490,7 @@ class EditorTimeline(QGraphicsView):
         if track is None:
             return value
         overlap_stack = self._should_overlap_stack(track)
-        if not overlap_stack and self._uses_layer_rows(track):
+        if self._is_region_track(track):
             # Each overlay row is independent, so it has no same-row
             # neighbors to constrain against.
             threshold = getattr(self, "SNAP_THRESHOLD", 0.05)
@@ -1643,7 +1663,7 @@ class EditorTimeline(QGraphicsView):
         if track is None:
             return start
         overlap_stack = self._should_overlap_stack(track)
-        if not overlap_stack and self._uses_layer_rows(track):
+        if self._is_region_track(track):
             threshold = getattr(self, "SNAP_THRESHOLD", 0.05)
             duration = max(self.MIN_DUR, end - start)
             snaps = []
@@ -1771,6 +1791,21 @@ class EditorTimeline(QGraphicsView):
                 self._draw_track_layers(painter, track, scroll_x, y, th)
             y += th
 
+        # Draw the sticky ruler LAST so it stays on top of any
+        # scrolled tracks that might overlap the ruler area.
+        self._draw_ruler_sticky(painter, scroll_x, view_w)
+
+    def _draw_drag_overlay(self, painter, tracks, scroll_x, scroll_y, view_w):
+        drag = self._drag_state or {}
+        painter.save()
+        painter.setClipRect(0, self.RULER_HEIGHT, view_w, self.viewport().height())
+        y = self.RULER_HEIGHT - scroll_y
+        for track in tracks:
+            height = self._track_heights.get(track.id, self.TRACK_DEFAULT_H)
+            if track.id == drag.get("track_id"):
+                self._draw_track_layers(painter, track, scroll_x, y, height, dragged_only=True)
+                break
+            y += height
         # Draw magnetic snap visual guide line right before playhead
         if self._drag_mode in ("move", "resize_left", "resize_right") and self._snap_guide_time is not None:
             snap_raw_x = int(self._snap_guide_time * self.pixels_per_second)
@@ -1780,9 +1815,7 @@ class EditorTimeline(QGraphicsView):
                 painter.setPen(QPen(QColor("#6ee7d6"), 1, Qt.DashLine))
                 painter.drawLine(int(snap_x), 28, int(snap_x), int(h))
 
-        # Draw the sticky ruler LAST so it stays on top of any
-        # scrolled tracks that might overlap the ruler area.
-        self._draw_ruler_sticky(painter, scroll_x, view_w)
+        painter.restore()
 
     def paintEvent(self, event):
         if self._data_only:
@@ -1802,7 +1835,7 @@ class EditorTimeline(QGraphicsView):
         view_w = self.viewport().width()
         view_h = self.viewport().height()
 
-        if self._drag_state is None and self._explicit_drag_mode is None and view_w > 0 and view_h > 0:
+        if self._explicit_drag_mode is None and view_w > 0 and view_h > 0:
             dpr = float(self.viewport().devicePixelRatioF() or 1.0)
             cache_key = (
                 view_w,
@@ -1812,6 +1845,7 @@ class EditorTimeline(QGraphicsView):
                 scroll_y,
                 round(float(self.pixels_per_second), 4),
                 self._content_revision,
+                (self._drag_state or {}).get("layer_id"),
                 self._selected_layer_id,
                 self._highlighted_speaker,
                 self._voice_sync_mode,
@@ -1841,6 +1875,9 @@ class EditorTimeline(QGraphicsView):
             painter.drawPixmap(0, 0, backing)
         else:
             self._paint_static_content(painter, tracks, scroll_x, scroll_y, view_w, view_h)
+
+        if self._drag_state or self._explicit_drag_mode:
+            self._draw_drag_overlay(painter, tracks, scroll_x, scroll_y, view_w)
 
         # Playhead and selection range draw cleanly on top of the backing buffer
         self._draw_selection_range(painter, scroll_x)
@@ -1984,10 +2021,9 @@ class EditorTimeline(QGraphicsView):
         return candidate_intervals[-1]
 
     def _draw_track_layers(self, painter: QPainter, track: Track,
-                           scroll_x: int, y: int, h: int) -> None:
+                           scroll_x: int, y: int, h: int, *, dragged_only=False) -> None:
         margin = 4
         view_w = self.viewport().width()
-        uses_layer_rows = self._uses_layer_rows(track)
         overlap_stack = self._should_overlap_stack(track)
         # Force every bar on a subtitle track to share the same orange
         # color, regardless of the layer's runtime class or type. This
@@ -1996,7 +2032,19 @@ class EditorTimeline(QGraphicsView):
         # stale SubtitleLayer rather than a DubSubtitleLayer from an
         # older project file).
         force_subtitle_color = self._is_subtitle_track(track)
-        if overlap_stack:
+        drag = self._drag_state or {}
+        dragged_id = drag.get("layer_id") if drag.get("track_id") == track.id else None
+        if dragged_only:
+            layer = drag.get("layer")
+            if layer is None:
+                _, layer = self._find_layer_by_id(dragged_id)
+            if not layer or not layer.visible:
+                return
+            visible_layers = [layer]
+            if overlap_stack:
+                layer_row_by_id = {str(layer.id): 0}
+                row_slots = [(y + margin + drag["row_index"] * self.CHILD_TRACK_H, self.CHILD_TRACK_H)]
+        elif overlap_stack:
             cached_layout = self._track_overlap_layout(track)
             (
                 layer_row_by_id,
@@ -2027,10 +2075,9 @@ class EditorTimeline(QGraphicsView):
                 cursor += self.CHILD_TRACK_H
         else:
             visible_layers = [layer for layer in track.layers if layer.visible]
-            num_layers = max(1, len(visible_layers))
-            row_h = (h - margin * 2) / num_layers if num_layers > 0 else h
-        visible_row_index = 0
         pps = max(0.001, self.pixels_per_second)
+        if dragged_id and not dragged_only:
+            visible_layers = [item for item in visible_layers if item.id != dragged_id]
         visible_count = len(visible_layers)
         for i, layer in enumerate(visible_layers):
             x = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
@@ -2050,7 +2097,7 @@ class EditorTimeline(QGraphicsView):
                             max_allowed = (next_x - x - 1) if pps < 30.0 else (next_x - x)
                             w = max(1, min(w, max_allowed))
                         break
-            elif not uses_layer_rows and i + 1 < visible_count:
+            elif i + 1 < visible_count:
                 next_x = self.CONTENT_LEFT_PAD + int(round(visible_layers[i + 1].start * pps)) - scroll_x
                 if next_x > x:
                     max_allowed = (next_x - x - 1) if pps < 30.0 else (next_x - x)
@@ -2063,17 +2110,11 @@ class EditorTimeline(QGraphicsView):
             clip_x = max(x, 0)
             clip_w = min(x + w + overflow_w, view_w) - clip_x
             if clip_w <= 0:
-                visible_row_index += 1
                 continue
             if overlap_stack:
                 row = layer_row_by_id.get(str(getattr(layer, "id", "")), 0)
                 bar_y, slot_h = row_slots[row]
                 bar_h = max(slot_h - margin * 2, 8)
-            elif uses_layer_rows:
-                z = max(0, visible_row_index)
-                z = min(z, num_layers - 1)
-                bar_y = y + margin + z * row_h
-                bar_h = max(row_h - 2, 8)
             else:
                 bar_y = y + margin
                 bar_h = h - margin * 2
@@ -2106,7 +2147,6 @@ class EditorTimeline(QGraphicsView):
                 painter.drawRoundedRect(QRectF(x, bar_y, w, bar_h), 4, 4)
             if locked:
                 self._draw_locked_layer(painter, x, bar_y, w, bar_h, view_w, is_selected)
-            visible_row_index += 1
 
     def _draw_waveform(self, painter: QPainter, *args, **kwargs) -> None:
         if len(args) == 6:
@@ -2803,9 +2843,6 @@ class EditorTimeline(QGraphicsView):
     def _draw_blur_layer_bar(self, painter, layer, x, y, w, h, is_selected, locked=False):
         color = QColor("#6b5b7b")
 
-        # Each child layer fills the full track height (passed as h)
-        # so Blur 1 and Blur 2 both span the entire B1 track. The
-        # bar is drawn at the given y/h without splitting into rows.
         rect = QRectF(x, y, w, h)
         painter.fillRect(rect, QColor(color.red(), color.green(), color.blue(), 60))
         pen = QPen(QColor("#9b8bae"), 1.5, Qt.DashLine)
@@ -2971,16 +3008,7 @@ class EditorTimeline(QGraphicsView):
                     track, pos.x(), click_y, y, margin, scroll_x, pps, min_bar_w
                 )
             else:
-                visible_layers = [l for l in track.layers if l.visible]
-                num_layers = max(1, len(visible_layers))
-                uses_layer_rows = self._uses_layer_rows(track)
-                if uses_layer_rows and num_layers > 1:
-                    row_h = (th - margin * 2) / num_layers
-                    rel_y = click_y - y - margin
-                    row = max(0, min(int(rel_y / row_h), num_layers - 1))
-                    layers_in_row = [visible_layers[row]]
-                else:
-                    layers_in_row = visible_layers
+                layers_in_row = [l for l in track.layers if l.visible]
 
             for layer in layers_in_row:
                 lx = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
@@ -3109,7 +3137,6 @@ class EditorTimeline(QGraphicsView):
                     idx = self.segment_index_for_layer_id(lid)
                     if idx >= 0:
                         self._manual_subtitle_selection = True
-                        self.segmentTimingEditStarted.emit(idx, float(layer.start), float(effective_end))
                         self.segmentSelected.emit(idx)
                     self.viewport().update()
                     event.accept()
@@ -3134,9 +3161,6 @@ class EditorTimeline(QGraphicsView):
                 idx = self.segment_index_for_layer_id(lid)
                 if idx >= 0:
                     self._manual_subtitle_selection = True
-                    self.segmentTimingEditStarted.emit(
-                        idx, float(layer.start), float(self._get_effective_layer_end(layer))
-                    )
                     self.segmentSelected.emit(idx)
                 row_idx = self._layer_row_index(track, layer)
                 prev_end, next_start = self._compute_row_neighbor_bounds(track, layer, row_idx)
@@ -3195,7 +3219,6 @@ class EditorTimeline(QGraphicsView):
             drag = self._drag_state
             self._drag_state = None
             self._snap_guide_time = None
-            self._overlap_layout_cache.clear()
             self._set_cursor_if_changed(Qt.ArrowCursor)
             lid = drag["layer_id"]
             track, layer = self._find_layer_by_id(lid)
@@ -3203,17 +3226,29 @@ class EditorTimeline(QGraphicsView):
                 start = float(layer.start)
                 end = float(self._get_effective_layer_end(layer))
                 final_row = int(drag.get("row_index", 0) or 0)
+                if (start == drag["start_time"] and end == drag["end_time"]
+                        and final_row == drag.get("initial_row", final_row)):
+                    self._invalidate_viewport_cache()
+                    self.viewport().update()
+                    event.accept()
+                    return
                 setattr(layer, "row_index", final_row)
                 if isinstance(getattr(layer, "metadata", None), dict):
                     layer.metadata["row_index"] = final_row
                 self._overlap_row_assignments.setdefault(str(track.id), {})[lid] = final_row
-                self._rebuild_track_heights()
-                self.layerTimingChanged.emit(lid, start, end)
+                # Compact overlay rows only on release. Keep the geometry of
+                # unrelated tracks, particularly long subtitle tracks, intact.
                 idx = self.segment_index_for_layer_id(lid)
                 if idx >= 0:
+                    # Only actual edits should enter undo history or clear redo.
+                    self.segmentTimingEditStarted.emit(idx, drag["start_time"], drag["end_time"])
+                    # The segment callback updates TS1 together with linked blur.
+                    self._overlap_layout_cache.pop(track.id, None)
+                else:
+                    self.redraw_track(track)
+                self.layerTimingChanged.emit(lid, start, end)
+                if idx >= 0:
                     self.segmentTimingChanged.emit(idx, start, end)
-            self._overlap_layout_cache.clear()
-            self._snap_guide_time = None
             self._invalidate_viewport_cache()
             self.viewport().update()
             self.update()
@@ -3259,7 +3294,7 @@ class EditorTimeline(QGraphicsView):
                     duration = max(self.MIN_DUR, original_end - original_start)
                     proposed_start = original_start + delta
 
-                    if self._should_overlap_stack(track):
+                    if self._should_overlap_stack(track) and not self._is_region_track(track):
                         delta_y = (pos.y() + scroll_y) - float(drag.get("anchor_y", pos.y() + scroll_y))
                         row_delta = int(round(delta_y / float(max(1, self.CHILD_TRACK_H))))
                         target_row = max(0, int(drag.get("initial_row", 0)) + row_delta)
@@ -3272,7 +3307,7 @@ class EditorTimeline(QGraphicsView):
                                 if isinstance(getattr(layer, "metadata", None), dict):
                                     layer.metadata["row_index"] = target_row
                                 self._overlap_row_assignments.setdefault(str(track.id), {})[drag["layer_id"]] = target_row
-                                self._rebuild_track_heights()
+                                self.redraw_track(track)
                             else:
                                 # Target row does not have enough room in this gap; keep on initial/current row
                                 fallback_row = int(drag.get("initial_row", 0) or 0)
@@ -3282,7 +3317,7 @@ class EditorTimeline(QGraphicsView):
                                     if isinstance(getattr(layer, "metadata", None), dict):
                                         layer.metadata["row_index"] = fallback_row
                                     self._overlap_row_assignments.setdefault(str(track.id), {})[drag["layer_id"]] = fallback_row
-                                    self._rebuild_track_heights()
+                                    self.redraw_track(track)
 
                     new_start = self._clamp_layer_move(
                         track, layer, proposed_start, proposed_start + duration
@@ -3306,13 +3341,12 @@ class EditorTimeline(QGraphicsView):
                 start_changed = layer.start != old_start
                 if not row_changed and not start_changed and layer.end == old_end:
                     if self._snap_guide_time != old_snap_guide:
-                        self._invalidate_viewport_cache()
                         self.viewport().update()
                     event.accept()
                     return
 
                 if row_changed:
-                    self._overlap_layout_cache.clear()
+                    self._overlap_layout_cache.pop(track.id, None)
                     new_row = getattr(layer, "row_index", 0)
                     prev_end, next_start = self._compute_row_neighbor_bounds(track, layer, new_row)
                     drag["bounds_row"] = new_row
@@ -3356,7 +3390,6 @@ class EditorTimeline(QGraphicsView):
                                     break
                         else:
                             self._overlap_layout_cache.pop(track.id, None)
-                self._invalidate_viewport_cache()
                 self.viewport().update()
             event.accept()
             return
@@ -3496,26 +3529,6 @@ class EditorTimeline(QGraphicsView):
                     lw = max(int(round(layer.duration * pps)), min_bar_w)
                     if lx - 4 <= pos.x() <= lx + lw + 4:
                         return layer.id
-                return ""
-            visible_layers = [l for l in track.layers if l.visible]
-            num_layers = max(1, len(visible_layers))
-            uses_layer_rows = self._uses_layer_rows(track)
-            if uses_layer_rows and num_layers > 1:
-                row_h = (th - margin * 2) / num_layers
-                rel_y = click_y - y - margin
-                row = max(0, min(int(rel_y / row_h), num_layers - 1))
-                # Find the layer in that row
-                visible_count = 0
-                for layer in track.layers:
-                    if not layer.visible:
-                        continue
-                    if visible_count == row:
-                        lx = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
-                        lw = max(int(round(layer.duration * pps)), min_bar_w)
-                        if lx - 4 <= pos.x() <= lx + lw + 4:
-                            return layer.id
-                        break
-                    visible_count += 1
                 return ""
             for layer in track.layers:
                 if not layer.visible:

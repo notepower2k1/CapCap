@@ -1126,6 +1126,28 @@ class SubtitlePresentationUiTests(unittest.TestCase):
         self.assertEqual(controller.timeline_rows()[0]["text"], "Saved")
         self.assertEqual(controller.secondary_rows()[0]["text"], "Saved")
 
+    def test_main_timing_change_batches_save_and_preserves_secondary(self):
+        gui = self.editor()
+        gui.subtitle_presentation_controller.mode.setCurrentIndex(2)
+        gui._flush_pending_timeline_persist()
+        tracks = {track.name: track for track in gui.timeline._timeline.tracks}
+        main = tracks["TS1"].layers[0]
+        secondary = tracks["TS2"].layers[0]
+        previous = (secondary.start, secondary.end)
+        with patch.object(gui.timeline, "set_segments", wraps=gui.timeline.set_segments) as rebuild, \
+             patch.object(gui, "schedule_timeline_visual_refresh") as media_refresh, \
+             patch.object(gui, "persist_current_timeline_project_data", wraps=gui.persist_current_timeline_project_data) as save:
+            gui.on_timeline_segment_timing_changed(0, .2, .5)
+            gui.on_timeline_segment_timing_changed(0, .1, .6)
+            rebuild.assert_not_called()
+            media_refresh.assert_not_called()
+            save.assert_not_called()
+            gui._flush_pending_timeline_persist()
+            save.assert_called_once_with(include_segments=True)
+        self.assertEqual((main.start, main.end), (.1, .6))
+        self.assertIs(tracks["TS2"].layers[0], secondary)
+        self.assertEqual((secondary.start, secondary.end), previous)
+
     def test_typing_main_text_updates_one_layer_without_full_timeline_refresh(self):
         from PySide6.QtWidgets import QTextEdit
         gui = self.editor()

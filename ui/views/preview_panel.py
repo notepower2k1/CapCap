@@ -2080,6 +2080,11 @@ def build_preview_panel(gui):
     blur_layout.addWidget(gui.blur_inspector_summary_label)
     gui.blur_find_btn = QPushButton(t("Find subtitle region"))
     blur_layout.addWidget(gui.blur_find_btn)
+    gui.blur_follow_subtitles_btn = QPushButton(t("Blur follows subtitles"))
+    gui.blur_follow_subtitles_btn.setToolTip(t("Create blur layers only while the main subtitle is visible"))
+    blur_layout.addWidget(gui.blur_follow_subtitles_btn)
+    gui.blur_restore_original_btn = QPushButton(t("Restore original blur"))
+    blur_layout.addWidget(gui.blur_restore_original_btn)
     from controllers.subtitle_region_controller import SubtitleRegionController
     gui.subtitle_region_controller = SubtitleRegionController(gui)
     _add_layer_timing_controls(blur_layout, "blur")

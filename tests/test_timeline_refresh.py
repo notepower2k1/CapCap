@@ -76,6 +76,54 @@ class TimelineRefreshTests(unittest.TestCase):
         self.assertIs(timeline._overlap_layout_cache[track.id], cached)
         self.assertEqual(timeline.get_video_time_warps()[0]["duration"], 2.)
 
+    def test_blur_height_tracks_peak_concurrency_not_window_count(self):
+        from app.layers.blur import BlurLayer
+        timeline = self.timeline
+        clips = [BlurLayer(start=i, end=i+1) for i in range(300)]
+        track = Track(name="B1", type=LayerType.BLUR, layers=list(reversed(clips)))
+        timeline._timeline.tracks.append(track)
+        timeline._redraw()
+        self.assertEqual(timeline._track_heights[track.id], timeline.CHILD_TRACK_H)
+        extra = BlurLayer(start=10.5, end=11.5)
+        track.layers.append(extra)
+        timeline.redraw_track(track)
+        rows = timeline._track_overlap_layout(track)[0]
+        self.assertEqual(timeline._track_heights[track.id], 2 * timeline.CHILD_TRACK_H)
+        for i in (10, 11):
+            self.assertNotEqual(rows[extra.id], rows[clips[i].id])
+        extra.start, extra.end = 300, 301
+        timeline.redraw_track(track)
+        self.assertEqual(timeline._track_heights[track.id], timeline.CHILD_TRACK_H)
+
+    def test_overlay_rows_follow_time_and_hit_testing(self):
+        from PySide6.QtCore import QPointF
+        from app.layers.image import ImageLayer
+        from app.layers.mask import MaskLayer
+        from app.layers.text import TextLayer
+        timeline = self.timeline
+        timeline.pixels_per_second = 100
+        for name, cls in (("L1 Logo", ImageLayer), ("M1", MaskLayer), ("T1 Text", TextLayer)):
+            with self.subTest(name=name):
+                a, b = cls(start=0, end=2), cls(start=2, end=4)
+                track = Track(name=name, type=a.type, layers=[b, a])
+                timeline._timeline.tracks[:] = [track]
+                timeline._redraw()
+                height = timeline.CHILD_TRACK_H
+                self.assertEqual(timeline._track_heights[track.id], height)
+                x = timeline.CONTENT_LEFT_PAD + 150
+                y = timeline.RULER_HEIGHT + height / 2
+                b.start = timeline._clamp_layer_move(track, b, 1, 3)
+                b.end = b.start + 2
+                timeline.redraw_track(track)
+                self.assertEqual(timeline._track_heights[track.id], 2 * height)
+                self.assertEqual(timeline._hit_test_layer(QPointF(x, y), 0), a.id)
+                self.assertEqual(timeline._hit_test_layer(QPointF(x, y + height), 0), b.id)
+                b.start = timeline._clamp_layer_resize(track, b, "left", 2)
+                timeline.redraw_track(track)
+                self.assertEqual(timeline._track_heights[track.id], height)
+                self.assertEqual(timeline._hit_test_layer(QPointF(x + 100, y), 0), b.id)
+                self.assertEqual([item.id for item in track.layers], [b.id, a.id])
+
     def test_overlay_layout_and_appearance_updates_keep_subtitle_geometry(self):
         from app.layers.blur import BlurLayer
         timeline = self.timeline
@@ -91,6 +139,69 @@ class TimelineRefreshTests(unittest.TestCase):
             timeline.refresh_track_appearance()
             self.assertEqual(overlap.call_count, 0)
             self.assertIs(timeline._overlap_layout_cache[subtitle.id], cached)
+
+    def test_drag_reuses_static_pixels_and_compacts_only_blur_on_release(self):
+        from app.layers.blur import BlurLayer
+        from PySide6.QtCore import Qt, QPointF, QEvent
+        from PySide6.QtGui import QMouseEvent
+        timeline = self.timeline
+        timeline.resize(800, 500)
+        timeline.pixels_per_second = 100
+        a, b = BlurLayer(start=0, end=2), BlurLayer(start=3, end=4)
+        blur = Track(name="B1", type=LayerType.BLUR, layers=[a, b])
+        timeline._timeline.tracks.append(blur)
+        timeline._redraw()
+        timeline.show()
+        self.app.processEvents()
+        main = next(t for t in timeline._timeline.tracks if t.name == "TS1")
+        cached = timeline._track_overlap_layout(main)
+        timeline._drag_state = dict(type="resize_left", track_id=blur.id, layer_id=b.id,
+                                    layer=b, track=blur, start_time=3., end_time=4., row_index=0)
+        with patch.object(timeline, "_paint_static_content", wraps=timeline._paint_static_content) as paint:
+            for px in (250, 200, 150):
+                pos = QPointF(timeline.CONTENT_LEFT_PAD + px, 90)
+                timeline.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, pos, pos, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+                timeline.viewport().repaint()
+            self.assertEqual(paint.call_count, 1)
+        self.assertEqual(timeline._track_heights[blur.id], timeline.CHILD_TRACK_H)
+        timeline.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos, pos, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        self.assertEqual(timeline._track_heights[blur.id], timeline.CHILD_TRACK_H * 2)
+        self.assertIs(timeline._track_overlap_layout(main), cached)
+
+    def test_click_without_movement_does_not_create_an_undo_or_commit(self):
+        from PySide6.QtCore import Qt, QPointF, QEvent
+        from PySide6.QtGui import QMouseEvent
+        timeline = self.timeline
+        layer = next(t for t in timeline._timeline.tracks if t.name == "TS1").layers[0]
+        started = QSignalSpy(timeline.segmentTimingEditStarted)
+        committed = QSignalSpy(timeline.segmentTimingChanged)
+        pos = QPointF(timeline.CONTENT_LEFT_PAD + 10, 50)
+        for move in (False, True):
+            with patch.object(timeline, "_hit_test_edge", return_value=("body", layer.id)):
+                timeline.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos, pos, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            if move:
+                layer.start, layer.end = .1, 1.9
+            timeline.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos, pos, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+            self.assertEqual(started.count(), int(move))
+            self.assertEqual(committed.count(), int(move))
+        self.assertEqual(started.at(0), [0, 0., 1.8])
+        self.assertEqual(committed.at(0), [0, .1, 1.9])
+
+    def test_timing_edit_keeps_voice_and_other_layer_objects(self):
+        timeline = self.timeline
+        track = next(t for t in timeline._timeline.tracks if t.name == "TS1")
+        layer, other = track.layers[200:202]
+        layer.audio_path = "voice.wav"
+        layer.metadata.update(_audio_end=402.2, _tts_dirty=True)
+        self.rows[200].update(start=400.5, end=401.5, tts_group_start=400.5, tts_group_end=401.5)
+        self.assertTrue(timeline.update_segment_timing(200, self.rows))
+        self.assertIs(track.layers[201], other)
+        self.assertIs(track.layers[200], layer)
+        self.assertEqual(layer.metadata["_seg_dict"]["tts_group_start"], 400.5)
+        self.assertEqual(layer.metadata["_audio_end"], 402.2)
+        self.assertTrue(layer.metadata["_tts_dirty"])
+        self.assertEqual(layer.audio_path, "voice.wav")
+        self.assertFalse(timeline.update_segment_timing(200, self.rows[:-1]))
 
     def test_text_only_edit_preserves_identity_layout_and_tts_dirty_flag(self):
         timeline = self.timeline

@@ -304,6 +304,14 @@ def _connect_ui_signals(gui):
         gui.audio_inspector_regenerate_voice_btn.clicked.connect(
             gui.on_audio_inspector_regenerate_voice_clicked
         )
+    if hasattr(gui, "blur_restore_original_btn"):
+        gui.blur_restore_original_btn.clicked.connect(
+            lambda _checked=False: gui.apply_blur_follow_subtitles(restore=True)
+        )
+    if hasattr(gui, "blur_follow_subtitles_btn"):
+        gui.blur_follow_subtitles_btn.clicked.connect(
+            lambda _checked=False: gui.apply_blur_follow_subtitles()
+        )
     if hasattr(gui, "blur_inspector_show_cb"):
         gui.blur_inspector_show_cb.toggled.connect(
             gui.on_blur_inspector_show_toggled

@@ -129,6 +129,31 @@ class TestRefreshTimedLayerPreviewPerf(unittest.TestCase):
         )
         return gui
 
+    def test_fit_voice_resume_uses_one_timeline_clock_for_all_overlays(self):
+        from ui.main_window import VideoTranslatorGUI as GUI
+
+        tracks = []
+        for name, kind in [("M1", "mask"), ("T1", "text"), ("L1 Logo", "image"), ("B1", "blur")]:
+            layers = [SimpleNamespace(id=name+str(i), type=kind, start=i, end=i+1,
+                                      position_x=i/10, visible=True) for i in range(3)]
+            tracks.append(SimpleNamespace(name=name, type=kind, layers=layers))
+        gui = self._make_gui(tracks)
+        gui.video_time_warps = [{"time": 0, "duration": 1}]
+        gui.media_player.position.return_value = 500
+        gui.media_player.timeline_position_ms.return_value = 1500
+        gui._layer_is_active_at_preview_time.side_effect = GUI._layer_is_active_at_preview_time.__get__(gui)
+        gui._current_mask_regions_payload.side_effect = GUI._current_mask_regions_payload.__get__(gui)
+        GUI.refresh_timed_layer_preview(gui)
+        gui._refresh_text_layer_preview.assert_called_once_with("", time_seconds=1.5)
+        self.assertEqual(gui._show_logo_overlay.call_args.kwargs["active_layers"], [tracks[2].layers[1]])
+        for apply in (gui._apply_mask_to_preview, gui.apply_preview_blur_region):
+            apply.assert_called_once()
+            self.assertEqual([item["x"] for item in apply.call_args.kwargs["regions"]], [.1])
+        GUI.refresh_timed_layer_preview(gui, position_ms=3000)
+        gui.video_view.clear_logo.assert_called_once()
+        gui._apply_mask_to_preview.assert_called_with(regions=[])
+        gui.apply_preview_blur_region.assert_called_with(regions=[])
+
     def test_skips_subtitle_audio_and_video_tracks_while_tracking_overlays(self):
         from ui.main_window import VideoTranslatorGUI
 
@@ -185,7 +210,7 @@ class TestRefreshTimedLayerPreviewPerf(unittest.TestCase):
         self.assertEqual(video_layers.iter_count, 0)
         gui._show_logo_overlay.assert_not_called()
         gui.video_view.clear_logo.assert_called_once()
-        gui._refresh_text_layer_preview.assert_called_once_with("")
+        gui._refresh_text_layer_preview.assert_called_once_with("", time_seconds=0.5)
         gui.video_view.set_blur_regions_normalized.assert_called_once()
         gui.video_view.set_mask_regions.assert_called_once()
 
@@ -198,13 +223,13 @@ class TestRefreshTimedLayerPreviewPerf(unittest.TestCase):
 
         # t = 1.5s: logo becomes active -> detected and shown
         VideoTranslatorGUI.refresh_timed_layer_preview(gui, position_ms=1500)
-        gui._show_logo_overlay.assert_called_once_with(track_logo, logo_layer, editable=False)
-        gui._refresh_text_layer_preview.assert_called_once_with("")
+        gui._show_logo_overlay.assert_called_once_with(track_logo, logo_layer, editable=False, active_layers=[logo_layer])
+        gui._refresh_text_layer_preview.assert_called_once_with("", time_seconds=1.5)
 
         # t = 2.5s: text becomes inactive -> signature change detected
         gui._refresh_text_layer_preview.reset_mock()
         VideoTranslatorGUI.refresh_timed_layer_preview(gui, position_ms=2500)
-        gui._refresh_text_layer_preview.assert_called_once_with("")
+        gui._refresh_text_layer_preview.assert_called_once_with("", time_seconds=2.5)
 
 
 class TestApplyAudioFadeDedup(unittest.TestCase):

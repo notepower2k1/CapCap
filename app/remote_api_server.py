@@ -75,7 +75,7 @@ def _reload_env() -> None:
     # global preferences must not replace them with the last saved profile.
     profile = {}
     if os.getenv("CAPCAP_LOCAL_OCR_PROFILE") == "1":
-        profile = {key: os.environ[key] for key in ("OCR_QUALITY", "OCR_BACKEND", "OCR_SAMPLING_FPS")
+        profile = {key: os.environ[key] for key in ("OCR_QUALITY", "OCR_BACKEND", "OCR_SAMPLING_FPS", "WINDOWS_OCR_WORKERS")
                    if key in os.environ}
     try:
         from dotenv import load_dotenv

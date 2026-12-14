@@ -1,3 +1,26 @@
+# RELEASE NOTES — V9.4.1
+
+Ngày cập nhật 14/12/2026
+
+## 1. Tính năng mới
+
+- Blur theo thời gian phụ đề, có thể khôi phục vùng blur ban đầu.
+- Windows OCR chạy đa luồng, cho phép chọn tự động hoặc chỉnh số luồng.
+- Mở GitHub Issues và trang cộng đồng từ phần phản hồi.
+
+## 2. Cải tiến
+
+- Timeline mượt và gọn hơn khi kéo thả, đặc biệt với project lớn.
+- Tối ưu OCR và thời gian mở project.
+
+## 3. Sửa lỗi
+
+- Sửa giật khi phát video có nhiều đoạn blur.
+- Đồng bộ layer với timeline khi khớp giọng và cải thiện âm thanh preview khi chuyển project.
+- Sửa một số lỗi cập nhật timeline, lưu thay đổi và hiển thị layer.
+
+---
+
 # RELEASE NOTES — V9.4.0
 
 Ngày cập nhật 13/12/2026

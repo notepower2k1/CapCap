@@ -271,11 +271,13 @@ def toggle_play(gui):
             # Pressing Play is the commit boundary for paused Blur/Mask
             # edits. Restore their latest geometry before MPV resumes.
             if hasattr(gui, "prepare_preview_for_review_mode"):
+                # Already applies the active blur windows at the playhead.
                 gui.prepare_preview_for_review_mode()
-            elif hasattr(gui, "commit_deferred_effect_editing"):
-                gui.commit_deferred_effect_editing(refresh=False)
-            if hasattr(gui, "apply_preview_blur_region"):
-                gui.apply_preview_blur_region(force=True)
+            else:
+                if hasattr(gui, "commit_deferred_effect_editing"):
+                    gui.commit_deferred_effect_editing(refresh=False)
+                if hasattr(gui, "apply_preview_blur_region"):
+                    gui.apply_preview_blur_region(force=True)
             if (
                 hasattr(gui, "video_view")
                 and hasattr(gui.video_view, "set_blur_edit_enabled")
@@ -324,7 +326,7 @@ def toggle_play(gui):
             gui.timeline.set_playing(True)
             if hasattr(gui, "refresh_play_button_icon"):
                 gui.refresh_play_button_icon()
-            if hasattr(gui, "_apply_mask_to_preview"):
+            if not hasattr(gui, "prepare_preview_for_review_mode") and hasattr(gui, "_apply_mask_to_preview"):
                 try:
                     gui._apply_mask_to_preview(force=True)
                 except Exception:

@@ -102,6 +102,34 @@ class TestASRFilterSettings(unittest.TestCase):
         if callback_errors:
             raise callback_errors[0]
 
+    def test_windows_ocr_threads(self):
+        self.engine = "ocr"
+
+        def choose():
+            dialog, *_, save, _ = self._controls()
+            combo = dialog.findChild(QComboBox, "windowsOcrWorkersCombo")
+            self.assertTrue(combo.isHidden())
+            backend = dialog.findChild(QComboBox, "ocrBackendCombo")
+            backend.setCurrentIndex(backend.findData("winocr"))
+            self.assertFalse(combo.isHidden())
+            self.assertEqual(combo.currentData(), "auto")
+            self.assertEqual(combo.count(), 9)
+            combo.setCurrentIndex(combo.findData("6"))
+            save.click()
+
+        def reopen():
+            dialog, *_, cancel = self._controls()
+            combo = dialog.findChild(QComboBox, "windowsOcrWorkersCombo")
+            self.assertEqual(combo.currentData(), "6")
+            combo.setCurrentIndex(0)
+            cancel.click()
+
+        with patch("app.ocr_processor.get_windows_ocr_languages", return_value=[]):
+            self._open_dialog(choose)
+            self._open_dialog(reopen)
+        self.assertEqual(os.environ["WINDOWS_OCR_WORKERS"], "6")
+        self.assertIn("WINDOWS_OCR_WORKERS=6", (Path(self.temp_dir.name)/".env").read_text(encoding="utf-8"))
+
     def test_rapidocr_quality_visibility_save_and_cancel(self):
         self.engine = "ocr"
 

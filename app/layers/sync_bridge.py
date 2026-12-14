@@ -370,6 +370,10 @@ def sync_blur_regions_to_layers(
             pixelate_size=int(br.get("pixelate_size", 12)),
         )
         layer.z_index = i
+        if br.get("follow_subtitles"):
+            layer.metadata["_follow_subtitles"] = True
+            if isinstance(br.get("_blur_original"), dict):
+                layer.metadata["_blur_original"] = br["_blur_original"]
         blur_track.layers.append(layer)
 
 

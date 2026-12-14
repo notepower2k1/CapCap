@@ -14,6 +14,29 @@ from app.video_layout import config
 
 
 class PreviewResumeTests(unittest.TestCase):
+    def test_resume_only_applies_current_blur_windows(self):
+        player, view = self.backend()
+        layers = [SimpleNamespace(id=str(i), start=i*2, end=i*2+1, visible=True,
+                                  position_x=.1, position_y=.5, width=.6, height=.1)
+                  for i in range(239)]
+        model = SimpleNamespace(tracks=[SimpleNamespace(name="B1", layers=layers)])
+        gui = SimpleNamespace(media_player=player, video_view=view,
+                              timeline=SimpleNamespace(_timeline=model),
+                              _blur_effect_enabled=lambda: True,
+                              _current_blur_regions_payload=MagicMock(),
+                              _deferred_effect_layer_id_for=lambda _: "")
+        gui._layer_is_active_at_preview_time = MethodType(GUI._layer_is_active_at_preview_time, gui)
+        player.position = MagicMock()
+        for ms, count in [(0, 1), (999, 1), (1000, 0), (2000, 1), (477000, 0)]:
+            player.position.return_value = ms
+            GUI.apply_preview_blur_region(gui, force=True)
+            self.assertEqual(player._build_blur_body().count("boxblur="), count)
+        layers[0].visible = False
+        player.position.return_value = 0
+        GUI.apply_preview_blur_region(gui, force=True)
+        self.assertIsNone(player._blur_region)
+        gui._current_blur_regions_payload.assert_not_called()
+
     def backend(self):
         cfg=config(dict(template='frame',background='image',image=str(ROOT/'assets/capcap.png'),corner=24,shadow=12))
         cfg.update(_canvas_width=320,_canvas_height=180,_source_width=320,_source_height=180,_mode='fit',_focus=(.5,.5))

@@ -520,20 +520,36 @@ def _build_blur_filter_chain(blur_region, video_width, video_height):
     if not regions:
         return ""
 
+    groups = {}
+    for x, y, w, h, luma_radius, chroma_radius, start, end in regions:
+        key = (x, y, w, h, luma_radius, chroma_radius)
+        groups.setdefault(key, []).append((start, end))
+
     crop_parts = []
     overlay_parts = []
-    for index, (x, y, w, h, luma_radius, chroma_radius, start, end) in enumerate(regions):
+    group_count = len(groups)
+    for index, ((x, y, w, h, luma_radius, chroma_radius), windows) in enumerate(groups.items()):
         crop_parts.append(
             f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},boxblur={luma_radius}:3:{chroma_radius}:3[blur{index}]"
         )
         base_label = "main" if index == 0 else f"b{index - 1}"
-        output_label = "" if index == len(regions) - 1 else f"[b{index}]"
-        timing = f":enable='between(t,{start:.3f},{end:.3f})'" if end > start else ""
+        output_label = "" if index == group_count - 1 else f"[b{index}]"
+        if any(end <= start for start, end in windows):
+            timing = ""
+        else:
+            merged = []
+            for start, end in sorted(windows):
+                if not merged or start > merged[-1][1]:
+                    merged.append([start, end])
+                elif end > merged[-1][1]:
+                    merged[-1][1] = end
+            enable_expr = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in merged)
+            timing = f":enable='{enable_expr}'"
         overlay_parts.append(f"[{base_label}][blur{index}]overlay={x}:{y}{timing}{output_label}")
-    split_outputs = "[main]" + "".join(f"[tmp{i}]" for i in range(len(regions)))
+    split_outputs = "[main]" + "".join(f"[tmp{i}]" for i in range(group_count))
     # Hardware decoding can supply NV12 (interleaved UV). boxblur must receive
     # planar chroma: otherwise part of the cropped region can turn green.
-    return f"format=yuv420p,split={len(regions) + 1}{split_outputs};" + ";".join(crop_parts + overlay_parts)
+    return f"format=yuv420p,split={group_count + 1}{split_outputs};" + ";".join(crop_parts + overlay_parts)
 
 
 def _build_mask_filter_chain(mask_regions, video_width, video_height, *, canvas_overlay=False):

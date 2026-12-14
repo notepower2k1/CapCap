@@ -366,7 +366,7 @@ class ProjectService:
             {
                 # OCR text filtering and temporal merging are part of the
                 # transcription result, not just a display concern.
-                "version": 6,
+                "version": 8,
                 "video": self._file_signature(video_path),
                 "region": str(region or "bottom").strip().lower(),
                 "subtitle_rect": str(os.getenv("OCR_SUBTITLE_RECT") or "").strip(),

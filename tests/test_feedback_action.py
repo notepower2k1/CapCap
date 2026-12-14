@@ -12,7 +12,7 @@ for p in (PROJECT_ROOT, APP_DIR, UI_DIR):
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog, QMenu, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QWidget
 from ui.views.main_window import _build_header_bar
 
 
@@ -54,6 +54,26 @@ class TestFeedbackAction(unittest.TestCase):
         win = VideoTranslatorGUI.__new__(VideoTranslatorGUI)
         win.open_feedback_dialog()
         mock_exec.assert_called_once()
+
+    @patch("PySide6.QtGui.QDesktopServices.openUrl")
+    @patch.object(QDialog, "exec")
+    def test_feedback_links_and_buttons(self, mock_exec, open_url):
+        from ui.views.feedback_dialog import show_feedback_dialog
+        from ui.i18n import t
+
+        host = QWidget()
+        host.export_runtime_logs = MagicMock()
+        show_feedback_dialog(host)
+        dialog = host.findChild(QDialog)
+        links = [label.text() for label in dialog.findChildren(QLabel) if label.openExternalLinks()]
+        buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+        for title, url in [
+            ("🚀 Open GitHub Issues", "https://github.com/notepower2k1/CapCap/issues"),
+            ("Open community page", "https://capcap-3al.pages.dev/vi/community/"),
+        ]:
+            self.assertTrue(any(f'href="{url}"' in link for link in links))
+            buttons[t(title)].click()
+            self.assertEqual(open_url.call_args.args[0].toString(), url)
 
 
 if __name__ == "__main__":

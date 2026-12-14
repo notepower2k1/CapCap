@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from language_support import SENSEVOICE_LANGUAGES
-from ocr_quality import ocr_quality
+from ocr_quality import WINDOWS_OCR_CHOICES, ocr_quality, windows_ocr_setting, windows_ocr_workers
 from runtime_paths import models_path
 from ui.help import bind_help, create_help_button
 from ui.i18n import t
@@ -439,10 +439,24 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     trans_layout.addWidget(quality_label)
     trans_layout.addWidget(quality_combo)
 
+    workers_label = QLabel(t("Windows OCR threads:"), trans_content)
+    workers_combo = QComboBox(trans_content)
+    workers_combo.setObjectName("windowsOcrWorkersCombo")
+    workers_combo.addItem(t("Auto ({count} threads)").format(count=windows_ocr_workers("auto")), "auto")
+    for count in WINDOWS_OCR_CHOICES:
+        workers_combo.addItem(count, count)
+    workers_combo.setCurrentIndex(workers_combo.findData(windows_ocr_setting()))
+    workers_combo.setToolTip(t("More threads use more CPU and memory. Choose 1 to reduce load."))
+    trans_layout.addWidget(workers_label)
+    trans_layout.addWidget(workers_combo)
+
     def update_ocr_quality_visibility():
         visible = engine_combo.currentData() == "ocr" and ocr_backend_combo.currentData() == "rapidocr"
         quality_label.setVisible(visible)
         quality_combo.setVisible(visible)
+        windows_visible = engine_combo.currentData() == "ocr" and ocr_backend_combo.currentData() == "winocr"
+        workers_label.setVisible(windows_visible)
+        workers_combo.setVisible(windows_visible)
 
     ocr_backend_combo.currentIndexChanged.connect(update_ocr_quality_visibility)
 
@@ -852,6 +866,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         "OCR_SUBTITLE_REGION": new_ocr_region,
         "OCR_SAMPLING_FPS": new_ocr_sampling_fps,
         "OCR_QUALITY": ocr_quality(quality_combo.currentData()),
+        "WINDOWS_OCR_WORKERS": workers_combo.currentData(),
         "CAPCUT_STT_CHUNK_SECONDS": new_capcut_chunk,
         "CAPCUT_BACKEND": new_capcut_backend,
         "CAPCUT_PC_PATH": new_capcut_pc_path,

@@ -662,6 +662,7 @@ class MpvMediaPlayerBackend(QObject):
         # --- Native PCM PreviewAudioEngine (enabled by default, opt-out via CAPCAP_NATIVE_AUDIO=0) ---
         self._native_audio_engine = None
         self._native_audio_active = False
+        self._native_audio_initializing = False
         self._last_tracks_snapshot = None
         native_opt = str(os.environ.get("CAPCAP_NATIVE_AUDIO", "1")).strip().lower()
         if native_opt not in {"0", "false", "no", "off"}:
@@ -673,11 +674,15 @@ class MpvMediaPlayerBackend(QObject):
                 self._native_audio_engine.timelinePositionChanged.connect(self._on_native_audio_position_changed)
                 if self._native_audio_engine.is_ready():
                     self._native_audio_active = True
+                    self._native_audio_initializing = False
+                else:
+                    self._native_audio_initializing = True
                 self.log("[Preview] Native PCM PreviewAudioEngine enabled")
             except Exception as exc:
                 self.log(f"[Preview] Native audio initialization failed, using legacy sidecars: {exc}")
                 self._native_audio_engine = None
                 self._native_audio_active = False
+                self._native_audio_initializing = False
 
         # --- Timers ---
         self._poll_timer = QTimer(self)
@@ -1172,10 +1177,11 @@ class MpvMediaPlayerBackend(QObject):
     def _on_native_audio_sink_ready(self, ready: bool):
         if getattr(self, "_is_closed", False):
             return
+        self._native_audio_initializing = False
         self._native_audio_active = bool(ready)
+        gui = getattr(self, "gui", None)
         if ready:
             self.log("[Preview] Native PCM PreviewAudioEngine sink ready and active")
-            gui = getattr(self, "gui", None)
             if gui and hasattr(gui, "sync_preview_audio_track_to_output"):
                 gui.sync_preview_audio_track_to_output(apply_to_player=True, force=True)
             elif getattr(self, "_last_tracks_snapshot", None) and self._native_audio_engine is not None:
@@ -1183,9 +1189,12 @@ class MpvMediaPlayerBackend(QObject):
                 self._native_audio_engine.set_tracks(tracks, warps)
         else:
             self.log("[Preview] Native PCM sink initialization failed, falling back to sidecars")
+            if gui and hasattr(gui, "sync_preview_audio_track_to_output"):
+                gui.sync_preview_audio_track_to_output(apply_to_player=True, force=True)
 
     def _on_native_audio_error(self, err_msg: str):
         self.log(f"[Preview] Native audio engine error: {err_msg}; falling back to legacy sidecars")
+        self._native_audio_initializing = False
         self._native_audio_active = False
         engine = getattr(self, "_native_audio_engine", None)
         if engine is not None:

@@ -419,6 +419,123 @@ class TestMainWindowLoadingOverlay(unittest.TestCase):
             fallback_cb()
             gui._loading_overlay.dismiss.assert_called_once_with(fade=False)
 
+    def test_preview_audio_module_does_not_eagerly_import_scipy(self):
+        import ast
+
+        module_paths = (
+            os.path.join(UI_DIR, "utils", "preview_audio.py"),
+            os.path.join(APP_DIR, "media_decode.py"),
+        )
+        for module_path in module_paths:
+            with open(module_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=module_path)
+
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name == "scipy" or alias.name.startswith("scipy."),
+                            f"Unexpected top-level scipy import in {module_path}: {alias.name}",
+                        )
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    self.assertFalse(
+                        mod == "scipy" or mod.startswith("scipy."),
+                        f"Unexpected top-level scipy from-import in {module_path}: {mod}",
+                    )
+
+    def test_load_video_project_initializes_backend_before_scheduling_timeline_visuals(self):
+        gui = self._make_load_project_gui_mock(media_backend_ready=False)
+        gui._project_loading_in_progress = False
+        gui._initial_visuals_loading = False
+        call_order = []
+
+        def ensure_backend():
+            call_order.append("ensure_media_backend_ready")
+
+        def set_source(url=None, *_args, **_kwargs):
+            if url is None or (hasattr(url, "isEmpty") and url.isEmpty()):
+                return
+            call_order.append("media_player.setSource")
+
+        def sched_timeline(*_args, **_kwargs):
+            if getattr(gui, "_project_loading_in_progress", False) is True and not getattr(gui, "_initial_visuals_loading", False):
+                return
+            call_order.append("schedule_timeline_visual_refresh")
+
+        def sched_thumb(*_args, **_kwargs):
+            call_order.append("schedule_viewport_thumbnail_refresh")
+
+        def sched_wave(*_args, **_kwargs):
+            call_order.append("schedule_viewport_waveform_refresh")
+
+        gui.ensure_media_backend_ready.side_effect = ensure_backend
+        gui.media_player.setSource.side_effect = set_source
+        gui.schedule_timeline_visual_refresh.side_effect = sched_timeline
+        gui.schedule_viewport_thumbnail_refresh.side_effect = sched_thumb
+        gui.schedule_viewport_waveform_refresh.side_effect = sched_wave
+
+        callbacks = []
+        with patch("main_window.QTimer.singleShot", side_effect=lambda ms, *rest: callbacks.append((ms, rest[-1]))), \
+                patch("views.launcher.LauncherWindow.add_recent"), \
+                patch("views.launcher._get_video_duration", return_value=10.0):
+            VideoTranslatorGUI.load_video_project(gui, "test.mp4")
+            self.assertEqual(call_order, [])
+
+            _, load_media = callbacks.pop(0)
+            load_media()
+
+        self.assertIn("ensure_media_backend_ready", call_order)
+        self.assertIn("media_player.setSource", call_order)
+        self.assertIn("schedule_timeline_visual_refresh", call_order)
+        self.assertIn("schedule_viewport_thumbnail_refresh", call_order)
+        self.assertIn("schedule_viewport_waveform_refresh", call_order)
+
+        backend_idx = call_order.index("ensure_media_backend_ready")
+        source_idx = call_order.index("media_player.setSource")
+        timeline_idx = call_order.index("schedule_timeline_visual_refresh")
+        thumb_idx = call_order.index("schedule_viewport_thumbnail_refresh")
+        wave_idx = call_order.index("schedule_viewport_waveform_refresh")
+
+        self.assertLess(backend_idx, source_idx)
+        self.assertLess(source_idx, timeline_idx)
+        self.assertLess(source_idx, thumb_idx)
+        self.assertLess(source_idx, wave_idx)
+
+    def test_native_audio_initializing_skips_legacy_dubbed_mix_until_sink_ready(self):
+        gui = MagicMock(spec=VideoTranslatorGUI)
+        gui._preview_audio_track_switching = False
+        gui._project_audio_switching = False
+        gui._preview_audio_track_mode = "dubbed"
+        gui._preferred_preview_audio_track_mode.return_value = "dubbed"
+        gui._resolve_preview_original_video_path.return_value = "test.mp4"
+        gui._resolve_preview_dubbed_playback_source.return_value = ("mixed", "dubbed.wav")
+        gui._resolve_preview_original_audio_path.return_value = ""
+        gui._resolve_preview_voice_only_audio_path.return_value = ""
+        gui._music_audio_tracks.return_value = []
+        gui._compute_audio_track_volume.return_value = 100.0
+        gui._get_audio_track_gain_db.return_value = 0.0
+        gui._is_audio_track_muted.return_value = False
+        gui._audio_total_duration_ms.return_value = 10000
+        gui._normalize_local_file_path.side_effect = lambda p: p
+        gui.last_preview_video_path = ""
+        gui.video_time_warps = []
+
+        gui.media_player = MagicMock()
+        gui.media_player._source_path = "test.mp4"
+        gui.media_player.position.return_value = 0
+        gui.media_player.is_playing.return_value = False
+        gui.media_player._native_audio_active = False
+        gui.media_player._native_audio_initializing = True
+        gui.media_player._native_audio_engine = object()
+
+        VideoTranslatorGUI._apply_preview_audio_track_selection(gui)
+        gui._resolve_preview_dubbed_playback_source.assert_not_called()
+
+        gui.media_player._native_audio_initializing = False
+        VideoTranslatorGUI._apply_preview_audio_track_selection(gui)
+        gui._resolve_preview_dubbed_playback_source.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

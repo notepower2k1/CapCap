@@ -17,7 +17,6 @@ import threading
 from typing import Iterator, Optional, Tuple, Union
 
 import numpy as np
-import scipy.signal
 import soundfile as sf
 
 try:
@@ -66,6 +65,8 @@ def _resample_audio(pcm: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray
     gcd = math.gcd(orig_sr, target_sr)
     up = target_sr // gcd
     down = orig_sr // gcd
+    import scipy.signal
+
     resampled = scipy.signal.resample_poly(pcm, up, down).astype(np.float32)
     return resampled
 
@@ -278,6 +279,8 @@ class AudioReader:
         self._sf_file.seek(m_start)
         data = self._sf_file.read(m_count, dtype="float32")
         mono = _downmix_to_mono(data)
+        import scipy.signal
+
         resampled = scipy.signal.resample_poly(mono, up, down).astype(np.float32)
 
         target_offset = int(round(start_sample - (m_start * self.sample_rate / self._orig_sr)))

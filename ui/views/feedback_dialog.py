@@ -5,6 +5,15 @@ from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
 
 from ui.i18n import t
 
+ISSUES_URL = "https://github.com/notepower2k1/CapCap/issues"
+COMMUNITY_URL = "https://capcap-3al.pages.dev/vi/community/"
+
+
+def _link_label(url, parent):
+    label = QLabel(f'<a style="color: #60a5fa; text-decoration: underline;" href="{url}">{url}</a>', parent)
+    label.setOpenExternalLinks(True)
+    return label
+
 
 def show_feedback_dialog(gui):
     """Open the Feedback & Bug Report dialog."""
@@ -90,20 +99,15 @@ def show_feedback_dialog(gui):
     bug_card_layout.setContentsMargins(14, 14, 14, 14)
     bug_card_layout.setSpacing(10)
 
-    bug_title = QLabel(t("🐛 Bug Report"), bug_card)
+    bug_title = QLabel(t("🐛 Bug reports and feature requests"), bug_card)
     bug_title.setObjectName("sectionTitle")
     bug_card_layout.addWidget(bug_title)
 
     log_dir = os.path.join(workspace_root(), "temp")
 
     bug_text = QLabel(
-        t(
-            "When encountering an issue, please:<br>"
-            "• Get the log file at: <b style='color: #f8fbff;'>CapCap\\temp\\capcap_runtime.log</b><br>"
-            "&nbsp;&nbsp;&nbsp;<i>(or click <b style='color: #f8fbff;'>Export Log</b> in the <b style='color: #f8fbff;'>Advanced</b> tab)</i><br>"
-            "• Take a screenshot of the error<br>"
-            "• Post a description along with the screenshot and log to GitHub Discussions:"
-        ),
+        t("Report bugs or suggest features on GitHub Issues. For bugs, describe the steps to reproduce "
+          "and attach a screenshot or log if helpful. Remove private information before posting."),
         bug_card,
     )
     bug_text.setTextFormat(Qt.RichText)
@@ -111,19 +115,14 @@ def show_feedback_dialog(gui):
     bug_text.setWordWrap(True)
     bug_card_layout.addWidget(bug_text)
 
-    link_disc = QLabel(
-        '<a style="color: #60a5fa; text-decoration: underline;" href="https://github.com/notepower2k1/CapCap/discussions">https://github.com/notepower2k1/CapCap/discussions</a>',
-        bug_card,
-    )
-    link_disc.setOpenExternalLinks(True)
-    bug_card_layout.addWidget(link_disc)
+    bug_card_layout.addWidget(_link_label(ISSUES_URL, bug_card))
 
     bug_btn_row = QHBoxLayout()
     bug_btn_row.setSpacing(10)
     export_log_btn = QPushButton(t("💾 Export Log File"), bug_card)
     open_log_btn = QPushButton(t("📂 Open Log Folder (temp)"), bug_card)
-    open_disc_btn = QPushButton(t("🌐 Open GitHub Discussions"), bug_card)
-    open_disc_btn.setObjectName("primaryActionBtn")
+    open_issues_btn = QPushButton(t("🚀 Open GitHub Issues"), bug_card)
+    open_issues_btn.setObjectName("primaryActionBtn")
 
     def _open_log_folder():
         target_dir = log_dir
@@ -132,15 +131,12 @@ def show_feedback_dialog(gui):
         os.makedirs(target_dir, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(target_dir))
 
-    def _open_discussions():
-        QDesktopServices.openUrl(QUrl("https://github.com/notepower2k1/CapCap/discussions"))
-
     export_log_btn.clicked.connect(gui.export_runtime_logs)
     open_log_btn.clicked.connect(_open_log_folder)
-    open_disc_btn.clicked.connect(_open_discussions)
+    open_issues_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(ISSUES_URL)))
     bug_btn_row.addWidget(export_log_btn)
     bug_btn_row.addWidget(open_log_btn)
-    bug_btn_row.addWidget(open_disc_btn)
+    bug_btn_row.addWidget(open_issues_btn)
     bug_btn_row.addStretch()
     bug_card_layout.addLayout(bug_btn_row)
 
@@ -150,45 +146,19 @@ def show_feedback_dialog(gui):
     priority_button = SupportReportButton(dialog, log_source=gui)
     layout.addWidget(priority_button)
 
-    # Card 2: Đề xuất chức năng mới (Feature Request)
-    feat_card = QFrame(dialog)
-    feat_card.setProperty("frameClass", "feedbackCard")
-    feat_card_layout = QVBoxLayout(feat_card)
-    feat_card_layout.setContentsMargins(14, 14, 14, 14)
-    feat_card_layout.setSpacing(10)
-
-    feat_title = QLabel(t("💡 Feature Request"), feat_card)
-    feat_title.setObjectName("sectionTitle")
-    feat_card_layout.addWidget(feat_title)
-
-    feat_text = QLabel(
-        t("Have an idea or want to request a new feature for CapCap? Create an issue on GitHub:"),
-        feat_card,
-    )
-    feat_text.setTextFormat(Qt.RichText)
-    feat_text.setObjectName("helperLabel")
-    feat_text.setWordWrap(True)
-    feat_card_layout.addWidget(feat_text)
-
-    link_issues = QLabel(
-        '<a style="color: #60a5fa; text-decoration: underline;" href="https://github.com/notepower2k1/CapCap/issues">https://github.com/notepower2k1/CapCap/issues</a>',
-        feat_card,
-    )
-    link_issues.setOpenExternalLinks(True)
-    feat_card_layout.addWidget(link_issues)
-
-    feat_btn_row = QHBoxLayout()
-    open_issues_btn = QPushButton(t("🚀 Open GitHub Issues"), feat_card)
-
-    def _open_issues():
-        QDesktopServices.openUrl(QUrl("https://github.com/notepower2k1/CapCap/issues"))
-
-    open_issues_btn.clicked.connect(_open_issues)
-    feat_btn_row.addWidget(open_issues_btn)
-    feat_btn_row.addStretch()
-    feat_card_layout.addLayout(feat_btn_row)
-
-    layout.addWidget(feat_card)
+    community_card = QFrame(dialog)
+    community_card.setProperty("frameClass", "feedbackCard")
+    community_layout = QVBoxLayout(community_card)
+    community_layout.setContentsMargins(14, 14, 14, 14)
+    community_layout.setSpacing(10)
+    community_title = QLabel(t("🌐 CapCap Community"), community_card)
+    community_title.setObjectName("sectionTitle")
+    community_layout.addWidget(community_title)
+    community_layout.addWidget(_link_label(COMMUNITY_URL, community_card))
+    community_btn = QPushButton(t("Open community page"), community_card)
+    community_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(COMMUNITY_URL)))
+    community_layout.addWidget(community_btn, 0, Qt.AlignLeft)
+    layout.addWidget(community_card)
 
     # Bottom close button
     bottom_row = QHBoxLayout()

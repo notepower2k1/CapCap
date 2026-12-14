@@ -94,8 +94,8 @@ class TestProjectSwitch(unittest.TestCase):
             mock_quit.assert_called_once()
 
 
-    def test_terminate_workers_tracks_slow_workers_in_retiring_list(self):
-        """Verify still-running workers are safely preserved in _retiring_workers."""
+    def test_terminate_workers_transfers_slow_thumbnail_worker_to_application(self):
+        """A decoding thread must outlive the editor if a project closes mid-decode."""
         gui = MagicMock(spec=VideoTranslatorGUI)
         mock_worker = MagicMock()
         mock_worker.isRunning.return_value = True
@@ -105,7 +105,9 @@ class TestProjectSwitch(unittest.TestCase):
 
         VideoTranslatorGUI._terminate_workers(gui, close_media=False)
 
-        self.assertIn(mock_worker, gui._retiring_workers)
+        mock_worker.setParent.assert_called_once_with(app)
+        mock_worker.finished.connect.assert_called_with(mock_worker.deleteLater)
+        mock_worker.deleteLater.assert_not_called()
         self.assertIsNone(gui._timeline_thumbnail_worker)
 
     def test_terminate_workers_stops_timers(self):

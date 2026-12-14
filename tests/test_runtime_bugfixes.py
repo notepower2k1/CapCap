@@ -866,9 +866,9 @@ class TestRuntimeBugfixes(unittest.TestCase):
         VideoTranslatorGUI.refresh_timed_layer_preview(gui, position_ms=0)
 
         # Verify text layer preview refresh
-        gui._refresh_text_layer_preview.assert_called_once_with("")
+        gui._refresh_text_layer_preview.assert_called_once_with("", time_seconds=0.0)
         # Verify logo layer overlay restored
-        gui._show_logo_overlay.assert_called_once_with(track_logo, logo_layer, editable=False)
+        gui._show_logo_overlay.assert_called_once_with(track_logo, logo_layer, editable=False, active_layers=[logo_layer])
         # Verify mask regions set and applied to preview
         gui.video_view.set_mask_regions.assert_called_once()
         self.assertTrue(gui._apply_mask_to_preview.called)

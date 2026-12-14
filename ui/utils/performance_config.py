@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QComboBox, QCheckBox, QRadioButton, QSpinBox, QDou
 from i18n import current_source_text, set_current_source_text
 
 from services.processing_queue import ENV_KEYS, restore_profile_environment
-from ocr_quality import ocr_quality
+from ocr_quality import ocr_quality, windows_ocr_setting
 
 
 def capture(gui):
@@ -51,6 +51,7 @@ def _capture(gui):
         overlay._save_rect()
     environment = {k: os.environ[k] for k in ENV_KEYS if k in os.environ}
     environment["OCR_QUALITY"] = ocr_quality()
+    environment["WINDOWS_OCR_WORKERS"] = windows_ocr_setting()
     environment.setdefault("OCR_BACKEND", "rapidocr")
     environment.setdefault("OCR_SAMPLING_FPS", "auto")
     return dict(controls=controls, environment=environment,

@@ -16,7 +16,6 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import scipy.signal
 
 from PySide6.QtCore import (
     QCoreApplication,
@@ -651,6 +650,7 @@ class _PreviewAudioWorker(QObject):
                 else:
                     out_mono = np.empty(0, dtype=np.float32)
             else:
+                import scipy.signal
                 out_mono = scipy.signal.resample_poly(mixed_pcm, up, down).astype(np.float32)
 
             if len(out_mono) == 0:

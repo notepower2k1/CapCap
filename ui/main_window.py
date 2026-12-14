@@ -333,6 +333,7 @@ class VideoTranslatorGUI(QMainWindow):
         # project-file writes on the UI thread, so collect rapid edits and
         # save their final state shortly after interaction settles.
         self._pending_timeline_persist = False
+        self._pending_segment_persist = False
         self._pending_mask_state_persist = False
         self._pending_blur_state_persist = False
         self._timeline_persist_timer = QTimer(self)
@@ -2772,7 +2773,12 @@ class VideoTranslatorGUI(QMainWindow):
             audio_path = self._normalize_local_file_path(self.mixed_audio_edit.text().strip())
             return audio_path if audio_path and os.path.exists(audio_path) else ""
         # In native preview mode, audio tracks are mixed in-memory live; do not generate a temporary mix WAV
-        is_native_audio = bool(getattr(getattr(self, "media_player", None), "_native_audio_active", False)) or bool(getattr(self, "_native_audio_enabled", False))
+        mp = getattr(self, "media_player", None)
+        is_native_audio = (
+            bool(getattr(mp, "_native_audio_active", False))
+            or getattr(mp, "_native_audio_initializing", False) is True
+            or bool(getattr(self, "_native_audio_enabled", False))
+        )
         if is_native_audio:
             return ""
 
@@ -3022,7 +3028,10 @@ class VideoTranslatorGUI(QMainWindow):
         # it; otherwise a subtitle-only/original preview would needlessly
         # attempt a TTS+Music mix and report "No active audio tracks".
         is_native_audio = bool(
-            getattr(self.media_player, "_native_audio_active", False)
+            (
+                getattr(self.media_player, "_native_audio_active", False)
+                or getattr(self.media_player, "_native_audio_initializing", False) is True
+            )
             and getattr(self.media_player, "_native_audio_engine", None) is not None
         )
         preferred_mode = self._preferred_preview_audio_track_mode()
@@ -3670,6 +3679,11 @@ class VideoTranslatorGUI(QMainWindow):
         # V1/A1 visuals are tied only to the source media, not to a pipeline
         # stage. They are static cached assets and may be prepared as soon as
         # a video is opened.
+        if (
+            getattr(self, "_project_loading_in_progress", False) is True
+            and not getattr(self, "_initial_visuals_loading", False)
+        ):
+            return
         if waveform:
             self._pending_timeline_waveform_refresh = True
         if thumbnails:
@@ -5004,7 +5018,7 @@ class VideoTranslatorGUI(QMainWindow):
         if review is not None:
             review.changed()
 
-    def schedule_timeline_project_persist(self, *, mask_state=False, blur_state=False):
+    def schedule_timeline_project_persist(self, *, mask_state=False, blur_state=False, include_segments=False):
         """Coalesce persistence requested by high-frequency editor events.
 
         Preview geometry is updated by the callers immediately.  Only the
@@ -5017,6 +5031,8 @@ class VideoTranslatorGUI(QMainWindow):
         if review is not None:
             review.changed()
         self._pending_timeline_persist = True
+        if include_segments:
+            self._pending_segment_persist = True
         self._pending_mask_state_persist = self._pending_mask_state_persist or bool(mask_state)
         self._pending_blur_state_persist = self._pending_blur_state_persist or bool(blur_state)
         timer = getattr(self, "_timeline_persist_timer", None)
@@ -5029,14 +5045,23 @@ class VideoTranslatorGUI(QMainWindow):
         """Write coalesced editor changes once after an edit burst ends."""
         if getattr(self, "_is_cleaning_or_resetting", False):
             self._pending_timeline_persist = False
+            self._pending_segment_persist = False
             self._pending_mask_state_persist = False
             self._pending_blur_state_persist = False
             return
         if not getattr(self, "_pending_timeline_persist", False):
             return
+        # A second drag may have begun during the debounce interval. Don't
+        # serialize its intermediate geometry with the previous cue's timing.
+        if (isinstance(getattr(getattr(self, "timeline", None), "_drag_state", None), dict)
+                and self.sender() is self._timeline_persist_timer):
+            self._timeline_persist_timer.start()
+            return
+        save_segments = getattr(self, "_pending_segment_persist", False) is True
         save_mask = self._pending_mask_state_persist
         save_blur = self._pending_blur_state_persist
         self._pending_timeline_persist = False
+        self._pending_segment_persist = False
         self._pending_mask_state_persist = False
         self._pending_blur_state_persist = False
         try:
@@ -5044,8 +5069,11 @@ class VideoTranslatorGUI(QMainWindow):
                 self.persist_project_mask_state()
             if save_blur:
                 self.persist_project_blur_state()
-            self.persist_current_timeline_project_data(include_segments=False)
-        except Exception:
+            self.persist_current_timeline_project_data(include_segments=save_segments)
+        except Exception as exc:
+            if save_segments:
+                self._pending_timeline_persist = self._pending_segment_persist = True
+                self.log(f"[Timeline] Could not save subtitle timing: {exc}")
             # Preserve existing best-effort persistence behavior: a save
             # failure must not interrupt editing or leave the timer running.
             pass
@@ -7231,6 +7259,7 @@ class VideoTranslatorGUI(QMainWindow):
         return f"&H00{color.blue():02X}{color.green():02X}{color.red():02X}"
 
     def export_final_video(self):
+        self._flush_pending_timeline_persist()
         self.preview_controller.export_final_video()
 
     def preview_five_seconds(self):
@@ -7616,13 +7645,26 @@ class VideoTranslatorGUI(QMainWindow):
             control.setValue(value)
             control.blockSignals(False)
 
+    @staticmethod
+    def _preview_layer_time(gui):
+        # When Fit Voice extends a scene, the source clock can lag behind
+        # the playhead. During a live freeze the timeline still advances.
+        if getattr(gui, "_active_freeze_warp", None) is not None:
+            playhead = getattr(getattr(gui, "timeline", None), "_playhead", None)
+            if isinstance(playhead, (int, float)):
+                return float(playhead)
+        player = gui.media_player
+        if getattr(gui, "video_time_warps", None) and hasattr(player, "timeline_position_ms"):
+            return float(player.timeline_position_ms()) / 1000.0
+        return float(player.position()) / 1000.0
+
     def _layer_is_active_at_preview_time(self, layer, time_seconds=None) -> bool:
         """Return whether a layer should be visible at the current playhead."""
         if not bool(getattr(layer, "visible", True)):
             return False
         if time_seconds is None:
             try:
-                time_seconds = float(self.media_player.position()) / 1000.0
+                time_seconds = VideoTranslatorGUI._preview_layer_time(self)
             except Exception:
                 time_seconds = 0.0
         start = max(0.0, float(getattr(layer, "start", 0.0) or 0.0))
@@ -7716,17 +7758,29 @@ class VideoTranslatorGUI(QMainWindow):
             if logo_overlay is not None:
                 logo_overlay.set_editable(False)
         self._timed_layer_preview_signature = None
-        self._refresh_text_layer_preview("")
         self.refresh_timed_layer_preview()
         if was_subtitle_editable:
             self.sync_live_subtitle_preview()
+
+    @staticmethod
+    def _preview_blur_rect(layer):
+        return {
+            "x": float(getattr(layer, "position_x", 0.0)),
+            "y": float(getattr(layer, "position_y", 0.0)),
+            "width": float(getattr(layer, "width", 0.0)),
+            "height": float(getattr(layer, "height", 0.0)),
+            "blur_strength": float(getattr(layer, "blur_strength", 20.0)),
+            "blur_opacity": float(getattr(layer, "blur_opacity", 1.0)),
+            "pixelate": bool(getattr(layer, "pixelate", False)),
+            "pixelate_size": int(getattr(layer, "pixelate_size", 12)),
+        }
 
     def refresh_timed_layer_preview(self, position_ms=None) -> None:
         """Show only overlay layers whose timeline interval contains the playhead."""
         if not hasattr(self, "timeline") or not self.timeline._timeline:
             return
         self.video_view.overlay_order = self._overlay_stack_order()
-        time_seconds = float(position_ms if position_ms is not None else self.media_player.position()) / 1000.0
+        time_seconds = float(position_ms) / 1000.0 if position_ms is not None else VideoTranslatorGUI._preview_layer_time(self)
         tracked = []
         for track in self.timeline._timeline.tracks:
             track_type = str(getattr(getattr(track, "type", ""), "value", getattr(track, "type", ""))).lower()
@@ -7765,8 +7819,10 @@ class VideoTranslatorGUI(QMainWindow):
 
         # Text layers are rendered independently, so filtering their payload
         # makes them disappear/reappear without changing their saved state.
-        self._refresh_text_layer_preview(selected_id)
+        self._refresh_text_layer_preview(selected_id, time_seconds=time_seconds)
 
+        mask_effect_regions = []
+        blur_effect_regions = []
         for track in self.timeline._timeline.tracks:
             if str(getattr(track, "name", "")) == "L1 Logo":
                 # The L1 header Hide/Show state is independent from playback
@@ -7784,7 +7840,7 @@ class VideoTranslatorGUI(QMainWindow):
                         and not self._preview_is_playing()
                     )
                     target = next((l for l in active if l.id == selected_id), active[0])
-                    self._show_logo_overlay(track, target, editable=is_selected_logo)
+                    self._show_logo_overlay(track, target, editable=is_selected_logo, active_layers=active)
                 elif hasattr(self.video_view, "clear_logo"):
                     self.video_view.clear_logo()
             elif str(getattr(track, "name", "")) == "M1":
@@ -7794,9 +7850,11 @@ class VideoTranslatorGUI(QMainWindow):
                 # while it is being edited on a paused frame.
                 overlay_regions = self._current_mask_regions_payload(time_seconds=time_seconds)
                 suppressed_id = self._deferred_effect_layer_id_for("mask")
-                effect_regions = self._current_mask_regions_payload(
-                    time_seconds=time_seconds, exclude_layer_id=suppressed_id,
-                )
+                mask_effect_regions = overlay_regions
+                if suppressed_id:
+                    mask_effect_regions = self._current_mask_regions_payload(
+                        time_seconds=time_seconds, exclude_layer_id=suppressed_id,
+                    )
                 if hasattr(self.video_view, "set_mask_regions"):
                     active_index = next((i for i, l in enumerate(active_layers) if l.id == selected_id), 0)
                     self.video_view.set_mask_regions(
@@ -7810,21 +7868,11 @@ class VideoTranslatorGUI(QMainWindow):
                             and not self._preview_is_playing()
                         ),
                     )
-                # The mask effect is independent of selection/edit handles.
-                # Keep it applied when the preview is paused as well.
-                self._apply_mask_to_preview(regions=effect_regions)
             elif str(getattr(track, "name", "")) == "B1":
                 overlay_regions = []
                 active_layers = [l for l in track.layers if self._layer_is_active_at_preview_time(l, time_seconds)]
                 for layer in active_layers:
-                    overlay_regions.append({
-                        "x": float(getattr(layer, "position_x", 0.0)), "y": float(getattr(layer, "position_y", 0.0)),
-                        "width": float(getattr(layer, "width", 0.0)), "height": float(getattr(layer, "height", 0.0)),
-                        "blur_strength": float(getattr(layer, "blur_strength", 20.0)),
-                        "blur_opacity": float(getattr(layer, "blur_opacity", 1.0)),
-                        "pixelate": bool(getattr(layer, "pixelate", False)),
-                        "pixelate_size": int(getattr(layer, "pixelate_size", 12)),
-                    })
+                    overlay_regions.append(VideoTranslatorGUI._preview_blur_rect(layer))
                 if hasattr(self.video_view, "set_blur_regions_normalized"):
                     self.video_view.set_blur_regions_normalized(overlay_regions)
                     if hasattr(self.video_view, "set_blur_active_index"):
@@ -7851,43 +7899,13 @@ class VideoTranslatorGUI(QMainWindow):
                 # regions; otherwise a filter applied at playback start
                 # continues blurring after the outline has disappeared.
                 suppressed_id = self._deferred_effect_layer_id_for("blur")
-                effect_regions = [
+                blur_effect_regions.extend(
                     region for region, layer in zip(overlay_regions, active_layers)
                     if str(getattr(layer, "id", "")) != suppressed_id
-                ]
-                self.apply_preview_blur_region(regions=effect_regions)
+                )
 
-        # Rebuild both managed effect payloads once from the complete active
-        # timeline after all overlay bookkeeping. This is the authoritative
-        # multi-layer path: one selected layer may be suppressed, but every
-        # other active Blur/Mask layer is always included.
-        suppressed_mask_id = self._deferred_effect_layer_id_for("mask")
-        self._apply_mask_to_preview(
-            regions=self._current_mask_regions_payload(
-                time_seconds=time_seconds,
-                exclude_layer_id=suppressed_mask_id,
-            )
-        )
-        blur_effect_regions = []
-        suppressed_blur_id = self._deferred_effect_layer_id_for("blur")
-        for track in self.timeline._timeline.tracks:
-            if str(getattr(track, "name", "")) != "B1":
-                continue
-            for layer in track.layers:
-                if not self._layer_is_active_at_preview_time(layer, time_seconds):
-                    continue
-                if str(getattr(layer, "id", "") or "") == suppressed_blur_id:
-                    continue
-                blur_effect_regions.append({
-                    "x": float(getattr(layer, "position_x", 0.0)),
-                    "y": float(getattr(layer, "position_y", 0.0)),
-                    "width": float(getattr(layer, "width", 0.0)),
-                    "height": float(getattr(layer, "height", 0.0)),
-                    "blur_strength": float(getattr(layer, "blur_strength", 20.0)),
-                    "blur_opacity": float(getattr(layer, "blur_opacity", 1.0)),
-                    "pixelate": bool(getattr(layer, "pixelate", False)),
-                    "pixelate_size": int(getattr(layer, "pixelate_size", 12)),
-                })
+        # Apply each effect once, including empty lists when a track disappears.
+        self._apply_mask_to_preview(regions=mask_effect_regions)
         self.apply_preview_blur_region(regions=blur_effect_regions)
 
     def _wire_layer_timing_controls(self, prefix: str) -> None:
@@ -7923,13 +7941,9 @@ class VideoTranslatorGUI(QMainWindow):
             layer.start, layer.end = start, end
             self._set_layer_timing_controls(prefix, layer)
             self.timeline.redraw_track(track)
-            self.persist_current_timeline_project_data()
+            self.schedule_timeline_project_persist(mask_state=prefix == "mask", blur_state=prefix == "blur")
             self._timed_layer_preview_signature = None
             self.refresh_timed_layer_preview()
-            if prefix == "mask":
-                self._apply_mask_to_preview(
-                    regions=self._current_mask_regions_payload(include_inactive=True)
-                )
 
         start_control.valueChanged.connect(_apply_timing)
         end_control.valueChanged.connect(_apply_timing)
@@ -7955,13 +7969,9 @@ class VideoTranslatorGUI(QMainWindow):
                     return
                 layer.start = max(0.0, float(start))
                 layer.end = max(layer.start + float(getattr(self.timeline, "MIN_DUR", 0.1)), float(end))
-                self.persist_current_timeline_project_data()
+                self.schedule_timeline_project_persist(mask_state=layer_type == "mask", blur_state=layer_type == "blur")
                 self._timed_layer_preview_signature = None
                 self.refresh_timed_layer_preview()
-                if layer_type == "mask":
-                    self._apply_mask_to_preview(
-                        regions=self._current_mask_regions_payload(include_inactive=True)
-                    )
                 # Refresh the visible inspector values while keeping its
                 # layer-specific visual controls and preview selection intact.
                 self.on_timeline_layer_selected(layer_id)
@@ -8070,7 +8080,7 @@ class VideoTranslatorGUI(QMainWindow):
         if presentation is not None and presentation.cfg["mode"] == "bilingual":
             self.sync_live_subtitle_preview()
 
-    def _show_logo_overlay(self, track, layer, *, editable=True):
+    def _show_logo_overlay(self, track, layer, *, editable=True, active_layers=None):
         """Show the draggable logo overlay for the selected logo layer."""
         if getattr(self, "_project_loading_in_progress", False):
             return
@@ -8134,9 +8144,9 @@ class VideoTranslatorGUI(QMainWindow):
 
         logos = []
         active_index = 0
-        for index, candidate in enumerate(track.layers):
-            if not self._layer_is_active_at_preview_time(candidate):
-                continue
+        if active_layers is None:
+            active_layers = [item for item in track.layers if self._layer_is_active_at_preview_time(item)]
+        for candidate in active_layers:
             source = str(getattr(candidate, "source", "") or "")
             candidate_transform = getattr(candidate, "transform", None)
             if candidate_transform is not None and hasattr(candidate_transform, "x"):
@@ -8603,6 +8613,11 @@ class VideoTranslatorGUI(QMainWindow):
         self._switch_inspector("blur")
         self._wire_blur_inspector_controls()
         self._wire_layer_timing_controls("blur")
+        if hasattr(self, "blur_restore_original_btn"):
+            self.blur_restore_original_btn.setEnabled(bool(
+                layer and (layer.metadata or {}).get("_blur_original")
+                and not layer.locked and not track.locked
+            ))
         if track is None:
             return
         # B1 mirrors M1 interaction: all regions remain visible in the
@@ -8766,6 +8781,14 @@ class VideoTranslatorGUI(QMainWindow):
         """Push a BlurLayer's per-region style back to the video preview
         + persisted state + B1 timeline regions (so the export matches).
         """
+        from app.layers.follow_subtitles import group_id
+        model = getattr(getattr(self, "timeline", None), "_timeline", None)
+        track = next((tr for tr in getattr(model, "tracks", ()) if tr.name == "B1"), None)
+        if track and any(group_id(item) for item in track.layers):
+            self._timed_layer_preview_signature = None
+            self.refresh_timed_layer_preview()
+            self.schedule_timeline_project_persist(blur_state=True)
+            return
         if not hasattr(self, "video_view") or not hasattr(self.video_view, "blur_overlay"):
             return
         try:
@@ -8843,7 +8866,7 @@ class VideoTranslatorGUI(QMainWindow):
                 for layer in track.layers
                 if str(getattr(getattr(layer, "type", ""), "value", getattr(layer, "type", ""))).lower() == "text"]
 
-    def _refresh_text_layer_preview(self, active_id=""):
+    def _refresh_text_layer_preview(self, active_id="", *, time_seconds=None):
         if getattr(self, "_project_loading_in_progress", False):
             if hasattr(self, "video_view") and getattr(self.video_view, "text_overlay", None) is not None:
                 self.video_view.text_overlay.hide()
@@ -8878,7 +8901,7 @@ class VideoTranslatorGUI(QMainWindow):
             self.video_view.set_text_layers([], active_id or getattr(self.timeline, "_selected_layer_id", ""))
             return
         for layer in self._text_layers():
-            if not self._layer_is_active_at_preview_time(layer):
+            if not self._layer_is_active_at_preview_time(layer, time_seconds):
                 continue
             transform = getattr(layer, "transform", None)
             from ui.utils.video_geometry import source_to_canvas
@@ -11917,38 +11940,55 @@ class VideoTranslatorGUI(QMainWindow):
         self.refresh_ui_state()
 
     def on_timeline_segment_timing_changed(self, index: int, start: float, end: float):
-        updated = False
-        row_idx = 0
-        if hasattr(self, "timeline") and hasattr(self.timeline, "get_segment_row_index"):
-            row_idx = self.timeline.get_segment_row_index(index)
+        from app.layers.follow_subtitles import sync_follow_groups
 
-        if 0 <= index < len(self.current_segments or []):
-            self._apply_segment_timing(self.current_segments[index], start, end)
-            self.current_segments[index]["row_index"] = row_idx
-            self.current_segment_models = self._dict_segments_to_models(self.current_segments, translated=False)
-            self._sync_hidden_transcript_text_from_segments()
+        row_idx = self.timeline.get_segment_row_index(index)
+        updated = False
+        for rows, models, translated in (
+            (self.current_segments, self.current_segment_models, False),
+            (self.current_translated_segments, self.current_translated_segment_models, True),
+        ):
+            if not 0 <= index < len(rows or []):
+                continue
             updated = True
-        if 0 <= index < len(self.current_translated_segments or []):
-            self._apply_segment_timing(self.current_translated_segments[index], start, end)
-            self.current_translated_segments[index]["row_index"] = row_idx
-            self.current_translated_segment_models = self._dict_segments_to_models(self.current_translated_segments, translated=True)
-            self._sync_hidden_translated_text_from_segments()
-            updated = True
+            segment = rows[index]
+            self._apply_segment_timing(segment, start, end)
+            segment["row_index"] = row_idx
+            if index < len(models or []):
+                model = models[index]
+                model.start, model.end = float(start), float(end)
+                model.metadata["row_index"] = row_idx
+                for key in ("tts_group_start", "tts_group_end"):
+                    if key in segment:
+                        model.metadata[key] = segment[key]
+            if translated:
+                self._sync_hidden_translated_text_from_segments()
+            else:
+                self._sync_hidden_transcript_text_from_segments()
         if not updated:
             return
-        # Timing changes invalidate the optional derived one-line display
-        # list. Otherwise it can retain deleted cues and overwrite the fresh
-        # canonical subtitle state on the next redraw.
+
+        derived_rows = getattr(self, "_single_line_split_cache", None) is not None
         self._single_line_split_cache = None
-        self.apply_segments_to_timeline()
-        # Rebuilding TS1 rehydrates its layers and can briefly select the
-        # first cue while the preview refreshes. Restore the cue that was
-        # actually edited only after the rebuild has completed.
+        self._playback_subtitle_activity_cache = None
+        segments = self.get_active_segments()
+        model = self.timeline._timeline
+        changed, selected = sync_follow_groups(model, segments, self.timeline._selected_layer_id)
+        if changed:
+            self.timeline._selected_layer_id = selected
+            self._timed_layer_preview_signature = None
+            self.refresh_timed_layer_preview()
+        if derived_rows or not self.timeline.update_segment_timing(index, segments, blur_changed=changed):
+            self.apply_segments_to_timeline()
+        else:
+            presentation = getattr(self, "subtitle_presentation_controller", None)
+            if presentation is not None:
+                presentation._fallback_row_indices = {}
+            self._show_subtitle_drag_layer(segments)
+            self.schedule_live_subtitle_preview_refresh()
         self.set_selected_segment_index(index, sync_ui=True)
-        if hasattr(self, "timeline"):
-            self.timeline.set_active_segment_index(index)
-        self.persist_current_timeline_project_data()
-        self.schedule_live_subtitle_preview_refresh()
+        self.timeline.set_active_segment_index(index)
+        self.schedule_timeline_project_persist(include_segments=True, blur_state=changed)
         self.refresh_ui_state()
 
     def _refresh_timeline_history_buttons(self):
@@ -13550,7 +13590,11 @@ class VideoTranslatorGUI(QMainWindow):
             self.blur_area_btn.setChecked(True)
             self.blur_area_btn.blockSignals(False)
         if hasattr(self.video_view, "add_blur_region"):
-            self.video_view.add_blur_region()
+            self._adding_blur_region = True
+            try:
+                self.video_view.add_blur_region()
+            finally:
+                self._adding_blur_region = False
         # Do NOT call on_add_timeline_layer("blur") here. The
         # blurRegionChanged signal emitted by add_blur_region() will
         # trigger on_preview_blur_region_changed() which (with the
@@ -13816,6 +13860,37 @@ class VideoTranslatorGUI(QMainWindow):
     def on_preview_blur_region_changed(self):
         if self._preview_is_playing():
             return
+        from app.layers.follow_subtitles import group_id
+        model = getattr(getattr(self, "timeline", None), "_timeline", None)
+        track = next((tr for tr in getattr(model, "tracks", ()) if tr.name == "B1"), None)
+        if track and any(group_id(item) for item in track.layers):
+            # Only active rectangles exist in the overlay. Never rebuild the
+            # full track from this partial view or discard inactive windows.
+            raw = self.video_view.get_blur_region_normalized()
+            rects = [raw] if isinstance(raw, dict) else list(raw or [])
+            active = [l for l in track.layers if self._layer_is_active_at_preview_time(l)]
+            if not track.locked and rects and getattr(self, "_adding_blur_region", False):
+                from app.layers.blur import BlurLayer
+                rect = rects[-1]
+                layer = BlurLayer(name=f"Blur {len(track.layers)+1}", end=model.duration,
+                                  position_x=rect["x"], position_y=rect["y"],
+                                  width=rect["width"], height=rect["height"])
+                track.layers.append(layer)
+                self.timeline._selected_layer_id = layer.id
+                self.timeline._redraw()
+                self._show_blur_inspector_for_track(track, layer)
+            elif not track.locked and len(rects) == len(active):
+                for layer, rect in zip(active, rects):
+                    if not layer.locked:
+                        layer.position_x, layer.position_y = rect["x"], rect["y"]
+                        layer.width, layer.height = rect["width"], rect["height"]
+            else:
+                self._timed_layer_preview_signature = None
+                self.refresh_timed_layer_preview()
+                return
+            self._blur_region_preview_dirty = True
+            self.schedule_timeline_project_persist(blur_state=True)
+            return
         if self._blur_effect_enabled():
             self._blur_region_preview_dirty = True
             # Even when the blur effect is on, the B1 track in the
@@ -13848,20 +13923,22 @@ class VideoTranslatorGUI(QMainWindow):
         if regions is not None:
             blur_region = regions
         else:
-            blur_region = self._current_blur_regions_payload()
+            # The persistence payload includes every timed clip. MPV applies
+            # every supplied rectangle simultaneously, so resolve timing here
+            # too when a caller refreshes outside the positionChanged path.
+            model = getattr(getattr(self, "timeline", None), "_timeline", None)
+            layers = next((tr.layers for tr in getattr(model, "tracks", ()) if tr.name == "B1"), [])
             suppressed_id = self._deferred_effect_layer_id_for("blur")
-            if suppressed_id and isinstance(blur_region, list):
-                blur_layers = []
-                timeline_model = getattr(getattr(self, "timeline", None), "_timeline", None)
-                for track in list(getattr(timeline_model, "tracks", []) or []):
-                    if str(getattr(track, "name", "") or "") == "B1":
-                        blur_layers = list(getattr(track, "layers", []) or [])
-                        break
-                if len(blur_layers) == len(blur_region):
-                    blur_region = [
-                        region for region, layer in zip(blur_region, blur_layers)
-                        if str(getattr(layer, "id", "") or "") != suppressed_id
-                    ]
+            if layers and hasattr(layers[0], "position_x"):
+                time_seconds = VideoTranslatorGUI._preview_layer_time(self)
+                blur_region = [
+                    VideoTranslatorGUI._preview_blur_rect(layer) for layer in layers
+                    if layer.id != suppressed_id and self._layer_is_active_at_preview_time(layer, time_seconds)
+                ]
+            else:
+                blur_region = self._current_blur_regions_payload()
+                if suppressed_id and len(layers) == len(blur_region):
+                    blur_region = [r for r, l in zip(blur_region, layers) if l.id != suppressed_id]
         # Pause only removes editing handles. Keep the rendered effect graph
         # loaded; a selected edit target is already excluded from this payload.
         # Removing all blur here also rebuilt the image background on resume.
@@ -13871,9 +13948,16 @@ class VideoTranslatorGUI(QMainWindow):
             self.media_player.clear_blur_region()
 
     def _current_blur_regions_payload(self):
+        from app.layers.follow_subtitles import follow_payload
         if not hasattr(self, "video_view") or not hasattr(self.video_view, "get_blur_region_normalized"):
             return []
         raw_regions = self.video_view.get_blur_region_normalized()
+        if raw_regions is None:
+            model = getattr(getattr(self, "timeline", None), "_timeline", None)
+            if not any(follow_payload(l) for tr in getattr(model, "tracks", ())
+                       if tr.name == "B1" for l in tr.layers):
+                return []
+            raw_regions = []
         if isinstance(raw_regions, dict):
             raw_regions = [raw_regions]
         if not isinstance(raw_regions, list):
@@ -13949,6 +14033,7 @@ class VideoTranslatorGUI(QMainWindow):
                         "blur_opacity": float(getattr(layer, "blur_opacity", 1.0) or 1.0),
                         "pixelate": bool(getattr(layer, "pixelate", False)),
                         "pixelate_size": int(getattr(layer, "pixelate_size", 12) or 12),
+                        **follow_payload(layer),
                     })
                 except (TypeError, ValueError):
                     continue
@@ -13961,9 +14046,39 @@ class VideoTranslatorGUI(QMainWindow):
                     entry["blur_opacity"] = float(getattr(layer, "blur_opacity", entry.get("blur_opacity", 1.0)) or 1.0)
                     entry["pixelate"] = bool(getattr(layer, "pixelate", entry.get("pixelate", False)))
                     entry["pixelate_size"] = int(getattr(layer, "pixelate_size", entry.get("pixelate_size", 12)) or 12)
+                    entry.update(follow_payload(layer))
                 except (TypeError, ValueError):
                     continue
         return regions
+
+    def apply_blur_follow_subtitles(self, *, restore=False):
+        from app.layers.follow_subtitles import merge_subtitle_windows, replace_group
+        from PySide6.QtWidgets import QMessageBox
+
+        model = getattr(getattr(self, "timeline", None), "_timeline", None)
+        track = next((tr for tr in getattr(model, "tracks", ()) if tr.name == "B1"), None)
+        layers = getattr(track, "layers", [])
+        selected = getattr(self.timeline, "_selected_layer_id", "")
+        template = next((l for l in layers if l.id == selected), None)
+        if template is None and len(layers) == 1 and not selected:
+            template = layers[0]
+        if template is None:
+            QMessageBox.information(self, t("Blur follows subtitles"), t("Select a blur layer first."))
+            return
+        windows = None
+        if not restore:
+            segments = VideoTranslatorGUI.get_active_segments(self)
+            windows = merge_subtitle_windows(segments, duration=model.duration or None)
+        result = replace_group(track, template, windows, restore=restore)
+        if isinstance(result, str):
+            QMessageBox.information(self, t("Blur follows subtitles"), t(result))
+            return
+        self.timeline._selected_layer_id = result[0].id
+        self._timed_layer_preview_signature = None
+        self.refresh_timed_layer_preview()
+        self._show_blur_inspector_for_track(track, result[0])
+        self.schedule_timeline_project_persist(blur_state=True)
+        self.timeline._redraw()
 
     def persist_project_blur_state(self, *, regions=None, enabled=None):
         if getattr(self, "_is_cleaning_or_resetting", False):
@@ -13987,6 +14102,7 @@ class VideoTranslatorGUI(QMainWindow):
 
 
     def _restore_project_blur_state(self, state):
+        from app.layers.follow_subtitles import follow_payload
         blur_state = dict(getattr(state, "settings", {}).get("blur_state") or {})
         regions = blur_state.get("regions", [])
         # A serialized timeline is authoritative for optional layers.  The
@@ -14013,6 +14129,7 @@ class VideoTranslatorGUI(QMainWindow):
                         "blur_opacity": float(getattr(layer, "blur_opacity", 1.0) or 1.0),
                         "pixelate": bool(getattr(layer, "pixelate", False)),
                         "pixelate_size": int(getattr(layer, "pixelate_size", 12) or 12),
+                        **follow_payload(layer),
                     })
                 except (TypeError, ValueError):
                     continue
@@ -14045,14 +14162,7 @@ class VideoTranslatorGUI(QMainWindow):
     # ---- Mask layer (M1) ----
     def _current_mask_regions_payload(self, *, time_seconds=None, include_inactive=False,
                                       exclude_layer_id: str = ""):
-        """Build the mask payload from the M1 track's MaskLayers.
-
-        Visibility is NOT checked here — the play-state gate in
-        _apply_mask_to_preview is the single source of truth for
-        whether the mask is shown on the video. The payload always
-        includes every M1 layer so the mask is ready the moment the
-        user presses play.
-        """
+        """Return active masks for preview or all timed clips for export."""
         if not hasattr(self, "timeline") or not self.timeline._timeline:
             return []
         items: list[dict] = []
@@ -14138,7 +14248,6 @@ class VideoTranslatorGUI(QMainWindow):
             # only the requested layer.
             if hasattr(self, "video_view") and hasattr(self.video_view, "subtitle_item"):
                 self.video_view.subtitle_item.set_editable(False)
-            self._refresh_text_layer_preview("")
         if hasattr(self, "track_label_bar"):
             self.track_label_bar.set_controls_enabled(not is_playing)
         splitter = getattr(self, "preview_timeline_splitter", None)
@@ -14264,7 +14373,7 @@ class VideoTranslatorGUI(QMainWindow):
         if not state:
             return
         if regions is None:
-            regions = self._current_mask_regions_payload()
+            regions = self._current_mask_regions_payload(include_inactive=True)
         mask_state = {
             "enabled": bool(getattr(self, "_mask_track_preview_visible", True)),
             "regions": list(regions or []),
@@ -14282,7 +14391,7 @@ class VideoTranslatorGUI(QMainWindow):
             # The saved M1 track is authoritative.  In particular, an empty
             # M1 track means the user deleted the final mask and must not be
             # reconstructed from the legacy mask_state setting.
-            regions = self._current_mask_regions_payload(include_inactive=True)
+            regions = self._current_mask_regions_payload()
         if hasattr(self, "media_player"):
             self._apply_mask_to_preview(regions=regions, force=True)
         if hasattr(self, "track_label_bar"):
@@ -15351,6 +15460,13 @@ class VideoTranslatorGUI(QMainWindow):
                     normalizer_dictionary=self._effective_normalizer_dictionary(),
                 )
         with self.timeline.batch_update() if hasattr(self.timeline, "batch_update") else nullcontext():
+            from app.layers.follow_subtitles import sync_follow_groups
+            changed, selected = sync_follow_groups(
+                getattr(self.timeline, "_timeline", None), segs,
+                getattr(self.timeline, "_selected_layer_id", ""),
+            )
+            if changed:
+                self.timeline._selected_layer_id = selected
             self.timeline.set_segments(segs if segs else [])
             presentation = getattr(self, "subtitle_presentation_controller", None)
             if presentation is not None:
@@ -15365,6 +15481,10 @@ class VideoTranslatorGUI(QMainWindow):
                 )
                 if voice_path and os.path.exists(voice_path):
                     self.timeline.sync_tts_track(voice_path, segments=segs)
+        if changed:
+            self._timed_layer_preview_signature = None
+            self.refresh_timed_layer_preview()
+            self.schedule_timeline_project_persist(blur_state=True)
         self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True)
         # Configure the Qt subtitle overlay before showing its drag target.
         # Otherwise it can briefly use the default size until the first drag.
@@ -17436,6 +17556,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.run_pipeline_to_stage("tts")
 
     def run_all_pipeline(self, *, target_stage="full", force_transcription=False):
+        if getattr(self, "_pending_segment_persist", False) is True:
+            self._flush_pending_timeline_persist()
         if getattr(self,"performance_mode",False) or (self.current_project_state and self.current_project_state.settings.get("processing_profile")):
             self.save_processing_profile()
         mode = self.get_output_mode_key()
@@ -17522,6 +17644,7 @@ class VideoTranslatorGUI(QMainWindow):
         if persist_timer is not None:
             persist_timer.stop()
         self._pending_timeline_persist = False
+        self._pending_segment_persist = False
         self._pending_mask_state_persist = False
         self._pending_blur_state_persist = False
         self.current_project_state = None
@@ -17633,6 +17756,7 @@ class VideoTranslatorGUI(QMainWindow):
         if persist_timer is not None:
             persist_timer.stop()
         self._pending_timeline_persist = False
+        self._pending_segment_persist = False
         self._pending_mask_state_persist = False
         self._pending_blur_state_persist = False
         from PySide6.QtWidgets import QApplication
@@ -17757,6 +17881,7 @@ class VideoTranslatorGUI(QMainWindow):
         if persist_timer is not None:
             persist_timer.stop()
         self._pending_timeline_persist = False
+        self._pending_segment_persist = False
         self._pending_mask_state_persist = False
         self._pending_blur_state_persist = False
 
@@ -18283,6 +18408,8 @@ class VideoTranslatorGUI(QMainWindow):
         if editor_busy():
             QMessageBox.information(self,t("Processing"),t("A video is being processed. Wait or stop it before opening an editor."))
             return
+        if getattr(self, "_pending_timeline_persist", False) is True:
+            self._flush_pending_timeline_persist()
         summary = getattr(self, "video_summary_controller", None)
         if summary is not None:
             summary.clear_project()
@@ -18347,6 +18474,7 @@ class VideoTranslatorGUI(QMainWindow):
             if persist_timer is not None:
                 persist_timer.stop()
             self._pending_timeline_persist = False
+            self._pending_segment_persist = False
             self._pending_mask_state_persist = False
             self._pending_blur_state_persist = False
 
@@ -18452,11 +18580,6 @@ class VideoTranslatorGUI(QMainWindow):
                 redraw = getattr(self.timeline, "_redraw", None)
                 if callable(redraw):
                     redraw()
-            if hasattr(self, "schedule_timeline_visual_refresh"):
-                self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True, delay_ms=0)
-            if not getattr(self, "performance_mode", False):
-                # Let viewport detail loaders run behind the loading overlay.
-                self._initial_visuals_loading = True
 
             # Probe video dimensions reliably (from video_view or directly from video_path)
             w = 0
@@ -18624,24 +18747,25 @@ class VideoTranslatorGUI(QMainWindow):
 
                 is_real_signal = False
                 try:
-                    if not getattr(self, "performance_mode", False):
-                        self._initial_visuals_loading = True
-                        if hasattr(self, "schedule_viewport_thumbnail_refresh"):
-                            self.schedule_viewport_thumbnail_refresh(delay_ms=0)
-                        if hasattr(self, "schedule_viewport_waveform_refresh"):
-                            self.schedule_viewport_waveform_refresh(delay_ms=0)
-                    if hasattr(self, "_set_default_preview_timeline_sizes"):
-                        self._set_default_preview_timeline_sizes()
                     overlay_inner = getattr(self, "_loading_overlay", None)
                     if not getattr(self, "_media_backend_ready", False):
                         if overlay_inner is not None and hasattr(overlay_inner, "set_status"):
                             overlay_inner.set_status(t("Initializing media player..."))
-                        QApplication.processEvents()
+                        if overlay_inner is not None and hasattr(overlay_inner, "repaint"):
+                            try:
+                                overlay_inner.repaint()
+                            except Exception:
+                                pass
                         self.ensure_media_backend_ready()
                     if not is_current_media_request():
                         return
                     if overlay_inner is not None and hasattr(overlay_inner, "set_status"):
                         overlay_inner.set_status(t("Loading video & audio tracks..."))
+                    if overlay_inner is not None and hasattr(overlay_inner, "repaint"):
+                        try:
+                            overlay_inner.repaint()
+                        except Exception:
+                            pass
 
                     def _on_media_ready(*_args):
                         _finish_loading()
@@ -18656,6 +18780,16 @@ class VideoTranslatorGUI(QMainWindow):
                         media_ready_binding["slot"] = _on_media_ready
                     if player is not None:
                         player.setSource(QUrl.fromLocalFile(video_path))
+                    if not getattr(self, "performance_mode", False):
+                        self._initial_visuals_loading = True
+                        if hasattr(self, "schedule_timeline_visual_refresh"):
+                            self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True, delay_ms=0)
+                        if hasattr(self, "schedule_viewport_thumbnail_refresh"):
+                            self.schedule_viewport_thumbnail_refresh(delay_ms=0)
+                        if hasattr(self, "schedule_viewport_waveform_refresh"):
+                            self.schedule_viewport_waveform_refresh(delay_ms=0)
+                    if hasattr(self, "_set_default_preview_timeline_sizes"):
+                        self._set_default_preview_timeline_sizes()
                     self._project_audio_switching = False
                     vv = getattr(self, "video_view", None)
                     try:

@@ -1,3 +1,6 @@
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import difflib
 import math
 import os
@@ -10,7 +13,7 @@ import cv2
 import numpy as np
 
 from runtime_paths import bin_path, subprocess_hidden_kwargs, subprocess_text_kwargs
-from ocr_quality import DETECTOR_SIZES, ocr_quality
+from ocr_quality import DETECTOR_SIZES, ocr_quality, windows_ocr_workers
 
 _OCR_ENGINE = None
 _OCR_ENGINE_LOCK = threading.Lock()
@@ -105,6 +108,53 @@ _OCR_WATERMARK_PATTERNS = [
 ]
 _OCR_STRIP_PUNCTUATION = " -_.,;:!?|/\\[]{}()<>'\"`~，。！？；：、“”‘’（）【】《》…—·．、"
 _OCR_HAS_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+_OCR_HAS_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_OCR_HAS_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_OCR_HAS_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+
+
+def _normalize_ocr_lang(language: str) -> str:
+    raw = str(language or "").strip().lower().replace("_", "-")
+    if raw.startswith("zh") or raw == "chinese":
+        return "zh"
+    if raw.startswith("ja") or raw.startswith("jp") or raw == "japanese":
+        return "ja"
+    if raw.startswith("ko") or raw.startswith("kr") or raw == "korean":
+        return "ko"
+    return ""
+
+
+def _matches_cjk_language(text: str, lang: str) -> bool:
+    if lang == "zh":
+        return bool(_OCR_HAS_HAN_RE.search(text))
+    if lang == "ja":
+        return bool(_OCR_HAS_CJK_RE.search(text))
+    if lang == "ko":
+        return bool(_OCR_HAS_HANGUL_RE.search(text) or _OCR_HAS_HAN_RE.search(text))
+    return True
+
+
+def _is_gibberish_ascii_spike(text: str) -> bool:
+    compact = "".join(str(text or "").split())
+    if len(compact) < 4 or not compact.isascii() or not compact.isalnum():
+        return False
+    if not any(ch.isalpha() for ch in compact) or compact != compact.upper():
+        return False
+    vowels = sum(1 for ch in compact if ch in "AEIOU")
+    if vowels == 0:
+        return True
+    max_cons_run = 0
+    cur_run = 0
+    for ch in compact:
+        if ch.isalpha() and ch not in "AEIOU":
+            cur_run += 1
+            if cur_run > max_cons_run:
+                max_cons_run = cur_run
+        else:
+            cur_run = 0
+    if max_cons_run >= 4:
+        return True
+    return len(compact) >= 5 and (vowels / float(len(compact))) < 0.20
 _OCR_RADICAL_REPLACEMENTS = (
     ("亻尔", "你"),
     ("亻故", "做"),
@@ -636,22 +686,46 @@ def _is_blank_region(image):
     return lap_var < 25.0
 
 
-def _filter_ocr_result_texts(result, crop_height: int) -> list[str]:
+def _filter_ocr_result_texts(
+    result,
+    crop_height: int,
+    crop_width: int = 0,
+    *,
+    language: str = "auto",
+    return_scores: bool = False,
+):
     """Sanitize OCR texts and suppress edge-sliver noise using box geometry and scores."""
     txts = list(getattr(result, "txts", None) or [])
     if not txts:
-        return []
+        return ([], []) if return_scores else []
 
+    lang = _normalize_ocr_lang(language)
     boxes = getattr(result, "boxes", None)
     scores = getattr(result, "scores", None)
 
-    if not isinstance(boxes, (list, tuple, np.ndarray)) or crop_height <= 0:
-        return [c for c in (_sanitize_ocr_line(t) for t in txts) if c]
-    try:
-        if len(boxes) != len(txts):
-            return [c for c in (_sanitize_ocr_line(t) for t in txts) if c]
-    except TypeError:
-        return [c for c in (_sanitize_ocr_line(t) for t in txts) if c]
+    has_valid_boxes = isinstance(boxes, (list, tuple, np.ndarray)) and crop_height > 0
+    if has_valid_boxes:
+        try:
+            has_valid_boxes = len(boxes) == len(txts)
+        except TypeError:
+            has_valid_boxes = False
+    if not has_valid_boxes:
+        kept_no_box = []
+        for t in txts:
+            cleaned = _sanitize_ocr_line(t)
+            if not cleaned:
+                continue
+            if (
+                lang == "zh"
+                and _OCR_HAS_KANA_RE.search(cleaned)
+                and not _OCR_HAS_HAN_RE.search(cleaned)
+                and len(cleaned.replace(" ", "")) <= 2
+            ):
+                continue
+            kept_no_box.append(cleaned)
+        if return_scores:
+            return (kept_no_box, [None] * len(kept_no_box))
+        return kept_no_box
 
     scores_list = [None] * len(txts)
     if isinstance(scores, (list, tuple, np.ndarray)):
@@ -673,28 +747,44 @@ def _filter_ocr_result_texts(result, crop_height: int) -> list[str]:
     items = []
     for raw_text, box, score in zip(txts, boxes, scores_list):
         cleaned = _sanitize_ocr_line(raw_text)
-        y0 = y1 = bh = None
+        x0 = x1 = bw = y0 = y1 = bh = None
         try:
             arr = np.asarray(box, dtype=np.float32)
             if arr.ndim == 2 and arr.shape[1] >= 2:
+                x0 = float(arr[:, 0].min())
+                x1 = float(arr[:, 0].max())
+                bw = max(0.0, x1 - x0)
                 y0 = float(arr[:, 1].min())
                 y1 = float(arr[:, 1].max())
                 bh = max(0.0, y1 - y0)
         except (TypeError, ValueError):
             pass
-        items.append((cleaned, y0, y1, bh, score))
+        items.append((cleaned, x0, x1, bw, y0, y1, bh, score))
 
     max_bh = max(
-        (bh for cleaned, _y0, _y1, bh, _score in items if cleaned and bh is not None),
+        (bh for cleaned, _x0, _x1, _bw, _y0, _y1, bh, _score in items if cleaned and bh is not None),
         default=0.0,
     )
+    has_cjk_main = any(
+        cleaned and bh is not None and bh >= 20.0 and _OCR_HAS_CJK_RE.search(cleaned)
+        for cleaned, _x0, _x1, _bw, _y0, _y1, bh, _score in items
+    )
 
-    kept = []
-    for cleaned, y0, y1, bh, score in items:
+    kept_texts = []
+    kept_scores = []
+    for cleaned, x0, x1, bw, y0, y1, bh, score in items:
         if not cleaned:
             continue
         if bh is None:
-            kept.append(cleaned)
+            if (
+                lang == "zh"
+                and _OCR_HAS_KANA_RE.search(cleaned)
+                and not _OCR_HAS_HAN_RE.search(cleaned)
+                and len(cleaned.replace(" ", "")) <= 2
+            ):
+                continue
+            kept_texts.append(cleaned)
+            kept_scores.append(score)
             continue
         # Rule A: micro-sliver
         if bh < 10.0:
@@ -717,12 +807,58 @@ def _filter_ocr_result_texts(result, crop_height: int) -> list[str]:
             and not (cleaned.isalpha() and len(cleaned) >= 2)
         ):
             continue
-        kept.append(cleaned)
+        has_cjk = bool(_OCR_HAS_CJK_RE.search(cleaned))
+        touches_both_v = (y0 <= 2.0) and (y1 >= crop_height - 2.0)
+        compact = cleaned.replace(" ", "")
+        width_per_char = (bw / max(1, len(compact))) if bw is not None else 0.0
+        # Rule D: full-crop or absurdly sparse stretched non-CJK hallucination box
+        if not has_cjk and bw is not None:
+            if len(cleaned) <= 3 and (
+                (crop_width > 0 and bw >= crop_width * 0.75)
+                or (crop_height >= 50 and bh >= crop_height * 0.90 and bw >= bh * 1.8)
+            ):
+                continue
+            if crop_height >= 50 and touches_both_v and width_per_char >= max(bh * 0.95, 85.0):
+                if score is None or score < 0.85:
+                    continue
+            if crop_width > 0 and bw >= crop_width * 0.75 and width_per_char >= 75.0:
+                if score is None or score < 0.85:
+                    continue
+        # Rule E: stray short non-CJK background noise alongside a real CJK subtitle line
+        if has_cjk_main and not has_cjk and len(cleaned) <= 2:
+            if (
+                bh < max_bh * 0.65
+                or touches_edge
+                or (score is not None and score < 0.88)
+                or (not cleaned.isdigit() and (len(cleaned) == 1 or not cleaned.isalpha()))
+            ):
+                continue
+        if has_cjk_main and not has_cjk and 3 <= len(cleaned) <= 8:
+            if (
+                bh < max_bh * 0.65
+                or touches_both_v
+                or (score is not None and score < 0.85)
+            ):
+                continue
+        # Rule F: tiny 1-2 char stray fragment next to a large main subtitle box
+        if len(cleaned) <= 2 and max_bh >= 28.0 and bh < max_bh * 0.45:
+            continue
+        # Rule G: language-aware script/score gating for CJK videos
+        if lang in ("zh", "ja", "ko") and not _matches_cjk_language(cleaned, lang):
+            if lang == "zh" and _OCR_HAS_KANA_RE.search(cleaned) and len(compact) <= 2:
+                if score is None or score < 0.95:
+                    continue
+            if score is not None and score < 0.88:
+                continue
+            if touches_edge and len(compact) == 1 and compact.isalpha() and (score is None or score < 0.92):
+                continue
+        kept_texts.append(cleaned)
+        kept_scores.append(score)
 
-    return kept
+    return (kept_texts, kept_scores) if return_scores else kept_texts
 
 
-def ocr_frame(engine, image, profiling=None, *, detector_size=None):
+def ocr_frame(engine, image, profiling=None, *, detector_size=None, language="auto", return_scores=False):
     """OCR one frame and optionally accumulate lightweight aggregate timings."""
     preprocess_started = time.perf_counter()
     h, w = image.shape[:2]
@@ -731,14 +867,17 @@ def ocr_frame(engine, image, profiling=None, *, detector_size=None):
         new_w = MAX_CROP_WIDTH
         new_h = int(h * scale)
         image = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-    image = _dim_background_for_ocr(image)
+    if os.getenv("OCR_DIM_BACKGROUND", "0").strip().lower() in ("1", "true", "yes", "on"):
+        image = _dim_background_for_ocr(image)
     if profiling is not None:
         profiling["crop_preprocess"] += time.perf_counter() - preprocess_started
 
     inference_started = time.perf_counter()
-    box_thresh = float(os.getenv("OCR_BOX_THRESH", "0.3"))
-    text_score = float(os.getenv("OCR_TEXT_SCORE", "0.5"))
-    with _get_lock():
+    box_thresh = float(os.getenv("OCR_BOX_THRESH", "0.5"))
+    text_score = float(os.getenv("OCR_TEXT_SCORE", "0.6"))
+    # winocr creates a fresh native OcrEngine for each call. Only the shared
+    # RapidOCR detector needs serialization while its settings are overridden.
+    with nullcontext() if isinstance(engine, WindowsMediaOcrEngine) else _get_lock():
         # The engine is also shared with the region finder and frame translator.
         # Neither should inherit the subtitle scan's temporary detector settings.
         detector = getattr(engine, "text_det", None)
@@ -757,10 +896,16 @@ def ocr_frame(engine, image, profiling=None, *, detector_size=None):
         profiling["ocr_inference_samples"].append(inference_elapsed)
 
     postprocess_started = time.perf_counter()
-    texts = _filter_ocr_result_texts(result, image.shape[0])
+    filtered = _filter_ocr_result_texts(
+        result,
+        image.shape[0],
+        image.shape[1],
+        language=language,
+        return_scores=return_scores,
+    )
     if profiling is not None:
         profiling["postprocess"] += time.perf_counter() - postprocess_started
-    return texts
+    return filtered
 
 
 def extract_ocr_text_from_video_region(video_path, position_seconds, normalized_rect):
@@ -811,6 +956,48 @@ def _texts_equal(current_texts, prev_texts):
     if len(current_texts) != len(prev_texts):
         return False
     return all(a == b for a, b in zip(current_texts, prev_texts))
+
+
+def _ordered_ocr_frames(samples, engine, workers, profiling, detector_size, language):
+    """Bound lookahead and deliver all frames, including skips, in source order."""
+    if workers == 1:
+        for timestamp, kind, crop in samples:
+            result = None
+            if crop is not None:
+                result = ocr_frame(engine, crop, profiling=profiling, detector_size=detector_size,
+                                   language=language, return_scores=True)
+            yield timestamp, kind, result
+        return
+
+    def recognize(crop):
+        stats = {"crop_preprocess": 0.0, "ocr_inference": 0.0,
+                 "ocr_inference_samples": [], "postprocess": 0.0}
+        result = ocr_frame(engine, crop, profiling=stats, detector_size=detector_size,
+                           language=language, return_scores=True)
+        return result, stats
+
+    def unpack(item):
+        timestamp, kind, job = item
+        if job is None:
+            return timestamp, kind, None
+        result, stats = job.result()
+        for key in ("crop_preprocess", "ocr_inference", "postprocess"):
+            profiling[key] += stats[key]
+        profiling["ocr_inference_samples"].extend(stats["ocr_inference_samples"])
+        return timestamp, kind, result
+
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="WinOCR") as pool:
+        for timestamp, kind, crop in samples:
+            job = None
+            if crop is not None:
+                # A sliced region otherwise holds the entire decoded frame alive.
+                job = pool.submit(recognize, crop.copy())
+            pending.append((timestamp, kind, job))
+            if len(pending) >= workers * 2:
+                yield unpack(pending.popleft())
+        while pending:
+            yield unpack(pending.popleft())
 
 
 def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=None, start_seconds=0.0, end_seconds=None, on_progress=None, language="auto", **kwargs):
@@ -894,9 +1081,12 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
 
         segments = []
         last_frame_texts = []
-        prev_hash = None
+        last_frame_scores = []
         seg_start = None
         seg_text_lines = []
+        seg_frame_count = 0
+        seg_score_sum = 0.0
+        seg_score_count = 0
         last_text_ts = None
         empty_streak = 0
         ocr_count = 0
@@ -905,54 +1095,70 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
         blank_skip_count = 0
         sampled_count = 0
 
-        while True:
-            timestamp = start_seconds + sampled_count * frame_interval
-            if end_seconds is not None and timestamp > float(end_seconds):
-                break
-            if duration > 0 and timestamp > float(duration):
-                break
-            frame_idx = int(round(timestamp * video_fps))
-            if total_frames and frame_idx >= total_frames:
-                break
-            decode_started = time.perf_counter()
-            ret, img = frame_reader.read(frame_idx)
-            profiling["seek_decode"] += time.perf_counter() - decode_started
-            if not ret or img is None:
-                break
-            sampled_count += 1
-            crop_started = time.perf_counter()
-            cropped = crop_subtitle_region(img, region=region)
-            profiling["crop_preprocess"] += time.perf_counter() - crop_started
-            change_started = time.perf_counter()
-            cur_hash = _crop_hash(cropped)
-            cur_active = int(np.count_nonzero(cur_hash)) if cur_hash is not None else 0
-            unchanged = prev_hash is not None and _hamming_distance(cur_hash, prev_hash) < EXACT_HASH_THRESHOLD
-            profiling["change_detection"] += time.perf_counter() - change_started
+        workers = 1
+        if isinstance(ocr_engine, WindowsMediaOcrEngine):
+            workers = windows_ocr_workers()
+            print(f"[OCR] Windows OCR workers={workers}")
 
-            if unchanged:
-                skip_count += 1
-                unchanged_skip_count += 1
-                # If current frame has zero text pixels, it is completely blank.
-                # Never copy non-empty text across blank frames.
-                if cur_active == 0:
-                    texts = []
-                else:
-                    texts = list(last_frame_texts) if last_frame_texts else []
-            else:
+        def samples():
+            prev_hash = None
+            read_count = 0
+            while True:
+                timestamp = start_seconds + read_count * frame_interval
+                if end_seconds is not None and timestamp > float(end_seconds):
+                    break
+                if duration > 0 and timestamp > float(duration):
+                    break
+                frame_idx = int(round(timestamp * video_fps))
+                if total_frames and frame_idx >= total_frames:
+                    break
+                decode_started = time.perf_counter()
+                ret, img = frame_reader.read(frame_idx)
+                profiling["seek_decode"] += time.perf_counter() - decode_started
+                if not ret or img is None:
+                    break
+                read_count += 1
+                crop_started = time.perf_counter()
+                cropped = crop_subtitle_region(img, region=region)
+                profiling["crop_preprocess"] += time.perf_counter() - crop_started
+                change_started = time.perf_counter()
+                cur_hash = _crop_hash(cropped)
+                cur_active = int(np.count_nonzero(cur_hash)) if cur_hash is not None else 0
+                unchanged = prev_hash is not None and _hamming_distance(cur_hash, prev_hash) < EXACT_HASH_THRESHOLD
+                profiling["change_detection"] += time.perf_counter() - change_started
+
+                if unchanged:
+                    yield timestamp, "repeat" if cur_active else "empty_repeat", None
+                    continue
+                prev_hash = cur_hash
                 blank_started = time.perf_counter()
                 is_blank = _is_blank_region(cropped)
                 profiling["blank_detection"] += time.perf_counter() - blank_started
                 if is_blank:
-                    skip_count += 1
-                    blank_skip_count += 1
-                    texts = []
-                    prev_hash = cur_hash
+                    yield timestamp, "blank", None
                 else:
-                    texts = ocr_frame(ocr_engine, cropped, profiling=profiling, detector_size=detector_size)
-                    ocr_count += 1
-                    prev_hash = cur_hash
+                    yield timestamp, "ocr", cropped
+
+        for timestamp, kind, result in _ordered_ocr_frames(
+            samples(), ocr_engine, workers, profiling, detector_size, language
+        ):
+            sampled_count += 1
+            if kind == "ocr":
+                texts, frame_scores = result
+                ocr_count += 1
+            else:
+                skip_count += 1
+                if kind == "blank":
+                    blank_skip_count += 1
+                else:
+                    unchanged_skip_count += 1
+                if kind == "repeat" and last_frame_texts:
+                    texts, frame_scores = last_frame_texts, last_frame_scores
+                else:
+                    texts, frame_scores = [], []
 
             last_frame_texts = texts
+            last_frame_scores = frame_scores
 
             if sampled_count % 15 == 0 or sampled_count == total_steps:
                 pct = min(99, max(1, int(sampled_count * 100 / total_steps))) if total_steps > 0 else 0
@@ -965,6 +1171,8 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
                         pass
 
             temporal_started = time.perf_counter()
+            valid_scores = [s for s in frame_scores if s is not None]
+            frame_mean = (sum(valid_scores) / len(valid_scores)) if valid_scores else None
             if not texts:
                 empty_streak += 1
                 if empty_streak >= EMPTY_TOLERANCE and seg_start is not None:
@@ -973,9 +1181,19 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
                     end_ts = max(seg_start + frame_interval, (last_text_ts or timestamp) + frame_interval * 0.5)
                     combined = " ".join(seg_text_lines).strip()
                     if combined:
-                        segments.append({"start": seg_start, "end": end_ts, "text": combined, "words": []})
+                        segments.append({
+                            "start": seg_start,
+                            "end": end_ts,
+                            "text": combined,
+                            "words": [],
+                            "_frame_count": seg_frame_count,
+                            "_avg_score": (seg_score_sum / seg_score_count) if seg_score_count > 0 else None,
+                        })
                     seg_start = None
                     seg_text_lines = []
+                    seg_frame_count = 0
+                    seg_score_sum = 0.0
+                    seg_score_count = 0
                     last_text_ts = None
                 profiling["temporal"] += time.perf_counter() - temporal_started
                 continue
@@ -983,16 +1201,34 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
             empty_streak = 0
             if seg_text_lines and _texts_equal(texts, seg_text_lines):
                 last_text_ts = timestamp
+                seg_frame_count += 1
+                if frame_mean is not None:
+                    seg_score_sum += frame_mean
+                    seg_score_count += 1
                 profiling["temporal"] += time.perf_counter() - temporal_started
                 continue
             if seg_start is not None and seg_text_lines:
                 end_ts = max(seg_start + frame_interval, timestamp - frame_interval * 0.5)
                 combined = " ".join(seg_text_lines).strip()
                 if combined:
-                    segments.append({"start": seg_start, "end": end_ts, "text": combined, "words": []})
+                    segments.append({
+                        "start": seg_start,
+                        "end": end_ts,
+                        "text": combined,
+                        "words": [],
+                        "_frame_count": seg_frame_count,
+                        "_avg_score": (seg_score_sum / seg_score_count) if seg_score_count > 0 else None,
+                    })
             seg_start = 0.0 if (sampled_count == 1 and start_seconds == 0.0) else max(0.0, timestamp - frame_interval * 0.5)
             seg_text_lines = texts
             last_text_ts = timestamp
+            seg_frame_count = 1
+            if frame_mean is not None:
+                seg_score_sum = frame_mean
+                seg_score_count = 1
+            else:
+                seg_score_sum = 0.0
+                seg_score_count = 0
             profiling["temporal"] += time.perf_counter() - temporal_started
     finally:
         cap.release()
@@ -1013,12 +1249,18 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
                 "end": end_ts,
                 "text": combined,
                 "words": [],
+                "_frame_count": seg_frame_count,
+                "_avg_score": (seg_score_sum / seg_score_count) if seg_score_count > 0 else None,
             })
 
     # The temporal loop already keeps identical sampled frames in one cue.
     # Only exact consecutive OCR output is extended below; do not perform a
     # second fuzzy/short-text deduplication pass that can hide valid lines.
+    segments = _drop_temporal_noise_segments(segments, language=language)
     merged = _merge_adjacent(segments)
+    for seg in merged:
+        seg.pop("_frame_count", None)
+        seg.pop("_avg_score", None)
     profiling["temporal"] += time.perf_counter() - final_temporal_started
     print(f"[OCR] Extracted {len(merged)} subtitle segments from {total_steps} frames (OCR: {ocr_count}, skip: {skip_count})")
     inference_samples = profiling["ocr_inference_samples"]
@@ -1036,7 +1278,8 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
     print(f"Crop/preprocess: {profiling['crop_preprocess']:.2f}s")
     print(f"Change detection: {profiling['change_detection']:.2f}s")
     print(f"Blank detection: {profiling['blank_detection']:.2f}s")
-    print(f"RapidOCR inference: {profiling['ocr_inference']:.2f}s")
+    inference_label = "Windows OCR inference (summed)" if isinstance(ocr_engine, WindowsMediaOcrEngine) else "RapidOCR inference"
+    print(f"{inference_label}: {profiling['ocr_inference']:.2f}s")
     print(f"Post-processing: {profiling['postprocess']:.2f}s")
     print(f"Temporal segments/merge: {profiling['temporal']:.2f}s")
     print(f"Total: {time.perf_counter() - workflow_started:.2f}s")
@@ -1054,6 +1297,28 @@ def transcribe_video_ocr(video_path, *, region="bottom", fps=None, ocr_engine=No
         except Exception:
             pass
     return merged
+
+
+def _drop_temporal_noise_segments(segments, language="auto"):
+    if not segments:
+        return []
+    lang = _normalize_ocr_lang(language)
+    kept = []
+    for seg in segments:
+        text = str(seg.get("text") or "").strip()
+        frame_count = int(seg.get("_frame_count", 2) or 0)
+        avg_score = seg.get("_avg_score")
+        if frame_count <= 1:
+            if lang in ("zh", "ja", "ko") and not _matches_cjk_language(text, lang):
+                if avg_score is not None and avg_score < 0.92:
+                    continue
+                if avg_score is None and (len(text.replace(" ", "")) <= 1 or _is_gibberish_ascii_spike(text)):
+                    continue
+            elif not _OCR_HAS_CJK_RE.search(text) and _is_gibberish_ascii_spike(text):
+                if avg_score is not None and avg_score < 0.80:
+                    continue
+        kept.append(seg)
+    return kept
 
 
 def _merge_adjacent(segments, max_gap=0.5):
@@ -1078,13 +1343,42 @@ def _merge_adjacent(segments, max_gap=0.5):
                 sim = difflib.SequenceMatcher(None, current["text"], seg["text"]).ratio()
                 if sim >= 0.85:
                     is_match = True
+                elif (
+                    len(seg["text"]) == len(current["text"])
+                    and len(seg["text"]) >= 5
+                    and sum(1 for a, b in zip(current["text"], seg["text"]) if a != b) == 1
+                ):
+                    is_match = True
             elif len(current["text"]) > 3 and len(seg["text"]) <= len(current["text"]) and seg["text"] in current["text"]:
                 is_match = True
 
         if is_match:
+            cur_has_meta = "_frame_count" in current or "_avg_score" in current
+            seg_has_meta = "_frame_count" in seg or "_avg_score" in seg
+            cur_frames = int(current.get("_frame_count") or 1)
+            seg_frames = int(seg.get("_frame_count") or 1)
+            cur_score = current.get("_avg_score")
+            seg_score = seg.get("_avg_score")
+
             current["end"] = max(current["end"], seg["end"])
             if len(seg["text"]) > len(current["text"]):
                 current["text"] = seg["text"]
+            elif len(seg["text"]) == len(current["text"]) and seg["text"] != current["text"]:
+                prefer_seg = (seg_frames > cur_frames) or (
+                    seg_frames == cur_frames
+                    and seg_score is not None
+                    and (cur_score is None or seg_score > cur_score)
+                )
+                if prefer_seg:
+                    current["text"] = seg["text"]
+
+            if cur_has_meta or seg_has_meta:
+                total_frames = cur_frames + seg_frames
+                current["_frame_count"] = total_frames
+                if cur_score is not None and seg_score is not None:
+                    current["_avg_score"] = ((cur_score * cur_frames) + (seg_score * seg_frames)) / total_frames
+                elif seg_score is not None:
+                    current["_avg_score"] = seg_score
         else:
             if current.get("text"):
                 merged.append(current)

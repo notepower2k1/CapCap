@@ -15,6 +15,40 @@ import ocr_processor
 
 
 class TestOcrEnhancements(unittest.TestCase):
+    def test_windows_workers_auto_and_override(self):
+        from ocr_quality import windows_ocr_workers
+        with patch.dict(os.environ, WINDOWS_OCR_WORKERS="auto"):
+            for cores, expected in [(None, 1), (4, 2), (8, 3), (12, 4), (20, 6), (32, 8)]:
+                with patch("os.cpu_count", return_value=cores):
+                    self.assertEqual(windows_ocr_workers(), expected)
+            with patch("os.cpu_count", return_value=12):
+                for value, expected in [("1", 1), ("8", 8), ("0", 4), ("99", 4), ("bad", 4)]:
+                    os.environ["WINDOWS_OCR_WORKERS"] = value
+                    self.assertEqual(windows_ocr_workers(), expected)
+
+    def test_windows_workers_preserve_order_and_skipped_frames(self):
+        import threading
+        second = threading.Event()
+        engine = object.__new__(ocr_processor.WindowsMediaOcrEngine)
+        def recognize(self, image, **kwargs):
+            if image[0, 0] == 1:
+                if not second.wait(3):
+                    raise RuntimeError("Windows OCR was serialized")
+            else:
+                second.set()
+            return ocr_processor.WindowsMediaOcrResult([str(image[0, 0])])
+
+        stats = dict(crop_preprocess=0., ocr_inference=0., ocr_inference_samples=[], postprocess=0.)
+        samples = [(0, "ocr", np.ones((20, 30), dtype=np.uint8)), (1, "repeat", None),
+                   (2, "ocr", np.full((20, 30), 2, dtype=np.uint8)), (3, "blank", None)]
+        with patch.object(type(engine), "__call__", recognize), patch.object(
+            ocr_processor, "_filter_ocr_result_texts", side_effect=lambda r, *a, **kw: r.txts
+        ):
+            frames = list(ocr_processor._ordered_ocr_frames(samples, engine, 2, stats, None, "zh"))
+        self.assertEqual(frames, [(0, "ocr", ["1"]), (1, "repeat", None),
+                                  (2, "ocr", ["2"]), (3, "blank", None)])
+        self.assertEqual(len(stats["ocr_inference_samples"]), 2)
+
     def test_quality_affects_only_rapidocr_cache(self):
         from services.project_service import ProjectService
         from ocr_quality import ocr_quality, DETECTOR_SIZES
@@ -302,6 +336,170 @@ class TestOcrEnhancements(unittest.TestCase):
         mock_engine = MagicMock()
         mock_engine.return_value = MagicMock(txts=["OK", "「」", "再见"])
         self.assertEqual(ocr_processor.ocr_frame(mock_engine, image), ["OK", "再见"])
+
+    def test_ocr_frame_defaults_disable_background_dimming_and_use_safe_thresholds(self):
+        img = np.full((100, 400, 3), 100, dtype=np.uint8)
+        img[30:70, 50:350] = (255, 255, 255)
+
+        seen_kwargs = []
+        seen_bg_pixels = []
+
+        def fake_engine(frame, **kwargs):
+            seen_kwargs.append(kwargs)
+            seen_bg_pixels.append(int(frame[10, 10, 0]))
+            return MagicMock(txts=[])
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OCR_DIM_BACKGROUND", None)
+            os.environ.pop("OCR_BOX_THRESH", None)
+            os.environ.pop("OCR_TEXT_SCORE", None)
+
+            ocr_processor.ocr_frame(fake_engine, img)
+            self.assertEqual(seen_kwargs[-1]["box_thresh"], 0.5)
+            self.assertEqual(seen_kwargs[-1]["text_score"], 0.6)
+            self.assertEqual(seen_bg_pixels[-1], 100)
+
+            os.environ["OCR_DIM_BACKGROUND"] = "1"
+            ocr_processor.ocr_frame(fake_engine, img)
+            self.assertLess(seen_bg_pixels[-1], 40)
+
+    def test_ocr_frame_drops_full_crop_ascii_hallucinations_and_cjk_side_noise(self):
+        crop = np.zeros((100, 1024, 3), dtype=np.uint8)
+
+        # Full-crop and sparse non-CJK hallucinations (Rule D)
+        engine = MagicMock()
+        engine.return_value = MagicMock(
+            txts=["VVN", "W"],
+            boxes=[
+                self._rect_box(0, 0, 1023, 100),
+                self._rect_box(146, 0, 365, 100),
+            ],
+            scores=[0.95, 0.95],
+        )
+        self.assertEqual(ocr_processor.ocr_frame(engine, crop), [])
+
+        # CJK main subtitle with side noise (Rules E & F)
+        engine.return_value = MagicMock(
+            txts=["您平常最喜欢木芙蓉了", "C", "K", "1", "北"],
+            boxes=[
+                self._rect_box(260, 28, 760, 72),  # h=44px CJK main
+                self._rect_box(50, 30, 80, 70),    # h=40px 1-char non-CJK side noise (Rule E)
+                self._rect_box(920, 30, 950, 70),  # h=40px 1-char non-CJK side noise (Rule E)
+                self._rect_box(100, 40, 120, 62),  # h=22px digit < 0.65*44 (Rule E)
+                self._rect_box(880, 40, 900, 56),  # h=16px tiny fragment < 0.45*44 (Rule F)
+            ],
+            scores=[0.96, 0.95, 0.95, 0.95, 0.95],
+        )
+        self.assertEqual(ocr_processor.ocr_frame(engine, crop), ["您平常最喜欢木芙蓉了"])
+
+        # CJK main subtitle plus legitimate matching-height 'OK'
+        engine.return_value = MagicMock(
+            txts=["您平常最喜欢木芙蓉了", "OK"],
+            boxes=[
+                self._rect_box(260, 28, 760, 72),  # h=44px CJK main
+                self._rect_box(780, 30, 830, 70),  # h=40px valid 'OK'
+            ],
+            scores=[0.96, 0.95],
+        )
+        self.assertEqual(ocr_processor.ocr_frame(engine, crop), ["您平常最喜欢木芙蓉了", "OK"])
+
+    def test_ocr_frame_drops_stretched_full_height_hallucinations_any_length(self):
+        crop = np.zeros((100, 1024, 3), dtype=np.uint8)
+        engine = MagicMock()
+        # 4-char stretched full-height non-CJK hallucination (Rule D) + wide sparse box
+        engine.return_value = MagicMock(
+            txts=["VVNN", "ABCD", "NORMAL TEXT"],
+            boxes=[
+                self._rect_box(100, 0, 600, 100),  # bh=100, touches_both_v, bw=500 -> 125px/char >= 95, score 0.80 < 0.85
+                self._rect_box(50, 20, 850, 60),   # bw=800 >= 0.75*1024, 200px/char >= 75, score 0.82 < 0.85
+                self._rect_box(300, 25, 620, 70),  # normal width/height subtitle, score 0.90
+            ],
+            scores=[0.80, 0.82, 0.90],
+        )
+        self.assertEqual(ocr_processor.ocr_frame(engine, crop), ["NORMAL TEXT"])
+
+        # Alongside a CJK main subtitle, 3..8 char non-CJK noise is dropped (Rule E)
+        engine.return_value = MagicMock(
+            txts=["他到底去哪里了", "VVNN", "WXYZ", "GOODBYE"],
+            boxes=[
+                self._rect_box(260, 28, 760, 72),  # h=44px CJK main
+                self._rect_box(40, 0, 200, 100),   # touches_both_v
+                self._rect_box(800, 40, 900, 60),  # bh=20 < 0.65*44
+                self._rect_box(780, 28, 960, 72),  # score 0.80 < 0.85
+            ],
+            scores=[0.95, 0.90, 0.90, 0.80],
+        )
+        self.assertEqual(ocr_processor.ocr_frame(engine, crop), ["他到底去哪里了"])
+
+    def test_ocr_frame_language_aware_filtering_for_rapidocr_and_winocr(self):
+        crop = np.zeros((100, 600, 3), dtype=np.uint8)
+        engine = MagicMock()
+        engine.return_value = MagicMock(
+            txts=["の", "は", "ABC", "X", "你好世界", "OK"],
+            boxes=[
+                self._rect_box(100, 30, 140, 70),  # kana <= 2, score 0.90 < 0.95 -> dropped for zh
+                self._rect_box(150, 30, 190, 70),  # kana <= 2, score 0.97 >= 0.95 -> kept
+                self._rect_box(200, 30, 280, 70),  # non-Han, score 0.85 < 0.88 -> dropped for zh
+                self._rect_box(10, 0, 40, 45),     # edge-touching 1-char alpha, score 0.90 < 0.92 -> dropped
+                self._rect_box(300, 28, 500, 72),  # Han -> kept
+                self._rect_box(510, 30, 560, 70),  # non-Han high score 0.95 -> kept
+            ],
+            scores=[0.90, 0.97, 0.85, 0.90, 0.94, 0.95],
+        )
+        texts, scores = ocr_processor.ocr_frame(engine, crop, language="zh-CN", return_scores=True)
+        self.assertEqual(texts, ["は", "你好世界", "OK"])
+        self.assertEqual(scores, [0.97, 0.94, 0.95])
+
+        # WinOCR (no boxes) path for zh
+        win_engine = MagicMock()
+        win_engine.return_value = ocr_processor.WindowsMediaOcrResult(["の", "かも", "你好", "OK"])
+        win_texts, win_scores = ocr_processor.ocr_frame(win_engine, crop, language="zh", return_scores=True)
+        self.assertEqual(win_texts, ["你好", "OK"])
+        self.assertEqual(win_scores, [None, None])
+
+    def test_temporal_noise_filter_drops_single_frame_out_of_script_spikes(self):
+        zh_segments = [
+            {"start": 0.0, "end": 0.5, "text": "ABC", "_frame_count": 1, "_avg_score": 0.85},
+            {"start": 0.5, "end": 1.0, "text": "A", "_frame_count": 1, "_avg_score": None},
+            {"start": 1.0, "end": 1.5, "text": "WXVQ", "_frame_count": 1, "_avg_score": None},
+            {"start": 1.5, "end": 2.0, "text": "嗯", "_frame_count": 1, "_avg_score": 0.82},
+            {"start": 2.0, "end": 2.5, "text": "OK", "_frame_count": 1, "_avg_score": 0.95},
+            {"start": 2.5, "end": 3.5, "text": "ABC", "_frame_count": 2, "_avg_score": 0.80},
+        ]
+        kept_zh = ocr_processor._drop_temporal_noise_segments(zh_segments, language="zh")
+        self.assertEqual([s["text"] for s in kept_zh], ["嗯", "OK", "ABC"])
+
+        auto_segments = [
+            {"start": 0.0, "end": 0.5, "text": "WXVQ", "_frame_count": 1, "_avg_score": 0.72},
+            {"start": 0.5, "end": 1.0, "text": "WXVQ", "_frame_count": 1, "_avg_score": 0.85},
+            {"start": 1.0, "end": 1.5, "text": "HELLO", "_frame_count": 1, "_avg_score": 0.70},
+        ]
+        kept_auto = ocr_processor._drop_temporal_noise_segments(auto_segments, language="auto")
+        self.assertEqual([s["text"] for s in kept_auto], ["WXVQ", "HELLO"])
+
+    def test_merge_adjacent_merges_single_char_flicker_and_picks_better_text(self):
+        # 5-char strings with 1 char diff -> SequenceMatcher ratio is 0.80 (< 0.85),
+        # so merging relies on the single-char difference rule.
+        segments = [
+            {"start": 1.0, "end": 2.0, "text": "今天天汽好", "_frame_count": 1, "_avg_score": 0.82},
+            {"start": 2.1, "end": 3.5, "text": "今天天气好", "_frame_count": 3, "_avg_score": 0.94},
+        ]
+        merged = ocr_processor._merge_adjacent(segments, max_gap=0.5)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["text"], "今天天气好")
+        self.assertAlmostEqual(merged[0]["start"], 1.0)
+        self.assertAlmostEqual(merged[0]["end"], 3.5)
+        self.assertEqual(merged[0]["_frame_count"], 4)
+        self.assertAlmostEqual(merged[0]["_avg_score"], (0.82 * 1 + 0.94 * 3) / 4)
+
+        # Equal frame count -> higher _avg_score wins
+        tie_segments = [
+            {"start": 4.0, "end": 5.0, "text": "今天天气好", "_frame_count": 2, "_avg_score": 0.95},
+            {"start": 5.1, "end": 6.0, "text": "今天天汽好", "_frame_count": 2, "_avg_score": 0.75},
+        ]
+        merged_tie = ocr_processor._merge_adjacent(tie_segments, max_gap=0.5)
+        self.assertEqual(len(merged_tie), 1)
+        self.assertEqual(merged_tie[0]["text"], "今天天气好")
 
 
 if __name__ == "__main__":
