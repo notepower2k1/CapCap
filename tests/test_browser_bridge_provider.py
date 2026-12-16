@@ -576,6 +576,32 @@ class TestBrowserBridgePolisherProvider(unittest.TestCase):
         self.assertIsInstance(ctx.exception.__cause__, BrowserAITimeoutError)
         self.assertEqual(len(self.server._tasks), 1)
 
+    def test_unpicked_pending_task_fast_fails_when_extension_disconnects(self):
+        provider = BrowserBridgePolisherProvider(bridge_server=self.server)
+        provider.CONNECT_WAIT_SECONDS = 0.2
+        self.server.update_heartbeat(["gemini"])
+
+        def expire_heartbeat():
+            with self.server._lock:
+                self.server._last_heartbeat_time = time.monotonic() - 20.0
+
+        timer = threading.Timer(0.05, expire_heartbeat)
+        timer.start()
+        self.addCleanup(timer.cancel)
+
+        start = time.monotonic()
+        with self.assertRaises(BrowserExtensionDisconnectedError):
+            provider._execute_prompt_on_browser(
+                system_msg="Translate",
+                user_msg="Hello",
+                timeout=10.0,
+            )
+        elapsed = time.monotonic() - start
+        timer.join(timeout=1.0)
+
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(len(self.server._pending_tasks), 0)
+
 
 class TestOrchestratorBrowserBridgeIntegration(unittest.TestCase):
     def setUp(self):
@@ -717,6 +743,19 @@ class TestRemoteBridgeClient(unittest.TestCase):
                 self.client.enqueue_task("translate", {"prompt": "test"})
             thread.assert_not_called()
 
+    def test_remote_client_bypasses_system_proxy_for_localhost(self):
+        with patch.dict(os.environ, {
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "http_proxy": "http://127.0.0.1:9",
+            "https_proxy": "http://127.0.0.1:9",
+        }):
+            self.assertTrue(self.client.get_status().get("ok"))
+            fresh_client = RemoteBridgeClient(port=self.server.actual_port)
+            status = fresh_client.get_status()
+        self.assertTrue(status.get("ok"))
+        self.assertEqual(status.get("port"), self.server.actual_port)
+
 
 class TestBridgeProcessOwnership(unittest.TestCase):
     def setUp(self):
@@ -820,6 +859,30 @@ print('RESULT=' + json.dumps(state))
             with self.assertRaisesRegex(BrowserBridgeConnectionError, "not serving a compatible"):
                 ensure_bridge_server_running(port=self.server.actual_port)
 
+    def test_remote_client_is_running_property_and_recovery_after_owner_stops(self):
+        module = "app.translation.providers.browser_bridge_provider"
+        owner = BrowserBridgeServer(port=0)
+        owner.start()
+        port = owner.actual_port
+        try:
+            with patch(module + "._global_bridge_server", None):
+                try:
+                    client = ensure_bridge_server_running(port=port)
+                    self.assertIsInstance(client, RemoteBridgeClient)
+                    self.assertTrue(client.is_running)
+
+                    owner.stop()
+                    self.assertFalse(client.is_running)
+
+                    recovered = ensure_bridge_server_running(port=port)
+                    self.assertIsInstance(recovered, BrowserBridgeServer)
+                    self.assertTrue(recovered.is_running)
+                    self.assertEqual(recovered.actual_port, port)
+                finally:
+                    stop_bridge_server()
+        finally:
+            owner.stop()
+
 
 class TestUiAiPolishEnabled(unittest.TestCase):
     def test_is_ai_polish_enabled_browser_ai(self):
@@ -837,6 +900,90 @@ class TestUiAiPolishEnabled(unittest.TestCase):
             dummy.translator_ai_cb = None
             res = VideoTranslatorGUI.is_ai_polish_enabled(dummy)
             self.assertFalse(res)
+
+
+class TestBrowserForegroundFocusAndProgressHint(unittest.TestCase):
+    def test_allow_browser_foreground_focus_called_on_open_tab_and_execute_prompt(self):
+        server = BrowserBridgeServer(port=0)
+        server.start()
+        self.addCleanup(server.stop)
+        server.update_heartbeat(["gemini"])
+
+        with patch(
+            "app.translation.providers.browser_bridge_provider._global_bridge_server", server
+        ), patch(
+            "app.translation.providers.browser_bridge_provider._allow_browser_foreground_focus"
+        ) as allow_focus:
+            res = request_open_web_tab("gemini", temporary_chat=True)
+            self.assertEqual(res.get("via"), "extension")
+            allow_focus.assert_called_once_with()
+
+            # Clear the open_tab task before testing _execute_prompt_on_browser
+            while server.pop_pending_task() is not None:
+                pass
+            allow_focus.reset_mock()
+
+            provider = BrowserBridgePolisherProvider(bridge_server=server)
+
+            def mock_extension_worker():
+                for _ in range(50):
+                    task = server.pop_pending_task()
+                    if task:
+                        server.record_task_result(
+                            task_id=task["id"],
+                            success=True,
+                            text="Xin chao",
+                        )
+                        break
+                    time.sleep(0.02)
+
+            worker = threading.Thread(target=mock_extension_worker)
+            worker.start()
+            try:
+                result = provider._execute_prompt_on_browser(
+                    system_msg="Translate",
+                    user_msg="Hello",
+                    timeout=5.0,
+                )
+            finally:
+                worker.join(timeout=2.0)
+
+            self.assertEqual(result, "Xin chao")
+            allow_focus.assert_called_once_with()
+
+    def test_translation_progress_dialog_browser_visibility_hint(self):
+        from PySide6.QtWidgets import QApplication
+        from i18n import VI_TRANSLATIONS, t
+        from ui.widgets.translation_progress_dialog import TranslationProgressDialog
+
+        app = QApplication.instance() or QApplication([])
+        expected_hint = t(TranslationProgressDialog.BROWSER_VISIBILITY_HINT)
+        self.assertIn(TranslationProgressDialog.BROWSER_VISIBILITY_HINT, VI_TRANSLATIONS)
+
+        def make_dialog(prov):
+            dialog = TranslationProgressDialog(None, provider=prov)
+
+            def cleanup_dialog():
+                dialog.dispose()
+                app.processEvents()
+
+            self.addCleanup(cleanup_dialog)
+            return dialog
+
+        for prov in ("browser_ai", "gemini_web", "chatgpt_web"):
+            with self.subTest(provider=prov):
+                dialog = make_dialog(prov)
+                self.assertIn(expected_hint, dialog.labelText())
+
+        for prov in ("openai", "google"):
+            with self.subTest(provider=prov):
+                dialog = make_dialog(prov)
+                self.assertNotIn(expected_hint, dialog.labelText())
+
+        switched = make_dialog("google")
+        self.assertNotIn(expected_hint, switched.labelText())
+        switched.set_status("browser_ai")
+        self.assertIn(expected_hint, switched.labelText())
 
 
 if __name__ == "__main__":

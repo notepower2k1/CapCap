@@ -159,6 +159,62 @@ class TestApply(unittest.TestCase):
         self.assertEqual(len(track.layers), 4)
         self.assertEqual([l.start for l in track.layers], [.95,5.95,.95,5.95])
 
+    def test_preview_drag_propagates_geometry_across_follow_group(self):
+        layers = build_follow_layers(
+            BlurLayer(name="A", position_x=0.1, position_y=0.2, width=0.4, height=0.1),
+            [(1, 2), (4, 5), (7, 8)],
+        )
+        layers[2].locked = True
+        b = BlurLayer(name="B", start=0, end=10, position_x=0.05, position_y=0.05, width=0.2, height=0.08)
+        track = Track(name="B1", type=LayerType.BLUR, layers=[*layers, b])
+        gui = MagicMock(spec=VideoTranslatorGUI)
+        gui.timeline = SimpleNamespace(_timeline=SimpleNamespace(tracks=[track], duration=10))
+        gui._preview_is_playing.return_value = False
+        gui._adding_blur_region = False
+        gui._layer_is_active_at_preview_time.side_effect = lambda l: l.start in (0, 4)
+        gui.video_view = MagicMock()
+        gui.video_view.get_blur_region_normalized.return_value = [
+            dict(x=0.25, y=0.75, width=0.5, height=0.15),
+            dict(x=0.05, y=0.05, width=0.2, height=0.08),
+        ]
+        VideoTranslatorGUI.on_preview_blur_region_changed(gui)
+        self.assertEqual((layers[0].position_x, layers[0].position_y, layers[0].width, layers[0].height), (0.25, 0.75, 0.5, 0.15))
+        self.assertEqual((layers[1].position_x, layers[1].position_y, layers[1].width, layers[1].height), (0.25, 0.75, 0.5, 0.15))
+        self.assertEqual((layers[2].position_x, layers[2].position_y, layers[2].width, layers[2].height), (0.1, 0.2, 0.4, 0.1))
+        self.assertEqual((b.position_x, b.position_y, b.width, b.height), (0.05, 0.05, 0.2, 0.08))
+
+    def test_inspector_style_edit_propagates_across_follow_group(self):
+        layers = build_follow_layers(
+            BlurLayer(name="A", blur_strength=20, blur_opacity=1.0, pixelate=False, pixelate_size=12),
+            [(1, 2), (4, 5)],
+        )
+        b = BlurLayer(name="B", blur_strength=20, blur_opacity=1.0, pixelate=False, pixelate_size=12)
+        track = Track(name="B1", type=LayerType.BLUR, layers=[*layers, b])
+        gui = MagicMock(spec=VideoTranslatorGUI)
+        gui.timeline = SimpleNamespace(_timeline=SimpleNamespace(tracks=[track], duration=10))
+        clip2 = layers[1]
+        clip2.blur_strength = 12
+        clip2.blur_opacity = 0.6
+        clip2.pixelate = True
+        clip2.pixelate_size = 16
+        VideoTranslatorGUI._sync_blur_layer_to_preview(gui, clip2)
+        self.assertEqual((layers[0].blur_strength, layers[0].blur_opacity, layers[0].pixelate, layers[0].pixelate_size), (12, 0.6, True, 16))
+        self.assertEqual((b.blur_strength, b.blur_opacity, b.pixelate, b.pixelate_size), (20, 1.0, False, 12))
+
+    def test_current_blur_regions_payload_preserves_inactive_normal_timed_blur(self):
+        layer = BlurLayer(start=5.0, end=10.0, position_x=0.2, position_y=0.8, width=0.4, height=0.1)
+        track = Track(name="B1", type=LayerType.BLUR, layers=[layer])
+        gui = MagicMock(spec=VideoTranslatorGUI)
+        gui.timeline = SimpleNamespace(_timeline=SimpleNamespace(tracks=[track], duration=10))
+        gui.video_view = MagicMock()
+        gui.video_view.get_blur_region_normalized.return_value = None
+        gui._layer_is_active_at_preview_time.return_value = False
+        payload = VideoTranslatorGUI._current_blur_regions_payload(gui)
+        self.assertEqual(len(payload), 1)
+        self.assertEqual((payload[0]["start"], payload[0]["end"]), (5.0, 10.0))
+        gui._layer_is_active_at_preview_time.return_value = True
+        self.assertEqual(VideoTranslatorGUI._current_blur_regions_payload(gui), [])
+
 
 if __name__ == "__main__":
     unittest.main()

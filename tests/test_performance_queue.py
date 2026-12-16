@@ -739,4 +739,21 @@ print('EDITOR_PROCESS_EXITED_CLEANLY',flush=True)
         self.assertEqual(editor.video_view.grab().toImage().pixelColor(point),before)
 
 
+class BrowserAIQueueEnvironmentTests(unittest.TestCase):
+    def test_restore_profile_environment_preserves_browser_ai_settings(self):
+        for key in ("CAPCAP_BROWSER_AI_PLATFORM", "CAPCAP_BROWSER_AI_TEMP_CHAT", "CAPCAP_BROWSER_AI_WORKERS"):
+            self.assertIn(key, queue.ENV_KEYS)
+        with patch.dict(os.environ, {}, clear=False):
+            queue.restore_profile_environment({
+                "environment": {
+                    "CAPCAP_BROWSER_AI_PLATFORM": "chatgpt",
+                    "CAPCAP_BROWSER_AI_TEMP_CHAT": "0",
+                    "CAPCAP_BROWSER_AI_WORKERS": "3",
+                }
+            })
+            self.assertEqual(os.environ.get("CAPCAP_BROWSER_AI_PLATFORM"), "chatgpt")
+            self.assertEqual(os.environ.get("CAPCAP_BROWSER_AI_TEMP_CHAT"), "0")
+            self.assertEqual(os.environ.get("CAPCAP_BROWSER_AI_WORKERS"), "3")
+
+
 if __name__=="__main__":unittest.main()

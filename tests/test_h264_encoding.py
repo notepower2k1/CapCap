@@ -105,3 +105,71 @@ class H264EncodingTests(unittest.TestCase):
                      patch.object(vp, "_run_ffmpeg_command_with_progress", side_effect=run) as runner:
                     pp._run_ffmpeg_with_h264_fallback(binary, [binary, "-i", video], output)
                     self.assertEqual(runner.call_count, 2)
+
+    def test_strip_hwaccel_args_and_cpu_fallback_strip_hwaccel_preserve_rest(self):
+        base = ["ffmpeg", "-y", "-hwaccel", "auto", "-hwaccel_device", "0", "-i", "video.mp4", "-vf", "scale=640:360,ass=sub.ass"]
+        tail = ["-c:a", "aac", "-movflags", "+faststart", "out.mp4"]
+        self.assertEqual(
+            enc.strip_hwaccel_args(base + tail),
+            ["ffmpeg", "-y", "-i", "video.mp4", "-vf", "scale=640:360,ass=sub.ass", *tail],
+        )
+        command = base + enc.encoder_args("h264_nvenc") + tail
+        self.assertEqual(
+            enc.cpu_fallback_command(command),
+            ["ffmpeg", "-y", "-i", "video.mp4", "-vf", "scale=640:360,ass=sub.ass"]
+            + enc.encoder_args("libx264")
+            + tail,
+        )
+
+    def test_libx264_with_hwaccel_retries_without_hwaccel(self):
+        import video_processor as vp
+
+        with tempfile.TemporaryDirectory() as folder:
+            video, ass, binary, output = [str(Path(folder) / name) for name in ("input.mp4", "sub.ass", "ffmpeg.exe", "out.mp4")]
+            for name in (video, ass, binary):
+                Path(name).touch()
+            seen_commands = []
+
+            def run(command, **kwargs):
+                seen_commands.append(list(command))
+                if "-hwaccel" in command:
+                    raise subprocess.CalledProcessError(1, command, stderr="CUDA error: out of memory")
+                return SimpleNamespace(stderr="", returncode=0)
+
+            with patch.object(vp, "_preferred_h264_encoder_args", return_value=enc.encoder_args("libx264")), \
+                 patch.object(vp, "get_video_duration", return_value=1), \
+                 patch.object(vp, "get_video_dimensions", return_value=(320, 180)), \
+                 patch.object(vp, "_run_ffmpeg_command_with_progress", side_effect=run):
+                self.assertTrue(vp.embed_ass_subtitles(video, ass, output, ffmpeg_path=binary))
+            self.assertEqual(len(seen_commands), 2)
+            self.assertIn("-hwaccel", seen_commands[0])
+            self.assertNotIn("-hwaccel", seen_commands[1])
+            self.assertEqual(seen_commands[1][seen_commands[1].index("-c:v") + 1], "libx264")
+            self.assertEqual(vp.get_last_embed_error(), "")
+
+    def test_embed_ass_subtitles_exposes_and_clears_last_embed_error(self):
+        import video_processor as vp
+
+        with tempfile.TemporaryDirectory() as folder:
+            video, ass, binary, output = [str(Path(folder) / name) for name in ("input.mp4", "sub.ass", "ffmpeg.exe", "out.mp4")]
+            for name in (video, ass, binary):
+                Path(name).touch()
+
+            def always_fail(command, **kwargs):
+                raise subprocess.CalledProcessError(1, command, stderr="Conversion failed!\nInvalid argument")
+
+            with patch.object(vp, "_preferred_h264_encoder_args", return_value=enc.encoder_args("h264_nvenc")), \
+                 patch.object(vp, "get_video_duration", return_value=1), \
+                 patch.object(vp, "get_video_dimensions", return_value=(320, 180)), \
+                 patch.object(vp, "_run_ffmpeg_command_with_progress", side_effect=always_fail):
+                self.assertFalse(vp.embed_ass_subtitles(video, ass, output, ffmpeg_path=binary))
+            detail = vp.get_last_embed_error()
+            self.assertIn("Conversion failed!", detail)
+            self.assertIn("Invalid argument", detail)
+
+            with patch.object(vp, "_preferred_h264_encoder_args", return_value=enc.encoder_args("libx264")), \
+                 patch.object(vp, "get_video_duration", return_value=1), \
+                 patch.object(vp, "get_video_dimensions", return_value=(320, 180)), \
+                 patch.object(vp, "_run_ffmpeg_command_with_progress", return_value=SimpleNamespace(stderr="", returncode=0)):
+                self.assertTrue(vp.embed_ass_subtitles(video, ass, output, ffmpeg_path=binary))
+            self.assertEqual(vp.get_last_embed_error(), "")

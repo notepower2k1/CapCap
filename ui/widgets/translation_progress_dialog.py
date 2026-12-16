@@ -17,7 +17,16 @@ def provider_label(provider):
     }.get(provider, provider)
 
 
+def _is_browser_ai_provider(provider: str) -> bool:
+    normalized = str(provider or "").strip().lower()
+    return normalized in {"browser_ai", "gemini_web", "chatgpt_web"} or any(
+        token in normalized for token in ("gemini web", "chatgpt web", "browser ai")
+    )
+
+
 class TranslationProgressDialog(QProgressDialog):
+    BROWSER_VISIBILITY_HINT = "Keep the translation browser window visible (do not minimize or fully cover it) for the fastest and most reliable results."
+
     def __init__(self, parent, *, provider="", is_retranslation=False, secondary=False, video_task=""):
         super().__init__("", t("Cancel"), 0, 100, parent)
         self._started_at = time.monotonic()
@@ -41,6 +50,7 @@ class TranslationProgressDialog(QProgressDialog):
                 self._action, self._subject = "Summarizing", "Video"
                 self._duration_hint = "Summarizing long videos can take a few minutes."
         self._status_msg = self._progress_str = ""
+        self._is_browser_ai = _is_browser_ai_provider(provider) or _is_browser_ai_provider(self._provider)
         icon = getattr(parent, "light_window_icon", None)
         if icon is not None and not icon.isNull():
             self.setWindowIcon(icon)
@@ -71,14 +81,16 @@ class TranslationProgressDialog(QProgressDialog):
         notice = f"\n{t(self._status_msg)}" if self._status_msg else ""
         progress = f"{t('Progress')}: {self._progress_str}\n" if self._progress_str else ""
         hint = f"\n{t(self._duration_hint)}" if self._duration_hint else ""
+        browser_hint = f"\n{t(self.BROWSER_VISIBILITY_HINT)}" if self._is_browser_ai else ""
         self.setWindowTitle(f"{t(self._action)} {t(self._subject)} ({self._provider})")
         self.setLabelText(
             f"{t(self._action)} {t(self._subject)} — {self._provider}...{notice}\n"
-            f"{progress}{t('Elapsed')}: {elapsed // 60:02d}:{elapsed % 60:02d}{hint}")
+            f"{progress}{t('Elapsed')}: {elapsed // 60:02d}:{elapsed % 60:02d}{hint}{browser_hint}")
 
     def set_status(self, provider, message=""):
         if provider:
             self._provider = provider_label(provider)
+            self._is_browser_ai = _is_browser_ai_provider(provider) or _is_browser_ai_provider(self._provider)
         if message:
             self._status_msg = message
         self.refresh_label()

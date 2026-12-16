@@ -11,6 +11,7 @@ const TAB_LOAD_TIMEOUT_MS = 30000;
 // Track tab IDs for each translation session: session_id -> tabId
 let sessionTabs = {};
 const sessionWindows = {};
+const sessionWindowSlots = {};
 const pinnedWindows = {};
 // Analysis/review and translation use different desktop provider instances.
 // Retain the successful analysis tab so the next stage can take ownership.
@@ -33,6 +34,7 @@ chrome.tabs.onRemoved.addListener((closedTabId) => {
     if (tabId === closedTabId) {
       delete sessionTabs[sessionId];
       delete sessionWindows[sessionId];
+      delete sessionWindowSlots[sessionId];
       console.log(`[CapCap Bridge] Session tab closed: ${sessionId} -> tabId ${closedTabId}`);
     }
   }
@@ -50,6 +52,7 @@ if (chrome.windows && chrome.windows.onRemoved) {
     for (const [sessionId, winId] of Object.entries(sessionWindows)) {
       if (winId === closedWinId) {
         delete sessionWindows[sessionId];
+        delete sessionWindowSlots[sessionId];
         delete sessionTabs[sessionId];
         console.log(`[CapCap Bridge] Session window closed: ${sessionId} -> winId ${closedWinId}`);
       }
@@ -63,20 +66,82 @@ if (chrome.windows && chrome.windows.onRemoved) {
   });
 }
 
-/**
- * Default to a separate window. Migrate the previous tab default once;
- * users can still explicitly choose a normal tab afterwards.
- */
-async function getRunMode() {
-  try {
-    const res = await chrome.storage.local.get(["capcap_run_mode", "capcap_run_mode_version"]);
-    if (res.capcap_run_mode_version !== 3) {
-      await chrome.storage.local.set({ capcap_run_mode: "window", capcap_run_mode_version: 3 });
-      return "window";
+function allocateWindowSlot(sessionId) {
+  const used = new Set(Object.values(sessionWindowSlots));
+  let slot = -1;
+  for (let i = 0; i < MAX_ACTIVE_TASKS; i++) {
+    if (!used.has(i)) {
+      slot = i;
+      break;
     }
-    return res.capcap_run_mode === "foreground" ? "foreground" : "window";
-  } catch (err) {
-    return "window";
+  }
+  if (slot === -1) {
+    slot = Object.keys(sessionWindowSlots).length % MAX_ACTIVE_TASKS;
+  }
+  sessionWindowSlots[sessionId] = slot;
+  return slot;
+}
+
+async function computeDedicatedWindowBounds(sessionId, isolated) {
+  const slot = isolated ? allocateWindowSlot(sessionId) : 0;
+  let ref = null;
+  try {
+    if (chrome.windows && chrome.windows.getLastFocused) {
+      ref = await chrome.windows.getLastFocused();
+    }
+  } catch (_) {
+    ref = null;
+  }
+  const baseLeft = Math.max(0, Number.isFinite(ref?.left) ? ref.left : 40);
+  const baseTop = Math.max(0, Number.isFinite(ref?.top) ? ref.top : 40);
+  const availW = Math.max(800, Number.isFinite(ref?.width) ? ref.width : 1280);
+  const availH = Math.max(600, Number.isFinite(ref?.height) ? ref.height : 800);
+
+  if (!isolated) {
+    const width = Math.min(960, Math.max(540, Math.floor(availW * 0.72)));
+    const height = Math.min(760, Math.max(520, Math.floor(availH * 0.82)));
+    return {
+      width,
+      height,
+      left: Math.max(0, Math.round(baseLeft + 40)),
+      top: Math.max(0, Math.round(baseTop + 40))
+    };
+  }
+
+  const width = Math.min(720, Math.max(520, Math.floor(availW * 0.56)));
+  const height = Math.min(680, Math.max(500, Math.floor(availH * 0.72)));
+  const maxX = Math.max(0, availW - width);
+  const maxY = Math.max(0, availH - height);
+  const col = slot % 2;
+  const row = Math.floor(slot / 2) % 2;
+  const left = Math.max(0, Math.round(baseLeft + (col === 0 ? Math.min(row * 60, maxX) : Math.max(maxX, 60))));
+  const top = Math.max(0, Math.round(baseTop + (row === 0 ? Math.min(col * 48, maxY) : Math.max(maxY, 48))));
+  return { width, height, left, top };
+}
+
+/**
+ * Ensure a dedicated window is visible (un-minimize if minimized, optionally focus)
+ */
+async function ensureWindowVisible(winId, { focus = false } = {}) {
+  if (!winId || !chrome.windows || !chrome.windows.update) return false;
+  try {
+    const updateInfo = {};
+    if (chrome.windows.get) {
+      const win = await chrome.windows.get(winId);
+      if (win?.state === "minimized") {
+        updateInfo.state = "normal";
+      }
+    }
+    if (focus) {
+      updateInfo.focused = true;
+    }
+    if (Object.keys(updateInfo).length > 0) {
+      await chrome.windows.update(winId, updateInfo);
+      return true;
+    }
+    return false;
+  } catch (e) {
+    return false;
   }
 }
 
@@ -172,62 +237,8 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
     ? (temporaryChat ? chatgptTempUrl : chatgptNormalUrl)
     : geminiUrl;
 
-  const runMode = await getRunMode();
-  const isForeground = foreground === true || runMode === "foreground";
-
-  if (isForeground) {
-    // 1. Check if session already has a recorded tab
-    const existingTabId = sessionTabs[sessionId];
-    if (existingTabId) {
-      try {
-        const existingTab = await chrome.tabs.get(existingTabId);
-        if (existingTab && existingTab.url) {
-          const matches = targetDomainPattern.some((d) => existingTab.url.includes(d));
-          if (matches) {
-            // If ChatGPT and requires temporary chat, ensure url has parameter
-            if (!preserveConversation && isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
-              await chrome.tabs.update(existingTab.id, { url: targetUrl, active: true });
-              await waitForTabLoad(existingTab.id);
-            } else {
-              await chrome.tabs.update(existingTab.id, { active: true });
-            }
-            return existingTab.id;
-          }
-        }
-      } catch (e) {
-        // Tab no longer exists, clear stale mapping
-        delete sessionTabs[sessionId];
-        delete sessionWindows[sessionId];
-      }
-    }
-
-    // 2. Look for any existing tab matching the platform domains
-    const allTabs = isolated ? [] : await chrome.tabs.query({});
-    for (const tab of allTabs) {
-      if (tab.url && targetDomainPattern.some((d) => tab.url.includes(d))) {
-        sessionTabs[sessionId] = tab.id;
-        if (isChatGPT && temporaryChat && !tab.url.includes("temporary-chat=true")) {
-          await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
-          await waitForTabLoad(tab.id);
-        } else {
-          await chrome.tabs.update(tab.id, { active: true });
-        }
-        return tab.id;
-      }
-    }
-
-    // 3. No existing tab found - create a new tab
-    console.log(`[CapCap Bridge] Creating new tab for ${platform}: ${targetUrl}`);
-    const newTab = await chrome.tabs.create({ url: targetUrl, active: true });
-    sessionTabs[sessionId] = newTab.id;
-    await waitForTabLoad(newTab.id);
-    // Wait an extra 1.5s for initial Single-Page-App hydration
-    await new Promise((r) => setTimeout(r, 1500));
-    return newTab.id;
-  }
-
-  // --- Window Mode (default) ---
-  // (a) If sessionTabs[sessionId] still exists and URL matches platform domain -> reuse it WITHOUT calling tabs.update active:true
+  // --- Dedicated Window Mode ---
+  // (a) If sessionTabs[sessionId] still exists and URL matches platform domain -> reuse it WITHOUT stealing focus
   const existingTabId = sessionTabs[sessionId];
   if (existingTabId) {
     try {
@@ -240,6 +251,7 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
             await chrome.tabs.update(existingTab.id, { url: targetUrl });
             await waitForTabLoad(existingTab.id);
           }
+          await ensureWindowVisible(sessionWindows[sessionId] || existingTab.windowId, { focus: false });
           return existingTab.id;
         }
       }
@@ -247,10 +259,11 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
       // Tab no longer exists, clear stale mapping
       delete sessionTabs[sessionId];
       delete sessionWindows[sessionId];
+      delete sessionWindowSlots[sessionId];
     }
   }
 
-  // (b) NEW: if pinnedWindows[platform] exists and its tab is still alive and matches the platform domain, reuse it WITHOUT focusing/activating anything, set sessionTabs[sessionId] = pinned tabId, and do NOT add it to sessionWindows (so it is not treated as extension-owned); apply the ChatGPT temp-chat navigation rule as today if the URL lacks temporary-chat=true (tabs.update url only, no active);
+  // (b) If pinnedWindows[platform] exists and its tab is still alive and matches the platform domain, reuse it WITHOUT stealing focus
   const pinned = isolated ? null : pinnedWindows[platform];
   if (pinned && pinned.tabId) {
     try {
@@ -259,10 +272,11 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
         const matches = targetDomainPattern.some((d) => pinnedTab.url.includes(d));
         if (matches) {
           sessionTabs[sessionId] = pinnedTab.id;
-          if (isChatGPT && temporaryChat && !pinnedTab.url.includes("temporary-chat=true")) {
+          if (!preserveConversation && isChatGPT && temporaryChat && !pinnedTab.url.includes("temporary-chat=true")) {
             await chrome.tabs.update(pinnedTab.id, { url: targetUrl });
             await waitForTabLoad(pinnedTab.id);
           }
+          await ensureWindowVisible(pinned.windowId || pinnedTab.windowId, { focus: false });
           return pinnedTab.id;
         } else {
           delete pinnedWindows[platform];
@@ -273,18 +287,19 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
     }
   }
 
-  // (c) Otherwise create a new dedicated window:
+  // (c) Otherwise create a new dedicated popup window:
   // Do NOT search for/reuse the user's existing gemini/chatgpt tabs in window mode.
   // Do NOT minimize the window (minimized windows are treated as hidden by Chrome and get throttled).
   console.log(`[CapCap Bridge] Creating dedicated window for ${platform}: ${targetUrl}`);
   try {
+    const bounds = await computeDedicatedWindowBounds(sessionId, isolated);
     const win = await chrome.windows.create({
       url: targetUrl,
       type: "popup",
-      focused: false,
-      width: 960,
-      height: 760
+      focused: true,
+      ...bounds
     });
+    await ensureWindowVisible(win.id, { focus: true });
     const tabId = (win.tabs && win.tabs[0] && win.tabs[0].id) ||
       (await chrome.tabs.query({ windowId: win.id }))[0]?.id;
 
@@ -299,9 +314,10 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
     await new Promise((r) => setTimeout(r, 1500));
     return tabId;
   } catch (winErr) {
-    console.warn("[CapCap Bridge] chrome.windows.create failed, falling back to background tab:", winErr);
-    // Fall back to creating a normal background tab
-    const newTab = await chrome.tabs.create({ url: targetUrl, active: false });
+    delete sessionWindowSlots[sessionId];
+    console.warn("[CapCap Bridge] chrome.windows.create failed, falling back to tab:", winErr);
+    // Fall back to creating a normal tab
+    const newTab = await chrome.tabs.create({ url: targetUrl, active: true });
     sessionTabs[sessionId] = newTab.id;
     await waitForTabLoad(newTab.id);
     await new Promise((r) => setTimeout(r, 1500));
@@ -434,75 +450,65 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
         ? (temporaryChat ? chatgptTempUrl : chatgptNormalUrl)
         : geminiUrl;
 
-      const runMode = await getRunMode();
       let tabId;
 
-      if (runMode === "foreground") {
-        tabId = await getOrCreateTabForPlatform(platform, task.session_id || "default", temporaryChat, true);
-      } else {
-        // Window Mode (default)
-        const pinned = pinnedWindows[platform];
-        let reused = false;
-        if (pinned && pinned.tabId) {
-          try {
-            const existingTab = await chrome.tabs.get(pinned.tabId);
-            if (existingTab && existingTab.url) {
-              const matches = targetDomainPattern.some((d) => existingTab.url.includes(d));
-              if (matches) {
-                if (isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
-                  await chrome.tabs.update(existingTab.id, { url: targetUrl });
-                  await waitForTabLoad(existingTab.id);
-                }
-                const winId = pinned.windowId || existingTab.windowId;
-                if (winId && chrome.windows && chrome.windows.update) {
-                  try {
-                    await chrome.windows.update(winId, { focused: true });
-                  } catch (e) {
-                    // Window update might fail if window closed
-                  }
-                }
-                tabId = existingTab.id;
-                reused = true;
+      // Dedicated Window Mode
+      const pinned = pinnedWindows[platform];
+      let reused = false;
+      if (pinned && pinned.tabId) {
+        try {
+          const existingTab = await chrome.tabs.get(pinned.tabId);
+          if (existingTab && existingTab.url) {
+            const matches = targetDomainPattern.some((d) => existingTab.url.includes(d));
+            if (matches) {
+              if (isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
+                await chrome.tabs.update(existingTab.id, { url: targetUrl });
+                await waitForTabLoad(existingTab.id);
               }
+              const winId = pinned.windowId || existingTab.windowId;
+              await ensureWindowVisible(winId, { focus: true });
+              tabId = existingTab.id;
+              reused = true;
             }
-          } catch (e) {
-            // Tab no longer exists
           }
-          if (!reused) {
-            delete pinnedWindows[platform];
-          }
+        } catch (e) {
+          // Tab no longer exists
         }
-
         if (!reused) {
-          console.log(`[CapCap Bridge] Creating dedicated pinned window for ${platform}: ${targetUrl}`);
-          try {
-            const win = await chrome.windows.create({
-              url: targetUrl,
-              type: "popup",
-              focused: true,
-              width: 960,
-              height: 760
-            });
-            const createdTabId = (win.tabs && win.tabs[0] && win.tabs[0].id) ||
-              (await chrome.tabs.query({ windowId: win.id }))[0]?.id;
+          delete pinnedWindows[platform];
+        }
+      }
 
-            if (!createdTabId) {
-              throw new Error("Created window did not return a valid tab");
-            }
+      if (!reused) {
+        console.log(`[CapCap Bridge] Creating dedicated pinned window for ${platform}: ${targetUrl}`);
+        try {
+          const win = await chrome.windows.create({
+            url: targetUrl,
+            type: "popup",
+            focused: true,
+            width: 960,
+            height: 760
+          });
+          await ensureWindowVisible(win.id, { focus: true });
+          const createdTabId = (win.tabs && win.tabs[0] && win.tabs[0].id) ||
+            (await chrome.tabs.query({ windowId: win.id }))[0]?.id;
 
-            tabId = createdTabId;
-            pinnedWindows[platform] = { windowId: win.id, tabId };
-            await waitForTabLoad(tabId);
-            // Wait an extra 1.5s for initial Single-Page-App hydration
-            await new Promise((r) => setTimeout(r, 1500));
-          } catch (winErr) {
-            console.warn("[CapCap Bridge] chrome.windows.create failed in open_tab, falling back to tab:", winErr);
-            const newTab = await chrome.tabs.create({ url: targetUrl, active: true });
-            tabId = newTab.id;
-            pinnedWindows[platform] = { windowId: newTab.windowId || null, tabId };
-            await waitForTabLoad(tabId);
-            await new Promise((r) => setTimeout(r, 1500));
+          if (!createdTabId) {
+            throw new Error("Created window did not return a valid tab");
           }
+
+          tabId = createdTabId;
+          pinnedWindows[platform] = { windowId: win.id, tabId };
+          await waitForTabLoad(tabId);
+          // Wait an extra 1.5s for initial Single-Page-App hydration
+          await new Promise((r) => setTimeout(r, 1500));
+        } catch (winErr) {
+          console.warn("[CapCap Bridge] chrome.windows.create failed in open_tab, falling back to tab:", winErr);
+          const newTab = await chrome.tabs.create({ url: targetUrl, active: true });
+          tabId = newTab.id;
+          pinnedWindows[platform] = { windowId: newTab.windowId || null, tabId };
+          await waitForTabLoad(tabId);
+          await new Promise((r) => setTimeout(r, 1500));
         }
       }
 
@@ -535,6 +541,7 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           currentTask.tabId = tabId || null;
         }
         delete sessionWindows[sessionId];
+        delete sessionWindowSlots[sessionId];
         delete sessionTabs[sessionId];
         try {
           await chrome.windows.remove(winId);
@@ -625,8 +632,12 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
                 if (sessionWindows[context.sessionId]) {
                   sessionWindows[sessionId] = sessionWindows[context.sessionId];
                 }
+                if (Object.prototype.hasOwnProperty.call(sessionWindowSlots, context.sessionId)) {
+                  sessionWindowSlots[sessionId] = sessionWindowSlots[context.sessionId];
+                }
                 delete sessionTabs[context.sessionId];
                 delete sessionWindows[context.sessionId];
+                delete sessionWindowSlots[context.sessionId];
               }
             } catch (_) {
               // Closed or navigated away: normal creation below will recover.
@@ -689,54 +700,64 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
         return resp;
       };
 
-      let response = await runTranslate();
-      if (response.success && task.json_reply_key) {
-        const hasExpectedJson = text => {
-          try {
-            const data = JSON.parse(text || "");
-            return data !== null && Object.prototype.hasOwnProperty.call(data, task.json_reply_key);
-          } catch (_) {
-            return false;
+      try {
+        let response = await runTranslate();
+        if (response.success && task.json_reply_key) {
+          const hasExpectedJson = text => {
+            try {
+              const data = JSON.parse(text || "");
+              return data !== null && Object.prototype.hasOwnProperty.call(data, task.json_reply_key);
+            } catch (_) {
+              return false;
+            }
+          };
+          if (!hasExpectedJson(response.text)) {
+            // Give the same completed turn one more read before CapCap considers
+            // sending a format retry. Keep the original text if re-reading fails.
+            try {
+              const reread = await sendMessageWithInjection(currentTask.tabId, {
+                action: "CAPCAP_READ_REPLY", task_id: task.id, platform: task.platform
+              });
+              if (reread?.success && hasExpectedJson(reread.text)) {
+                response = {
+                  ...reread,
+                  diagnostics: `json_reread=true initial_chars=${String(response.text || "").length} ${reread.diagnostics || ""}`
+                };
+              }
+            } catch (_) { /* The desktop parser can still read the original response. */ }
           }
-        };
-        if (!hasExpectedJson(response.text)) {
-          // Give the same completed turn one more read before CapCap considers
-          // sending a format retry. Keep the original text if re-reading fails.
-          try {
+        } else if (response.success && task.expected_cues > 0) {
+          const ids = [...String(response.text || '').matchAll(/^\s*(\d+)\.\s+/gm)].map(match => Number(match[1]));
+          const valid = ids.length === task.expected_cues && ids.every((id, index) => id === index + 1);
+          if (!valid) {
+            // Read the SAME completed turn once more, without resending a prompt.
             const reread = await sendMessageWithInjection(currentTask.tabId, {
               action: "CAPCAP_READ_REPLY", task_id: task.id, platform: task.platform
             });
-            if (reread?.success && hasExpectedJson(reread.text)) {
-              response = {
-                ...reread,
-                diagnostics: `json_reread=true initial_chars=${String(response.text || "").length} ${reread.diagnostics || ""}`
-              };
-            }
-          } catch (_) { /* The desktop parser can still read the original response. */ }
+            if (!reread?.success) throw new Error(reread?.error || "Cannot re-read completed reply");
+            reread.diagnostics = `reread=true initial_chars=${String(response.text || '').length} initial_numbered_lines=${ids.length} expected_cues=${task.expected_cues} ${reread.diagnostics || ''}`;
+            response = reread;
+          }
         }
-      } else if (response.success && task.expected_cues > 0) {
-        const ids = [...String(response.text || '').matchAll(/^\s*(\d+)\.\s+/gm)].map(match => Number(match[1]));
-        const valid = ids.length === task.expected_cues && ids.every((id, index) => id === index + 1);
-        if (!valid) {
-          // Read the SAME completed turn once more, without resending a prompt.
-          const reread = await sendMessageWithInjection(currentTask.tabId, {
-            action: "CAPCAP_READ_REPLY", task_id: task.id, platform: task.platform
-          });
-          if (!reread?.success) throw new Error(reread?.error || "Cannot re-read completed reply");
-          reread.diagnostics = `reread=true initial_chars=${String(response.text || '').length} initial_numbered_lines=${ids.length} expected_cues=${task.expected_cues} ${reread.diagnostics || ''}`;
-          response = reread;
-        }
-      }
 
-      if (currentTask.canceled) return;
-      retainSession = !!task.keep_open && !!response.success;
-      if (response.success && task.operation === "context") {
-        contextSessions[task.platform] = { sessionId, temporaryChat };
-      } else if (task.operation !== "context" && task.operation !== "summary") {
-        delete contextSessions[task.platform];
+        if (currentTask.canceled) return;
+        if (!response.success && !task.isolated && currentTask.tabId && sessionWindows[sessionId]) {
+          await ensureWindowVisible(sessionWindows[sessionId], { focus: true });
+        }
+        retainSession = !!task.keep_open && !!response.success;
+        if (response.success && task.operation === "context") {
+          contextSessions[task.platform] = { sessionId, temporaryChat };
+        } else if (task.operation !== "context" && task.operation !== "summary") {
+          delete contextSessions[task.platform];
+        }
+        if (!currentTask.canceled) await postResult(task.id, response.success, response.text, response.error || response.diagnostics);
+        return;
+      } catch (translateErr) {
+        if (!currentTask.canceled && !task.isolated && currentTask.tabId && sessionWindows[sessionId]) {
+          await ensureWindowVisible(sessionWindows[sessionId], { focus: true });
+        }
+        throw translateErr;
       }
-      if (!currentTask.canceled) await postResult(task.id, response.success, response.text, response.error || response.diagnostics);
-      return;
     }
 
     // Unknown task type
@@ -755,6 +776,7 @@ async function closeIsolatedSession(sessionId) {
   const winId = sessionWindows[sessionId];
   const tabId = sessionTabs[sessionId];
   delete sessionWindows[sessionId];
+  delete sessionWindowSlots[sessionId];
   delete sessionTabs[sessionId];
   try {
     if (winId) await chrome.windows.remove(winId);
@@ -919,8 +941,76 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
-  if (request.action === "TRIGGER_POLL") {
-    pollCycle().then(() => sendResponse({ success: true }));
+  if (request && request.action === "GET_BRIDGE_STATE") {
+    (async () => {
+      if (!pollTimerId || !heartbeatTimerId) {
+        startPolling();
+      }
+      if (!isPolling && activeTasks.size < MAX_ACTIVE_TASKS) {
+        await pollCycle();
+      }
+      let serverReachable = false;
+      let extensionConnected = false;
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 1200);
+        const res = await fetch(`${BRIDGE_BASE_URL}/status`, {
+          method: "GET",
+          signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        if (res && res.ok) {
+          serverReachable = true;
+          const data = await res.json();
+          extensionConnected = !!(data && data.extension_connected === true);
+        }
+      } catch (e) {
+        serverReachable = false;
+        extensionConnected = false;
+      }
+      const activeWindowIds = [...new Set([
+        ...Object.values(sessionWindows),
+        ...Object.values(pinnedWindows).map((p) => p && p.windowId)
+      ].filter(Boolean))];
+      sendResponse({
+        serverReachable,
+        extensionConnected,
+        activeTaskCount: activeTasks.size,
+        activeWindowIds
+      });
+    })();
+    return true;
+  }
+
+  if (request && request.action === "FOCUS_ACTIVE_WINDOWS") {
+    (async () => {
+      const winIds = [...new Set([
+        ...Object.values(sessionWindows),
+        ...Object.values(pinnedWindows).map((p) => p && p.windowId)
+      ].filter(Boolean))];
+      let focusedCount = 0;
+      for (const winId of winIds) {
+        if (await ensureWindowVisible(winId, { focus: true })) {
+          focusedCount++;
+        }
+      }
+      sendResponse({ ok: true, focusedCount });
+    })();
+    return true;
+  }
+
+  if (request && request.action === "TRIGGER_POLL") {
+    (async () => {
+      try {
+        if (!pollTimerId || !heartbeatTimerId) {
+          startPolling();
+        }
+        await pollCycle();
+        sendResponse({ success: true });
+      } catch (e) {
+        sendResponse({ success: false, error: e.message });
+      }
+    })();
     return true;
   }
 });

@@ -339,26 +339,18 @@ class TimeWarpService:
         return m0, max(0., m1 - m0), local_warps
 
     @staticmethod
-    def build_ffmpeg_timewarp_filtergraph(
+    def build_ffmpeg_timewarp_parts_filtergraph(
         video_stream: str,
-        warps: list[dict],
+        parts: list,
         total_media_duration: float,
         fps: float = 30.0,
         audio_stream: str | None = None,
     ) -> tuple[str, str] | tuple[str, str, str | None]:
-        """Build an FFmpeg complex filter chain that slices the video at each warp point,
-        freezes the frame using 'loop' or slows it down using 'setpts'/'atempo',
-        and concats them back together.
-        If audio_stream is provided (e.g. '0:a'), inserts matching silence pads / atempo
-        so audio never desyncs.
-        Returns (filter_string, output_video_pad) if audio_stream is None,
-        or (filter_string, output_video_pad, output_audio_pad) if audio_stream is given.
-        """
+        """Build an FFmpeg complex filter chain for an explicit list of timewarp parts."""
         clean_v_stream = video_stream.strip("[]")
-        if not warps:
+        if not parts:
             return ("", clean_v_stream, audio_stream.strip("[]") if audio_stream else None) if audio_stream else ("", clean_v_stream)
 
-        parts = TimeWarpService.build_video_parts(total_media_duration, warps)
         filter_parts, video_inputs, audio_inputs = [], [], []
         rate = max(1., float(fps))
         frame_window = 1. / rate
@@ -401,6 +393,31 @@ class TimeWarpService:
             filter_parts.append(f"{''.join(audio_inputs)}concat=n={len(audio_inputs)}:v=0:a=1[a_warped]")
             return "; ".join(filter_parts), "v_warped", "a_warped"
         return "; ".join(filter_parts), "v_warped"
+
+    @staticmethod
+    def build_ffmpeg_timewarp_filtergraph(
+        video_stream: str,
+        warps: list[dict],
+        total_media_duration: float,
+        fps: float = 30.0,
+        audio_stream: str | None = None,
+    ) -> tuple[str, str] | tuple[str, str, str | None]:
+        """Build an FFmpeg complex filter chain that slices the video at each warp point,
+        freezes the frame using 'loop' or slows it down using 'setpts'/'atempo',
+        and concats them back together.
+        If audio_stream is provided (e.g. '0:a'), inserts matching silence pads / atempo
+        so audio never desyncs.
+        Returns (filter_string, output_video_pad) if audio_stream is None,
+        or (filter_string, output_video_pad, output_audio_pad) if audio_stream is given.
+        """
+        clean_v_stream = video_stream.strip("[]")
+        if not warps:
+            return ("", clean_v_stream, audio_stream.strip("[]") if audio_stream else None) if audio_stream else ("", clean_v_stream)
+
+        parts = TimeWarpService.build_video_parts(total_media_duration, warps)
+        return TimeWarpService.build_ffmpeg_timewarp_parts_filtergraph(
+            video_stream, parts, total_media_duration, fps=fps, audio_stream=audio_stream
+        )
 
     # Backward-compatible alias
     build_ffmpeg_freeze_filtergraph = build_ffmpeg_timewarp_filtergraph

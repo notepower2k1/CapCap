@@ -420,3 +420,80 @@ for (const platform of ['chatgpt', 'gemini']) {
     } finally { env.dom.window.close(); }
   });
 }
+
+test('Shadow DOM banner mounts on CAPCAP_NEW_CHAT/CAPCAP_TRANSLATE without polluting document buttons or reply extraction', async () => {
+  const env = translationHarness('chatgpt');
+  try {
+    const doc = env.dom.window.document;
+    const composer = doc.createElement('div');
+    composer.id = 'prompt-textarea';
+    composer.setAttribute('contenteditable', 'true');
+    Object.defineProperty(composer, 'offsetWidth', { value: 200 });
+    doc.body.appendChild(composer);
+
+    const buttonCountBefore = doc.querySelectorAll('button').length;
+    const newChatRes = await env.send({ action: 'CAPCAP_NEW_CHAT', platform: 'chatgpt', temporary_chat: true });
+    assert.equal(newChatRes.success, true);
+
+    let banner = doc.getElementById('capcap-bridge-translation-note');
+    assert.ok(banner, 'banner should mount on CAPCAP_NEW_CHAT');
+    assert.equal(banner.parentElement, doc.documentElement);
+    assert.equal(doc.body.contains(banner), false);
+    assert.equal(banner.getAttribute('aria-hidden'), 'true');
+    assert.ok(banner.shadowRoot);
+    assert.match(banner.shadowRoot.textContent, /Giữ cửa sổ này hiển thị/);
+    assert.equal(doc.querySelectorAll('button').length, buttonCountBefore);
+
+    banner.remove();
+    const translateRes = await env.send(env.request('banner-translate'));
+    assert.equal(translateRes.success, true);
+    assert.equal(translateRes.text, '1. Translation');
+    banner = doc.getElementById('capcap-bridge-translation-note');
+    assert.ok(banner, 'banner should mount on CAPCAP_TRANSLATE');
+    assert.equal(banner.parentElement, doc.documentElement);
+    assert.equal(doc.body.contains(banner), false);
+    assert.equal(doc.querySelectorAll('button').length, buttonCountBefore);
+  } finally { env.dom.window.close(); }
+});
+
+test('Shadow DOM banner close button dismisses and prevents re-showing on subsequent messages', async () => {
+  const env = translationHarness('chatgpt');
+  try {
+    const doc = env.dom.window.document;
+    const composer = doc.createElement('div');
+    composer.id = 'prompt-textarea';
+    composer.setAttribute('contenteditable', 'true');
+    Object.defineProperty(composer, 'offsetWidth', { value: 200 });
+    doc.body.appendChild(composer);
+
+    await env.send(env.request('first'));
+    const banner = doc.getElementById('capcap-bridge-translation-note');
+    assert.ok(banner && banner.shadowRoot);
+    const closeBtn = banner.shadowRoot.querySelector('button');
+    assert.ok(closeBtn);
+    closeBtn.click();
+
+    assert.equal(doc.getElementById('capcap-bridge-translation-note'), null);
+    await env.send(env.request('second'));
+    assert.equal(doc.getElementById('capcap-bridge-translation-note'), null);
+    await env.send({ action: 'CAPCAP_NEW_CHAT', platform: 'chatgpt', temporary_chat: true });
+    assert.equal(doc.getElementById('capcap-bridge-translation-note'), null);
+  } finally { env.dom.window.close(); }
+});
+
+test('CAPCAP_ABORT and CAPCAP_CLEANUP_CHAT remove the Shadow DOM banner when present', async () => {
+  const env = translationHarness('chatgpt');
+  try {
+    const doc = env.dom.window.document;
+    await env.send(env.request('first'));
+    assert.ok(doc.getElementById('capcap-bridge-translation-note'));
+    await env.send({ action: 'CAPCAP_ABORT' });
+    assert.equal(doc.getElementById('capcap-bridge-translation-note'), null);
+
+    await env.send(env.request('second'));
+    assert.ok(doc.getElementById('capcap-bridge-translation-note'));
+    const cleanupRes = await env.send({ action: 'CAPCAP_CLEANUP_CHAT' });
+    assert.equal(cleanupRes.success, true);
+    assert.equal(doc.getElementById('capcap-bridge-translation-note'), null);
+  } finally { env.dom.window.close(); }
+});

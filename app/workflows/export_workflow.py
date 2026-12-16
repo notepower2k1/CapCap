@@ -1,8 +1,29 @@
 import os
-import time
 import re
+import sys
+import time
 
 from services import EngineRuntime, ProjectService
+
+
+def _release_gpu_models_for_export() -> None:
+    """Free Whisper and OmniVoice VRAM before FFmpeg NVENC export."""
+    try:
+        from whisper_processor import unload_whisper_models
+        unload_whisper_models()
+    except Exception:
+        pass
+    try:
+        from engines.omnivoice_tts import unload_omnivoice
+        unload_omnivoice()
+    except Exception:
+        pass
+    try:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None and torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 class ExportWorkflow:
@@ -184,6 +205,14 @@ class ExportWorkflow:
                 strip_source_metadata=strip_source_metadata,
             )
         if not ok:
+            detail = ""
+            try:
+                from video_processor import get_last_embed_error
+                detail = get_last_embed_error()
+            except Exception:
+                detail = ""
+            if detail:
+                raise RuntimeError(f"Failed to burn subtitles into the output video.\n\nFFmpeg: {detail}")
             raise RuntimeError("Failed to burn subtitles into the output video.")
 
     def _extract_overlay_layers(self, state):
@@ -626,6 +655,7 @@ class ExportWorkflow:
         print(f"[Export] strip_source_metadata={effective_strip_metadata}")
         self._mark_started(state)
         self._emit_progress(on_progress, 5, "Preparing final export...")
+        _release_gpu_models_for_export()
         
         print(f"[Export] Project state loaded: {state is not None}")
         if state:
@@ -656,6 +686,31 @@ class ExportWorkflow:
         try:
             warps = (subtitle_style or {}).get("video_time_warps")
             if mode == "subtitle":
+                video_for_sub = video_path
+                effective_style = subtitle_style
+                if warps and hasattr(self.engine_runtime, "apply_timewarp_to_video_clip"):
+                    parts_count = 0
+                    try:
+                        from app.services.time_warp_service import TimeWarpService
+                        media_dur = self._get_video_duration(video_path)
+                        parts_count = len(TimeWarpService.build_video_parts(media_dur, warps))
+                    except Exception:
+                        parts_count = 0
+                    if parts_count > 24:
+                        from video_processor import _has_audio_stream
+                        tmp_warped_video = self._build_temp_warped_path(project_temp_dir)
+                        self._emit_progress(on_progress, 10, "Applying video time warps...")
+                        self.engine_runtime.apply_timewarp_to_video_clip(
+                            video_path,
+                            tmp_warped_video,
+                            warps,
+                            media_dur,
+                            fps=target_fps or 30.0,
+                            include_audio=_has_audio_stream(video_path),
+                        )
+                        video_for_sub = tmp_warped_video
+                        effective_style = {**(subtitle_style or {}), "video_time_warps": None}
+
                 self._emit_progress(on_progress, 15, "Burning subtitles into the video...")
                 if abs(float(original_audio_gain_db or 0.0)) > 0.001:
                     print(f"[Export] Applying A1 Original audio gain: {float(original_audio_gain_db):.2f} dB")
@@ -663,11 +718,11 @@ class ExportWorkflow:
                     scaled = int(15 + (pct / 100.0) * 80)
                     self._emit_progress(on_progress, scaled, msg)
                 self._export_subtitle_video(
-                    video_path=video_path,
+                    video_path=video_for_sub,
                     srt_path=srt_path,
                     ass_path=ass_path,
                     output_path=output_path,
-                    subtitle_style=subtitle_style,
+                    subtitle_style=effective_style,
                     target_width=target_w,
                     target_height=target_h,
                     output_scale_mode=output_scale_mode,

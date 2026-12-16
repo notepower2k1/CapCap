@@ -125,7 +125,8 @@ class BrowserBridgeRequestHandler(http.server.BaseHTTPRequestHandler):
                     record = self.server._tasks.get(task_id)
                     done = record["event"].is_set() if record else False
                     result = record.get("result") if record else None
-                self._send_json(200, {"ok": True, "done": done, "result": result})
+                    task_status = str(record.get("status", "unknown")) if record else "unknown"
+                self._send_json(200, {"ok": True, "done": done, "result": result, "status": task_status})
             elif path == "":
                 self._send_json(200, {"ok": True, "service": "CapCap Browser AI Bridge Server"})
             else:
@@ -382,6 +383,11 @@ class BrowserBridgeServer(http.server.ThreadingHTTPServer):
             record = self._tasks.get(task_id)
             return record.get("result") if record else None
 
+    def get_task_status(self, task_id: str) -> str:
+        with self._lock:
+            record = self._tasks.get(task_id)
+            return str(record.get("status", "unknown")) if record else "unknown"
+
     def start(self):
         if self._is_running:
             return
@@ -420,10 +426,16 @@ class RemoteBridgeClient:
         self._cached_results: dict[str, dict | None] = {}
         self._lock = threading.RLock()
         self._last_transport_error = ""
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     @property
     def is_running(self) -> bool:
-        return True
+        status = self.get_status()
+        return (
+            status.get("ok") is True
+            and status.get("port") == self.port
+            and status.get("service", "CapCap Browser AI Bridge Server") == "CapCap Browser AI Bridge Server"
+        )
 
     def stop(self):
         pass
@@ -442,7 +454,7 @@ class RemoteBridgeClient:
                 headers={"Content-Type": "application/json"},
                 method="POST" if data is not None else "GET",
             )
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            with self._opener.open(req, timeout=5.0) as resp:
                 raw = resp.read().decode("utf-8")
                 result = json.loads(raw) if raw else {}
                 if not isinstance(result, dict):
@@ -535,6 +547,10 @@ class RemoteBridgeClient:
             self._cached_results[task_id] = res
         return res
 
+    def get_task_status(self, task_id: str) -> str:
+        check = self._get(f"/ipc/task_result?task_id={urllib.parse.quote(task_id)}")
+        return str(check.get("status", "unknown"))
+
     def cancel_task(self, task_id: str):
         self._post("/ipc/cancel_task", {"task_id": task_id})
 
@@ -607,6 +623,17 @@ def get_bridge_status() -> dict:
     return server.get_status()
 
 
+def _allow_browser_foreground_focus() -> None:
+    """Allow Chrome/Edge to bring a newly created translation window above CapCap on Windows."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+    except Exception:
+        pass
+
+
 def request_open_web_tab(platform: str = "gemini", temporary_chat: bool = True) -> dict:
     """Request the browser to open the target AI web chat tab."""
     server = ensure_bridge_server_running()
@@ -619,6 +646,7 @@ def request_open_web_tab(platform: str = "gemini", temporary_chat: bool = True) 
         url = "https://gemini.google.com/app"
 
     if server.extension_connected:
+        _allow_browser_foreground_focus()
         server.enqueue_fire_and_forget_task({
             "type": "open_tab",
             "platform": platform_norm,
@@ -795,6 +823,7 @@ class BrowserBridgePolisherProvider:
             if pooled:
                 worker_id = threading.get_ident()
                 session_id = self._worker_sessions.setdefault(worker_id, f"worker-{uuid.uuid4().hex}")
+            _allow_browser_foreground_focus()
             task_id, event = server.enqueue_task(
                 task_type="translate",
                 payload={
@@ -824,16 +853,34 @@ class BrowserBridgePolisherProvider:
               f"expected_cues={expected_cues} timeout={timeout}s", flush=True)
         try:
             task_wait_start = time.monotonic()
+            pending_disconnected_since: float | None = None
+            last_disconnect_check = 0.0
+            check_interval = min(0.4, max(0.05, self.CONNECT_WAIT_SECONDS / 4.0)) if self.CONNECT_WAIT_SECONDS > 0 else 0.0
             while not event.wait(timeout=0.2):
                 if is_canceled and is_canceled():
                     server.cancel_task(task_id)
                     raise InterruptedError("Translation canceled by user.")
-                if time.monotonic() - task_wait_start >= timeout:
+                now = time.monotonic()
+                if now - task_wait_start >= timeout:
                     server.cancel_task(task_id)
-                    print(f"[Browser AI] Timeout task={task_id} session={session_id} elapsed={time.monotonic() - task_wait_start:.2f}s", flush=True)
+                    print(f"[Browser AI] Timeout task={task_id} session={session_id} elapsed={now - task_wait_start:.2f}s", flush=True)
                     raise BrowserAITimeoutError(
                         f"{self.display_name} timed out after {timeout}s waiting for browser response."
                     )
+                if self.CONNECT_WAIT_SECONDS > 0 and now - last_disconnect_check >= check_interval:
+                    last_disconnect_check = now
+                    if server.get_task_status(task_id) == "pending" and not server.extension_connected:
+                        if pending_disconnected_since is None:
+                            pending_disconnected_since = now
+                        elif now - pending_disconnected_since >= self.CONNECT_WAIT_SECONDS:
+                            server.cancel_task(task_id)
+                            print(f"[Browser AI] Extension disconnected before picking up task={task_id} session={session_id}", flush=True)
+                            raise BrowserExtensionDisconnectedError(
+                                "Browser AI Extension disconnected before picking up the translation task. "
+                                "Please open Chrome/Edge and click Reconnect in the CapCap Bridge extension."
+                            )
+                    else:
+                        pending_disconnected_since = None
         finally:
             with self._pending_lock:
                 self._pending_task_ids.discard(task_id)

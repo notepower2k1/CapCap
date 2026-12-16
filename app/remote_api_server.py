@@ -480,6 +480,7 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
         return {"ok": True, "result": result}
 
     def _handle_export(self, payload: dict) -> dict:
+        _unload_models()
         workspace_root = str(payload.get("workspace_root", "") or "").strip() or WORKSPACE_ROOT
         runtime = WorkflowRuntime(workspace_root)
         output = runtime.run_export(
@@ -516,6 +517,16 @@ def _unload_whisper():
 
 def _unload_models():
     _unload_whisper()
+    try:
+        from engines.omnivoice_tts import unload_omnivoice
+        unload_omnivoice()
+    except Exception:
+        pass
+    try:
+        if "torch" in sys.modules and sys.modules["torch"].cuda.is_available():
+            sys.modules["torch"].cuda.empty_cache()
+    except Exception:
+        pass
 
 
 class SafeThreadingHTTPServer(ThreadingHTTPServer):

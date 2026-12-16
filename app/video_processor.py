@@ -6,6 +6,7 @@ import hashlib
 import threading
 import time
 import tempfile
+from collections import deque
 from functools import lru_cache
 
 from audio_output import audio_encoding_args
@@ -91,12 +92,15 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
         **_text_subprocess_run_kwargs(),
     )
 
-    stderr_chunks = []
+    stderr_tail = deque(maxlen=400)
+    fontselect_lines = []
 
     def _drain_stderr():
         try:
             for line in proc.stderr:
-                stderr_chunks.append(line)
+                if "fontselect:" in line.lower() and len(fontselect_lines) < 50:
+                    fontselect_lines.append(line)
+                stderr_tail.append(line)
         except Exception:
             pass
 
@@ -135,7 +139,10 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
     t_err.join(timeout=2.0)
     proc.stdout.close()
     proc.stderr.close()
-    stderr_text = "".join(stderr_chunks)
+    tail_lines = list(stderr_tail)
+    tail_set = set(tail_lines)
+    extra_fonts = [line for line in fontselect_lines if line not in tail_set]
+    stderr_text = "".join(extra_fonts + tail_lines)
 
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd, output="", stderr=stderr_text)
@@ -150,7 +157,32 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
 from h264_encoding import (
     ENCODER_CACHE as _FFMPEG_ENCODER_CACHE, supports_encoder as _ffmpeg_supports_encoder,
     quality_levels as _resolve_quality_levels, preferred_args, cpu_fallback_command,
+    strip_hwaccel_args,
 )
+
+_LAST_EMBED_ERROR = threading.local()
+
+
+def get_last_embed_error() -> str:
+    """Return the summarized FFmpeg error from the current thread's last failed embed."""
+    return str(getattr(_LAST_EMBED_ERROR, "detail", "") or "")
+
+
+def _summarize_ffmpeg_stderr(stderr_text: str, max_chars: int = 1200) -> str:
+    """Extract the most relevant FFmpeg error lines within a bounded character budget."""
+    lines = [line.strip() for line in str(stderr_text or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    error_re = re.compile(
+        r"(error|failed|cannot|invalid|out of memory|no space|alloc|killed|cuda|nvenc|filter)",
+        re.IGNORECASE,
+    )
+    matched = [line for line in lines if error_re.search(line)]
+    picked = matched[-12:] if matched else lines[-15:]
+    summary = "\n".join(picked)
+    if len(summary) > max_chars:
+        summary = summary[-max_chars:]
+    return summary
 # libass FontSize is not a one-to-one Pillow pixel size on Windows.  In the
 # current bundled libass/DirectWrite path it renders at roughly 64% of the
 # Pillow pixel metric.  Apply this conversion once before measuring layouts;
@@ -1870,6 +1902,7 @@ def _append_text_image_filter_parts(filter_parts, current_label, text_image_laye
 
 def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blur_region=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, *, audio_quality=None, strip_source_metadata=False):
     """Burn subtitles into video using an already-prepared ASS file."""
+    _LAST_EMBED_ERROR.detail = ""
     print(f"[FFmpeg] embed_ass_subtitles called with mask_regions={mask_regions}, logo_layers={logo_layers}, video_quality={video_quality}")
     ffmpeg = _ffmpeg_path(ffmpeg_path)
     if not os.path.exists(ffmpeg):
@@ -2071,9 +2104,12 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
         print(f"ASS subtitles embedded successfully using {encoder_name}.")
         return True
     except subprocess.CalledProcessError as e:
-        if encoder_name != 'libx264':
-            command = cpu_fallback_command(command, fast=fast, video_quality=video_quality)
-            print(f"[Encoder] {encoder_name} failed, retrying with libx264. Error:\n{e.stderr}")
+        if encoder_name != 'libx264' or '-hwaccel' in command:
+            if encoder_name != 'libx264':
+                command = cpu_fallback_command(command, fast=fast, video_quality=video_quality)
+            else:
+                command = strip_hwaccel_args(command)
+            print(f"[Encoder] {encoder_name} failed, retrying with software CPU fallback. Error:\n{e.stderr}")
             try:
                 result = _run_ffmpeg_command_with_progress(command, total_duration=video_duration, on_progress=on_progress)
                 font_selects = re.findall(r".*fontselect:.*", result.stderr or "", flags=re.IGNORECASE)
@@ -2082,8 +2118,12 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
                 print("ASS subtitles embedded successfully using libx264 fallback.")
                 return True
             except subprocess.CalledProcessError as fallback_error:
+                _LAST_EMBED_ERROR.detail = _summarize_ffmpeg_stderr(
+                    getattr(fallback_error, "stderr", "") or e.stderr or ""
+                )
                 print(f"Error during fallback:\n{fallback_error.stderr}")
                 return False
+        _LAST_EMBED_ERROR.detail = _summarize_ffmpeg_stderr(getattr(e, "stderr", "") or "")
         print(f"Error during ASS embedding:\n{e.stderr}")
         return False
 

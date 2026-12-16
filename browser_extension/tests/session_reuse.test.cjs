@@ -4,8 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedFirstTab = false, failNewChat = false,
-  rereadText = '1. First\n2. Second', responseText = 'AI response' } = {}) {
+function setup({ holdReplies = false, queue = [], disconnectedFirstTab = false, failNewChat = false,
+  rereadText = '1. First\n2. Second', responseText = 'AI response',
+  extensionConnected = true, serverReachable = true,
+  lastFocusedBounds = { left: 0, top: 0, width: 1366, height: 768 } } = {}) {
   const tabs = new Map();
   const sentTo = [];
   const sentMessages = [];
@@ -13,6 +15,9 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
   const updatedTabs = [];
   const closedWindows = [];
   const closedTabs = [];
+  const windowStates = new Map();
+  const windowUpdates = [];
+  const createdWindowOptions = [];
   const replies = new Map();
   const results = [];
   const aborted = [];
@@ -25,8 +30,18 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
   const context = vm.createContext({
     URL, AbortController, console: { log() {}, warn() {}, error() {} },
     setTimeout(fn, ms) { if (ms <= 30000) queueMicrotask(fn); return 1; }, clearTimeout() {},
+    setInterval: () => 1, clearInterval: () => {},
     fetch: async (url, options) => {
       if (url.endsWith('/result')) results.push(JSON.parse(options.body));
+      if (url.endsWith('/status')) {
+        if (!serverReachable) throw Error('ECONNREFUSED');
+        return { ok: true, json: async () => ({ ok: true, extension_connected: extensionConnected }) };
+      }
+      if (url.includes('/heartbeat')) {
+        if (!serverReachable) throw Error('ECONNREFUSED');
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      if (!serverReachable) throw Error('ECONNREFUSED');
       return { ok: true, json: async () => {
         const task = queue.shift();
         return { has_task: !!task, task };
@@ -34,7 +49,7 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
     },
     chrome: {
       storage: { local: {
-        get: async () => ({ capcap_run_mode: mode, capcap_run_mode_version: 3 }),
+        get: async () => ({ ...stored }),
         set: async data => Object.assign(stored, data)
       } },
       tabs: {
@@ -88,13 +103,26 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
       } },
       windows: {
         onRemoved: event(),
-        create: async ({ url }) => {
+        getLastFocused: async () => lastFocusedBounds,
+        get: async id => {
+          if (!windowStates.has(id)) throw Error('No window');
+          return { id, state: windowStates.get(id) || 'normal' };
+        },
+        update: async (id, changes) => {
+          windowUpdates.push({ id, changes: JSON.parse(JSON.stringify(changes)) });
+          if (!windowStates.has(id)) throw Error('No window');
+          if (changes.state) windowStates.set(id, changes.state);
+          return { id, state: windowStates.get(id) };
+        },
+        create: async (options) => {
+          createdWindowOptions.push(options);
           const id = ++created;
-          const tab = { id, windowId: id, url, status: 'complete' };
+          const tab = { id, windowId: id, url: options.url, status: 'complete' };
           tabs.set(id, tab);
+          windowStates.set(id, 'normal');
           return { id, tabs: [tab] };
         },
-        remove: async id => { closedWindows.push(id); tabs.delete(id); }
+        remove: async id => { closedWindows.push(id); tabs.delete(id); windowStates.delete(id); }
       },
       alarms: { create() {}, onAlarm: event() },
       runtime: { onInstalled: event(), onStartup: event(), onMessage: { addListener(fn) { messageListener = fn; } } }
@@ -106,9 +134,15 @@ function setup({ mode = 'window', holdReplies = false, queue = [], disconnectedF
     id, type: 'translate', session_id: id, operation, platform, temporary_chat: true, prompt: 'Test'
   });
   return {
-    task, tabs, sentTo, sentMessages, updatedTabs, closedWindows, closedTabs, replies, results, aborted, stored, freshChats, rereads,
+    task, tabs, sentTo, sentMessages, updatedTabs, closedWindows, closedTabs, windowStates, windowUpdates, createdWindowOptions,
+    replies, results, aborted, stored, freshChats, rereads,
     created: () => created, ...context.bridgeTest,
-    progress: id => messageListener({ type: 'CAPCAP_PROGRESS', phase: 'generating', chars: 42 }, { tab: { id } }, () => {})
+    progress: id => messageListener({ type: 'CAPCAP_PROGRESS', phase: 'generating', chars: 42 }, { tab: { id } }, () => {}),
+    sendRuntimeMessage: (msg) => new Promise((resolve) => {
+      const done = (resp) => resolve(resp === undefined ? undefined : JSON.parse(JSON.stringify(resp)));
+      const asyncResp = messageListener(msg, {}, done);
+      if (asyncResp === false) done(undefined);
+    })
   };
 }
 
@@ -136,28 +170,26 @@ test('structured analysis re-reads the same turn once before a format retry', as
 });
 
 for (const platform of ['chatgpt', 'gemini']) {
-  for (const mode of ['window', 'foreground']) {
-    test(`${platform}/${mode}: shortening keeps the temporary conversation when the chat URL changes`, async () => {
-      const env = setup({ mode, responseText: '{"rewrites":[{"id":"primary:0","text":"Short"}]}' });
-      const task = { type: 'translate', session_id: 'shorten-session', operation: 'summary', platform,
-        isolated: true, keep_open: true, temporary_chat: true, reuse_chat: true,
-        shared_prompt: 'Shorten in the same language; preserve names and address rules.',
-        batch_prompt: 'First batch', prompt_scope: 'shorten-scope', prompt: 'Full first prompt', json_reply_key: 'rewrites' };
-      await env.executeTask({ ...task, id: 'shorten-1', new_chat: true });
-      env.tabs.get(1).url = platform === 'chatgpt' ? 'https://chatgpt.com/c/temporary-thread' : 'https://gemini.google.com/app/temporary-thread';
-      await env.executeTask({ ...task, id: 'shorten-2', new_chat: false, batch_prompt: 'Second batch' });
-      assert.equal(env.created(), 1);
-      assert.deepEqual(env.sentTo, [1, 1]);
-      assert.equal(env.freshChats.length, 1);
-      assert.ok(env.updatedTabs.every(update => !update.changes.url), 'must not refresh the page between shortening batches');
-      assert.ok(env.results.every(result => result.success));
-      assert.equal(env.closedWindows.length, 0);
-      assert.equal(env.closedTabs.length, 0);
-      await env.handleTask({ id: 'shorten-cleanup', type: 'cleanup_session', session_id: 'shorten-session',
-        platform, close_owned: true });
-      assert.deepEqual(mode === 'window' ? env.closedWindows : env.closedTabs, [1]);
-    });
-  }
+  test(`${platform}: shortening keeps the temporary conversation when the chat URL changes`, async () => {
+    const env = setup({ responseText: '{"rewrites":[{"id":"primary:0","text":"Short"}]}' });
+    const task = { type: 'translate', session_id: 'shorten-session', operation: 'summary', platform,
+      isolated: true, keep_open: true, temporary_chat: true, reuse_chat: true,
+      shared_prompt: 'Shorten in the same language; preserve names and address rules.',
+      batch_prompt: 'First batch', prompt_scope: 'shorten-scope', prompt: 'Full first prompt', json_reply_key: 'rewrites' };
+    await env.executeTask({ ...task, id: 'shorten-1', new_chat: true });
+    env.tabs.get(1).url = platform === 'chatgpt' ? 'https://chatgpt.com/c/temporary-thread' : 'https://gemini.google.com/app/temporary-thread';
+    await env.executeTask({ ...task, id: 'shorten-2', new_chat: false, batch_prompt: 'Second batch' });
+    assert.equal(env.created(), 1);
+    assert.deepEqual(env.sentTo, [1, 1]);
+    assert.equal(env.freshChats.length, 1);
+    assert.ok(env.updatedTabs.every(update => !update.changes.url), 'must not refresh the page between shortening batches');
+    assert.ok(env.results.every(result => result.success));
+    assert.equal(env.closedWindows.length, 0);
+    assert.equal(env.closedTabs.length, 0);
+    await env.handleTask({ id: 'shorten-cleanup', type: 'cleanup_session', session_id: 'shorten-session',
+      platform, close_owned: true });
+    assert.deepEqual(env.closedWindows, [1]);
+  });
 }
 
 test('a closed analysis tab is replaced', async () => {
@@ -184,33 +216,31 @@ const batchTask = (id, platform = 'chatgpt') => ({
 });
 
 for (const platform of ['chatgpt', 'gemini']) {
-  for (const mode of ['window', 'foreground']) {
-    test(`${platform}/${mode}: parallel replies remain isolated and both sessions close`, async () => {
-      const env = setup({ mode, holdReplies: true });
-      // An existing user tab must not be used or closed by isolated workers.
-      env.tabs.set(99, { id: 99, windowId: 100, url: platform === 'chatgpt' ? 'https://chatgpt.com/' : 'https://gemini.google.com/app' });
-      const first = env.executeTask(batchTask('first', platform));
-      const second = env.executeTask(batchTask('second', platform));
-      await flush();
-      assert.deepEqual([...env.sentTo].sort(), [1, 2]);
-      env.progress(1);
-      assert.equal(env.stored.task_progress.task_id, 'first');
-      env.progress(2);
-      assert.equal(env.stored.task_progress.task_id, 'second');
-      env.progress(99);
-      assert.equal(env.stored.task_progress.task_id, 'second');
-      env.replies.get(2)({ success: true, text: 'second answer' });
-      await second;
-      assert.equal(env.activeTasks.size, 1);
-      env.replies.get(1)({ success: true, text: 'first answer' });
-      await first;
-      assert.deepEqual(env.results.map(r => [r.task_id, r.text]), [['second', 'second answer'], ['first', 'first answer']]);
-      assert.equal(env.tabs.size, 1);
-      assert.ok(env.tabs.has(99));
-      assert.ok(env.results.filter(row => row.task_id.startsWith('cleanup-')).every(row => row.success));
-      assert.deepEqual(mode === 'window' ? env.closedWindows : env.closedTabs, [2, 1]);
-    });
-  }
+  test(`${platform}: parallel replies remain isolated and both sessions close`, async () => {
+    const env = setup({ holdReplies: true });
+    // An existing user tab must not be used or closed by isolated workers.
+    env.tabs.set(99, { id: 99, windowId: 100, url: platform === 'chatgpt' ? 'https://chatgpt.com/' : 'https://gemini.google.com/app' });
+    const first = env.executeTask(batchTask('first', platform));
+    const second = env.executeTask(batchTask('second', platform));
+    await flush();
+    assert.deepEqual([...env.sentTo].sort(), [1, 2]);
+    env.progress(1);
+    assert.equal(env.stored.task_progress.task_id, 'first');
+    env.progress(2);
+    assert.equal(env.stored.task_progress.task_id, 'second');
+    env.progress(99);
+    assert.equal(env.stored.task_progress.task_id, 'second');
+    env.replies.get(2)({ success: true, text: 'second answer' });
+    await second;
+    assert.equal(env.activeTasks.size, 1);
+    env.replies.get(1)({ success: true, text: 'first answer' });
+    await first;
+    assert.deepEqual(env.results.map(r => [r.task_id, r.text]), [['second', 'second answer'], ['first', 'first answer']]);
+    assert.equal(env.tabs.size, 1);
+    assert.ok(env.tabs.has(99));
+    assert.ok(env.results.filter(row => row.task_id.startsWith('cleanup-')).every(row => row.success));
+    assert.deepEqual(env.closedWindows, [2, 1]);
+  });
 }
 
 test('polling starts at most four tasks and fills a freed slot', async () => {
@@ -272,7 +302,8 @@ test('only one parallel worker can claim the dedicated analysis conversation', a
   await env.task('analysis', 'context');
   await Promise.all([env.handleTask(batchTask('first')), env.handleTask(batchTask('second'))]);
   assert.equal(env.created(), 2);
-  assert.deepEqual(env.sentTo, [1, 1, 2]);
+  assert.equal(env.sentTo[0], 1);
+  assert.deepEqual(env.sentTo.slice(1).sort(), [1, 2]);
   assert.equal(env.tabs.size, 0);
 });
 
@@ -304,35 +335,33 @@ test('diagnostics inspect assigned tabs and leave unrelated tabs alone', async (
 });
 
 for (const platform of ['chatgpt', 'gemini']) {
-  for (const mode of ['window', 'foreground']) {
-    test(`${platform}/${mode}: four workers retain their conversations across three waves`, async () => {
-      const env = setup({ mode, holdReplies: true });
-      env.tabs.set(99, { id: 99, url: 'https://chatgpt.com/' });
-      for (let wave = 0; wave < 3; wave++) {
-        const jobs = Array.from({length: 4}, (_, i) => env.executeTask({
-          ...batchTask(`wave-${wave}-${i}`, platform), session_id: `worker-${i}`,
-          keep_open: true, reuse_chat: true, shared_prompt: 'Approved rules', batch_prompt: `wave-${wave}-${i}`
-        }));
-        await flush();
-        assert.equal(env.created(), 4);
-        assert.equal(env.activeTasks.size, 4);
-        // Finish out of order. Each subsequent wave must use these same tabs.
-        for (const id of [4, 2, 1, 3]) env.replies.get(id)({ success: true, text: 'answer' });
-        await Promise.all(jobs);
-        assert.equal(env.tabs.size, 5);
-      }
-      assert.equal(env.freshChats.length, 4);
-      assert.equal(env.sentTo.length, 12);
-      assert.ok(env.sentMessages.every(message => message.shared_prompt === 'Approved rules'));
-      assert.ok(env.sentMessages.every(message => typeof message.batch_prompt === 'string'));
-      assert.equal(env.closedWindows.length + env.closedTabs.length, 0);
-      for (let i = 0; i < 4; i++) await env.executeTask({
-        id: `cleanup-${i}`, type: 'cleanup_session', session_id: `worker-${i}`, close_owned: true
-      });
-      assert.equal(env.tabs.size, 1);
-      assert.ok(env.tabs.has(99));
+  test(`${platform}: four workers retain their conversations across three waves`, async () => {
+    const env = setup({ holdReplies: true });
+    env.tabs.set(99, { id: 99, url: 'https://chatgpt.com/' });
+    for (let wave = 0; wave < 3; wave++) {
+      const jobs = Array.from({length: 4}, (_, i) => env.executeTask({
+        ...batchTask(`wave-${wave}-${i}`, platform), session_id: `worker-${i}`,
+        keep_open: true, reuse_chat: true, shared_prompt: 'Approved rules', batch_prompt: `wave-${wave}-${i}`
+      }));
+      await flush();
+      assert.equal(env.created(), 4);
+      assert.equal(env.activeTasks.size, 4);
+      // Finish out of order. Each subsequent wave must use these same tabs.
+      for (const id of [4, 2, 1, 3]) env.replies.get(id)({ success: true, text: 'answer' });
+      await Promise.all(jobs);
+      assert.equal(env.tabs.size, 5);
+    }
+    assert.equal(env.freshChats.length, 4);
+    assert.equal(env.sentTo.length, 12);
+    assert.ok(env.sentMessages.every(message => message.shared_prompt === 'Approved rules'));
+    assert.ok(env.sentMessages.every(message => typeof message.batch_prompt === 'string'));
+    assert.equal(env.closedWindows.length + env.closedTabs.length, 0);
+    for (let i = 0; i < 4; i++) await env.executeTask({
+      id: `cleanup-${i}`, type: 'cleanup_session', session_id: `worker-${i}`, close_owned: true
     });
-  }
+    assert.equal(env.tabs.size, 1);
+    assert.ok(env.tabs.has(99));
+  });
 }
 
 test('a failed fresh-chat verification never sends the batch into old history', async () => {
@@ -389,15 +418,98 @@ for (const platform of ['chatgpt', 'gemini']) {
   });
 }
 
-for (const mode of ['window', 'foreground']) {
-  test(`chatgpt/${mode}: a continuation does not navigate away from the assigned conversation URL`, async () => {
-    const env = setup({ mode });
-    const task = { ...batchTask('first'), session_id: 'worker-one',
-      keep_open: true, reuse_chat: true, shared_prompt: 'Rules', batch_prompt: 'Batch' };
-    await env.executeTask(task);
-    env.tabs.get(1).url = 'https://chatgpt.com/c/current-conversation';
-    await env.executeTask({ ...task, id: 'second' });
-    assert.equal(env.freshChats.length, 1);
-    assert.equal(env.updatedTabs.filter(update => update.changes.url).length, 0);
+test('chatgpt: a continuation does not navigate away from the assigned conversation URL', async () => {
+  const env = setup();
+  const task = { ...batchTask('first'), session_id: 'worker-one',
+    keep_open: true, reuse_chat: true, shared_prompt: 'Rules', batch_prompt: 'Batch' };
+  await env.executeTask(task);
+  env.tabs.get(1).url = 'https://chatgpt.com/c/current-conversation';
+  await env.executeTask({ ...task, id: 'second' });
+  assert.equal(env.freshChats.length, 1);
+  assert.equal(env.updatedTabs.filter(update => update.changes.url).length, 0);
+});
+
+test('dedicated window opens with focused:true and subsequent reuse does not steal focus', async () => {
+  const env = setup();
+  const task = { ...batchTask('first'), session_id: 'worker-focus',
+    keep_open: true, reuse_chat: true, shared_prompt: 'Rules', batch_prompt: 'Batch 1' };
+  await env.executeTask(task);
+  assert.equal(env.createdWindowOptions.length, 1);
+  assert.equal(env.createdWindowOptions[0].focused, true);
+  assert.equal(env.createdWindowOptions[0].type, 'popup');
+  assert.ok(env.windowUpdates.some(u => u.id === 1 && u.changes.focused === true));
+  const updatesBeforeReuse = env.windowUpdates.length;
+  await env.executeTask({ ...task, id: 'second', batch_prompt: 'Batch 2' });
+  assert.equal(env.createdWindowOptions.length, 1);
+  assert.equal(env.windowUpdates.slice(updatesBeforeReuse).some(u => u.changes.focused === true), false, 'reuse must not pass focused:true');
+});
+
+test('reusing a minimized session window restores state:normal without stealing focus', async () => {
+  const env = setup();
+  const task = { ...batchTask('first'), session_id: 'worker-min',
+    keep_open: true, reuse_chat: true, shared_prompt: 'Rules', batch_prompt: 'Batch 1' };
+  await env.executeTask(task);
+  const updatesBeforeReuse = env.windowUpdates.length;
+  env.windowStates.set(1, 'minimized');
+  await env.executeTask({ ...task, id: 'second', batch_prompt: 'Batch 2' });
+  assert.deepEqual(env.windowUpdates.slice(updatesBeforeReuse), [{ id: 1, changes: { state: 'normal' } }]);
+  assert.equal(env.windowStates.get(1), 'normal');
+});
+
+test('GET_BRIDGE_STATE wakes polling and returns bridge status and active windows', async () => {
+  const env = setup({ holdReplies: true, extensionConnected: true });
+  const running = env.executeTask({ ...batchTask('first'), session_id: 'worker-bridge', keep_open: true });
+  await flush();
+  const state = await env.sendRuntimeMessage({ action: 'GET_BRIDGE_STATE' });
+  assert.deepEqual(state, {
+    serverReachable: true,
+    extensionConnected: true,
+    activeTaskCount: 1,
+    activeWindowIds: [1]
   });
-}
+  env.replies.get(1)({ success: true, text: 'done' });
+  await running;
+});
+
+test('FOCUS_ACTIVE_WINDOWS focuses and un-minimizes active session windows', async () => {
+  const env = setup({ holdReplies: true });
+  const running = env.executeTask({ ...batchTask('first'), session_id: 'worker-focus-cmd', keep_open: true });
+  await flush();
+  const updatesBeforeFocus = env.windowUpdates.length;
+  env.windowStates.set(1, 'minimized');
+  const res = await env.sendRuntimeMessage({ action: 'FOCUS_ACTIVE_WINDOWS' });
+  assert.deepEqual(res, { ok: true, focusedCount: 1 });
+  assert.deepEqual(env.windowUpdates.slice(updatesBeforeFocus), [{ id: 1, changes: { state: 'normal', focused: true } }]);
+  assert.equal(env.windowStates.get(1), 'normal');
+  env.replies.get(1)({ success: true, text: 'done' });
+  await running;
+});
+
+test('parallel isolated workers tile across 4 distinct positions and reuse freed slot 0', async () => {
+  const env = setup({ holdReplies: true });
+  const workers = ['w0', 'w1', 'w2', 'w3'].map(id => env.executeTask(batchTask(id)));
+  await flush();
+  assert.equal(env.createdWindowOptions.length, 4);
+  const positions = env.createdWindowOptions.map(opt => `${opt.left},${opt.top}`);
+  assert.equal(new Set(positions).size, 4, `expected 4 distinct coordinates, got ${positions.join(' | ')}`);
+  for (const opt of env.createdWindowOptions) {
+    assert.ok(opt.left >= 0 && opt.top >= 0, `expected non-negative coords, got ${opt.left},${opt.top}`);
+    assert.ok(opt.width >= 500 && opt.height >= 500, `expected valid size, got ${opt.width}x${opt.height}`);
+  }
+  for (const id of [1, 2, 3, 4]) {
+    env.replies.get(id)({ success: true, text: `done-${id}` });
+  }
+  await Promise.all(workers);
+  await flush();
+
+  const fifth = env.executeTask(batchTask('w4'));
+  await flush();
+  assert.equal(env.createdWindowOptions.length, 5);
+  assert.equal(
+    `${env.createdWindowOptions[4].left},${env.createdWindowOptions[4].top}`,
+    positions[0],
+    '5th worker after freeing all slots should reuse slot 0 position'
+  );
+  env.replies.get(5)({ success: true, text: 'done-5' });
+  await fifth;
+});

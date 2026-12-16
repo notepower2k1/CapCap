@@ -95,6 +95,44 @@ def group_id(layer):
     return (meta.get(ORIGINAL) or {}).get("id") or "legacy"
 
 
+def propagate_group_geometry(track, source_layer, *, x=None, y=None, width=None, height=None) -> bool:
+    """Copy geometry changes from one member to all unlocked layers in the same follow group."""
+    key = group_id(source_layer)
+    if not key or track is None or getattr(track, "locked", False):
+        return False
+    changed = False
+    for member in getattr(track, "layers", ()):
+        if member is source_layer or group_id(member) != key or getattr(member, "locked", False):
+            continue
+        if x is not None:
+            member.position_x = x
+        if y is not None:
+            member.position_y = y
+        if width is not None:
+            member.width = width
+        if height is not None:
+            member.height = height
+        changed = True
+    return changed
+
+
+def propagate_group_style(track, source_layer) -> bool:
+    """Copy blur style changes from one member to all unlocked layers in the same follow group."""
+    key = group_id(source_layer)
+    if not key or track is None or getattr(track, "locked", False):
+        return False
+    changed = False
+    for member in getattr(track, "layers", ()):
+        if member is source_layer or group_id(member) != key or getattr(member, "locked", False):
+            continue
+        member.blur_strength = source_layer.blur_strength
+        member.blur_opacity = source_layer.blur_opacity
+        member.pixelate = source_layer.pixelate
+        member.pixelate_size = source_layer.pixelate_size
+        changed = True
+    return changed
+
+
 def replace_group(track, selected, windows=None, *, restore=False):
     """Replace just one region in its original stack position."""
     key = group_id(selected)

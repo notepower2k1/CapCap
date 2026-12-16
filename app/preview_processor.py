@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import tempfile
 
 from audio_output import audio_encoding_args
 from runtime_paths import bin_path, subprocess_text_kwargs
@@ -10,7 +11,11 @@ from video_filter_chain import build_video_filter_chain, normalize_video_filter_
 from h264_encoding import (
     ENCODER_CACHE as _FFMPEG_ENCODER_CACHE, supports_encoder as _ffmpeg_supports_encoder,
     quality_levels as _resolve_quality_levels, preferred_args, cpu_fallback_command,
+    strip_hwaccel_args,
 )
+
+CHUNKED_TIMEWARP_PARTS_THRESHOLD = 24
+CHUNKED_TIMEWARP_CHUNK_SIZE = 20
 
 
 def _ffmpeg_path():
@@ -51,13 +56,15 @@ def _run_ffmpeg_with_h264_fallback(
         _run_ffmpeg_command_with_progress(cmd, total_duration=total_duration, on_progress=on_progress)
     except subprocess.CalledProcessError as exc:
         encoder_name = encoder_args[1] if len(encoder_args) > 1 else ""
-        if encoder_name == "libx264":
+        has_hwaccel = "-hwaccel" in base_cmd
+        if encoder_name == "libx264" and not has_hwaccel:
             raise RuntimeError(exc.stderr or exc.output or error_message) from exc
         print(f"[FFmpeg] {encoder_name} failed; retrying on CPU: {exc.stderr or exc.output or error_message}")
         if callable(on_progress):
             on_progress(0, "GPU encoding failed; retrying on CPU...")
+        clean_base = strip_hwaccel_args(base_cmd)
         fallback_cmd = [
-            *base_cmd,
+            *clean_base,
             "-c:v",
             "libx264",
             "-preset",
@@ -181,52 +188,175 @@ def apply_timewarp_to_video_clip(
 
     from app.services.time_warp_service import TimeWarpService
     audio_arg = "0:a" if include_audio else None
-    warp_res = TimeWarpService.build_ffmpeg_freeze_filtergraph(
-        "0:v", warps, media_duration, fps=fps, audio_stream=audio_arg
-    )
-    if audio_arg:
-        filter_str, v_pad, a_pad = warp_res
-    else:
-        filter_str, v_pad = warp_res
-        a_pad = None
-
-    if not filter_str:
+    parts = TimeWarpService.build_video_parts(media_duration, warps)
+    if not parts:
         if input_video_path != output_video_path:
             shutil.copyfile(input_video_path, output_video_path)
         return output_video_path
 
     os.makedirs(os.path.dirname(output_video_path) or ".", exist_ok=True)
-    base_cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-hwaccel",
-        "auto",
-        "-filter_threads",
-        "0",
-        "-filter_complex_threads",
-        "0",
-        "-i",
-        input_video_path,
-        "-filter_complex",
-        filter_str,
-        "-map",
-        f"[{v_pad.strip('[]')}]",
-    ]
-    if a_pad:
-        base_cmd += ["-map", f"[{a_pad.strip('[]')}]", "-c:a", "aac", "-b:a", "192k"]
-    else:
-        base_cmd += ["-an"]
 
-    _run_ffmpeg_with_h264_fallback(
-        ffmpeg,
-        base_cmd,
-        output_video_path,
-        fast=True,
-        error_message="FFmpeg apply timewarp to clip failed.",
-    )
+    if len(parts) <= CHUNKED_TIMEWARP_PARTS_THRESHOLD:
+        warp_res = TimeWarpService.build_ffmpeg_timewarp_parts_filtergraph(
+            "0:v", parts, media_duration, fps=fps, audio_stream=audio_arg
+        )
+        if audio_arg:
+            filter_str, v_pad, a_pad = warp_res
+        else:
+            filter_str, v_pad = warp_res
+            a_pad = None
+
+        if not filter_str:
+            if input_video_path != output_video_path:
+                shutil.copyfile(input_video_path, output_video_path)
+            return output_video_path
+
+        base_cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-hwaccel",
+            "auto",
+            "-filter_threads",
+            "0",
+            "-filter_complex_threads",
+            "0",
+            "-i",
+            input_video_path,
+            "-filter_complex",
+            filter_str,
+            "-map",
+            f"[{v_pad.strip('[]')}]",
+        ]
+        if a_pad:
+            base_cmd += ["-map", f"[{a_pad.strip('[]')}]", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            base_cmd += ["-an"]
+
+        _run_ffmpeg_with_h264_fallback(
+            ffmpeg,
+            base_cmd,
+            output_video_path,
+            fast=True,
+            error_message="FFmpeg apply timewarp to clip failed.",
+        )
+        return output_video_path
+
+    rate = max(1.0, float(fps or 30.0))
+    frame_window = 1.0 / rate
+    temp_parent = os.path.dirname(os.path.abspath(output_video_path)) or None
+    with tempfile.TemporaryDirectory(prefix="capcap-tw-chunks-", dir=temp_parent) as temp_dir:
+        chunk_files = []
+        for chunk_idx, offset in enumerate(range(0, len(parts), CHUNKED_TIMEWARP_CHUNK_SIZE)):
+            chunk_parts = parts[offset:offset + CHUNKED_TIMEWARP_CHUNK_SIZE]
+            try:
+                warp_res = TimeWarpService.build_ffmpeg_timewarp_parts_filtergraph(
+                    "0:v", chunk_parts, media_duration, fps=fps, audio_stream=audio_arg
+                )
+            except ValueError:
+                all_zero_frames = all(
+                    (round((float(p[1]) + float(p[2])) * rate) - round(float(p[1]) * rate)) <= 0
+                    for p in chunk_parts
+                )
+                if all_zero_frames:
+                    continue
+                raise
+
+            if audio_arg:
+                filter_str, v_pad, a_pad = warp_res
+            else:
+                filter_str, v_pad = warp_res
+                a_pad = None
+            if not filter_str:
+                continue
+
+            src_starts = [
+                max(0.0, min(float(p[0]), max(0.0, float(media_duration) - frame_window)))
+                for p in chunk_parts
+            ]
+            src_ends = [
+                float(p[0]) if bool(p[4]) else (float(p[0]) + float(p[2]) * float(p[3]))
+                for p in chunk_parts
+            ]
+            chunk_min_src = min(src_starts)
+            chunk_max_src = max([chunk_min_src + frame_window, *src_ends])
+            seek_s = max(0.0, chunk_min_src - 3.0)
+            read_dur = max(2.0, (chunk_max_src - seek_s) + 5.0)
+
+            chunk_path = os.path.join(temp_dir, f"chunk_{chunk_idx:03d}.mkv")
+            base_cmd = [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-hwaccel",
+                "auto",
+                "-filter_threads",
+                "4",
+                "-filter_complex_threads",
+                "4",
+                "-ss",
+                f"{seek_s:.6f}",
+                "-copyts",
+                "-t",
+                f"{read_dur:.6f}",
+                "-i",
+                input_video_path,
+                "-filter_complex",
+                filter_str,
+                "-map",
+                f"[{v_pad.strip('[]')}]",
+            ]
+            if a_pad:
+                base_cmd += ["-map", f"[{a_pad.strip('[]')}]", "-c:a", "aac", "-b:a", "192k"]
+            else:
+                base_cmd += ["-an"]
+
+            _run_ffmpeg_with_h264_fallback(
+                ffmpeg,
+                base_cmd,
+                chunk_path,
+                fast=True,
+                error_message="FFmpeg apply chunked timewarp failed.",
+            )
+            chunk_files.append(chunk_path)
+
+        if not chunk_files:
+            raise ValueError("Fit Voice output is shorter than one frame")
+
+        concat_list_path = os.path.join(temp_dir, "list.ffconcat")
+        with open(concat_list_path, "w", encoding="utf-8") as f:
+            f.write("ffconcat version 1.0\n")
+            for p in chunk_files:
+                escaped = p.replace("\\", "/").replace("'", "'\\''")
+                f.write(f"file '{escaped}'\n")
+
+        concat_cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            concat_list_path,
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            output_video_path,
+        ]
+        try:
+            subprocess.run(concat_cmd, check=True, capture_output=True, **subprocess_text_kwargs())
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(exc.stderr or exc.output or "FFmpeg concat timewarp chunks failed.") from exc
+
     return output_video_path
 
 

@@ -8781,10 +8781,12 @@ class VideoTranslatorGUI(QMainWindow):
         """Push a BlurLayer's per-region style back to the video preview
         + persisted state + B1 timeline regions (so the export matches).
         """
-        from app.layers.follow_subtitles import group_id
+        from app.layers.follow_subtitles import group_id, propagate_group_style
         model = getattr(getattr(self, "timeline", None), "_timeline", None)
         track = next((tr for tr in getattr(model, "tracks", ()) if tr.name == "B1"), None)
         if track and any(group_id(item) for item in track.layers):
+            if not getattr(layer, "locked", False):
+                propagate_group_style(track, layer)
             self._timed_layer_preview_signature = None
             self.refresh_timed_layer_preview()
             self.schedule_timeline_project_persist(blur_state=True)
@@ -13860,7 +13862,7 @@ class VideoTranslatorGUI(QMainWindow):
     def on_preview_blur_region_changed(self):
         if self._preview_is_playing():
             return
-        from app.layers.follow_subtitles import group_id
+        from app.layers.follow_subtitles import group_id, propagate_group_geometry
         model = getattr(getattr(self, "timeline", None), "_timeline", None)
         track = next((tr for tr in getattr(model, "tracks", ()) if tr.name == "B1"), None)
         if track and any(group_id(item) for item in track.layers):
@@ -13884,6 +13886,14 @@ class VideoTranslatorGUI(QMainWindow):
                     if not layer.locked:
                         layer.position_x, layer.position_y = rect["x"], rect["y"]
                         layer.width, layer.height = rect["width"], rect["height"]
+                        propagate_group_geometry(
+                            track,
+                            layer,
+                            x=rect["x"],
+                            y=rect["y"],
+                            width=rect["width"],
+                            height=rect["height"],
+                        )
             else:
                 self._timed_layer_preview_signature = None
                 self.refresh_timed_layer_preview()
@@ -13954,8 +13964,14 @@ class VideoTranslatorGUI(QMainWindow):
         raw_regions = self.video_view.get_blur_region_normalized()
         if raw_regions is None:
             model = getattr(getattr(self, "timeline", None), "_timeline", None)
-            if not any(follow_payload(l) for tr in getattr(model, "tracks", ())
-                       if tr.name == "B1" for l in tr.layers):
+            blur_layers = [
+                l for tr in getattr(model, "tracks", ())
+                if tr.name == "B1" for l in tr.layers
+            ]
+            has_inactive_timed = bool(blur_layers) and not any(
+                self._layer_is_active_at_preview_time(l) for l in blur_layers
+            )
+            if not (any(follow_payload(l) for l in blur_layers) or has_inactive_timed):
                 return []
             raw_regions = []
         if isinstance(raw_regions, dict):

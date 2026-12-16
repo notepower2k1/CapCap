@@ -6,6 +6,20 @@ from runtime_paths import subprocess_text_kwargs
 
 ENCODER_CACHE = {}
 HARDWARE_ENCODERS = ("h264_nvenc", "h264_qsv", "h264_amf")
+_HWACCEL_VALUE_FLAGS = {"-hwaccel", "-hwaccel_output_format", "-hwaccel_device"}
+
+
+def strip_hwaccel_args(command):
+    """Strip hardware-acceleration flags and their values from an FFmpeg command."""
+    result = []
+    position = 0
+    while position < len(command):
+        if command[position] in _HWACCEL_VALUE_FLAGS and position + 1 < len(command):
+            position += 2
+        else:
+            result.append(command[position])
+            position += 1
+    return result
 
 
 def quality_levels(video_quality="medium"):
@@ -59,6 +73,7 @@ def preferred_args(ffmpeg, *, fast=False, video_quality="medium", probe=supports
 
 
 def cpu_fallback_command(command, *, fast=False, video_quality="medium"):
+    command = strip_hwaccel_args(command)
     index = command.index("-c:v")
     result = list(command[:index])
     # Remove encoder-specific options rather than renaming the codec: QSV/AMF

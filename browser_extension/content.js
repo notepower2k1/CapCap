@@ -16,6 +16,51 @@
   // Page-local state deliberately disappears on reload/navigation. A desktop
   // session ID alone is not proof that the web conversation still has its rules.
   let translationMemory = null;
+  const CAPCAP_BANNER_ID = "capcap-bridge-translation-note";
+  let bannerDismissed = false;
+
+  function showCapCapBanner() {
+    try {
+      if (bannerDismissed || typeof document === "undefined" || !document || !document.documentElement) {
+        return;
+      }
+      if (document.getElementById(CAPCAP_BANNER_ID)) {
+        return;
+      }
+      const host = document.createElement("div");
+      host.id = CAPCAP_BANNER_ID;
+      host.setAttribute("aria-hidden", "true");
+      host.style.cssText = "position: fixed; top: 10px; right: 14px; z-index: 2147483647; max-width: 360px; pointer-events: auto;";
+
+      const root = host.attachShadow ? host.attachShadow({ mode: "open" }) : host;
+      const card = document.createElement("div");
+      card.style.cssText = 'background: rgba(11, 15, 25, 0.94); color: #f1f5f9; border: 1px solid #38bdf8; border-radius: 10px; padding: 8px 10px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); display: flex; align-items: flex-start; gap: 8px; font: 500 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;';
+
+      const textSpan = document.createElement("span");
+      textSpan.textContent = "⚡ CapCap đang dịch — Giữ cửa sổ này hiển thị (không thu nhỏ hoặc che kín hoàn toàn) để dịch nhanh và ổn định nhất.";
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.textContent = "×";
+      closeBtn.setAttribute("aria-label", "Đóng thông báo");
+      closeBtn.style.cssText = "background: transparent; border: none; color: #94a3b8; cursor: pointer; font-size: 16px; line-height: 1; padding: 0 2px; flex-shrink: 0;";
+      closeBtn.addEventListener("click", () => {
+        bannerDismissed = true;
+        host.remove();
+      });
+
+      card.appendChild(textSpan);
+      card.appendChild(closeBtn);
+      root.appendChild(card);
+      document.documentElement.appendChild(host);
+    } catch (_) {}
+  }
+
+  function hideCapCapBanner() {
+    try {
+      document.getElementById(CAPCAP_BANNER_ID)?.remove();
+    } catch (_) {}
+  }
 
   // Helper: Report progress back to background service for popup/debugging visibility
   function reportProgress(phase, details = {}) {
@@ -918,6 +963,7 @@
       abortRequested = false;
       translationMemory = null;
       completedReply = null;
+      showCapCapBanner();
       (async () => {
         try {
           await startFreshChat(request.platform, request.temporary_chat !== false);
@@ -933,6 +979,7 @@
     if (request.action === "CAPCAP_ABORT") {
       abortRequested = true;
       translationMemory = null;
+      hideCapCapBanner();
       sendResponse({ ok: true });
       return false;
     }
@@ -945,6 +992,7 @@
     if (request.action === "CAPCAP_CLEANUP_CHAT") {
       translationMemory = null;
       completedReply = null;
+      hideCapCapBanner();
       (async () => {
         try {
           if (window.location.hostname.includes("gemini.google.com")) {
@@ -961,6 +1009,7 @@
     if (request.action === "CAPCAP_TRANSLATE") {
       abortRequested = false;
       completedReply = null;
+      showCapCapBanner();
       const reuseEnabled = request.reuse_chat && typeof request.shared_prompt === 'string' &&
         typeof request.batch_prompt === 'string' && !!request.session_id;
       const continuing = reuseEnabled && canContinueTranslation(request);
