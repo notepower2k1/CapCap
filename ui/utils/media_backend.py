@@ -250,6 +250,9 @@ class QtMediaPlayerBackend(QObject):
     stateChanged = Signal(int)  # QMediaPlayer.PlaybackState
     mediaReady = Signal()
 
+    _POLL_INTERVAL_PLAYING_MS = 50
+    _POLL_INTERVAL_PAUSED_MS = 250
+
     def __init__(self, video_view):
         super().__init__(video_view)
         from widgets import VideoView
@@ -494,6 +497,9 @@ class MpvMediaPlayerBackend(QObject):
     stateChanged = Signal(int)  # QMediaPlayer.PlaybackState
     mediaReady = Signal()
 
+    _POLL_INTERVAL_PLAYING_MS = 50
+    _POLL_INTERVAL_PAUSED_MS = 250
+
     @Slot()
     def _emit_media_ready(self):
         self.mediaReady.emit()
@@ -664,6 +670,7 @@ class MpvMediaPlayerBackend(QObject):
         self._native_audio_active = False
         self._native_audio_initializing = False
         self._last_tracks_snapshot = None
+        self._last_play_mono = 0.0
         native_opt = str(os.environ.get("CAPCAP_NATIVE_AUDIO", "1")).strip().lower()
         if native_opt not in {"0", "false", "no", "off"}:
             try:
@@ -686,7 +693,7 @@ class MpvMediaPlayerBackend(QObject):
 
         # --- Timers ---
         self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(50)
+        self._poll_timer.setInterval(self._POLL_INTERVAL_PAUSED_MS)
         self._poll_timer.timeout.connect(self._poll_state)
         self._poll_timer.start()
 
@@ -694,6 +701,14 @@ class MpvMediaPlayerBackend(QObject):
         self._sync_timer.setInterval(500)
         self._sync_timer.timeout.connect(self._sync_audio_to_video)
         self._sync_timer.start()
+
+    def _set_poll_interval(self, playing: bool) -> None:
+        timer = getattr(self, "_poll_timer", None)
+        if timer is None:
+            return
+        target = self._POLL_INTERVAL_PLAYING_MS if playing else self._POLL_INTERVAL_PAUSED_MS
+        if timer.interval() != target:
+            timer.setInterval(target)
 
     def _read_property(self, primary_name, fallback_name=None, default=None):
         names = [primary_name]
@@ -842,7 +857,7 @@ class MpvMediaPlayerBackend(QObject):
             if time_pos is not None:
                 next_position = int(float(time_pos) * 1000)
                 self._update_video_speed_for_time_warps(float(time_pos))
-                if not (self._native_audio_active and self._state == QMediaPlayer.PlayingState):
+                if not self._native_audio_active:
                     if next_position != self._position_ms:
                         self._position_ms = next_position
                         self.positionChanged.emit(next_position)
@@ -866,6 +881,10 @@ class MpvMediaPlayerBackend(QObject):
         next_state = QMediaPlayer.PausedState if pause else QMediaPlayer.PlayingState
         prev_state = self._state
         self._state = next_state
+        if next_state != prev_state:
+            set_poll = getattr(self, "_set_poll_interval", None)
+            if callable(set_poll):
+                set_poll(next_state == QMediaPlayer.PlayingState)
         # Surface EOF per the end-file event handler as well, but the
         # poller also catches the transition here as a safety net. We
         # only emit when we were actively Playing and mpv now reports
@@ -913,6 +932,7 @@ class MpvMediaPlayerBackend(QObject):
         self._position_ms = 0
         self._duration_ms = 0
         self._state = QMediaPlayer.PausedState
+        self._set_poll_interval(False)
         self._player.pause = True
         self._player.command("loadfile", source_path, "replace")
         self._last_tracks_snapshot = None
@@ -953,11 +973,32 @@ class MpvMediaPlayerBackend(QObject):
         if not self._source_path:
             return
         self._video_frozen = False
+        self._last_play_mono = time.monotonic()
         self._update_video_speed_for_time_warps(self._position_ms / 1000.0)
-        self._player.pause = False
         if self._native_audio_active and self._native_audio_engine is not None:
+            warps = getattr(self, "_video_time_warps", [])
+            is_warped = getattr(self, "_is_warped_preview", lambda: False)()
+            if warps and not is_warped:
+                expected_tl_ms = int(round(TimeWarpService.media_to_timeline_time(self._position_ms / 1000.0, _playback_warp_plan(self)) * 1000.0))
+            else:
+                expected_tl_ms = int(self._position_ms)
+            a_pos = self._native_audio_engine.timeline_position_ms()
+            if abs(int(a_pos) - expected_tl_ms) > 30:
+                self._native_audio_engine.seek(expected_tl_ms)
+            try:
+                v_time = self._player.time_pos
+            except Exception:
+                v_time = None
+            if v_time is not None and abs(int(float(v_time) * 1000) - int(self._position_ms)) > 40:
+                self._last_seek_mono = time.monotonic()
+                try:
+                    self._player.command("seek", max(0.0, self._position_ms / 1000.0), "absolute", "exact")
+                except Exception:
+                    pass
             self._native_audio_engine.play()
+            self._player.pause = False
         else:
+            self._player.pause = False
             if self._original_loaded_path:
                 try:
                     self._original_player.play()
@@ -969,16 +1010,32 @@ class MpvMediaPlayerBackend(QObject):
                 except Exception:
                     pass
         self._state = QMediaPlayer.PlayingState
+        set_poll = getattr(self, "_set_poll_interval", None)
+        if callable(set_poll):
+            set_poll(True)
         try:
             self.stateChanged.emit(int(self._state.value))
         except Exception:
             pass
 
     def pause(self):
+        was_playing = (getattr(self, "_state", None) == QMediaPlayer.PlayingState)
         self._video_frozen = False
         self._player.pause = True
         if self._native_audio_active and self._native_audio_engine is not None:
             self._native_audio_engine.pause()
+            if was_playing and getattr(self, "_source_path", ""):
+                target_media_ms = max(0, int(getattr(self, "_position_ms", 0) or 0))
+                try:
+                    v_time = self._player.time_pos
+                except Exception:
+                    v_time = None
+                if v_time is not None and abs(int(float(v_time) * 1000) - target_media_ms) > 40:
+                    self._last_seek_mono = time.monotonic()
+                    try:
+                        self._player.command("seek", target_media_ms / 1000.0, "absolute", "exact")
+                    except Exception:
+                        pass
         else:
             if self._original_loaded_path:
                 try:
@@ -991,6 +1048,9 @@ class MpvMediaPlayerBackend(QObject):
                 except Exception:
                     pass
         self._state = QMediaPlayer.PausedState
+        set_poll = getattr(self, "_set_poll_interval", None)
+        if callable(set_poll):
+            set_poll(False)
         try:
             self.stateChanged.emit(int(self._state.value))
         except Exception:
@@ -1026,6 +1086,7 @@ class MpvMediaPlayerBackend(QObject):
             pass
         self._position_ms = 0
         self._state = QMediaPlayer.StoppedState
+        self._set_poll_interval(False)
         self.positionChanged.emit(0)
         try:
             self.stateChanged.emit(int(self._state.value))
@@ -1788,6 +1849,8 @@ class MpvMediaPlayerBackend(QObject):
         if getattr(self, "_video_frozen", False):
             return
         if (time.monotonic() - getattr(self, "_last_seek_mono", 0.0)) < 0.25:
+            return
+        if (time.monotonic() - getattr(self, "_last_play_mono", 0.0)) < 0.60:
             return
 
         # When video is paused and native audio is active, skip sync unless

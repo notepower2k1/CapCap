@@ -178,11 +178,12 @@ class _PreviewAudioWorker(QObject):
 
             self._output_format = fmt
             self._sink = QAudioSink(device, fmt, self)
-            # Use ~200ms output buffer to prevent underruns on Windows while keeping instant pause/seek response
+            # Use ~80ms output buffer: enough headroom against Windows WASAPI jitter
+            # while cutting play-start latency and playhead lag.
             bytes_per_sample = 4 if self._sink_is_float else 2
             bytes_per_frame = bytes_per_sample * self._sink_channels
-            buffer_target = int(self._sink_sr * bytes_per_frame * 0.20)
-            self._sink.setBufferSize(max(buffer_target, 16384))
+            buffer_target = int(self._sink_sr * bytes_per_frame * 0.08)
+            self._sink.setBufferSize(max(buffer_target, 8192))
 
             # Match internal processing sample rate to sink native rate to avoid lossy downsampling/upsampling
             self.internal_sr = self._sink_sr
@@ -267,6 +268,7 @@ class _PreviewAudioWorker(QObject):
             del self._readers[p]
 
         # Ensure all active tracks have open readers
+        opened_new_reader = False
         for p in needed_paths:
             try:
                 file_stat = os.stat(p)
@@ -278,6 +280,7 @@ class _PreviewAudioWorker(QObject):
                     del self._readers[p]
                 if p not in self._readers:
                     self._readers[p] = AudioReader(p, sample_rate=self.internal_sr)
+                    opened_new_reader = True
             except Exception as exc:
                 print(f"[AudioReader] ERROR opening {p}: {exc}", file=__import__('sys').stderr, flush=True)
                 self.errorOccurred.emit(f"Failed to open AudioReader for {p}: {exc}")
@@ -285,6 +288,13 @@ class _PreviewAudioWorker(QObject):
         self._tracks = new_tracks
         self._max_end_ms = max((int(t.get("end_ms", 0) or 0) for t in new_tracks), default=0)
         self._generation_id += 1
+        if opened_new_reader and not self._is_playing and self._tracks:
+            try:
+                base_sample = max(0, int(self._media_read_sample))
+                self._read_mixed_block(base_sample)
+                self._read_mixed_block(base_sample + self.block_size)
+            except Exception:
+                pass
 
     @Slot(str, float, bool)
     def set_track_gain(self, track_id: str, gain: float, muted: bool) -> None:
@@ -326,6 +336,8 @@ class _PreviewAudioWorker(QObject):
             if self._timer and not self._timer.isActive():
                 self._timer.start()
             self.stateChanged.emit(1)
+            if self._sink is not None and self._io_device is not None and self._tracks:
+                self._on_timer_tick()
 
     @Slot()
     def pause(self) -> None:
@@ -562,8 +574,8 @@ class _PreviewAudioWorker(QObject):
         out_bytes_per_block = out_samples_per_block * bytes_per_frame
 
         is_real_sink = isinstance(self._sink, QAudioSink)
-        target_buffer_bytes = int(self._sink_sr * bytes_per_frame * 0.20) if is_real_sink else 0
-        max_blocks_per_tick = 12 if is_real_sink else 1
+        target_buffer_bytes = int(self._sink_sr * bytes_per_frame * 0.08) if is_real_sink else 0
+        max_blocks_per_tick = 8 if is_real_sink else 1
 
         blocks_written = 0
         while blocks_written < max_blocks_per_tick and self._is_playing:

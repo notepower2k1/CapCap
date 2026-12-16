@@ -114,6 +114,7 @@ class EditorTimeline(QGraphicsView):
         # The latter three let playback paint only cues that can intersect
         # the viewport instead of walking a whole long TS1 track per repaint.
         self._overlap_layout_cache: dict[str, tuple[dict[str, int], int, list, list[float], list[float]]] = {}
+        self._track_viewport_index_cache: dict[str, tuple[list, list[float], list[float]]] = {}
         # Preserve subtitle row assignments by layer identity across model
         # refreshes.  This prevents inserting an earlier cue from reflowing
         # every existing cue to different rows.
@@ -196,6 +197,7 @@ class EditorTimeline(QGraphicsView):
         self._timeline_hidden_track_ids.clear()
         self._segment_indices.clear()
         self._overlap_layout_cache.clear()
+        self._track_viewport_index_cache.clear()
         self._overlap_row_assignments.clear()
         self._waveform_samples = []
         self._waveform_duration_s = 0.0
@@ -298,6 +300,7 @@ class EditorTimeline(QGraphicsView):
             self._init_default_tracks()
 
         self._overlap_layout_cache.clear()
+        self._track_viewport_index_cache.clear()
         self._last_active_request = None
         # Preserve existing row assignments rather than clearing all of them,
         # so user-assigned rows are not reset when segments are refreshed.
@@ -1086,10 +1089,12 @@ class EditorTimeline(QGraphicsView):
         self._invalidate_viewport_cache()
         if changed_tracks is None:
             self._overlap_layout_cache.clear()
+            self._track_viewport_index_cache.clear()
             self._overlap_row_assignments.clear()
         else:
             for track_id in changed_tracks:
                 self._overlap_layout_cache.pop(track_id, None)
+                self._track_viewport_index_cache.pop(track_id, None)
                 self._overlap_row_assignments.pop(str(track_id), None)
         tl = self._timeline
         if tl.overlay_order and changed_tracks is None:
@@ -1148,6 +1153,7 @@ class EditorTimeline(QGraphicsView):
         if not self._timeline:
             return
         self._overlap_layout_cache.clear()
+        self._track_viewport_index_cache.clear()
         for track in self._timeline.tracks:
             self._track_heights[track.id] = self._compute_track_height(track)
 
@@ -2007,6 +2013,28 @@ class EditorTimeline(QGraphicsView):
             return []
         return sorted_layers[first:last]
 
+    def _visible_layers_for_non_overlap_track(self, track: Track, scroll_x: int, view_w: int) -> list:
+        """Return visible layers on a non-overlap track intersecting the viewport."""
+        if len(track.layers) <= 32:
+            return [layer for layer in track.layers if layer.visible]
+        cached = self._track_viewport_index_cache.get(track.id)
+        if cached is None:
+            visible_sorted = sorted(
+                (l for l in track.layers if l.visible),
+                key=lambda l: (float(getattr(l, "start", 0.0) or 0.0), float(getattr(l, "end", 0.0) or 0.0)),
+            )
+            sorted_starts = [float(getattr(l, "start", 0.0) or 0.0) for l in visible_sorted]
+            prefix_max_ends: list[float] = []
+            max_end = 0.0
+            for l in visible_sorted:
+                end_t = float(getattr(l, "end", 0.0) or 0.0)
+                if end_t > max_end:
+                    max_end = end_t
+                prefix_max_ends.append(max_end)
+            cached = (visible_sorted, sorted_starts, prefix_max_ends)
+            self._track_viewport_index_cache[track.id] = cached
+        return self._layers_intersecting_viewport(cached[0], cached[1], cached[2], scroll_x, view_w)
+
     def _tick_interval(self) -> int:
         """Calculate optimal major tick interval in seconds based on current zoom level."""
         pps = max(0.001, self.pixels_per_second)
@@ -2074,11 +2102,15 @@ class EditorTimeline(QGraphicsView):
                 row_slots.append((cursor, self.CHILD_TRACK_H))
                 cursor += self.CHILD_TRACK_H
         else:
-            visible_layers = [layer for layer in track.layers if layer.visible]
+            visible_layers = self._visible_layers_for_non_overlap_track(track, scroll_x, view_w)
         pps = max(0.001, self.pixels_per_second)
         if dragged_id and not dragged_only:
             visible_layers = [item for item in visible_layers if item.id != dragged_id]
         visible_count = len(visible_layers)
+        is_voice_track = bool(
+            self._is_subtitle_track(track)
+            or getattr(track, "type", None) in (LayerType.DUB_SUBTITLE, LayerType.SUBTITLE)
+        )
         for i, layer in enumerate(visible_layers):
             x = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
             actual_w = max(1, int(round(layer.duration * pps)))
@@ -2102,9 +2134,12 @@ class EditorTimeline(QGraphicsView):
                 if next_x > x:
                     max_allowed = (next_x - x - 1) if pps < 30.0 else (next_x - x)
                     w = max(1, min(w, max_allowed))
-            overflow_w = 0
-            voice_status = layer_voice_timing_status(layer, self._voice_sync_mode)
-            overflow_w = int(round(voice_status["overflow"] * pps))
+            if is_voice_track:
+                voice_status = layer_voice_timing_status(layer, self._voice_sync_mode)
+                overflow_w = int(round(voice_status["overflow"] * pps))
+            else:
+                voice_status = {"status": "ok", "overflow": 0.0}
+                overflow_w = 0
             # Off-screen bars have no visual effect. Skip row assignment,
             # QPainter path creation, labels, and glyph work for them.
             clip_x = max(x, 0)
@@ -3244,6 +3279,7 @@ class EditorTimeline(QGraphicsView):
                     self.segmentTimingEditStarted.emit(idx, drag["start_time"], drag["end_time"])
                     # The segment callback updates TS1 together with linked blur.
                     self._overlap_layout_cache.pop(track.id, None)
+                    self._track_viewport_index_cache.pop(track.id, None)
                 else:
                     self.redraw_track(track)
                 self.layerTimingChanged.emit(lid, start, end)
@@ -3347,6 +3383,7 @@ class EditorTimeline(QGraphicsView):
 
                 if row_changed:
                     self._overlap_layout_cache.pop(track.id, None)
+                    self._track_viewport_index_cache.pop(track.id, None)
                     new_row = getattr(layer, "row_index", 0)
                     prev_end, next_start = self._compute_row_neighbor_bounds(track, layer, new_row)
                     drag["bounds_row"] = new_row
@@ -3390,6 +3427,7 @@ class EditorTimeline(QGraphicsView):
                                     break
                         else:
                             self._overlap_layout_cache.pop(track.id, None)
+                            self._track_viewport_index_cache.pop(track.id, None)
                 self.viewport().update()
             event.accept()
             return

@@ -1209,6 +1209,154 @@ class TestPreviewTransport(unittest.TestCase):
         self.assertEqual(res_2, [2])
         self.assertEqual(VideoTranslatorGUI._find_active_segment_index(gui, 4500, segments), 2)
 
+    def test_poll_state_paused_native_audio_does_not_jump_to_mpv_time_pos(self):
+        """Verify _poll_state leaves _position_ms intact and does not emit positionChanged while paused with native audio."""
+        from PySide6.QtMultimedia import QMediaPlayer
+        from ui.utils.media_backend import MpvMediaPlayerBackend
+
+        backend = MpvMediaPlayerBackend.__new__(MpvMediaPlayerBackend)
+        backend._source_path = "video.mp4"
+        backend._video_frozen = False
+        backend._native_audio_active = True
+        backend._state = QMediaPlayer.PausedState
+        backend._position_ms = 5000
+        backend._duration_ms = 10000
+        backend._last_seek_mono = 0.0
+        backend._update_video_speed_for_time_warps = lambda t: None
+        backend.positionChanged = MagicMock()
+        backend.durationChanged = MagicMock()
+        backend.stateChanged = MagicMock()
+        backend._read_property = lambda name, fallback=None, default=None: {
+            "time-pos": 5.22,
+            "duration": 10.0,
+            "pause": True,
+            "eof-reached": False,
+            "core-idle": False,
+            "seeking": False,
+        }.get(name, default)
+
+        backend._poll_state()
+        self.assertEqual(backend._position_ms, 5000)
+        backend.positionChanged.emit.assert_not_called()
+
+    def test_pause_aligns_mpv_frame_to_audible_position(self):
+        """Verify pause() pauses MPV and native audio and seeks MPV to the audible position."""
+        from PySide6.QtMultimedia import QMediaPlayer
+        from ui.utils.media_backend import MpvMediaPlayerBackend
+
+        backend = MpvMediaPlayerBackend.__new__(MpvMediaPlayerBackend)
+        backend._native_audio_active = True
+        backend._source_path = "video.mp4"
+        backend._state = QMediaPlayer.PlayingState
+        backend._position_ms = 5000
+        backend._original_loaded_path = ""
+        backend._dubbed_loaded_path = ""
+        backend._player = MagicMock()
+        backend._player.time_pos = 5.22
+        backend._native_audio_engine = MagicMock()
+        backend.stateChanged = MagicMock()
+
+        backend.pause()
+
+        self.assertTrue(backend._player.pause)
+        backend._native_audio_engine.pause.assert_called_once()
+        backend._player.command.assert_called_once_with("seek", 5.0, "absolute", "exact")
+        self.assertEqual(backend._state, QMediaPlayer.PausedState)
+
+    def test_play_aligns_drift_and_grants_sync_grace_window(self):
+        """Verify play() aligns audio/MPV drift, starts audio before unpausing MPV, and suppresses sync during 0.60s grace."""
+        from PySide6.QtMultimedia import QMediaPlayer
+        from ui.utils.media_backend import MpvMediaPlayerBackend
+
+        events = []
+
+        class _FakePlayer:
+            def __init__(self):
+                self.time_pos = 5.22
+                self._pause = True
+                self.speed = 1.0
+                self.command = MagicMock()
+
+            @property
+            def pause(self):
+                return self._pause
+
+            @pause.setter
+            def pause(self, val):
+                self._pause = val
+                events.append(("mpv_pause", val))
+
+        backend = MpvMediaPlayerBackend.__new__(MpvMediaPlayerBackend)
+        backend._native_audio_active = True
+        backend._source_path = "video.mp4"
+        backend._state = QMediaPlayer.PausedState
+        backend._position_ms = 5000
+        backend._video_time_warps = []
+        backend._base_playback_rate = 1.0
+        backend._current_applied_speed = 1.0
+        backend._original_loaded_path = ""
+        backend._dubbed_loaded_path = ""
+        backend.stateChanged = MagicMock()
+        backend._player = _FakePlayer()
+        backend._native_audio_engine = MagicMock()
+        backend._native_audio_engine.timeline_position_ms.return_value = 4800
+        backend._native_audio_engine.play.side_effect = lambda: events.append(("audio_play",))
+
+        backend.play()
+
+        backend._native_audio_engine.seek.assert_called_once_with(5000)
+        backend._player.command.assert_called_once_with("seek", 5.0, "absolute", "exact")
+        self.assertEqual(events, [("audio_play",), ("mpv_pause", False)])
+
+        # Immediate _sync_audio_to_video() with 400ms drift must be suppressed within the 0.60s grace window
+        backend._native_audio_engine.seek.reset_mock()
+        backend._player.time_pos = 5.0
+        backend._native_audio_engine.timeline_position_ms.return_value = 4600
+        backend._sync_audio_to_video()
+        backend._native_audio_engine.seek.assert_not_called()
+
+    def test_preview_audio_set_tracks_prewarms_cache_and_play_pushes_immediately(self):
+        """Verify _PreviewAudioWorker.set_tracks() prewarms _pcm_cache while paused and play() pushes audio immediately."""
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+        from PySide6.QtMultimedia import QAudio
+        from ui.utils.preview_audio import _PreviewAudioWorker
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp.close()
+        wav_path = tmp.name
+
+        try:
+            sf.write(wav_path, np.zeros(3200, dtype=np.float32), 16000)
+            worker = _PreviewAudioWorker(sample_rate=16000, block_size=160)
+            worker._sink_sr = 16000
+            worker._sink_channels = 1
+            worker._sink_is_float = True
+
+            self.assertEqual(len(worker._pcm_cache._cache), 0)
+            worker.set_tracks([{"id": "t1", "path": wav_path, "start": 0.0, "end": 1.0}])
+            self.assertGreater(len(worker._pcm_cache._cache), 0)
+
+            mock_io = MagicMock()
+            mock_io.isOpen.return_value = True
+            mock_io.write.side_effect = lambda data: len(data)
+            mock_sink = MagicMock()
+            mock_sink.bytesFree.return_value = 65536
+            mock_sink.state.return_value = QAudio.ActiveState
+            worker._sink = mock_sink
+            worker._io_device = mock_io
+
+            worker.play()
+            mock_io.write.assert_called()
+            worker.close()
+        finally:
+            if os.path.exists(wav_path):
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

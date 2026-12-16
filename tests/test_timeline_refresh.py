@@ -271,6 +271,66 @@ class TimelineRefreshTests(unittest.TestCase):
             self.assertIn(timeline._timeline.tracks[-1], drawn)
             self.assertNotIn(timeline._timeline.tracks[0], drawn)
 
+    def test_non_overlap_blur_track_uses_viewport_culling_and_skips_voice_timing(self):
+        from app.layers.blur import BlurLayer
+        timeline = self.timeline
+        timeline.resize(800, 300)
+        timeline.pixels_per_second = 100
+        clips = [BlurLayer(start=float(i), end=float(i) + 0.8) for i in range(500)]
+        track = Track(name="B1", type=LayerType.BLUR, layers=clips)
+        timeline._timeline.tracks.append(track)
+        timeline._redraw()
+
+        visible_start = timeline._visible_layers_for_non_overlap_track(track, 0, 800)
+        self.assertGreater(len(visible_start), 0)
+        self.assertLess(len(visible_start), 20)
+        self.assertIn(track.id, timeline._track_viewport_index_cache)
+
+        visible_mid = timeline._visible_layers_for_non_overlap_track(track, 20000, 800)
+        self.assertGreater(len(visible_mid), 0)
+        self.assertLess(len(visible_mid), 20)
+        self.assertTrue(all(195.0 <= layer.start <= 210.0 for layer in visible_mid))
+
+        timeline.redraw_track(track)
+        self.assertNotIn(track.id, timeline._track_viewport_index_cache)
+
+        pixmap = QPixmap(800, 200)
+        painter = QPainter(pixmap)
+        try:
+            with patch("ui.views.editor.timeline.layer_voice_timing_status") as mock_voice:
+                timeline._draw_track_layers(painter, track, 0, 30, 80)
+                self.assertEqual(mock_voice.call_count, 0)
+
+            non_overlap_track = Track(name="V2", type=LayerType.VIDEO, layers=clips)
+            with patch.object(
+                timeline,
+                "_visible_layers_for_non_overlap_track",
+                wraps=timeline._visible_layers_for_non_overlap_track,
+            ) as cull_spy, patch("ui.views.editor.timeline.layer_voice_timing_status") as mock_voice:
+                timeline._draw_track_layers(painter, non_overlap_track, 20000, 30, 80)
+                self.assertEqual(cull_spy.call_count, 1)
+                self.assertEqual(mock_voice.call_count, 0)
+        finally:
+            painter.end()
+
+    def test_text_renderer_layout_cache_isolates_returned_rect(self):
+        from PySide6.QtCore import QRectF
+        from app.layers.text_renderer import layout_text_layer
+
+        item = {
+            "text": "Hello World",
+            "font_name": "Arial",
+            "font_size": 48,
+            "x": 0.5,
+            "y": 0.5,
+        }
+        first = layout_text_layer(item, 1280, 720)
+        expected_rect = QRectF(first.rect)
+        first.rect.translate(120.0, 80.0)
+        second = layout_text_layer(item, 1280, 720)
+        self.assertEqual(second.rect, expected_rect)
+        self.assertNotEqual(first.rect, second.rect)
+
 
 if __name__ == "__main__":
     unittest.main()

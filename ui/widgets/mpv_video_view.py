@@ -1231,6 +1231,7 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
     def __init__(self, on_region_changed=None, on_edit_finished=None):
         super().__init__(on_region_changed=on_region_changed, on_edit_finished=on_edit_finished)
         self._pixmap = None
+        self._pixmap_cache: dict[tuple[str, int, int], QPixmap] = {}
         self._logo_items: list[dict] = []
         self._sync_timer = None
         self._opacity: float = 1.0
@@ -1316,7 +1317,18 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
             self._sync_timer = QTimer(self)
             self._sync_timer.setInterval(300)
             self._sync_timer.timeout.connect(self._on_sync_timer)
-        self._sync_timer.start()
+        if self.isVisible() and not self._sync_timer.isActive():
+            self._sync_timer.start()
+
+    def showEvent(self, event):
+        if getattr(self, "_sync_timer", None) is not None and not self._sync_timer.isActive():
+            self._sync_timer.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        if getattr(self, "_sync_timer", None) is not None and self._sync_timer.isActive():
+            self._sync_timer.stop()
+        super().hideEvent(event)
 
     def _on_sync_timer(self):
         if not _is_valid_qobject(self._target_view) or not self._target_view.isVisible():
@@ -1352,11 +1364,29 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
             return False
         return super().eventFilter(watched, event)
 
+    def _load_cached_pixmap(self, path: str) -> QPixmap | None:
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            st = os.stat(path)
+            sig = (
+                os.path.abspath(path),
+                int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+                int(st.st_size),
+            )
+        except OSError:
+            return None
+        cached = self._pixmap_cache.get(sig)
+        if cached is not None and not cached.isNull():
+            return cached
+        pix = QPixmap(path)
+        if len(self._pixmap_cache) >= 32:
+            self._pixmap_cache.pop(next(iter(self._pixmap_cache)))
+        self._pixmap_cache[sig] = pix
+        return pix
+
     def set_pixmap(self, path):
-        if path and os.path.exists(path):
-            self._pixmap = QPixmap(path)
-        else:
-            self._pixmap = None
+        self._pixmap = self._load_cached_pixmap(path)
         if 0 <= self._active_index < len(self._logo_items):
             self._logo_items[self._active_index]["pixmap"] = self._pixmap
         self.update()
@@ -1412,7 +1442,7 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
                 continue
             path = str(logo.get("source", "") or "")
             regions.append({"x": x, "y": y, "width": w, "height": h})
-            items.append({"pixmap": QPixmap(path) if path and os.path.exists(path) else None,
+            items.append({"pixmap": self._load_cached_pixmap(path),
                           "opacity": opacity, "rotation": rotation})
         super().set_regions(regions)
         self._regions = [QRectF(r["x"], r["y"], r["width"], r["height"]) for r in regions]
@@ -1615,7 +1645,18 @@ class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
             self._sync_timer = QTimer(self)
             self._sync_timer.setInterval(300)
             self._sync_timer.timeout.connect(self._on_sync_timer)
-        self._sync_timer.start()
+        if self.isVisible() and not self._sync_timer.isActive():
+            self._sync_timer.start()
+
+    def showEvent(self, event):
+        if getattr(self, "_sync_timer", None) is not None and not self._sync_timer.isActive():
+            self._sync_timer.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        if getattr(self, "_sync_timer", None) is not None and self._sync_timer.isActive():
+            self._sync_timer.stop()
+        super().hideEvent(event)
 
     def _on_sync_timer(self):
         if not _is_valid_qobject(self._target_view) or not self._target_view.isVisible():
@@ -1820,7 +1861,6 @@ class _TextLayerOverlayWindow(QWidget):
     def set_items(self, items, active_id=""):
         self._items, self._active_id = list(items or []), str(active_id or "")
         self.sync_to_view()
-        self._update_input_mask()
         self.update()
         if self._items and not self._suppressed and not _should_suppress_overlay(self._target_view):
             self.show()
@@ -2061,6 +2101,7 @@ class MpvVideoView(QWidget):
         # modal dialog, but restoring the window must never override this.
         self._subtitle_track_visible = True
         self._logo_track_visible = True
+        self._last_subtitle_reposition_state = None
         # A top-level overlay is required here: MPV renders into a native
         # child window that can otherwise cover ordinary Qt child widgets.
         self.subtitle_item = _SubtitleOverlayWidget()
@@ -2253,12 +2294,14 @@ class MpvVideoView(QWidget):
         self.video_surface.setGeometry(self._video_surface_rect())
         self._sync_preview_stack()
         self._update_ratio_badge()
+        self._last_subtitle_reposition_state = None
         self.reposition_subtitle()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.video_surface.setGeometry(self._video_surface_rect())
         self._sync_preview_stack()
+        self._last_subtitle_reposition_state = None
         self.reposition_subtitle()
         self._update_ratio_badge()
         self.blur_overlay.sync_to_view()
@@ -2582,7 +2625,10 @@ class MpvVideoView(QWidget):
         item = self.subtitle_item
         if not _is_valid_qobject(self) or not _is_valid_qobject(item):
             return
+        if not item.isVisible() and not getattr(item, "current_text", "") and not getattr(item, "_editable", False):
+            return
         if _should_suppress_overlay(self):
+            self._last_subtitle_reposition_state = None
             item.hide()
             return
 
@@ -2648,11 +2694,13 @@ class MpvVideoView(QWidget):
         editing_overflow = getattr(item, "_editable", False)
         visible_canvas = _clipped_view_local_rect(self, self.rect() if editing_overflow else rect)
         if visible_canvas.width() <= 2 or visible_canvas.height() <= 2:
+            self._last_subtitle_reposition_state = None
             item.hide()
             return
 
         clipped_box = raw_box.intersected(visible_canvas)
         if clipped_box.width() <= 0 or clipped_box.height() <= 0:
+            self._last_subtitle_reposition_state = None
             item.hide()
             return
 
@@ -2670,6 +2718,21 @@ class MpvVideoView(QWidget):
             item.move(target_position)
         if current_size != target_size:
             item.setFixedSize(*target_size)
+        reposition_state = (
+            target_position.x(),
+            target_position.y(),
+            target_size,
+            round(float(item._offset_x), 2),
+            round(float(item._offset_y), 2),
+            item._canvas_size.width(),
+            item._canvas_size.height(),
+            bool(item.isVisible()),
+            bool(getattr(item, "_editable", False)),
+            bool(getattr(item, "render_text", True)),
+        )
+        if reposition_state == getattr(self, "_last_subtitle_reposition_state", None) and item.isVisible():
+            return
+        self._last_subtitle_reposition_state = reposition_state
         item.sync_to_view()
         item.update()
         self._sync_overlay_stack_order()

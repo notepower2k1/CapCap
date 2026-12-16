@@ -56,31 +56,34 @@ def _color(value: object, fallback: str) -> QColor:
     return color if color.isValid() else QColor(fallback)
 
 
-def layout_text_layer(item: dict, canvas_width: int, canvas_height: int) -> TextLayerLayout:
-    """Calculate one layer's shared Qt geometry in target-canvas pixels.
-
-    ``font_size`` and ``padding_scale`` are already in the target canvas's
-    pixels. The editor supplies preview-scaled values; export supplies source
-    video pixels. That keeps this renderer independent of the caller's canvas
-    resolution while preserving identical geometry after scaling.
-    """
+@lru_cache(maxsize=256)
+def _cached_layout_text_layer(
+    font_name: str,
+    font_size_px: int,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    text: str,
+    padding_scale: float,
+    x_val: float,
+    y_val: float,
+    canvas_w: int,
+    canvas_h: int,
+) -> TextLayerLayout:
     _ensure_qt_font_application()
-    font = QFont(str(item.get("font_name", "Arial") or "Arial"))
-    font.setPixelSize(max(1, int(round(float(item.get("font_size", 60) or 60)))))
-    font.setBold(bool(item.get("font_bold", False)))
-    font.setItalic(bool(item.get("font_italic", False)))
-    font.setUnderline(bool(item.get("font_underline", False)))
+    font = QFont(font_name)
+    font.setPixelSize(font_size_px)
+    font.setBold(bold)
+    font.setItalic(italic)
+    font.setUnderline(underline)
     metrics = QFontMetrics(font)
-    lines = tuple(str(item.get("text", " ") or " ").splitlines() or [" "])
-    padding_scale = max(0.01, float(item.get("padding_scale", 1.0) or 1.0))
+    lines = tuple(text.splitlines() or [" "])
     padding_x = max(0, int(round(TEXT_LAYER_PADDING_X * padding_scale)))
     padding_y = max(0, int(round(TEXT_LAYER_PADDING_Y * padding_scale)))
     width = max(metrics.horizontalAdvance(line) for line in lines) + padding_x * 2
     height = metrics.height() * len(lines) + padding_y * 2
-    raw_x = item.get("x", 0.5)
-    raw_y = item.get("y", 0.5)
-    center_x = float(0.5 if raw_x is None else raw_x) * max(1, int(canvas_width))
-    center_y = float(0.5 if raw_y is None else raw_y) * max(1, int(canvas_height))
+    center_x = x_val * canvas_w
+    center_y = y_val * canvas_h
     # FFmpeg's overlay filter ultimately places images on integer pixel
     # coordinates. Quantize the shared top-left anchor here as well, so the
     # direct QPainter preview and exported cropped PNG use the same origin
@@ -91,9 +94,58 @@ def layout_text_layer(item: dict, canvas_width: int, canvas_height: int) -> Text
         width,
         height,
     )
+    return TextLayerLayout(
+        rect=rect,
+        font=font,
+        metrics=metrics,
+        lines=lines,
+        padding_x=padding_x,
+        padding_y=padding_y,
+    )
 
-    return TextLayerLayout(rect=rect, font=font, metrics=metrics, lines=lines,
-                           padding_x=padding_x, padding_y=padding_y)
+
+def layout_text_layer(item: dict, canvas_width: int, canvas_height: int) -> TextLayerLayout:
+    """Calculate one layer's shared Qt geometry in target-canvas pixels.
+
+    ``font_size`` and ``padding_scale`` are already in the target canvas's
+    pixels. The editor supplies preview-scaled values; export supplies source
+    video pixels. That keeps this renderer independent of the caller's canvas
+    resolution while preserving identical geometry after scaling.
+    """
+    font_name = str(item.get("font_name", "Arial") or "Arial")
+    font_size_px = max(1, int(round(float(item.get("font_size", 60) or 60))))
+    bold = bool(item.get("font_bold", False))
+    italic = bool(item.get("font_italic", False))
+    underline = bool(item.get("font_underline", False))
+    text = str(item.get("text", " ") or " ")
+    padding_scale = max(0.01, float(item.get("padding_scale", 1.0) or 1.0))
+    raw_x = item.get("x", 0.5)
+    raw_y = item.get("y", 0.5)
+    x_val = float(0.5 if raw_x is None else raw_x)
+    y_val = float(0.5 if raw_y is None else raw_y)
+    canvas_w = max(1, int(canvas_width))
+    canvas_h = max(1, int(canvas_height))
+    cached = _cached_layout_text_layer(
+        font_name,
+        font_size_px,
+        bold,
+        italic,
+        underline,
+        text,
+        padding_scale,
+        x_val,
+        y_val,
+        canvas_w,
+        canvas_h,
+    )
+    return TextLayerLayout(
+        rect=QRectF(cached.rect),
+        font=cached.font,
+        metrics=cached.metrics,
+        lines=cached.lines,
+        padding_x=cached.padding_x,
+        padding_y=cached.padding_y,
+    )
 
 
 def paint_text_layer(painter: QPainter, item: dict, layout: TextLayerLayout, *, origin: QPointF | None = None) -> None:

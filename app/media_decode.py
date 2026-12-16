@@ -62,13 +62,24 @@ def _resample_audio(pcm: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray
     if len(pcm) == 0:
         return np.empty(0, dtype=np.float32)
 
-    gcd = math.gcd(orig_sr, target_sr)
-    up = target_sr // gcd
-    down = orig_sr // gcd
-    import scipy.signal
+    if av is not None:
+        mono = np.ascontiguousarray(pcm, dtype=np.float32)
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=target_sr)
+        frame = av.AudioFrame.from_ndarray(mono.reshape(1, -1), format="flt", layout="mono")
+        frame.sample_rate = orig_sr
+        chunks = [of.to_ndarray().flatten() for of in resampler.resample(frame)]
+        chunks.extend(of.to_ndarray().flatten() for of in resampler.resample(None))
+        if not chunks:
+            return np.empty(0, dtype=np.float32)
+        return np.concatenate(chunks).astype(np.float32, copy=False)
+    else:
+        gcd = math.gcd(orig_sr, target_sr)
+        up = target_sr // gcd
+        down = orig_sr // gcd
+        import scipy.signal
 
-    resampled = scipy.signal.resample_poly(pcm, up, down).astype(np.float32)
-    return resampled
+        resampled = scipy.signal.resample_poly(pcm, up, down).astype(np.float32)
+        return resampled
 
 
 def decode_audio(
@@ -260,28 +271,42 @@ class AudioReader:
             return _downmix_to_mono(data)
 
         # Scale sample positions to original sample rate
-        gcd = math.gcd(self.sample_rate, self._orig_sr)
-        up = self.sample_rate // gcd
-        down = self._orig_sr // gcd
-
         orig_start = int(math.floor(start_sample * (self._orig_sr / self.sample_rate)))
         orig_end = int(math.ceil((start_sample + sample_count) * (self._orig_sr / self.sample_rate)))
 
-        # Add filter margin to avoid FIR edge transients (Issue 5: continuous resampling)
-        margin = int(math.ceil(10 * max(up, down)))
-        m_start = max(0, orig_start - margin)
-        m_end = min(self._total_orig_frames, orig_end + margin)
-        m_count = max(0, m_end - m_start)
+        if av is not None:
+            margin = 64
+            m_start = max(0, orig_start - margin)
+            m_end = min(self._total_orig_frames, orig_end + margin)
+            m_count = max(0, m_end - m_start)
 
-        if m_count <= 0:
-            return np.zeros(sample_count, dtype=np.float32)
+            if m_count <= 0:
+                return np.zeros(sample_count, dtype=np.float32)
 
-        self._sf_file.seek(m_start)
-        data = self._sf_file.read(m_count, dtype="float32")
-        mono = _downmix_to_mono(data)
-        import scipy.signal
+            self._sf_file.seek(m_start)
+            data = self._sf_file.read(m_count, dtype="float32")
+            mono = _downmix_to_mono(data)
+            resampled = _resample_audio(mono, self._orig_sr, self.sample_rate)
+        else:
+            gcd = math.gcd(self.sample_rate, self._orig_sr)
+            up = self.sample_rate // gcd
+            down = self._orig_sr // gcd
 
-        resampled = scipy.signal.resample_poly(mono, up, down).astype(np.float32)
+            # Add filter margin to avoid FIR edge transients (Issue 5: continuous resampling)
+            margin = int(math.ceil(10 * max(up, down)))
+            m_start = max(0, orig_start - margin)
+            m_end = min(self._total_orig_frames, orig_end + margin)
+            m_count = max(0, m_end - m_start)
+
+            if m_count <= 0:
+                return np.zeros(sample_count, dtype=np.float32)
+
+            self._sf_file.seek(m_start)
+            data = self._sf_file.read(m_count, dtype="float32")
+            mono = _downmix_to_mono(data)
+            import scipy.signal
+
+            resampled = scipy.signal.resample_poly(mono, up, down).astype(np.float32)
 
         target_offset = int(round(start_sample - (m_start * self.sample_rate / self._orig_sr)))
         target_offset = max(0, target_offset)

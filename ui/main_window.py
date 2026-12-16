@@ -6981,6 +6981,7 @@ class VideoTranslatorGUI(QMainWindow):
             return
         if getattr(self, "_project_loading_in_progress", False):
             return
+        self._last_live_subtitle_highlight_key = None
         item = self.video_view.subtitle_item
         has_video = bool(self.video_path_edit.text().strip())
         has_segments = bool(self.get_active_segments())
@@ -7779,10 +7780,30 @@ class VideoTranslatorGUI(QMainWindow):
         """Show only overlay layers whose timeline interval contains the playhead."""
         if not hasattr(self, "timeline") or not self.timeline._timeline:
             return
-        self.video_view.overlay_order = self._overlay_stack_order()
+        overlay_order = self._overlay_stack_order()
+        if getattr(self.video_view, "overlay_order", None) != overlay_order:
+            self.video_view.overlay_order = overlay_order
         time_seconds = float(position_ms) / 1000.0 if position_ms is not None else VideoTranslatorGUI._preview_layer_time(self)
+        tracks = self.timeline._timeline.tracks
+        tracks_key = (
+            len(tracks),
+            tuple((getattr(t, "id", None), getattr(t, "name", None), len(t.layers)) for t in tracks),
+        )
+        prev_sig = getattr(self, "_timed_layer_preview_signature", None)
+        interval_cache = getattr(self, "_timed_layer_preview_interval", None)
+        if (
+            prev_sig is not None
+            and isinstance(interval_cache, dict)
+            and interval_cache.get("signature") == prev_sig
+            and interval_cache.get("tracks_key") == tracks_key
+            and interval_cache.get("overlay_order") == overlay_order
+            and interval_cache["stable_start"] <= time_seconds < interval_cache["stable_end"]
+        ):
+            return
         tracked = []
-        for track in self.timeline._timeline.tracks:
+        stable_start = 0.0
+        stable_end = float("inf")
+        for track in tracks:
             track_type = str(getattr(getattr(track, "type", ""), "value", getattr(track, "type", ""))).lower()
             track_name = str(getattr(track, "name", "") or "")
             if track_type in {"subtitle", "dub_subtitle", "audio"}:
@@ -7794,10 +7815,37 @@ class VideoTranslatorGUI(QMainWindow):
                 is_logo = layer_type == "image" and str(getattr(track, "name", "")) == "L1 Logo"
                 if layer_type in {"blur", "mask", "text"} or is_logo:
                     tracked.append((layer.id, self._layer_is_active_at_preview_time(layer, time_seconds)))
+                    try:
+                        start_raw = getattr(layer, "start", None)
+                        if start_raw is None:
+                            start_raw = getattr(layer, "start_time", 0.0)
+                        end_raw = getattr(layer, "end", None)
+                        if end_raw is None:
+                            end_raw = getattr(layer, "end_time", 0.0)
+                        start = max(0.0, float(start_raw or 0.0))
+                        end = float(end_raw or 0.0)
+                    except (TypeError, ValueError):
+                        start, end = 0.0, 0.0
+                    if end > start:
+                        for boundary in (start, end):
+                            if boundary <= time_seconds:
+                                if boundary > stable_start:
+                                    stable_start = boundary
+                            elif boundary < stable_end:
+                                stable_end = boundary
         signature = tuple(tracked)
-        if signature == getattr(self, "_timed_layer_preview_signature", None):
+        interval_entry = {
+            "signature": signature,
+            "tracks_key": tracks_key,
+            "overlay_order": overlay_order,
+            "stable_start": stable_start,
+            "stable_end": stable_end,
+        }
+        if signature == prev_sig:
+            self._timed_layer_preview_interval = interval_entry
             return
         self._timed_layer_preview_signature = signature
+        self._timed_layer_preview_interval = interval_entry
         selected_id = str(getattr(self.timeline, "_selected_layer_id", "") or "")
 
         # A layout reset can remove L1 entirely. The track loop below cannot
@@ -15993,6 +16041,7 @@ class VideoTranslatorGUI(QMainWindow):
                     presentation.sync_drag_target(segments)
                 return
             if not bool(getattr(self, "_subtitle_track_preview_visible", True)):
+                self._last_live_subtitle_highlight_key = None
                 self.timeline.set_active_segment_index(-1)
                 if hasattr(self, "video_view"):
                     self.video_view.subtitle_item.hide()
@@ -16021,6 +16070,7 @@ class VideoTranslatorGUI(QMainWindow):
             # Update live overlay text for faster feedback
             if hasattr(self, "video_view"):
                 if getattr(self, "_preview_video_has_burned_subtitles", False):
+                    self._last_live_subtitle_highlight_key = None
                     self.video_view.subtitle_item.set_text("")
                     if self.video_view.subtitle_item.isVisible():
                         self.video_view.subtitle_item.hide()
@@ -16028,16 +16078,34 @@ class VideoTranslatorGUI(QMainWindow):
                     active_indices = self._find_active_segment_indices(position_ms, segments)
                     if active_indices:
                         active_lines = [segments[i].get("text", "") for i in active_indices]
-                        if len(active_lines) == 1:
-                            self.video_view.subtitle_item.set_text(active_lines[0])
-                        else:
-                            self.video_view.subtitle_item.set_lines(active_lines)
                         current_seg = segments[active_indices[-1]]
-                        self._apply_live_subtitle_segment_color(current_seg)
-                        self._set_live_subtitle_effects(current_seg, position_ms)
-                        if not self.video_view.subtitle_item.isVisible():
-                            self.video_view.subtitle_item.show()
+                        anim_combo = getattr(self, "subtitle_animation_combo", None)
+                        anim_key = str(current_source_text(anim_combo) or "Static").strip().lower()
+                        speaker_key = str(current_seg.get("speaker", "") or "") if isinstance(current_seg, dict) else ""
+                        manual_highlights = tuple(current_seg.get("manual_highlights") or ()) if isinstance(current_seg, dict) else ()
+                        highlight_key = (
+                            tuple(active_indices),
+                            tuple(active_lines),
+                            anim_key,
+                            speaker_key,
+                            manual_highlights,
+                        )
+                        if not (
+                            anim_key == "static"
+                            and highlight_key == getattr(self, "_last_live_subtitle_highlight_key", None)
+                            and self.video_view.subtitle_item.isVisible()
+                        ):
+                            if len(active_lines) == 1:
+                                self.video_view.subtitle_item.set_text(active_lines[0])
+                            else:
+                                self.video_view.subtitle_item.set_lines(active_lines)
+                            self._apply_live_subtitle_segment_color(current_seg)
+                            self._set_live_subtitle_effects(current_seg, position_ms)
+                            self._last_live_subtitle_highlight_key = highlight_key
+                            if not self.video_view.subtitle_item.isVisible():
+                                self.video_view.subtitle_item.show()
                     else:
+                        self._last_live_subtitle_highlight_key = None
                         # Keep a real subtitle visible while paused so it
                         # remains a draggable editing layer after subtitle
                         # generation, even if the playhead is between cues.
