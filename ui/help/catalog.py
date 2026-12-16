@@ -2470,8 +2470,11 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Select a subtitle cue on the Timeline and click Normalizer Dictionary in the Inspector (available after Translation completes).",
-                "Add entries under Acronyms or Non-Vietnamese Words mapping the written word to a phonetic spelling Piper reads naturally, then save.",
+                "Add entries under Acronyms or Non-Vietnamese Words mapping the written word to a phonetic spelling Piper reads naturally, then save. When working in a series, shared entries are also stored in Series Memory so names, foreign words, and acronyms read consistently across episodes while individual projects can still override entries.",
                 "Click Preview Voice or Regenerate voice on the affected cue; subtitle text on screen remains untouched.",
+            ),
+            notes=(
+                "Vietnamese Piper normalization also automatically improves readings for age ranges, units, temperatures, times, and dates.",
             ),
         ),
         vi=LocalizedScenario(
@@ -2482,17 +2485,20 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Chọn một câu phụ đề trên Timeline và bấm Từ điển chuẩn hóa (Normalizer Dictionary) trong bảng Inspector (mở sau khi xong bước Dịch).",
-                "Thêm từ cần chỉnh vào tab Chữ viết tắt hoặc Từ không phải tiếng Việt kèm cách phiên âm để Piper đọc tự nhiên rồi lưu lại.",
+                "Thêm từ cần chỉnh vào tab Chữ viết tắt hoặc Từ không phải tiếng Việt kèm cách phiên âm để Piper đọc tự nhiên rồi lưu lại. Khi làm theo series, các mục dùng chung được lưu vào Bộ nhớ series để tên riêng, từ nước ngoài và từ viết tắt đọc đồng nhất qua các tập, trong khi từng dự án vẫn có thể ghi đè riêng.",
                 "Bấm Nghe thử hoặc Tạo lại giọng ở câu vừa chỉnh; chữ phụ đề hiển thị trên video vẫn giữ nguyên không đổi.",
+            ),
+            notes=(
+                "Bộ chuẩn hóa giọng Piper tiếng Việt cũng tự động đọc mượt hơn các khoảng tuổi, đơn vị đo, nhiệt độ, giờ và ngày tháng.",
             ),
         ),
         locate_ids=("editor.tab_voice", "normalizer_dict.dialog"),
-        related_scenario_ids=("scenario.tts_quality", "scenario.edit_single_cue"),
-        keywords_en=("pronunciation", "normalizer dictionary", "acronym", "mispronounce", "foreign words", "piper"),
-        keywords_vi=("phát âm", "đọc sai", "từ điển chuẩn hóa", "viết tắt", "tiếng anh xen", "piper"),
+        related_scenario_ids=("scenario.tts_quality", "scenario.edit_single_cue", "scenario.series_multi_episode"),
+        keywords_en=("pronunciation", "normalizer dictionary", "acronym", "mispronounce", "foreign words", "piper", "series dictionary"),
+        keywords_vi=("phát âm", "đọc sai", "từ điển chuẩn hóa", "viết tắt", "tiếng anh xen", "piper", "từ điển phát âm", "bộ nhớ series"),
     ),
     # ------------------------------------------------------------------
-    # Group 2: transcript_translation (4)
+    # Group 2: transcript_translation (5)
     # ------------------------------------------------------------------
     HelpScenario(
         id="scenario.stt_inaccurate_ocr",
@@ -2504,9 +2510,9 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
                 "has burned-in subtitles on screen that you want to extract directly."
             ),
             solutions=(
-                "Open More → Settings → Transcription: pick a larger Whisper model for better accuracy, or switch Subtitle Source to OCR (RapidOCR / Windows Media OCR) and drag the OCR region box on the preview.",
-                "Keep the Whisper repeat-phrase and silence cleanup filters enabled in Transcription settings to reduce hallucinated loops.",
-                "If you already have an accurate subtitle file, import the external .srt directly instead of re-transcribing.",
+                "Open More → Settings → Transcription: pick a larger Whisper model for better accuracy, or switch Subtitle Source to OCR (RapidOCR with Fast / Balanced / Standard quality presets — Standard is default — or Windows Media OCR with auto or 1–8 multithreading) and use Auto-detect subtitle regions or drag the OCR box on the preview.",
+                "If both spoken audio and burned-in subtitles exist, switch to Hybrid (OCR + STT) to compare and pick the best wording per line.",
+                "Keep the Whisper repeat-phrase and silence cleanup filters enabled in Transcription settings to reduce hallucinated loops, or import an external .srt directly if you already have one.",
             ),
         ),
         vi=LocalizedScenario(
@@ -2516,15 +2522,43 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
                 "đã có sẵn phụ đề cứng trên khung hình muốn quét trực tiếp."
             ),
             solutions=(
-                "Vào Thêm → Cài đặt → Chép lời (Transcription): chọn model Whisper lớn hơn để chính xác hơn, hoặc đổi Nguồn phụ đề sang OCR (RapidOCR / Windows Media OCR) rồi kéo khung vùng OCR trên màn hình xem trước.",
-                "Giữ bật các bộ lọc chống lặp từ và lọc khoảng lặng của Whisper trong cài đặt Chép lời để tránh bị lặp chữ ảo.",
-                "Nếu đã có sẵn file phụ đề chuẩn, hãy nhập trực tiếp file .srt bên ngoài thay vì chạy chép lời lại.",
+                "Vào Thêm → Cài đặt → Chép lời (Transcription): chọn model Whisper lớn hơn để chính xác hơn, hoặc đổi Nguồn phụ đề sang OCR (RapidOCR với mức chất lượng Nhanh / Cân bằng / Tiêu chuẩn — mặc định là Tiêu chuẩn — hoặc Windows Media OCR đa luồng tự động / 1–8 luồng) rồi dùng Tự tìm vùng phụ đề gốc hoặc kéo khung vùng OCR trên màn hình xem trước.",
+                "Nếu video có cả lời thoại lẫn phụ đề cứng, hãy chuyển sang chế độ Kết hợp OCR + STT (Hybrid) để đối chiếu và chọn câu chuẩn nhất.",
+                "Giữ bật các bộ lọc chống lặp từ và lọc khoảng lặng của Whisper trong cài đặt Chép lời để tránh bị lặp chữ ảo, hoặc nhập trực tiếp file .srt bên ngoài nếu đã có sẵn.",
             ),
         ),
         locate_ids=("editor.more_menu", "editor.preview_tools", "settings.dialog"),
-        related_scenario_ids=("scenario.translation_context", "scenario.bilingual_subtitles"),
-        keywords_en=("stt", "whisper", "ocr", "rapidocr", "hardcoded subtitles", "srt", "transcript"),
-        keywords_vi=("chép lời", "stt", "whisper", "ocr", "phụ đề cứng", "srt", "sai chữ"),
+        related_scenario_ids=("scenario.hybrid_ocr_stt", "scenario.translation_context", "scenario.bilingual_subtitles"),
+        keywords_en=("stt", "whisper", "ocr", "rapidocr", "hardcoded subtitles", "srt", "transcript", "windows ocr", "threads", "quality preset", "balanced", "standard"),
+        keywords_vi=("chép lời", "stt", "whisper", "ocr", "phụ đề cứng", "srt", "sai chữ", "đa luồng", "windows ocr", "cân bằng", "tiêu chuẩn", "tự tìm vùng"),
+    ),
+    HelpScenario(
+        id="scenario.hybrid_ocr_stt",
+        category="transcript_translation",
+        en=LocalizedScenario(
+            title="Combine OCR + STT, auto-detect subtitle regions & extract screen text",
+            symptom="Audio speech-to-text and burned-in subtitles each miss different parts, or the video has on-screen titles/captions you want to turn into separate timed Text Layers.",
+            solutions=(
+                "Open More → Settings → Transcription, choose Hybrid (OCR + STT), and use Auto-detect subtitle regions on the preview (supporting multiple text regions per frame) to frame the burned-in subtitle area cleanly.",
+                "After running, open the OCR vs STT comparison view (filtered to differences by default), inspect the synced video frame and replay each audio clip, then pick the wording to keep.",
+                "Enable converting non-dialogue on-screen captions/titles into separate timed Text Layers (or send captured text directly from OCR Translator to a Text Layer on the Timeline).",
+            ),
+            notes=("Auto-detected OCR regions and comparison picks should still be reviewed quickly on tricky frames.",),
+        ),
+        vi=LocalizedScenario(
+            title="Kết hợp OCR + STT, tự tìm nhiều vùng phụ đề & tách chữ màn hình",
+            symptom="Chép lời bằng âm thanh và quét chữ OCR mỗi bên đều có chỗ sai/thiếu khác nhau, hoặc video có chữ tiêu đề/chú thích trên màn hình muốn tách thành lớp chữ riêng theo thời gian.",
+            solutions=(
+                "Vào Thêm → Cài đặt → Chép lời (Transcription), chọn chế độ Kết hợp OCR + STT (Hybrid) và dùng Tự tìm vùng phụ đề gốc trên khung xem trước (hỗ trợ phát hiện nhiều vùng chữ trên cùng 1 khung hình) để ôm gọn phụ đề.",
+                "Sau khi chạy, mở bảng đối chiếu OCR và STT (mặc định lọc sẵn các đoạn khác biệt), xem trực tiếp khung hình video và nghe lại từng đoạn rồi chọn câu chính xác cần giữ.",
+                "Bật chuyển chữ giới thiệu/chú thích trên màn hình thành lớp chữ (Text Layer) riêng theo thời gian, hoặc gửi trực tiếp kết quả từ công cụ Dịch OCR (OCR Translator) thành Text Layer trên Timeline.",
+            ),
+            notes=("Các vùng OCR tự tìm và kết quả đối chiếu vẫn nên kiểm tra lướt lại ở những khung hình phức tạp.",),
+        ),
+        locate_ids=("editor.more_menu", "editor.preview_tools", "settings.dialog", "editor.timeline"),
+        related_scenario_ids=("scenario.stt_inaccurate_ocr", "scenario.blur_follow_subtitles", "scenario.timeline_layers"),
+        keywords_en=("hybrid", "ocr stt", "compare ocr", "auto detect region", "multi region", "screen text", "text layer", "ocr translator"),
+        keywords_vi=("hybrid", "kết hợp ocr", "so sánh ocr", "đối chiếu ocr", "tự tìm vùng", "nhiều vùng", "chữ màn hình", "text layer", "lớp chữ riêng"),
     ),
     HelpScenario(
         id="scenario.translation_context",
@@ -2568,8 +2602,8 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "On Episode 1: open the Context tab → Series memory and click Create new series from this episode once characters and pronouns are finalized.",
-                "On later episodes: pick the saved series in Series memory, review character links (confirming any local Voice-matching suggestions), and click Use for this episode before translating.",
-                "When new characters appear or profiles are refined, click Update series memory to carry those updates into future episodes.",
+                "On later episodes: pick the saved series in Series memory, review character links (confirming any local Voice-matching suggestions), and click Use for this episode before translating; shared Series Pronunciation Dictionary entries are also applied across episodes.",
+                "When new characters appear or profiles are refined, click Update series memory, or run Series Name Consistency Check & Series-wide Find/Replace to preview matches across episodes, pick lines to fix (or restore if needed), and auto-mark changed lines for voice regeneration.",
             ),
         ),
         vi=LocalizedScenario(
@@ -2579,14 +2613,14 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Ở Tập 1: vào tab Ngữ cảnh → Bộ nhớ series và bấm Tạo series mới từ tập này sau khi đã chốt tên và xưng hô nhân vật.",
-                "Ở các tập sau: chọn đúng series trong Bộ nhớ series, kiểm tra liên kết nhân vật (xác nhận các gợi ý khớp giọng nội bộ nếu có) rồi bấm Dùng cho tập này trước khi dịch.",
-                "Khi có nhân vật mới hoặc vừa chỉnh hồ sơ, bấm Cập nhật bộ nhớ series để lưu đồng bộ cho các tập kế tiếp.",
+                "Ở các tập sau: chọn đúng series trong Bộ nhớ series, kiểm tra liên kết nhân vật (xác nhận các gợi ý khớp giọng nội bộ nếu có) rồi bấm Dùng cho tập này trước khi dịch; Từ điển phát âm dùng chung của series cũng được áp dụng đồng bộ qua các tập.",
+                "Khi có nhân vật mới hoặc vừa chỉnh hồ sơ, bấm Cập nhật bộ nhớ series, hoặc dùng Kiểm tra tên nhất quán & Tìm/Thay thế toàn series để xem trước các đoạn khớp qua nhiều tập, chọn dòng cần sửa (hoặc khôi phục nếu cần) và tự đánh dấu tạo lại giọng cho các câu đã đổi.",
             ),
         ),
         locate_ids=("editor.tab_characters", "series_memory.dialog"),
-        related_scenario_ids=("scenario.translation_context",),
-        keywords_en=("series", "multi episode", "consistent", "names", "pronouns", "voice matching", "memory"),
-        keywords_vi=("series", "nhiều tập", "nhất quán", "tên nhân vật", "xưng hô", "bộ nhớ series"),
+        related_scenario_ids=("scenario.translation_context", "scenario.pronunciation_dict"),
+        keywords_en=("series", "multi episode", "consistent", "names", "pronouns", "voice matching", "memory", "find replace", "consistency check", "pronunciation"),
+        keywords_vi=("series", "nhiều tập", "nhất quán", "tên nhân vật", "xưng hô", "bộ nhớ series", "kiểm tra tên", "thay thế toàn series", "từ điển phát âm"),
     ),
     HelpScenario(
         id="scenario.browser_ai_extension",
@@ -2600,7 +2634,11 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Open More → Settings → AI Translation and select Direct Browser AI (Gemini / ChatGPT Web).",
                 "Choose your browser profile / target service (Gemini or ChatGPT) and set concurrent batch workers if desired, then ensure you are signed in to that web session in your browser.",
-                "Start translation and review genre presets or context/pronoun rules in the Translation Settings & Prompt Review dialog before batches run.",
+                "Start translation and review genre presets or context/pronoun rules in the Translation Settings & Prompt Review dialog; Direct Browser AI runs in a dedicated browser window that auto-focuses on start and automatically tiles parallel worker windows.",
+            ),
+            notes=(
+                "Keep the dedicated AI browser windows visible and uncovered while translating (a top visibility banner reminds you while active).",
+                "After updating CapCap, reload the extension in chrome://extensions or edge://extensions so it stays in sync.",
             ),
         ),
         vi=LocalizedScenario(
@@ -2612,16 +2650,20 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Vào Thêm → Cài đặt → Dịch bằng AI và chọn Trình duyệt AI trực tiếp (Direct Browser AI — Gemini / ChatGPT Web).",
                 "Chọn dịch vụ web (Gemini hoặc ChatGPT) cùng số luồng xử lý song song phù hợp, đảm bảo trình duyệt đã đăng nhập sẵn tài khoản đó.",
-                "Chạy dịch và chọn preset thể loại hoặc duyệt quy tắc nhân vật/xưng hô trong hộp thoại Kiểm tra prompt trước khi gửi các batch dịch.",
+                "Chạy dịch và chọn preset thể loại hoặc duyệt quy tắc nhân vật/xưng hô trong hộp thoại Kiểm tra prompt; Direct Browser AI chạy trong cửa sổ trình duyệt riêng tự động đưa lên trước khi bắt đầu và tự xếp lát các cửa sổ luồng song song.",
+            ),
+            notes=(
+                "Giữ các cửa sổ trình duyệt AI hiển thị rõ và không bị che khuất trong lúc đang dịch (có dải nhắc hiển thị ở phía trên khi đang chạy).",
+                "Sau khi cập nhật CapCap phiên bản mới, hãy reload extension trong chrome://extensions hoặc edge://extensions để đồng bộ.",
             ),
         ),
         locate_ids=("editor.more_menu", "settings.dialog", "translation_prompt.dialog"),
         related_scenario_ids=("scenario.translation_context", "scenario.series_multi_episode"),
-        keywords_en=("browser ai", "gemini web", "chatgpt web", "no api key", "direct browser ai", "extension"),
-        keywords_vi=("trình duyệt ai", "browser ai", "không cần api key", "gemini", "chatgpt", "dịch ai miễn phí"),
+        keywords_en=("browser ai", "gemini web", "chatgpt web", "no api key", "direct browser ai", "extension", "dedicated window", "parallel", "reload extension"),
+        keywords_vi=("trình duyệt ai", "browser ai", "không cần api key", "gemini", "chatgpt", "dịch ai miễn phí", "cửa sổ riêng", "song song", "reload extension"),
     ),
     # ------------------------------------------------------------------
-    # Group 3: visuals_layout (6)
+    # Group 3: visuals_layout (7)
     # ------------------------------------------------------------------
     HelpScenario(
         id="scenario.video_style_decorate",
@@ -2637,6 +2679,9 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
                 "Use the Preview toolbar to add Blur (to cover original hardcoded text), Logo, Mask, Text, or Background layers.",
                 "Open the Video Layout tab to apply Hook + Subtitles, Title + Part, or Cinematic templates with rounded corners, drop shadow, or your saved custom layouts.",
             ),
+            notes=(
+                "Enable Blur following subtitles in the Inspector for a Blur layer so blur only appears when original subtitles are shown.",
+            ),
         ),
         vi=LocalizedScenario(
             title="Video đơn điệu, cần che chữ gốc hoặc trang trí đẹp hơn",
@@ -2648,15 +2693,45 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
                 "Dùng thanh công cụ Xem trước để thêm lớp Làm mờ (che chữ gốc), Logo, Mặt nạ (Mask), Chữ hoặc Hình nền.",
                 "Mở tab Bố cục video để áp dụng mẫu Hook + Phụ đề, Tiêu đề + Phần hoặc Điện ảnh với bo góc, đổ bóng hoặc bố cục tùy chỉnh đã lưu.",
             ),
+            notes=(
+                "Bật Blur theo phụ đề trong Inspector ở lớp Làm mờ để khung làm mờ chỉ hiện đúng lúc có phụ đề gốc.",
+            ),
         ),
         locate_ids=("editor.tab_style", "editor.preview_tools", "editor.tab_layout"),
         related_scenario_ids=(
+            "scenario.blur_follow_subtitles",
             "scenario.video_filter_framing",
             "scenario.video_ratio",
             "scenario.timeline_layers",
         ),
         keywords_en=("blur", "hardcoded", "style", "logo", "mask", "layout", "template", "decorate"),
         keywords_vi=("che chữ", "làm mờ", "blur", "kiểu chữ", "logo", "trang trí", "bố cục"),
+    ),
+    HelpScenario(
+        id="scenario.blur_follow_subtitles",
+        category="visuals_layout",
+        en=LocalizedScenario(
+            title="Blur only while subtitles appear & hug original subtitle regions",
+            symptom="A full-length blur box obscures the video even when no original subtitle is on screen, or you want the blur area to tightly match the detected subtitle bounds.",
+            solutions=(
+                "Create or select a Blur layer on the Timeline, then enable Blur following subtitles in the Inspector to automatically split blur intervals to match primary subtitle timing (gaps without subtitles stay unblurred).",
+                "Editing subtitle timing automatically updates linked follow-subtitle blur segments, and you can restore the original full blur region anytime.",
+                "Combine with Auto-detect subtitle regions from OCR so the blur box hugs the original burned-in text tightly instead of covering a large area.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Làm mờ tự động theo phụ đề chính & ôm sát vùng phụ đề gốc",
+            symptom="Vùng làm mờ chạy suốt cả video khiến khung hình bị mờ cả lúc không có chữ gốc, hoặc bạn muốn khung làm mờ ôm gọn sát vị trí phụ đề gốc.",
+            solutions=(
+                "Tạo hoặc chọn một lớp Làm mờ (Blur) trên Timeline, sau đó bật Blur theo phụ đề trong Inspector để tự động tách các đoạn làm mờ theo đúng thời điểm xuất hiện của phụ đề chính (đoạn không có phụ đề sẽ không bị mờ).",
+                "Khi kéo chỉnh thời gian phụ đề, các đoạn blur theo phụ đề sẽ tự cập nhật đồng bộ; bạn luôn có thể bấm khôi phục lại vùng blur ban đầu.",
+                "Kết hợp với Tự tìm vùng phụ đề gốc của OCR để đặt khung làm mờ ôm sát chữ gốc thay vì che một mảng lớn.",
+            ),
+        ),
+        locate_ids=("editor.preview_tools", "editor.timeline", "editor.inspector"),
+        related_scenario_ids=("scenario.video_style_decorate", "scenario.hybrid_ocr_stt", "scenario.timeline_layers"),
+        keywords_en=("blur follow subtitles", "timed blur", "subtitle blur", "hug subtitle", "auto blur", "restore blur"),
+        keywords_vi=("blur theo phụ đề", "làm mờ theo phụ đề", "ôm sát phụ đề", "tự động làm mờ", "khôi phục blur"),
     ),
     HelpScenario(
         id="scenario.video_filter_framing",
@@ -2860,8 +2935,8 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Click Fast Preview to render a 5-second sample around the playhead with final styling and audio mix.",
-                "Open the Result assessment tab to detect subtitle overflow, tight timing, or voice overlaps before exporting.",
-                "Click Export to render MP4 (or standalone Voice/BGM/Mix audio), or choose More → Export Resources → Export to CapCut to open the project in CapCut Desktop.",
+                "Open the Result assessment tab to detect subtitle overflow, tight timing, voice overlaps, or missing-work warnings (missing/empty/possibly untranslated lines and speech regions that may not have been transcribed — advisory only, does not block export).",
+                "Click Export to render MP4 (or standalone Voice/BGM/Mix audio), optionally enabling Strip source metadata on export in Export settings (removes inherited title, author, comments, chapters; off by default, saved per project), or choose More → Export Resources → Export to CapCut to open the project in CapCut Desktop.",
             ),
         ),
         vi=LocalizedScenario(
@@ -2872,8 +2947,8 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Bấm Xem nhanh 5s (Fast Preview) để xuất thử đoạn 5 giây tại vị trí con trỏ kèm đầy đủ kiểu chữ và âm thanh trộn.",
-                "Mở tab Đánh giá kết quả để rà soát lỗi tràn dòng, thời lượng quá ngắn hoặc chồng giọng trước khi xuất.",
-                "Bấm Xuất video để render MP4 (hoặc xuất riêng Voice/BGM/Mix), hoặc vào Thêm → Xuất tài nguyên → Xuất sang CapCut để mở dự án trên CapCut Desktop.",
+                "Mở tab Đánh giá kết quả để rà soát lỗi tràn dòng, thời lượng quá ngắn, chồng giọng hoặc cảnh báo bỏ sót (dòng trống/nghi chưa dịch và vùng lời nói có thể chưa được chép lời — chỉ mang tính cảnh báo tham khảo, không chặn xuất video).",
+                "Bấm Xuất video để render MP4 (hoặc xuất riêng Voice/BGM/Mix), có thể bật tùy chọn Xóa metadata nguồn khi xuất trong cài đặt Xuất video (gỡ tiêu đề, tác giả, ghi chú, chapter sẵn có từ video gốc; mặc định tắt và lưu theo từng dự án), hoặc vào Thêm → Xuất tài nguyên → Xuất sang CapCut để mở dự án trên CapCut Desktop.",
             ),
         ),
         locate_ids=("editor.preview_5s", "editor.tab_review", "editor.export", "editor.more_menu"),
@@ -2883,8 +2958,8 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             "scenario.export_capcut_draft",
             "scenario.export_resources_package",
         ),
-        keywords_en=("fast preview", "5s", "review", "assessment", "export", "capcut", "desktop"),
-        keywords_vi=("xem nhanh", "5s", "đánh giá kết quả", "xuất video", "capcut", "desktop"),
+        keywords_en=("fast preview", "5s", "review", "assessment", "export", "capcut", "desktop", "metadata", "strip metadata", "missing translation", "missed speech"),
+        keywords_vi=("xem nhanh", "5s", "đánh giá kết quả", "xuất video", "capcut", "desktop", "xóa metadata", "metadata", "thiếu bản dịch", "chưa dịch", "bỏ sót lời nói"),
     ),
     HelpScenario(
         id="scenario.supporter_updates",
@@ -2898,10 +2973,11 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Open Supporter at the bottom-left of Launcher and click Supporter website to register/support and receive an admin-issued CCSP-… key (no Google sign-in inside the app).",
                 "Paste the key into the Supporter dialog and click Activate key; key duration starts on first successful activation and is stored encrypted on this installation.",
-                "Once active, check the Notification Bell in the Launcher or Editor header for release updates, download links, admin notices, and ticket status (click Refresh or reopen the app to check, and use Supporter or More → Feedback for priority support).",
+                "Once active, check the Notification Bell in the Launcher or Editor header for release updates, download links, admin notices, and ticket status (click Refresh or reopen the app to check, and use Supporter or More → Feedback for priority support with optional log attachment).",
             ),
             notes=(
                 "Each key activates 1 installation only; Remove key does not restore the activation (contact admin for a replacement key when moving PCs).",
+                "Private admin messages sent by device ID still arrive in the Notification Bell even without an active Supporter key.",
                 "Free video processing works normally without a Supporter key.",
             ),
         ),
@@ -2914,17 +2990,18 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Mở nút Supporter ở góc dưới bên trái Launcher và bấm Supporter website để đăng ký/ủng hộ và nhận key CCSP-… do admin cấp (ứng dụng không yêu cầu đăng nhập Google bên trong).",
                 "Dán key vào hộp thoại Supporter rồi bấm Kích hoạt key; thời hạn bắt đầu tính từ lần kích hoạt thành công đầu tiên và được lưu mã hóa trên máy này.",
-                "Khi key đang hoạt động, Chuông thông báo ở tiêu đề Launcher/Editor sẽ hiển thị bản cập nhật kèm link tải, thông báo từ admin và trạng thái phiếu hỗ trợ (bấm Làm mới hoặc mở lại app để kiểm tra; dùng Supporter hoặc Thêm → Góp ý để gửi hỗ trợ ưu tiên).",
+                "Khi key đang hoạt động, Chuông thông báo ở tiêu đề Launcher/Editor sẽ hiển thị bản cập nhật kèm link tải, thông báo từ admin và trạng thái phiếu hỗ trợ (bấm Làm mới hoặc mở lại app để kiểm tra; dùng Supporter hoặc Thêm → Góp ý để gửi hỗ trợ ưu tiên kèm tùy chọn đính kèm log).",
             ),
             notes=(
                 "Mỗi key chỉ kích hoạt được cho 1 máy; Gỡ key không hoàn lại lượt kích hoạt (liên hệ admin để xin key thay thế khi đổi máy).",
+                "Tin nhắn riêng của admin gửi theo mã thiết bị vẫn hiển thị trong Chuông thông báo ngay cả khi chưa kích hoạt key Supporter.",
                 "Chức năng xử lý video miễn phí vẫn hoạt động bình thường khi không có key Supporter.",
             ),
         ),
         locate_ids=("launcher.supporter", "launcher.notifications", "supporter.dialog"),
         related_scenario_ids=("scenario.troubleshooting_logs",),
-        keywords_en=("supporter", "update", "notification", "bell", "ccsp", "activate key", "priority support"),
-        keywords_vi=("supporter", "cập nhật", "chuông thông báo", "key", "ccsp", "kích hoạt", "hỗ trợ ưu tiên"),
+        keywords_en=("supporter", "update", "notification", "bell", "ccsp", "activate key", "priority support", "device message", "private message"),
+        keywords_vi=("supporter", "cập nhật", "chuông thông báo", "key", "ccsp", "kích hoạt", "hỗ trợ ưu tiên", "mã thiết bị", "tin nhắn riêng"),
     ),
     HelpScenario(
         id="scenario.troubleshooting_logs",
@@ -2936,7 +3013,7 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
                 "unavailable, or MPV video preview fails to initialize on Windows."
             ),
             solutions=(
-                "Open the Advanced tab → click Export Logs, then send the log archive via More → Feedback (or Priority Support if you have an active Supporter key).",
+                "Open the Advanced tab → click Export Logs, then report bugs or request features via GitHub Issues, open the Community page directly from More → Feedback / GitHub Issues, or send logs via Priority Support if you have an active Supporter key.",
                 "Open Manage Resources from the Launcher or Settings to download missing Whisper/TTS/OCR models or the GPU CUDA Acceleration Pack.",
                 "If MPV preview fails to start on Windows, install installer\\vc_redist.x64.exe (Microsoft Visual C++ Redistributable x64) and restart CapCap.",
             ),
@@ -2948,15 +3025,15 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
                 "hoặc khung xem trước MPV không khởi tạo được trên Windows."
             ),
             solutions=(
-                "Mở tab Nâng cao → bấm Xuất Logs, sau đó gửi file log qua Thêm → Góp ý (hoặc Hỗ trợ ưu tiên nếu đang kích hoạt Supporter).",
+                "Mở tab Nâng cao → bấm Xuất Logs, sau đó báo lỗi hoặc góp ý tính năng qua GitHub Issues, mở trang Cộng đồng trực tiếp từ Thêm → Góp ý / GitHub Issues, hoặc gửi log qua Hỗ trợ ưu tiên nếu đang kích hoạt Supporter.",
                 "Mở Quản lý tài nguyên từ Launcher hoặc Cài đặt để tải các model Whisper/TTS/OCR còn thiếu hoặc Gói tăng tốc GPU CUDA.",
                 "Nếu khung xem trước MPV không chạy trên Windows, hãy cài đặt file installer\\vc_redist.x64.exe (Microsoft Visual C++ Redistributable x64) rồi khởi động lại CapCap.",
             ),
         ),
         locate_ids=("editor.tab_advanced", "editor.more_menu", "launcher.resources"),
         related_scenario_ids=("scenario.supporter_updates", "scenario.batch_performance"),
-        keywords_en=("error", "logs", "export logs", "missing model", "gpu", "cuda", "mpv", "vc_redist"),
-        keywords_vi=("lỗi", "logs", "xuất logs", "thiếu model", "gpu", "cuda", "mpv", "vc_redist"),
+        keywords_en=("error", "logs", "export logs", "missing model", "gpu", "cuda", "mpv", "vc_redist", "github", "issues", "community"),
+        keywords_vi=("lỗi", "logs", "xuất logs", "thiếu model", "gpu", "cuda", "mpv", "vc_redist", "github", "cộng đồng", "báo lỗi", "góp ý"),
     ),
     HelpScenario(
         id="scenario.export_resources_package",

@@ -481,7 +481,10 @@ def position_changed(gui, position):
                 is_playing = bool(gui.media_player.is_playing())
             except Exception:
                 is_playing = False
-            gui.play_btn.setEnabled(not at_end)
+            want_enabled = not at_end
+            cur_enabled = gui.play_btn.isEnabled() if hasattr(gui.play_btn, "isEnabled") else None
+            if not isinstance(cur_enabled, bool) or cur_enabled != want_enabled:
+                gui.play_btn.setEnabled(want_enabled)
             # When playback ends naturally, update the icon/tooltip to
             # "Play" so the next click re-starts from the end.
             if at_end and not is_playing and hasattr(gui, "refresh_play_button_icon"):
@@ -514,19 +517,41 @@ def _apply_audio_fade(gui, position_ms: int):
         except Exception:
             pass
     player_id = id(gui.media_player)
+    tracks_by_name = {}
+    target_names = ("A1 Audio", "TS1", "A2 Music")
+    tl_obj = getattr(getattr(gui, "timeline", None), "_timeline", None)
+    if tl_obj is not None:
+        for t in getattr(tl_obj, "tracks", ()) or ():
+            t_name = getattr(t, "name", None)
+            if t_name in target_names and t_name not in tracks_by_name:
+                tracks_by_name[t_name] = t
+
     # When a Music Layer exists, the dubbed sidecar is a composed render of
     # TTS + music.  Its per-track levels have already been baked into the WAV
     # by the shared mixer.  Applying the TS1 slider/fade to the whole sidecar
     # would therefore mute the music when TS1 is set to 0% (and attenuate it
     # at every other TS1 value).
-    has_composed_dubbed_sidecar = False
-    try:
-        has_composed_dubbed_sidecar = bool(gui._music_audio_tracks())
-    except Exception:
-        has_composed_dubbed_sidecar = False
+    a2_track = tracks_by_name.get("A2 Music")
+    a2_layers = getattr(a2_track, "layers", None) if a2_track is not None else None
+    a2_sig = (
+        id(a2_track),
+        tuple((getattr(l, "id", ""), getattr(l, "source", "")) for l in a2_layers)
+        if isinstance(a2_layers, (list, tuple))
+        else None,
+    )
+    music_cache_key = (player_id, "music_tracks", a2_sig)
+    if music_cache_key in fade_cache:
+        music_tracks = fade_cache[music_cache_key]
+    else:
+        try:
+            music_tracks = list(gui._music_audio_tracks() or [])
+        except Exception:
+            music_tracks = []
+        fade_cache[music_cache_key] = music_tracks
+    has_composed_dubbed_sidecar = bool(music_tracks)
 
-    for track_name in ("A1 Audio", "TS1", "A2 Music"):
-        track, _ = _find_audio_track(gui, track_name)
+    for track_name in target_names:
+        track = tracks_by_name.get(track_name)
         if track is None:
             continue
         meta = getattr(track, "metadata", None) or {}
@@ -551,7 +576,7 @@ def _apply_audio_fade(gui, position_ms: int):
             is_muted = bool(meta.get("_muted", False)) or (hasattr(gui, "_is_audio_track_muted") and gui._is_audio_track_muted(track_name))
             gain_state = (round(linear_gain, 4), bool(is_muted))
             if track_name == "A2 Music" and hasattr(gui, "_music_audio_tracks"):
-                for m_track in gui._music_audio_tracks():
+                for m_track in music_tracks:
                     m_id = str(m_track.get("id") or m_track.get("path", "A2 Music"))
                     cache_key = (player_id, "gain", m_id)
                     if fade_cache.get(cache_key) != gain_state:
@@ -708,12 +733,18 @@ def set_position(gui, position, *, exact: bool = True):
 
 
 def update_duration_label(gui, current, total):
-    def fmt(ms):
-        seconds = max(0, ms // 1000)
-        minutes, seconds = divmod(seconds, 60)
-        return f"{minutes:02d}:{seconds:02d}"
-
-    gui.time_label.setText(f"{fmt(current)} / {fmt(total)}")
+    cur_s = max(0, int(current or 0) // 1000)
+    tot_s = max(0, int(total or 0) // 1000)
+    key = (id(gui.time_label), cur_s, tot_s)
+    if getattr(gui, "_last_duration_label_key", None) == key:
+        return
+    cur_m, cur_rem = divmod(cur_s, 60)
+    tot_m, tot_rem = divmod(tot_s, 60)
+    gui.time_label.setText(f"{cur_m:02d}:{cur_rem:02d} / {tot_m:02d}:{tot_rem:02d}")
+    try:
+        gui._last_duration_label_key = key
+    except Exception:
+        pass
 
 
 def browse_video(gui):

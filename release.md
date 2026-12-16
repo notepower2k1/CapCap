@@ -1,3 +1,23 @@
+# RELEASE NOTES — V9.4.2
+
+Ngày cập nhật 16/12/2026
+
+## 1. Cải tiến
+
+- Đồng nhất extension dịch AI trình duyệt sang cửa sổ riêng, tự đưa lên trước, tự xếp gọn khi chạy song song và tinh gọn popup cầu nối.
+- Tối ưu hiệu năng timeline, overlay (text/logo/mask), vòng lặp phát 60Hz và giảm độ trễ khởi động/Pause-Play giúp playhead không bị đơ hoặc giật.
+- Cập nhật hướng dẫn tương tác song ngữ Anh/Việt đầy đủ cho các tính năng 9.4.0–9.4.2.
+
+## 2. Sửa lỗi
+
+- Sửa lỗi xuất video dài (> 3 phút) trên máy GPU VRAM 6GB (giải phóng VRAM trước khi xuất, fallback CPU sạch và chia đoạn TimeWarp).
+- Sửa lỗi kẹt batch 1: 0% trên Extension Browser AI do proxy nội bộ, kiểm tra trạng thái bridge và cấu hình hàng đợi.
+- Sửa đồng bộ nhóm và lưu/tải cho nhiều vùng Blur theo phụ đề.
+
+Sau khi cập nhật lên 9.4.2, hãy mở `chrome://extensions` hoặc `edge://extensions` và bấm **Reload** cho extension CapCap nếu sử dụng dịch AI qua trình duyệt.
+
+---
+
 # RELEASE NOTES — V9.4.1
 
 Ngày cập nhật 14/12/2026

@@ -160,7 +160,7 @@ class HelpSystemTests(unittest.TestCase):
             for rid in step.related_ids:
                 self.assertIn(rid, HELP_CATALOG)
 
-        self.assertEqual(len(HELP_SCENARIOS), 23)
+        self.assertEqual(len(HELP_SCENARIOS), 25)
         for sid, scenario in HELP_SCENARIOS.items():
             self.assertIn(scenario.category, SCENARIO_CATEGORY_ORDER)
             for lang_code in ("en", "vi"):
@@ -524,7 +524,7 @@ class HelpSystemTests(unittest.TestCase):
                 self.assertEqual(payload[0], "scenario")
                 self.assertIn(payload[1], HELP_SCENARIOS)
                 scenario_payloads.append(payload)
-        self.assertEqual(len(scenario_payloads), 23)
+        self.assertEqual(len(scenario_payloads), 25)
 
         self.assertIn("scenario.remove_original_voice", [s.id for s in search_scenarios("xóa giọng gốc", "vi")])
         self.assertIn("scenario.video_filter_framing", [s.id for s in search_scenarios("filter", "vi")])
@@ -535,6 +535,10 @@ class HelpSystemTests(unittest.TestCase):
         self.assertIn("scenario.voice_clone", [s.id for s in search_scenarios("nhân bản", "vi")])
         self.assertIn("scenario.recap_studio", [s.id for s in search_scenarios("recap", "vi")])
         self.assertIn("scenario.browser_ai_extension", [s.id for s in search_scenarios("extension", "vi")])
+        self.assertIn("scenario.hybrid_ocr_stt", [s.id for s in search_scenarios("hybrid", "vi")])
+        self.assertIn("scenario.blur_follow_subtitles", [s.id for s in search_scenarios("blur theo phụ đề", "vi")])
+        self.assertIn("scenario.preview_review_capcut", [s.id for s in search_scenarios("metadata", "vi")])
+        self.assertIn("scenario.troubleshooting_logs", [s.id for s in search_scenarios("github", "vi")])
 
         dialog.search_input.setText("supporter")
         self.app.processEvents()
@@ -556,7 +560,7 @@ class HelpSystemTests(unittest.TestCase):
             dialog.nav_tree.topLevelItem(i).childCount()
             for i in range(dialog.nav_tree.topLevelItemCount())
         )
-        self.assertEqual(restored_count, 23)
+        self.assertEqual(restored_count, 25)
 
         dialog.show_scenario("scenario.supporter_updates")
         self.app.processEvents()

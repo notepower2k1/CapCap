@@ -875,7 +875,7 @@ class LauncherWindow(QDialog):
         bind_help(self.supporter_btn, "launcher.supporter")
         footer_row.addWidget(self.supporter_btn)
         footer_row.addStretch()
-        self._footer_version_label = QLabel("Version 9.4.1")
+        self._footer_version_label = QLabel("Version 9.4.2")
         self._footer_version_label.setStyleSheet("color: #4a6382; font-size: 11px; font-weight: 600;")
         footer_row.addWidget(self._footer_version_label)
         root.addLayout(footer_row)

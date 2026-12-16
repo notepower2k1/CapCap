@@ -312,6 +312,90 @@ class TestApplyAudioFadeDedup(unittest.TestCase):
         self.assertEqual(gui.media_player.set_original_volume.call_count, 1)
         self.assertEqual(gui.media_player.set_dubbed_volume.call_count, 1)
 
+    def test_music_tracks_lookup_cached_until_stop_or_layer_change(self):
+        from ui.utils.media_utils import _apply_audio_fade, stop_video
+
+        gui, a1, ts1, a2 = self._make_audio_gui(native_audio=True)
+        a2.layers = [SimpleNamespace(id="music_1", source="bgm.mp3")]
+
+        _apply_audio_fade(gui, 1000)
+        _apply_audio_fade(gui, 1100)
+        _apply_audio_fade(gui, 1200)
+        self.assertEqual(gui._music_audio_tracks.call_count, 1)
+
+        stop_video(gui)
+        _apply_audio_fade(gui, 1300)
+        self.assertEqual(gui._music_audio_tracks.call_count, 2)
+
+        a2.layers = [SimpleNamespace(id="music_1", source="bgm_v2.mp3")]
+        _apply_audio_fade(gui, 1400)
+        self.assertEqual(gui._music_audio_tracks.call_count, 3)
+
+
+class TestPlaybackTickWidgetDedup(unittest.TestCase):
+    def test_update_duration_label_skips_same_second_ticks(self):
+        from ui.utils.media_utils import update_duration_label
+
+        gui = SimpleNamespace(time_label=MagicMock())
+
+        update_duration_label(gui, 2010, 10000)
+        update_duration_label(gui, 2100, 10000)
+        update_duration_label(gui, 2950, 10000)
+        self.assertEqual(gui.time_label.setText.call_count, 1)
+        gui.time_label.setText.assert_called_with("00:02 / 00:10")
+
+        update_duration_label(gui, 3000, 10000)
+        self.assertEqual(gui.time_label.setText.call_count, 2)
+        gui.time_label.setText.assert_called_with("00:03 / 00:10")
+
+        update_duration_label(gui, 3050, 12000)
+        self.assertEqual(gui.time_label.setText.call_count, 3)
+        gui.time_label.setText.assert_called_with("00:03 / 00:12")
+
+    def test_position_changed_skips_redundant_play_btn_set_enabled(self):
+        from ui.utils.media_utils import position_changed
+
+        enabled_state = {"val": True}
+        play_btn = MagicMock()
+        play_btn.isEnabled.side_effect = lambda: enabled_state["val"]
+
+        def _set_enabled(val):
+            enabled_state["val"] = bool(val)
+
+        play_btn.setEnabled.side_effect = _set_enabled
+
+        gui = MagicMock()
+        gui._is_scrubbing = False
+        gui._preview_has_warps = False
+        gui._active_freeze_warp = None
+        gui._disable_play_at_end = False
+        gui.video_time_warps = []
+        gui.media_player = MagicMock()
+        gui.media_player.duration.return_value = 10000
+        gui.media_player.is_playing.return_value = True
+        gui.timeline = MagicMock()
+        gui.timeline._timeline = None
+        gui.time_label = MagicMock()
+        gui.play_btn = play_btn
+
+        # Already enabled (True == not at_end): setEnabled must not be called
+        position_changed(gui, 1000)
+        position_changed(gui, 5000)
+        play_btn.setEnabled.assert_not_called()
+
+        # Enter final 250ms window (at_end=True -> want_enabled=False)
+        position_changed(gui, 9800)
+        play_btn.setEnabled.assert_called_once_with(False)
+
+        # Stay in final 250ms window (False == False): no redundant call
+        play_btn.setEnabled.reset_mock()
+        position_changed(gui, 9900)
+        play_btn.setEnabled.assert_not_called()
+
+        # Leave final 250ms window (at_end=False -> want_enabled=True)
+        position_changed(gui, 2000)
+        play_btn.setEnabled.assert_called_once_with(True)
+
 
 if __name__ == "__main__":
     unittest.main()
