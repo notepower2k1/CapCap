@@ -986,5 +986,175 @@ class TestBrowserForegroundFocusAndProgressHint(unittest.TestCase):
         self.assertIn(expected_hint, switched.labelText())
 
 
+class TestProgressTelemetryAndTimeoutDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self.server = BrowserBridgeServer(port=0)
+        self.server.start()
+        self.addCleanup(self.server.stop)
+        self.client = RemoteBridgeClient(port=self.server.actual_port)
+
+    def test_post_progress_stores_and_exposes_progress_on_server_and_remote_client(self):
+        task_id, _ = self.server.enqueue_task(
+            task_type="translate",
+            payload={"prompt": "Translate", "platform": "gemini"},
+            timeout=10.0,
+        )
+        self.assertIsNone(self.server.get_task_progress(task_id))
+        self.assertIsNone(self.client.get_task_progress(task_id))
+
+        payload = {
+            "task_id": task_id,
+            "phase": "generating",
+            "chars": 128,
+            "generating": True,
+            "complete": False,
+            "streaming": True,
+            "visibility": "visible",
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.actual_port}/progress",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            self.assertEqual(resp.status, 200)
+            body = json.load(resp)
+            self.assertTrue(body.get("ok"))
+
+        server_prog = self.server.get_task_progress(task_id)
+        self.assertIsNotNone(server_prog)
+        self.assertEqual(server_prog.get("phase"), "generating")
+        self.assertEqual(server_prog.get("chars"), 128)
+        self.assertTrue(server_prog.get("generating"))
+        self.assertIn("received_at", server_prog)
+
+        remote_prog = self.client.get_task_progress(task_id)
+        self.assertEqual(remote_prog, server_prog)
+        self.assertIsNone(self.server.get_task_progress("missing-task-id"))
+        self.assertIsNone(self.client.get_task_progress("missing-task-id"))
+
+    def test_timeout_writes_last_progress_diagnostic_file_without_dom_for_short_timeout(self):
+        import tempfile
+
+        self.server.update_heartbeat(["gemini"])
+        provider = BrowserBridgePolisherProvider(platform="gemini", bridge_server=self.server)
+        provider.CONNECT_WAIT_SECONDS = 0.5
+        stop_worker = threading.Event()
+
+        def worker():
+            while not stop_worker.is_set():
+                task = self.server.pop_pending_task()
+                if task and task.get("type") == "translate":
+                    self.server.record_task_progress(
+                        task["id"],
+                        {
+                            "phase": "generating",
+                            "chars": 42,
+                            "generating": True,
+                            "complete": False,
+                            "streaming": True,
+                            "visibility": "visible",
+                        },
+                    )
+                    return
+                time.sleep(0.01)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (stop_worker.set(), t.join(timeout=1.0)))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            expected_diag = os.path.join(tmpdir, "browser_ai_timeout_diag.json")
+            with patch("app.runtime_paths.temp_path", return_value=expected_diag):
+                with self.assertRaises(BrowserAITimeoutError):
+                    provider._execute_prompt_on_browser(
+                        system_msg="Translate",
+                        user_msg="Hello",
+                        timeout=0.3,
+                    )
+
+            self.assertTrue(os.path.exists(expected_diag))
+            with open(expected_diag, "r", encoding="utf-8") as f:
+                diag = json.load(f)
+
+        self.assertEqual(diag.get("platform"), "gemini")
+        self.assertEqual(diag.get("task_status"), "dispatched")
+        self.assertTrue(diag.get("extension_connected"))
+        self.assertIsInstance(diag.get("last_progress"), dict)
+        self.assertEqual(diag["last_progress"].get("phase"), "generating")
+        self.assertEqual(diag["last_progress"].get("chars"), 42)
+        self.assertIsNone(diag.get("dom_snapshots"))
+
+    def test_timeout_captures_dom_snapshots_when_timeout_at_least_10s_and_dispatched(self):
+        import tempfile
+
+        fake_now = [1000.0]
+        stop_worker = threading.Event()
+        expected_snapshot = [{"platform": "gemini", "generating": True, "textLen": 256}]
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def worker():
+            dispatched_translate = False
+            while not stop_worker.is_set():
+                task = self.server.pop_pending_task()
+                if task:
+                    if task.get("type") == "translate" and not dispatched_translate:
+                        dispatched_translate = True
+                        self.server.record_task_progress(
+                            task["id"],
+                            {
+                                "phase": "waiting_reply",
+                                "chars": 256,
+                                "generating": True,
+                                "complete": False,
+                                "streaming": True,
+                                "visibility": "hidden",
+                            },
+                        )
+                        fake_now[0] = 1005.0
+                        self.server.update_heartbeat(["gemini"])
+                        fake_now[0] = 1010.5
+                    elif task.get("type") == "diagnose_tasks":
+                        self.server.record_task_result(
+                            task_id=task["id"],
+                            success=True,
+                            text=json.dumps(expected_snapshot),
+                        )
+                        return
+                time.sleep(0.01)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            expected_diag = os.path.join(tmpdir, "browser_ai_timeout_diag.json")
+            with patch(
+                "app.translation.providers.browser_bridge_provider.time.monotonic",
+                side_effect=fake_monotonic,
+            ), patch("app.runtime_paths.temp_path", return_value=expected_diag):
+                self.server.update_heartbeat(["gemini"])
+                provider = BrowserBridgePolisherProvider(platform="gemini", bridge_server=self.server)
+                provider.CONNECT_WAIT_SECONDS = 0.5
+                t = threading.Thread(target=worker, daemon=True)
+                t.start()
+                self.addCleanup(lambda: (stop_worker.set(), t.join(timeout=1.0)))
+
+                with self.assertRaises(BrowserAITimeoutError):
+                    provider._execute_prompt_on_browser(
+                        system_msg="Translate",
+                        user_msg="Hello",
+                        timeout=10.0,
+                    )
+
+            self.assertTrue(os.path.exists(expected_diag))
+            with open(expected_diag, "r", encoding="utf-8") as f:
+                diag = json.load(f)
+
+        self.assertEqual(diag.get("task_status"), "dispatched")
+        self.assertTrue(diag.get("extension_connected"))
+        self.assertEqual(diag.get("last_progress", {}).get("phase"), "waiting_reply")
+        self.assertEqual(diag.get("dom_snapshots"), expected_snapshot)
+
+
 if __name__ == "__main__":
     unittest.main()

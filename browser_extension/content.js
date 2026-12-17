@@ -66,14 +66,21 @@
   function reportProgress(phase, details = {}) {
     try {
       if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
-        chrome.runtime.sendMessage({
+        Promise.resolve(chrome.runtime.sendMessage({
           type: "CAPCAP_PROGRESS",
           phase,
           chars: typeof details.chars === "number" ? details.chars : 0,
           generating: !!details.generating,
           platform: details.platform || null,
-          message: details.message || null
-        });
+          message: details.message || null,
+          task_id: details.task_id || null,
+          complete: typeof details.complete === "boolean" ? details.complete : null,
+          streaming: typeof details.streaming === "boolean" ? details.streaming : null,
+          reply_count: typeof details.reply_count === "number" ? details.reply_count : null,
+          visibility: details.visibility || null,
+          url: details.url || null,
+          lang: details.lang || null
+        })).catch(() => {});
       }
     } catch (_) {
       // Never throw from progress reporting
@@ -91,18 +98,37 @@
   const STREAMING_SELECTOR = '[aria-busy="true"], [data-is-streaming="true"], [data-message-status="in_progress"], [data-talvt-turn-state="in_progress"], .result-streaming, .streaming';
   const REPLY_ACTION_SELECTOR = [
     'button[data-testid="copy-turn-action-button"]', 'button[data-test-id="copy-button"]',
+    '[data-test-id="copy-button"] button',
+    'copy-button', 'copy-button button',
+    'message-actions button',
+    'thumb-up-button', 'thumb-down-button',
     'button[data-testid="good-response-turn-action-button"]',
+    'button[data-test-id="good-response-button"]', 'button[data-test-id="bad-response-button"]', 'button[data-test-id="more-menu-button"]',
+    'mat-icon[fonticon="content_copy"]', 'mat-icon[data-mat-icon-name="content_copy"]',
+    'mat-icon[fonticon="thumb_up"]', 'mat-icon[data-mat-icon-name="thumb_up"]',
     'button[aria-label*="Copy" i]', 'button[aria-label*="Sao chép" i]',
     'button[aria-label*="Good response" i]', 'button[aria-label*="Bad response" i]',
     'button[aria-label*="Read aloud" i]', 'button[aria-label*="Đọc to" i]',
-    'button[aria-label*="Phản hồi hay" i]', 'button[aria-label*="Phản hồi không hay" i]'
+    'button[aria-label*="Phản hồi hay" i]', 'button[aria-label*="Phản hồi không hay" i]',
+    'button[aria-label*="Câu trả lời hay" i]', 'button[aria-label*="Câu trả lời không hay" i]'
   ].join(', ');
+
+  function hasActiveStreaming(reply, turn) {
+    if (!reply || !turn) return false;
+    if (reply.matches(STREAMING_SELECTOR) || turn.matches(STREAMING_SELECTOR)) return true;
+    return Array.from(turn.querySelectorAll(STREAMING_SELECTOR)).some(isVisibleElement);
+  }
+
+  function isNodeStreaming(node) {
+    if (!node) return false;
+    if (node.matches(STREAMING_SELECTOR) || node.closest(STREAMING_SELECTOR)) return true;
+    return Array.from(node.querySelectorAll(STREAMING_SELECTOR)).some(isVisibleElement);
+  }
 
   // Only inspect the latest answer's own turn. Never use controls belonging to
   // an earlier answer as proof that the current answer has finished.
   function replyHasFinished(reply, turn) {
-    if (!reply || !turn || reply.matches(STREAMING_SELECTOR) ||
-        turn.matches(STREAMING_SELECTOR) || turn.querySelector(STREAMING_SELECTOR)) return false;
+    if (!reply || !turn || hasActiveStreaming(reply, turn)) return false;
     return Array.from(turn.querySelectorAll(REPLY_ACTION_SELECTOR)).some(isVisibleElement);
   }
 
@@ -366,11 +392,35 @@
     initialCount,
     initialText = "",
     platformName = "AI",
-    platform = "ai"
+    platform = "ai",
+    taskId = "",
+    expectedCues = 0,
+    jsonReplyKey = "",
+    isStreaming = null,
+    stableFallbackMs = 15000,
+    matchedFallbackMs = 5000
   }) {
     const startTime = Date.now();
     let lastProgressReportAt = 0;
+    let lastText = "";
+    let lastTextChangedAt = 0;
     const MAX_TOTAL_TIMEOUT_MS = 600000;  // 10 minutes max total
+
+    function looksCompleteByContract(text) {
+      if (jsonReplyKey) {
+        try {
+          const data = JSON.parse(text);
+          return !!(data && !Array.isArray(data) && Object.prototype.hasOwnProperty.call(data, jsonReplyKey));
+        } catch (_) {
+          return false;
+        }
+      }
+      if (expectedCues > 0) {
+        const ids = [...String(text || "").matchAll(/^\s*(\d+)\.\s+/gm)].map(m => Number(m[1]));
+        return ids.length === expectedCues && ids.every((id, idx) => id === idx + 1);
+      }
+      return false;
+    }
 
     let observer = null;
     let timerId = null;
@@ -424,24 +474,61 @@
             return;
           }
 
+          const streaming = isStreaming ? !!isStreaming() : (node ? isNodeStreaming(node) : false);
+
           // Progress report: phase "waiting_reply", throttled to at most once per second
           if (now - lastProgressReportAt >= 1000) {
             lastProgressReportAt = now;
             reportProgress("waiting_reply", {
+              task_id: taskId,
               platform,
               chars: text.length,
-              generating: !!generating
+              generating: !!generating,
+              complete: !!complete,
+              streaming,
+              reply_count: count,
+              visibility: document.visibilityState,
+              url: location.href,
+              lang: document.documentElement?.lang || ""
             });
           }
 
           // SPA renderers can replace/reuse a message container without
           // increasing its count. Compare with the response BEFORE sending.
           if (count > initialCount || (node && node !== initialNode) || (text.trim() && text !== initialText)) {
-            if (!generating && complete && text.trim().length > 0) {
+            const trimmed = text.trim();
+            if (trimmed && trimmed !== lastText) {
+              lastText = trimmed;
+              lastTextChangedAt = now;
+            }
+            if (!generating && complete && trimmed.length > 0) {
               console.log(`[CapCap Content] ${platformName} response received successfully (length: ${text.length})`);
               reportProgress("reply_received", {
+                task_id: taskId,
                 platform,
-                chars: text.length
+                chars: text.length,
+                complete: true,
+                streaming: false,
+                reply_count: count,
+                visibility: document.visibilityState,
+                url: location.href
+              });
+              done(resolve, cleanResponseText(text));
+              return;
+            }
+            const requiredStableMs = looksCompleteByContract(trimmed) ? matchedFallbackMs : stableFallbackMs;
+            if (!generating && !streaming && trimmed.length > 0 && lastTextChangedAt > 0 && (now - lastTextChangedAt) >= requiredStableMs) {
+              console.warn(`[CapCap Content] ${platformName} resolved via stable-text fallback (length: ${text.length}, stableMs: ${now - lastTextChangedAt})`);
+              reportProgress("reply_received", {
+                task_id: taskId,
+                platform,
+                chars: text.length,
+                complete: false,
+                streaming: false,
+                reply_count: count,
+                visibility: document.visibilityState,
+                url: location.href,
+                message: `stable_fallback:${now - lastTextChangedAt}ms`
               });
               done(resolve, cleanResponseText(text));
               return;
@@ -609,7 +696,7 @@
       throw new Error("ChatGPT did not accept the prompt after clicking Send. Check the chat window and try again.");
     },
 
-    async typeAndSend(prompt, platform = "chatgpt", jsonReplyKey = "") {
+    async typeAndSend(prompt, platform = "chatgpt", jsonReplyKey = "", options = {}) {
       if (abortRequested) {
         throw new Error("Đã hủy bởi CapCap.");
       }
@@ -633,8 +720,11 @@
         throw new Error("Đã hủy bởi CapCap.");
       }
 
+      const taskId = options.taskId || "";
+      const expectedCues = Number(options.expectedCues || 0);
+
       // Phase: "typing" before inserting prompt
-      reportProgress("typing", { platform, chars: prompt.length });
+      reportProgress("typing", { task_id: taskId, platform, chars: prompt.length });
 
       // Insert prompt text preserving newlines
       await insertPromptText(composer, prompt, true);
@@ -647,7 +737,7 @@
       await this.submitPrompt(composer);
 
       // Phase: "sent" after clicking send / Enter
-      reportProgress("sent", { platform, chars: 0 });
+      reportProgress("sent", { task_id: taskId, platform, chars: 0 });
 
       console.log("[CapCap Content] ChatGPT prompt submitted, waiting for response...");
 
@@ -664,7 +754,10 @@
         },
         isGenerating: () => this.isGenerating(),
         platformName: "ChatGPT",
-        platform: platform
+        platform: platform,
+        taskId,
+        expectedCues,
+        jsonReplyKey
       });
     }
   };
@@ -736,7 +829,7 @@
 
     isReplyComplete() {
       const reply = this.latestReply();
-      return replyHasFinished(reply, reply?.closest('model-response') || reply);
+      return ownReplyHasFinished(reply, Array.from(this.getResponses()), 'user-query');
     },
 
     temporaryChatButtons() {
@@ -803,7 +896,7 @@
       }
     },
 
-    async typeAndSend(prompt, platform = "gemini", temporaryChat = false, jsonReplyKey = "") {
+    async typeAndSend(prompt, platform = "gemini", temporaryChat = false, jsonReplyKey = "", options = {}) {
       if (abortRequested) {
         throw new Error("Đã hủy bởi CapCap.");
       }
@@ -828,8 +921,11 @@
         throw new Error("Đã hủy bởi CapCap.");
       }
 
+      const taskId = options.taskId || "";
+      const expectedCues = Number(options.expectedCues || 0);
+
       // Phase: "typing" before inserting prompt
-      reportProgress("typing", { platform, chars: prompt.length });
+      reportProgress("typing", { task_id: taskId, platform, chars: prompt.length });
 
       // Insert prompt text preserving newlines
       await insertPromptText(composer, prompt);
@@ -864,7 +960,7 @@
       }
 
       // Phase: "sent" after clicking send / Enter
-      reportProgress("sent", { platform, chars: 0 });
+      reportProgress("sent", { task_id: taskId, platform, chars: 0 });
 
       console.log("[CapCap Content] Gemini prompt submitted, waiting for response...");
 
@@ -881,7 +977,10 @@
         },
         isGenerating: () => this.isGenerating(),
         platformName: "Google Gemini",
-        platform: platform
+        platform: platform,
+        taskId,
+        expectedCues,
+        jsonReplyKey
       });
     }
   };
@@ -1025,13 +1124,30 @@
       const platform = isChatGPT ? "chatgpt" : "gemini";
       const jsonReplyKey = request.json_reply_key || "";
 
+      const dispatchBackupResult = (payload) => {
+        try {
+          if (request.task_id && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+            Promise.resolve(chrome.runtime.sendMessage({
+              type: "CAPCAP_TASK_RESULT",
+              task_id: request.task_id,
+              platform,
+              ...payload
+            })).catch(() => {});
+          }
+        } catch (_) {}
+      };
+
       (async () => {
         try {
+          const sendOptions = {
+            taskId: request.task_id || "",
+            expectedCues: Number(request.expected_cues || 0)
+          };
           let resultText = "";
           if (isChatGPT) {
-            resultText = await ChatGPT.typeAndSend(prompt, platform, jsonReplyKey);
+            resultText = await ChatGPT.typeAndSend(prompt, platform, jsonReplyKey, sendOptions);
           } else {
-            resultText = await Gemini.typeAndSend(prompt, platform, request.temporary_chat !== false, jsonReplyKey);
+            resultText = await Gemini.typeAndSend(prompt, platform, request.temporary_chat !== false, jsonReplyKey, sendOptions);
           }
 
           if (abortRequested) throw new Error("Translation canceled.");
@@ -1045,14 +1161,23 @@
               replyText: completedReply.node?.textContent, url: location.href
             };
           }
-          sendResponse({ success: true, text: resultText, diagnostics: `visibility=${document.visibilityState} focused=${document.hasFocus()} generating=false prompt_mode=${continuing ? 'continuation' : 'full'} prompt_chars=${String(prompt || '').length} saved_prompt_chars=${continuing ? request.shared_prompt.length : 0}` });
+          const payload = {
+            success: true,
+            text: resultText,
+            diagnostics: `visibility=${document.visibilityState} focused=${document.hasFocus()} generating=false prompt_mode=${continuing ? 'continuation' : 'full'} prompt_chars=${String(prompt || '').length} saved_prompt_chars=${continuing ? request.shared_prompt.length : 0}`
+          };
+          sendResponse(payload);
+          dispatchBackupResult(payload);
         } catch (err) {
           console.error("[CapCap Content] Translation error:", err);
           reportProgress("error", {
+            task_id: request.task_id || "",
             platform,
             message: err.message || String(err)
           });
-          sendResponse({ success: false, error: err.message || String(err) });
+          const payload = { success: false, error: err.message || String(err) };
+          sendResponse(payload);
+          dispatchBackupResult(payload);
         }
       })();
       return true; // Keep asynchronous sendResponse channel open

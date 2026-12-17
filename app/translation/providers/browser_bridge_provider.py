@@ -126,7 +126,14 @@ class BrowserBridgeRequestHandler(http.server.BaseHTTPRequestHandler):
                     done = record["event"].is_set() if record else False
                     result = record.get("result") if record else None
                     task_status = str(record.get("status", "unknown")) if record else "unknown"
-                self._send_json(200, {"ok": True, "done": done, "result": result, "status": task_status})
+                    progress = record.get("progress") if record else None
+                self._send_json(200, {
+                    "ok": True,
+                    "done": done,
+                    "result": result,
+                    "status": task_status,
+                    "progress": progress,
+                })
             elif path == "":
                 self._send_json(200, {"ok": True, "service": "CapCap Browser AI Bridge Server"})
             else:
@@ -169,6 +176,10 @@ class BrowserBridgeRequestHandler(http.server.BaseHTTPRequestHandler):
                 text = body.get("text", "")
                 error = body.get("error", "")
                 self.server.record_task_result(task_id, success, text=text, error=error)
+                self._send_json(200, {"ok": True})
+            elif path == "/progress":
+                body = self._read_json_body()
+                self.server.record_task_progress(body.get("task_id", ""), body)
                 self._send_json(200, {"ok": True})
             elif path == "/ipc/update_sync_state":
                 body = self._read_json_body()
@@ -388,6 +399,38 @@ class BrowserBridgeServer(http.server.ThreadingHTTPServer):
             record = self._tasks.get(task_id)
             return str(record.get("status", "unknown")) if record else "unknown"
 
+    def record_task_progress(self, task_id: str, progress: dict) -> bool:
+        clean = dict(progress or {}) if isinstance(progress, dict) else {}
+        clean["received_at"] = time.time()
+        should_log = False
+        with self._lock:
+            record = self._tasks.get(task_id)
+            if record is None:
+                return False
+            prev = record.get("progress")
+            prev_phase = prev.get("phase") if isinstance(prev, dict) else None
+            prev_chars = int(prev.get("chars") or 0) if isinstance(prev, dict) else 0
+            cur_phase = clean.get("phase")
+            cur_chars = int(clean.get("chars") or 0)
+            if cur_phase != prev_phase or (prev_chars == 0 and cur_chars > 0):
+                should_log = True
+            record["progress"] = clean
+        if should_log:
+            print(
+                f"[Browser AI] Progress task={task_id} phase={clean.get('phase')} "
+                f"chars={clean.get('chars')} generating={clean.get('generating')} "
+                f"complete={clean.get('complete')} streaming={clean.get('streaming')} "
+                f"visibility={clean.get('visibility')}",
+                flush=True,
+            )
+        return True
+
+    def get_task_progress(self, task_id: str) -> dict | None:
+        with self._lock:
+            record = self._tasks.get(task_id)
+            prog = record.get("progress") if record else None
+            return dict(prog) if isinstance(prog, dict) else None
+
     def start(self):
         if self._is_running:
             return
@@ -550,6 +593,11 @@ class RemoteBridgeClient:
     def get_task_status(self, task_id: str) -> str:
         check = self._get(f"/ipc/task_result?task_id={urllib.parse.quote(task_id)}")
         return str(check.get("status", "unknown"))
+
+    def get_task_progress(self, task_id: str) -> dict | None:
+        check = self._get(f"/ipc/task_result?task_id={urllib.parse.quote(task_id)}")
+        prog = check.get("progress")
+        return dict(prog) if isinstance(prog, dict) else None
 
     def cancel_task(self, task_id: str):
         self._post("/ipc/cancel_task", {"task_id": task_id})
@@ -763,6 +811,89 @@ class BrowserBridgePolisherProvider:
                 status_message=f"Đã dùng lại batch {batch_number}/{total_batches} từ cache.",
             )
 
+    def _capture_timeout_diagnostics(
+        self,
+        server,
+        *,
+        task_id: str,
+        session_id: str,
+        operation: str,
+        timeout: float,
+        elapsed: float,
+    ) -> str:
+        try:
+            task_status = server.get_task_status(task_id)
+        except Exception:
+            task_status = "unknown"
+        try:
+            ext_connected = bool(server.extension_connected)
+        except Exception:
+            ext_connected = False
+        try:
+            last_progress = server.get_task_progress(task_id) if hasattr(server, "get_task_progress") else None
+        except Exception:
+            last_progress = None
+
+        diag_payload = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "task_id": task_id,
+            "session_id": session_id,
+            "platform": self.platform,
+            "operation": operation,
+            "elapsed_s": round(elapsed, 2),
+            "task_status": task_status,
+            "extension_connected": ext_connected,
+            "last_progress": last_progress,
+            "dom_snapshots": None,
+        }
+
+        if timeout >= 10.0 and ext_connected and task_status == "dispatched":
+            try:
+                diag_id, diag_event = server.enqueue_task(
+                    task_type="diagnose_tasks",
+                    payload={"platform": self.platform},
+                    timeout=3.0,
+                )
+                if diag_event.wait(timeout=2.5):
+                    diag_res = server.get_task_result(diag_id) or {}
+                    if diag_res.get("success") and diag_res.get("text"):
+                        try:
+                            diag_payload["dom_snapshots"] = json.loads(diag_res["text"])
+                        except Exception:
+                            diag_payload["dom_snapshots"] = diag_res["text"]
+                else:
+                    server.cancel_task(diag_id)
+            except Exception as diag_exc:
+                diag_payload["diagnose_error"] = str(diag_exc)
+
+        try:
+            from app.runtime_paths import temp_path
+            diag_path = temp_path("browser_ai_timeout_diag.json")
+        except Exception:
+            try:
+                from runtime_paths import temp_path
+                diag_path = temp_path("browser_ai_timeout_diag.json")
+            except Exception:
+                import tempfile
+                diag_path = os.path.join(tempfile.gettempdir(), "browser_ai_timeout_diag.json")
+
+        try:
+            diag_dir = os.path.dirname(diag_path)
+            if diag_dir:
+                os.makedirs(diag_dir, exist_ok=True)
+            with open(diag_path, "w", encoding="utf-8") as f:
+                json.dump(diag_payload, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+        print(
+            f"[Browser AI] Timeout task={task_id} session={session_id} elapsed={elapsed:.2f}s "
+            f"status={task_status} ext_connected={ext_connected} "
+            f"last_progress={json.dumps(last_progress, ensure_ascii=False)} diag_file={diag_path}",
+            flush=True,
+        )
+        return diag_path
+
     def _execute_prompt_on_browser(
         self,
         *,
@@ -862,8 +993,18 @@ class BrowserBridgePolisherProvider:
                     raise InterruptedError("Translation canceled by user.")
                 now = time.monotonic()
                 if now - task_wait_start >= timeout:
+                    try:
+                        self._capture_timeout_diagnostics(
+                            server,
+                            task_id=task_id,
+                            session_id=session_id,
+                            operation=operation,
+                            timeout=timeout,
+                            elapsed=now - task_wait_start,
+                        )
+                    except Exception:
+                        pass
                     server.cancel_task(task_id)
-                    print(f"[Browser AI] Timeout task={task_id} session={session_id} elapsed={now - task_wait_start:.2f}s", flush=True)
                     raise BrowserAITimeoutError(
                         f"{self.display_name} timed out after {timeout}s waiting for browser response."
                     )

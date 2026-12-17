@@ -5,6 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 function setup({ holdReplies = false, queue = [], disconnectedFirstTab = false, failNewChat = false,
+  failResultCount = 0,
   rereadText = '1. First\n2. Second', responseText = 'AI response',
   extensionConnected = true, serverReachable = true,
   lastFocusedBounds = { left: 0, top: 0, width: 1366, height: 768 } } = {}) {
@@ -20,10 +21,12 @@ function setup({ holdReplies = false, queue = [], disconnectedFirstTab = false, 
   const createdWindowOptions = [];
   const replies = new Map();
   const results = [];
+  const progressPosts = [];
   const aborted = [];
   const freshChats = [];
   const rereads = [];
   const stored = {};
+  let remainingResultFailures = failResultCount;
   let messageListener;
   let created = 0;
   const event = () => ({ addListener() {}, removeListener() {} });
@@ -32,7 +35,19 @@ function setup({ holdReplies = false, queue = [], disconnectedFirstTab = false, 
     setTimeout(fn, ms) { if (ms <= 30000) queueMicrotask(fn); return 1; }, clearTimeout() {},
     setInterval: () => 1, clearInterval: () => {},
     fetch: async (url, options) => {
-      if (url.endsWith('/result')) results.push(JSON.parse(options.body));
+      if (url.endsWith('/progress')) {
+        progressPosts.push(JSON.parse(options.body));
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      if (url.endsWith('/result')) {
+        const body = JSON.parse(options.body);
+        if (remainingResultFailures > 0) {
+          remainingResultFailures--;
+          return { ok: false, status: 500, json: async () => ({ ok: false }) };
+        }
+        results.push(body);
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
       if (url.endsWith('/status')) {
         if (!serverReachable) throw Error('ECONNREFUSED');
         return { ok: true, json: async () => ({ ok: true, extension_connected: extensionConnected }) };
@@ -129,13 +144,13 @@ function setup({ holdReplies = false, queue = [], disconnectedFirstTab = false, 
     }
   });
   const source = fs.readFileSync(path.join(__dirname, '../background.js'), 'utf8');
-  vm.runInContext(source.replace(/startPolling\(\);\s*$/, 'globalThis.bridgeTest = { handleTask, executeTask, pollCycle, activeTasks, handleCanceledIds };'), context);
+  vm.runInContext(source.replace(/startPolling\(\);\s*$/, 'globalThis.bridgeTest = { handleTask, executeTask, pollCycle, activeTasks, handleCanceledIds, postResult };'), context);
   const task = (id, operation, platform = 'chatgpt') => context.bridgeTest.handleTask({
     id, type: 'translate', session_id: id, operation, platform, temporary_chat: true, prompt: 'Test'
   });
   return {
     task, tabs, sentTo, sentMessages, updatedTabs, closedWindows, closedTabs, windowStates, windowUpdates, createdWindowOptions,
-    replies, results, aborted, stored, freshChats, rereads,
+    replies, results, progressPosts, aborted, stored, freshChats, rereads,
     created: () => created, ...context.bridgeTest,
     progress: id => messageListener({ type: 'CAPCAP_PROGRESS', phase: 'generating', chars: 42 }, { tab: { id } }, () => {}),
     sendRuntimeMessage: (msg) => new Promise((resolve) => {
@@ -512,4 +527,97 @@ test('parallel isolated workers tile across 4 distinct positions and reuse freed
   );
   env.replies.get(5)({ success: true, text: 'done-5' });
   await fifth;
+});
+
+test('CAPCAP_TASK_RESULT posts orphaned result to /result when activeTasks is empty and deduplicates repeated posts', async () => {
+  const env = setup();
+  assert.equal(env.activeTasks.size, 0);
+  await env.sendRuntimeMessage({
+    type: 'CAPCAP_TASK_RESULT',
+    task_id: 'orphan-1',
+    platform: 'gemini',
+    success: true,
+    text: '1. Recovered reply'
+  });
+  await flush();
+  assert.equal(env.results.length, 1);
+  assert.deepEqual(env.results[0], {
+    task_id: 'orphan-1',
+    success: true,
+    text: '1. Recovered reply',
+    error: ''
+  });
+
+  await env.sendRuntimeMessage({
+    type: 'CAPCAP_TASK_RESULT',
+    task_id: 'orphan-1',
+    platform: 'gemini',
+    success: true,
+    text: '1. Duplicate reply'
+  });
+  await flush();
+  assert.equal(env.results.length, 1);
+});
+
+test('postResult retries after a failed /result response and succeeds on retry', async () => {
+  const env = setup({ failResultCount: 2 });
+  const ok = await env.postResult('retry-1', true, '1. Retried text', '');
+  assert.equal(ok, true);
+  assert.equal(env.results.length, 1);
+  assert.deepEqual(env.results[0], {
+    task_id: 'retry-1',
+    success: true,
+    text: '1. Retried text',
+    error: ''
+  });
+});
+
+test('CAPCAP_PROGRESS forwards phase transitions to /progress', async () => {
+  const env = setup();
+  await env.sendRuntimeMessage({
+    type: 'CAPCAP_PROGRESS',
+    task_id: 'prog-1',
+    platform: 'gemini',
+    phase: 'typing',
+    chars: 120
+  });
+  await env.sendRuntimeMessage({
+    type: 'CAPCAP_PROGRESS',
+    task_id: 'prog-1',
+    platform: 'gemini',
+    phase: 'waiting_reply',
+    chars: 45,
+    generating: true,
+    complete: false,
+    streaming: true,
+    reply_count: 1,
+    visibility: 'visible',
+    lang: 'vi'
+  });
+  await env.sendRuntimeMessage({
+    type: 'CAPCAP_PROGRESS',
+    task_id: 'prog-1',
+    platform: 'gemini',
+    phase: 'waiting_reply',
+    chars: 60,
+    generating: true
+  });
+  await env.sendRuntimeMessage({
+    type: 'CAPCAP_PROGRESS',
+    task_id: 'prog-1',
+    platform: 'gemini',
+    phase: 'reply_received',
+    chars: 90,
+    complete: true,
+    streaming: false,
+    reply_count: 1
+  });
+  await flush();
+  assert.deepEqual(env.progressPosts.map(p => p.phase), ['typing', 'waiting_reply', 'reply_received']);
+  assert.equal(env.progressPosts[1].task_id, 'prog-1');
+  assert.equal(env.progressPosts[1].streaming, true);
+  assert.equal(env.progressPosts[1].complete, false);
+  assert.equal(env.progressPosts[1].reply_count, 1);
+  assert.equal(env.progressPosts[1].visibility, 'visible');
+  assert.equal(env.progressPosts[1].lang, 'vi');
 });

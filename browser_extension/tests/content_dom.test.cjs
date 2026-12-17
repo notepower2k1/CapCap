@@ -94,6 +94,7 @@ test('ChatGPT finds completion controls outside the DIL message selection wrappe
     visible(dom.window.document.querySelector('button'));
     assert.equal(chat.isReplyComplete(), true);
     const reply = dom.window.document.querySelector('[data-dil-response]');
+    visible(reply);
     reply.setAttribute('data-is-streaming', 'true');
     assert.equal(chat.isReplyComplete(), false);
     reply.removeAttribute('data-is-streaming');
@@ -495,5 +496,106 @@ test('CAPCAP_ABORT and CAPCAP_CLEANUP_CHAT remove the Shadow DOM banner when pre
     const cleanupRes = await env.send({ action: 'CAPCAP_CLEANUP_CHAT' });
     assert.equal(cleanupRes.success, true);
     assert.equal(doc.getElementById('capcap-bridge-translation-note'), null);
+  } finally { env.dom.window.close(); }
+});
+
+test('Gemini recognizes copy-button, mat-icon content_copy, and message-actions outside model-response without leaking from older turns', () => {
+  const { dom, gemini } = load(`
+    <div class="turn">
+      <user-query>Old question</user-query>
+      <model-response>Old reply</model-response>
+      <message-actions><button>Old copy</button></message-actions>
+    </div>
+    <div class="turn">
+      <user-query>New question</user-query>
+      <div class="response-wrap">
+        <model-response>New reply</model-response>
+        <message-actions><button id="outside-btn"></button></message-actions>
+      </div>
+    </div>
+  `);
+  try {
+    const doc = dom.window.document;
+    doc.querySelectorAll('.turn:first-child button').forEach(visible);
+    assert.equal(gemini.isReplyComplete(), false);
+
+    const outsideBtn = doc.querySelector('#outside-btn');
+    visible(outsideBtn);
+    assert.equal(gemini.isReplyComplete(), true);
+  } finally { dom.window.close(); }
+
+  const copyBtnEnv = load('<model-response><message-content>Done</message-content><copy-button></copy-button></model-response>');
+  try {
+    visible(copyBtnEnv.dom.window.document.querySelector('copy-button'));
+    assert.equal(copyBtnEnv.gemini.isReplyComplete(), true);
+  } finally { copyBtnEnv.dom.window.close(); }
+
+  const matIconEnv = load('<model-response><message-content>Done</message-content><button><mat-icon data-mat-icon-name="content_copy"></mat-icon></button></model-response>');
+  try {
+    visible(matIconEnv.dom.window.document.querySelector('mat-icon'));
+    assert.equal(matIconEnv.gemini.isReplyComplete(), true);
+  } finally { matIconEnv.dom.window.close(); }
+});
+
+test('Gemini ignores hidden [aria-busy="true"] children while visible ones block completion', () => {
+  const { dom, gemini } = load(`
+    <model-response>
+      <message-content>1. Done</message-content>
+      <div id="spinner" aria-busy="true" hidden></div>
+      <copy-button></copy-button>
+    </model-response>
+  `);
+  try {
+    const doc = dom.window.document;
+    visible(doc.querySelector('copy-button'));
+    assert.equal(gemini.isReplyComplete(), true);
+    const spinner = doc.querySelector('#spinner');
+    spinner.hidden = false;
+    visible(spinner);
+    assert.equal(gemini.isReplyComplete(), false);
+  } finally { dom.window.close(); }
+});
+
+test('waitForReplyComplete resolves via stable-text fallback when numbered cues match and completion UI is absent', async () => {
+  const { dom, waitForReplyComplete } = load('<main><model-response><message-content>1. First\n2. Second</message-content></model-response></main>');
+  try {
+    const reply = dom.window.document.querySelector('model-response');
+    const resultPromise = waitForReplyComplete({
+      getCount: () => 1,
+      initialCount: 0,
+      getLatestNode: () => reply,
+      getLatestText: () => '1. First\n2. Second',
+      isComplete: () => false,
+      isGenerating: () => false,
+      isStreaming: () => false,
+      expectedCues: 2,
+      matchedFallbackMs: 10,
+      stableFallbackMs: 15000,
+      platformName: 'Google Gemini',
+      platform: 'gemini'
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    dom.window.document.body.classList.toggle('fallback-tick');
+    assert.equal(await resultPromise, '1. First\n2. Second');
+  } finally { dom.window.close(); }
+});
+
+test('CAPCAP_TRANSLATE emits CAPCAP_TASK_RESULT with task_id via chrome.runtime.sendMessage alongside sendResponse', async () => {
+  const env = translationHarness('chatgpt');
+  try {
+    const runtimeMessages = [];
+    env.dom.window.chrome.runtime.sendMessage = (msg) => {
+      runtimeMessages.push(msg);
+      return Promise.resolve();
+    };
+    const res = await env.send(env.request('backup-task-42'));
+    assert.equal(res.success, true);
+    assert.equal(res.text, '1. Translation');
+    const backup = runtimeMessages.find(m => m.type === 'CAPCAP_TASK_RESULT');
+    assert.ok(backup, 'expected CAPCAP_TASK_RESULT runtime message');
+    assert.equal(backup.task_id, 'backup-task-42');
+    assert.equal(backup.platform, 'chatgpt');
+    assert.equal(backup.success, true);
+    assert.equal(backup.text, '1. Translation');
   } finally { env.dom.window.close(); }
 });

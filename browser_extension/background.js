@@ -22,6 +22,8 @@ let isPolling = false;
 const activeTasks = new Map();
 const MAX_ACTIVE_TASKS = 4;
 const closedSessions = new Set();
+const postedTaskIds = new Set();
+const lastProgressForward = new Map();
 let pollTimerId = null;
 
 // Heartbeat lock and state
@@ -329,23 +331,41 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
  * Post task execution result back to CapCap server
  */
 async function postResult(taskId, success, text = "", error = "") {
-  try {
-    const payload = {
-      task_id: taskId,
-      success: !!success,
-      text: text || "",
-      error: error || ""
-    };
-    const response = await fetch(`${BRIDGE_BASE_URL}/result`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    return response.ok;
-  } catch (err) {
-    console.error("[CapCap Bridge] Failed to post task result:", err);
-    return false;
+  const normalizedId = taskId !== undefined && taskId !== null && taskId !== "" ? String(taskId) : "";
+  if (normalizedId && postedTaskIds.has(normalizedId)) {
+    return true;
   }
+  const payload = {
+    task_id: taskId,
+    success: !!success,
+    text: text || "",
+    error: error || ""
+  };
+  const retryDelaysMs = [300, 800];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch(`${BRIDGE_BASE_URL}/result`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (response.ok) {
+        if (normalizedId) {
+          postedTaskIds.add(normalizedId);
+          if (postedTaskIds.size > 200) {
+            postedTaskIds.delete(postedTaskIds.values().next().value);
+          }
+        }
+        return true;
+      }
+    } catch (err) {
+      console.error(`[CapCap Bridge] Failed to post task result (attempt ${attempt + 1}/3):`, err);
+    }
+    if (attempt < retryDelaysMs.length) {
+      await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+    }
+  }
+  return false;
 }
 
 /**
@@ -424,6 +444,8 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
               const turn = reply?.closest('article, model-response') || reply?.closest('[data-chatgpt-selection-message-id]')?.parentElement?.parentElement || reply?.parentElement?.parentElement;
               return { url: location.href, title: document.title.slice(0, 120), readyState: document.readyState,
                 visibility: document.visibilityState, has_focus: document.hasFocus(),
+                lang: document.documentElement?.lang || "",
+                streaming_visible: [...document.querySelectorAll('[aria-busy="true"], [data-is-streaming="true"], .result-streaming, .streaming')].filter(el => el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0).length,
                 reply_chars: reply?.innerText?.length || 0, ancestors,
                 turn_html: turn?.outerHTML?.slice(0, 90000) || '',
                 alerts: [...document.querySelectorAll('[role="alert"]')].map(el => el.innerText?.slice(0, 500)),
@@ -691,6 +713,7 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           temporary_chat: temporaryChat,
           session_id: sessionId,
           task_id: task.id,
+          expected_cues: task.expected_cues || 0,
           json_reply_key: task.json_reply_key
         });
 
@@ -885,19 +908,61 @@ chrome.runtime.onStartup.addListener(() => {
 
 // Runtime message listener for popup.js interactions and content script progress
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request && request.type === "CAPCAP_TASK_RESULT" && request.task_id) {
+    if (activeTasks.has(request.task_id) || postedTaskIds.has(String(request.task_id))) {
+      return false;
+    }
+    console.warn(`[CapCap Bridge] Recovering orphaned task result for task=${request.task_id}`);
+    void postResult(
+      request.task_id,
+      !!request.success,
+      request.text || "",
+      request.error || request.diagnostics || ""
+    );
+    return false;
+  }
+
   if (request && request.type === "CAPCAP_PROGRESS") {
-    const execution = [...activeTasks.values()].find(task => task.tabId === sender.tab?.id);
-    if (!execution || execution.canceled) return false;
-    const progressData = {
-      phase: request.phase || "idle",
-      chars: typeof request.chars === "number" ? request.chars : 0,
-      generating: !!request.generating,
-      platform: request.platform || null,
-      message: request.message || null,
-      task_id: execution.id,
-      at: Date.now()
-    };
-    chrome.storage.local.set({ task_progress: progressData }).catch(() => {});
+    const execution = [...activeTasks.values()].find(task => task.tabId === sender?.tab?.id);
+    if (execution?.canceled) return false;
+    const taskId = execution?.id || request.task_id || "";
+    if (!taskId) return false;
+    if (execution && !execution.canceled) {
+      const progressData = {
+        phase: request.phase || "idle",
+        chars: typeof request.chars === "number" ? request.chars : 0,
+        generating: !!request.generating,
+        platform: request.platform || null,
+        message: request.message || null,
+        task_id: execution.id,
+        at: Date.now()
+      };
+      chrome.storage.local.set({ task_progress: progressData }).catch(() => {});
+    }
+    const phase = request.phase || "idle";
+    const now = Date.now();
+    const prev = lastProgressForward.get(String(taskId)) || null;
+    if (!prev || prev.phase !== phase || (now - prev.at) >= 3000) {
+      lastProgressForward.set(String(taskId), { phase, at: now });
+      if (lastProgressForward.size > 100) lastProgressForward.delete(lastProgressForward.keys().next().value);
+      fetch(`${BRIDGE_BASE_URL}/progress`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          task_id: taskId,
+          phase,
+          chars: typeof request.chars === "number" ? request.chars : 0,
+          generating: !!request.generating,
+          complete: typeof request.complete === "boolean" ? request.complete : null,
+          streaming: typeof request.streaming === "boolean" ? request.streaming : null,
+          reply_count: typeof request.reply_count === "number" ? request.reply_count : null,
+          visibility: request.visibility || null,
+          lang: request.lang || null,
+          message: request.message || null,
+          platform: request.platform || null,
+        }),
+      }).catch(() => {});
+    }
     return false;
   }
 
