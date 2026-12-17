@@ -759,6 +759,14 @@ class VideoTranslatorGUI(QMainWindow):
                     pass
             self.video_view.blurRegionChanged.connect(self.on_preview_blur_region_changed)
             self._blur_region_signal_bound = True
+        if hasattr(self, "video_view") and hasattr(self.video_view, "blurEditStarted"):
+            if getattr(self, "_blur_edit_started_signal_bound", False):
+                try:
+                    self.video_view.blurEditStarted.disconnect(self.on_blur_edit_started)
+                except Exception:
+                    pass
+            self.video_view.blurEditStarted.connect(self.on_blur_edit_started)
+            self._blur_edit_started_signal_bound = True
         if hasattr(self, "video_view") and hasattr(self.video_view, "blurEditFinished"):
             if getattr(self, "_blur_edit_finished_signal_bound", False):
                 try:
@@ -767,6 +775,22 @@ class VideoTranslatorGUI(QMainWindow):
                     pass
             self.video_view.blurEditFinished.connect(self.on_blur_edit_finished)
             self._blur_edit_finished_signal_bound = True
+        if hasattr(self, "video_view") and hasattr(self.video_view, "maskEditStarted"):
+            if getattr(self, "_mask_edit_started_signal_bound", False):
+                try:
+                    self.video_view.maskEditStarted.disconnect(self.on_mask_edit_started)
+                except Exception:
+                    pass
+            self.video_view.maskEditStarted.connect(self.on_mask_edit_started)
+            self._mask_edit_started_signal_bound = True
+        if hasattr(self, "video_view") and hasattr(self.video_view, "maskEditFinished"):
+            if getattr(self, "_mask_edit_finished_signal_bound", False):
+                try:
+                    self.video_view.maskEditFinished.disconnect(self.on_mask_edit_finished)
+                except Exception:
+                    pass
+            self.video_view.maskEditFinished.connect(self.on_mask_edit_finished)
+            self._mask_edit_finished_signal_bound = True
         if hasattr(self, "video_view") and hasattr(self.video_view, "subtitlePositionChanged"):
             if not getattr(self, "_subtitle_position_drag_signal_bound", False):
                 if hasattr(self.video_view, "subtitleDragStarted"):
@@ -7912,7 +7936,6 @@ class VideoTranslatorGUI(QMainWindow):
                             active_layers
                             and selected_id in {l.id for l in active_layers}
                             and selected_id == str(getattr(self, "_preview_edit_layer_id", "") or "")
-                            and self._deferred_effect_layer_id_for("mask") == selected_id
                             and not self._preview_is_playing()
                         ),
                     )
@@ -7938,7 +7961,6 @@ class VideoTranslatorGUI(QMainWindow):
                     self.video_view.set_blur_edit_enabled(bool(
                         is_selected_blur
                         and selected_id == str(getattr(self, "_preview_edit_layer_id", "") or "")
-                        and self._deferred_effect_layer_id_for("blur") == selected_id
                         and not is_playing
                         and self._blur_effect_enabled()
                     ))
@@ -8062,10 +8084,11 @@ class VideoTranslatorGUI(QMainWindow):
         # must never acquire preview drag handles. A real paused selection is
         # the only entry point into preview editing.
         self._preview_edit_layer_id = "" if is_review_mode else str(layer_id or "")
-        # Selection changes are the commit boundary for deferred Blur/Mask
-        # geometry. Selecting a Blur/Mask while paused starts a new light-
-        # weight edit session; selecting anything else restores the old one.
-        self._set_deferred_effect_edit_target(track, layer)
+        # Selection changes clear any prior deferred Blur/Mask target while
+        # keeping rendered effects intact without rebuilding MPV's vf graph;
+        # deferral starts only when the user begins dragging an effect region
+        # on the preview.
+        self.commit_deferred_effect_editing(refresh=False)
         if not layer:
             self._show_default_inspector()
             # Deselecting a layer only removes edit chrome. Effects and
@@ -8451,6 +8474,42 @@ class VideoTranslatorGUI(QMainWindow):
             layer.height = h
         except Exception:
             return
+        self.schedule_timeline_project_persist(mask_state=True)
+
+    def on_mask_edit_started(self):
+        if self._preview_is_playing() or not bool(getattr(self, "_mask_track_preview_visible", True)):
+            return
+        tracks = getattr(getattr(getattr(self, "timeline", None), "_timeline", None), "tracks", ())
+        track = next((tr for tr in tracks if getattr(tr, "name", "") == "M1"), None)
+        if track is None:
+            return
+        layers = list(getattr(track, "layers", ()) or ())
+        candidate = getattr(self, "_mask_overlay_layer", None)
+        layer = candidate if candidate is not None and candidate in layers else None
+        if layer is None:
+            selected_id = str(getattr(getattr(self, "timeline", None), "_selected_layer_id", "") or "")
+            if selected_id:
+                layer = next((l for l in layers if str(getattr(l, "id", "") or "") == selected_id), None)
+        if layer is None:
+            active_layers = [l for l in layers if self._layer_is_active_at_preview_time(l)]
+            raw_idx = getattr(getattr(getattr(self, "video_view", None), "mask_overlay", None), "_active_index", -1)
+            active_idx = int(raw_idx) if raw_idx is not None else -1
+            if 0 <= active_idx < len(active_layers):
+                layer = active_layers[active_idx]
+        if layer is None:
+            return
+        overlay_modes = {"image", "solid"} if VideoTranslatorGUI._overlay_stack_order(self) else {"image"}
+        mode = str(getattr(layer, "mode", "solid") or "solid").lower()
+        if mode in overlay_modes:
+            return
+        if self._set_deferred_effect_edit_target(track, layer):
+            self._apply_mask_to_preview()
+
+    def on_mask_edit_finished(self):
+        if self._preview_is_playing():
+            return
+        if self.commit_deferred_effect_editing(refresh=False):
+            self._apply_mask_to_preview()
         self.schedule_timeline_project_persist(mask_state=True)
 
     def _delete_mask_layer(self, layer):
@@ -8941,14 +9000,10 @@ class VideoTranslatorGUI(QMainWindow):
         )
         preview_text_scale = preview_scale * TEXT_LAYER_EXPORT_SCALE
         items = []
-        is_editable = (
-            not self._preview_is_playing()
-            and str(active_id or "")
-            and str(active_id or "") == str(getattr(self, "_preview_edit_layer_id", "") or "")
-        )
-        effective_active_id = str(active_id or "") if is_editable else ""
         if not bool(getattr(self, "_text_track_preview_visible", True)):
-            self.video_view.set_text_layers([], active_id or getattr(self.timeline, "_selected_layer_id", ""))
+            self.video_view.set_text_layers([], "")
+            if getattr(self.video_view, "text_overlay", None) is not None:
+                self.video_view.text_overlay.set_editable(False)
             return
         for layer in self._text_layers():
             if not self._layer_is_active_at_preview_time(layer, time_seconds):
@@ -8974,6 +9029,13 @@ class VideoTranslatorGUI(QMainWindow):
                 "x": x,
                 "y": y,
             })
+        active_text_ids = {str(item.get("id", "")) for item in items}
+        is_editable = bool(
+            not self._preview_is_playing()
+            and str(active_id or "") in active_text_ids
+            and str(active_id or "") == str(getattr(self, "_preview_edit_layer_id", "") or "")
+        )
+        effective_active_id = str(active_id or "") if is_editable else ""
         self.video_view.set_text_layers(items, effective_active_id)
         size_control = getattr(self, "text_inspector_size_spin", None)
         selected_text = next((layer for layer in self._text_layers()
@@ -13657,12 +13719,33 @@ class VideoTranslatorGUI(QMainWindow):
             self.media_player.clear_blur_region()
         self.persist_project_blur_state()
 
+    def on_blur_edit_started(self):
+        if self._preview_is_playing() or not self._blur_effect_enabled():
+            return
+        tracks = getattr(getattr(getattr(self, "timeline", None), "_timeline", None), "tracks", ())
+        track = next((tr for tr in tracks if getattr(tr, "name", "") == "B1"), None)
+        if track is None:
+            return
+        layers = list(getattr(track, "layers", ()) or ())
+        selected_id = str(getattr(getattr(self, "timeline", None), "_selected_layer_id", "") or "")
+        layer = next((l for l in layers if str(getattr(l, "id", "") or "") == selected_id), None) if selected_id else None
+        if layer is None:
+            active_layers = [l for l in layers if self._layer_is_active_at_preview_time(l)]
+            raw_idx = getattr(getattr(getattr(self, "video_view", None), "blur_overlay", None), "_active_index", -1)
+            active_idx = int(raw_idx) if raw_idx is not None else -1
+            if 0 <= active_idx < len(active_layers):
+                layer = active_layers[active_idx]
+        if layer is not None and self._set_deferred_effect_edit_target(track, layer):
+            self.apply_preview_blur_region()
+
     def on_blur_edit_finished(self):
         if getattr(self, "_blur_edit_finish_syncing", False):
             return
         if not self._blur_effect_enabled():
             return
         self._blur_region_preview_dirty = True
+        self.commit_deferred_effect_editing(refresh=False)
+        self.apply_preview_blur_region()
         self.schedule_timeline_project_persist(blur_state=True)
 
     def toggle_ocr_region_editing(self, checked: bool):
@@ -14366,7 +14449,6 @@ class VideoTranslatorGUI(QMainWindow):
                     and selected_type == "mask"
                     and selected_track_name == "M1"
                     and selected_id == str(getattr(self, "_preview_edit_layer_id", "") or "")
-                    and self._deferred_effect_layer_id_for("mask") == selected_id
                 ))
             if hasattr(self, "video_view") and hasattr(self.video_view, "set_blur_edit_enabled"):
                 self.video_view.set_blur_edit_enabled(
@@ -14374,7 +14456,6 @@ class VideoTranslatorGUI(QMainWindow):
                         not is_playing
                         and selected_type == "blur"
                         and selected_id == str(getattr(self, "_preview_edit_layer_id", "") or "")
-                        and self._deferred_effect_layer_id_for("blur") == selected_id
                         and self._blur_effect_enabled()
                     )
                 )

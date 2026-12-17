@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -306,6 +307,55 @@ class UnifiedOverlayHostTests(unittest.TestCase):
             for ov in overlays:
                 self.assertIsNotNone(ov)
                 self.assertIs(ov.parentWidget(), view._overlay_host)
+        finally:
+            if view is not None:
+                view.close()
+                view.deleteLater()
+            container.close()
+            container.deleteLater()
+            self.app.processEvents()
+
+    def test_unselected_blur_and_mask_draw_no_chrome_until_editable(self):
+        from ui.widgets.mpv_video_view import MpvVideoView
+
+        def _has_painted_pixels(widget) -> bool:
+            img = QImage(max(1, widget.width()), max(1, widget.height()), QImage.Format_ARGB32_Premultiplied)
+            img.fill(Qt.transparent)
+            widget.render(img)
+            return any(bytes(img.constBits())[3::4])
+
+        container = QWidget()
+        view = None
+        try:
+            container.resize(800, 600)
+            view = MpvVideoView(container, native_surface=False)
+            view.setGeometry(0, 0, 640, 360)
+
+            with patch.object(QApplication, "activePopupWidget", return_value=None), \
+                    patch.object(QApplication, "activeModalWidget", return_value=None):
+                container.show()
+                view.show()
+                self.app.processEvents()
+                view.set_video_dimensions(1920, 1080)
+
+                view.set_blur_regions_normalized([dict(x=0.25, y=0.25, width=0.5, height=0.5)])
+                view.set_blur_edit_enabled(False)
+                view.set_mask_regions(
+                    [dict(x=0.25, y=0.25, width=0.5, height=0.5)],
+                    active_index=0,
+                    editable=False,
+                )
+                self.app.processEvents()
+
+                self.assertFalse(_has_painted_pixels(view.blur_overlay))
+                self.assertFalse(_has_painted_pixels(view.mask_overlay))
+
+                view.set_blur_edit_enabled(True)
+                view.set_mask_editable(True)
+                self.app.processEvents()
+
+                self.assertTrue(_has_painted_pixels(view.blur_overlay))
+                self.assertTrue(_has_painted_pixels(view.mask_overlay))
         finally:
             if view is not None:
                 view.close()

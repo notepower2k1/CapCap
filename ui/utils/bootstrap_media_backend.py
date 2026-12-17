@@ -58,6 +58,39 @@ class _BootstrapMediaBackend:
     def clear_blur_region(self):
         return None
 
+    def set_mask_region(self, mask_region=None):
+        return None
+
+    def clear_mask_region(self):
+        return None
+
+    def set_color_filter_state(self, state=None):
+        return None
+
+    def set_time_warps(self, warps=None, source_duration=None):
+        return None
+
+    def set_audio_tracks_snapshot(self, *args, **kwargs):
+        return None
+
+    def set_track_gain(self, *args, **kwargs):
+        return None
+
+    def timeline_position_ms(self):
+        return 0
+
+    def freeze_video_frame(self, *args, **kwargs):
+        return None
+
+    def close_native_audio(self):
+        return None
+
+    def close(self):
+        return None
+
+    def is_closed(self):
+        return False
+
     def set_volume(self, percent):
         return None
 

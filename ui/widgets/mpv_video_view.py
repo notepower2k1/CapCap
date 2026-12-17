@@ -929,7 +929,7 @@ class _BlurRegionOverlayWindow(QWidget):
     # single effect, so every entry deliberately resolves to one colour.
     COLORS = [BLUR_COLOR] * 5
 
-    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None):
+    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None, on_edit_started=None):
         window_flags = Qt.Widget if parent is not None else (
             Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
         )
@@ -952,6 +952,7 @@ class _BlurRegionOverlayWindow(QWidget):
         self._offset_x = 0.0
         self._offset_y = 0.0
         self._editable = False
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._logical_visible = True
         self._in_review_mode = False
         self._target_view = None
@@ -959,6 +960,7 @@ class _BlurRegionOverlayWindow(QWidget):
         self._suspended = False
         self._on_region_changed = on_region_changed
         self._on_edit_finished = on_edit_finished
+        self._on_edit_started = on_edit_started
         self.hide()
 
     def set_logical_visible(self, visible: bool):
@@ -1344,6 +1346,8 @@ class _BlurRegionOverlayWindow(QWidget):
             # Keep receiving the drag even when the pointer crosses a
             # narrow region edge or a native MPV child window boundary.
             self.grabMouse()
+            if callable(self._on_edit_started):
+                self._on_edit_started()
         event.accept()
 
     def mouseMoveEvent(self, event):
@@ -1459,11 +1463,6 @@ class _BlurRegionOverlayWindow(QWidget):
                 painter.setPen(QPen(QColor(12, 24, 38, 220), 1))
                 for handle_rect in self._handle_rects(rect).values():
                     painter.drawEllipse(handle_rect)
-            else:
-                painter.setBrush(QColor(color.red(), color.green(), color.blue(), 16))
-                painter.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 165), 1.5, Qt.DashLine))
-                painter.drawRect(rect)
-                _draw_layer_badge(painter, rect, self.BADGE_LABEL, color, active=False)
 
         if self._drag_mode == "move" and (getattr(self, "_snap_x", False) or getattr(self, "_snap_y", False)):
             visible_rect = self._visible_canvas_rect()
@@ -1498,8 +1497,13 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
     logoDeleted = Signal()
     logoEditFinished = Signal()
 
-    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None):
-        super().__init__(on_region_changed=on_region_changed, on_edit_finished=on_edit_finished, parent=parent)
+    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None, on_edit_started=None):
+        super().__init__(
+            on_region_changed=on_region_changed,
+            on_edit_finished=on_edit_finished,
+            parent=parent,
+            on_edit_started=on_edit_started,
+        )
         self._pixmap = None
         self._pixmap_cache: dict[tuple[str, int, int], QPixmap] = {}
         self._logo_items: list[dict] = []
@@ -1812,11 +1816,6 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
                 painter.setPen(QPen(QColor(12, 24, 38, 220), 1))
                 for handle_rect in self._handle_rects(rect).values():
                     painter.drawEllipse(handle_rect)
-            elif not getattr(self, "_in_review_mode", False):
-                painter.setPen(QPen(QColor(110, 231, 214, 150), 1.2, Qt.DashLine))
-                painter.setBrush(Qt.NoBrush)
-                painter.drawRect(rect)
-                _draw_layer_badge(painter, rect, self.BADGE_LABEL, QColor(110, 231, 214), active=False)
 
         if self._drag_mode == "move" and (getattr(self, "_snap_x", False) or getattr(self, "_snap_y", False)):
             visible_rect = self._visible_canvas_rect()
@@ -1851,8 +1850,13 @@ class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
     # Mask overlay accent colour (used for the border + handles).
     ACCENT = QColor(201, 140, 90)  # M1 mask colour
 
-    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None):
-        super().__init__(on_region_changed=on_region_changed, on_edit_finished=on_edit_finished, parent=parent)
+    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None, on_edit_started=None):
+        super().__init__(
+            on_region_changed=on_region_changed,
+            on_edit_finished=on_edit_finished,
+            parent=parent,
+            on_edit_started=on_edit_started,
+        )
         self._fill_color = QColor(201, 140, 90)
         self._sync_timer = None
         self._mask_images = {}
@@ -2024,25 +2028,19 @@ class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
             if self._in_review_mode:
                 continue
             is_active = bool(self._editable and index == self._active_index)
-            if (image or solid is not None) and not is_active:
+            if not is_active:
                 continue
             accent = QColor(self.ACCENT)
             fill = QColor(self._fill_color.red(), self._fill_color.green(), self._fill_color.blue(),
-                          0 if image or solid is not None else (36 if is_active else 22))
-            if is_active:
-                painter.setPen(QPen(accent, 2, Qt.DashLine))
-                painter.setBrush(fill)
-                painter.drawRect(rect)
-                _draw_layer_badge(painter, rect, self.BADGE_LABEL, accent, active=True)
-                painter.setBrush(accent)
-                painter.setPen(QPen(QColor(12, 24, 38, 220), 1))
-                for handle_rect in self._handle_rects(rect).values():
-                    painter.drawEllipse(handle_rect)
-            else:
-                painter.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 175), 1.5, Qt.DashLine))
-                painter.setBrush(fill)
-                painter.drawRect(rect)
-                _draw_layer_badge(painter, rect, self.BADGE_LABEL, accent, active=False)
+                          0 if image or solid is not None else 36)
+            painter.setPen(QPen(accent, 2, Qt.DashLine))
+            painter.setBrush(fill)
+            painter.drawRect(rect)
+            _draw_layer_badge(painter, rect, self.BADGE_LABEL, accent, active=True)
+            painter.setBrush(accent)
+            painter.setPen(QPen(QColor(12, 24, 38, 220), 1))
+            for handle_rect in self._handle_rects(rect).values():
+                painter.drawEllipse(handle_rect)
 
         if self._drag_mode == "move" and (getattr(self, "_snap_x", False) or getattr(self, "_snap_y", False)):
             visible_rect = self._visible_canvas_rect()
@@ -2073,6 +2071,7 @@ class _TextLayerOverlayWindow(QWidget):
         self._target_view, self._items, self._active_id = None, [], ""
         self._drag_id, self._drag_offset, self._suppressed = "", QPointF(), False
         self._editable = False
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._in_review_mode = False
         self._snap_x, self._snap_y = False, False
         self._offset_x, self._offset_y = 0.0, 0.0
@@ -2274,17 +2273,16 @@ class _TextLayerOverlayWindow(QWidget):
             if self._editable:
                 painter.fillRect(rect, QColor(255, 255, 255, 2))
             paint_text_layer(painter, item, layout)
-            is_active = (str(item.get("id", "")) == self._active_id and not getattr(self, "_in_review_mode", False))
+            is_active = bool(
+                self._editable
+                and str(item.get("id", "")) == self._active_id
+                and not getattr(self, "_in_review_mode", False)
+            )
             if is_active:
                 painter.setPen(QPen(QColor("#6ee7d6"), 1.5, Qt.DashLine))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRect(rect)
                 _draw_layer_badge(painter, rect, "Text", QColor("#6ee7d6"), active=True)
-            elif not getattr(self, "_in_review_mode", False):
-                painter.setPen(QPen(QColor(110, 231, 214, 135), 1, Qt.DashLine))
-                painter.setBrush(Qt.NoBrush)
-                painter.drawRect(rect)
-                _draw_layer_badge(painter, rect, "Text", QColor("#6ee7d6"), active=False)
         if self._drag_id and (getattr(self, "_snap_x", False) or getattr(self, "_snap_y", False)):
             painter.save()
             painter.setPen(QPen(QColor("#6ee7d6"), 1, Qt.DashLine))
@@ -2404,6 +2402,7 @@ class _TextLayerOverlayWindow(QWidget):
 class MpvVideoView(QWidget):
     """Hosts an MPV video surface and overlays."""
     blurRegionChanged = Signal()
+    blurEditStarted = Signal()
     blurEditFinished = Signal()
     subtitlePositionChanged = Signal(int, int)  # x_percent, y_percent
     subtitleDragStarted = Signal()
@@ -2414,6 +2413,7 @@ class MpvVideoView(QWidget):
     maskRegionChanged = Signal()
     maskMoved = Signal(float, float, float, float)  # x, y, w, h
     maskDeleted = Signal()
+    maskEditStarted = Signal()
     maskEditFinished = Signal()
     textLayerSelected = Signal(str)
     textLayerMoved = Signal(str, float, float)
@@ -2471,6 +2471,7 @@ class MpvVideoView(QWidget):
             on_region_changed=self.blurRegionChanged.emit,
             on_edit_finished=self.blurEditFinished.emit,
             parent=self._overlay_host,
+            on_edit_started=self.blurEditStarted.emit,
         )
         self._overlay_host.attach_child(self.blur_overlay)
         self._blur_event_filter_installed = False
@@ -2478,6 +2479,7 @@ class MpvVideoView(QWidget):
             on_region_changed=self.maskRegionChanged.emit,
             on_edit_finished=self.maskEditFinished.emit,
             parent=self._overlay_host,
+            on_edit_started=self.maskEditStarted.emit,
         )
         self._overlay_host.attach_child(self.mask_overlay)
         # Forward the overlay's internal delete signal to the public
