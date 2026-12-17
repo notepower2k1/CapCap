@@ -278,6 +278,9 @@ class PipelineProgressDialog(QDialog):
             return
         video_view = getattr(parent, "video_view", None)
         if video_view is not None:
+            overlay_host = getattr(video_view, "_overlay_host", None)
+            if overlay_host is not None and hasattr(overlay_host, "set_suppressed"):
+                overlay_host.set_suppressed(suppressed)
             subtitle = getattr(video_view, "subtitle_item", None)
             text_overlay = getattr(video_view, "text_overlay", None)
             blur_overlay = getattr(video_view, "blur_overlay", None)

@@ -8,9 +8,7 @@ from widgets.mpv_video_view import MpvVideoView
 class StaticVideoView(MpvVideoView):
     def __init__(self, parent=None):
         super().__init__(parent, native_surface=False)
-        self.subtitle_item.setParent(self, Qt.Widget)
-        for overlay in (self.blur_overlay,self.mask_overlay):
-            overlay.setParent(self,overlay.windowFlags())
+        self._overlay_host.set_embedded(self)
         self._frame = QPixmap()
         self._effects = []
         self._mirror = False
@@ -135,8 +133,6 @@ class StaticVideoView(MpvVideoView):
 
     def set_logo(self,*args,**kwargs):
         super().set_logo(*args,**kwargs)
-        if self.logo_overlay.parent() is None:
-            self.logo_overlay.setParent(self,self.logo_overlay.windowFlags())
         timer=getattr(self.logo_overlay,'_sync_timer',None)
         if timer is not None:
             timer.stop()
@@ -149,14 +145,9 @@ class StaticVideoView(MpvVideoView):
 
     def set_text_layers(self,*args,**kwargs):
         super().set_text_layers(*args,**kwargs)
-        if self.text_overlay.parent() is None:
-            self.text_overlay.setParent(self,self.text_overlay.windowFlags())
-            self.text_overlay.sync_to_view()
-            if self.text_overlay._items:
-                self.text_overlay.show()
 
     def dispose_overlays(self):
-        for name in ('subtitle_item', 'blur_overlay', 'mask_overlay', 'logo_overlay', 'text_overlay'):
+        for name in ('_overlay_host', 'subtitle_item', 'blur_overlay', 'mask_overlay', 'logo_overlay', 'text_overlay'):
             overlay = getattr(self, name, None)
             if overlay is not None:
                 overlay.hide()

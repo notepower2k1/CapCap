@@ -23,7 +23,7 @@ for p in (PROJECT_ROOT, APP_DIR, UI_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from PySide6.QtCore import QEvent, QPointF, QRect, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -391,7 +391,7 @@ class TestLayerStackingAndTimelinePerf(unittest.TestCase):
                 view.reposition_subtitle()
 
                 sub_geom = view.subtitle_item.geometry()
-                top_left_in_view = view.mapFromGlobal(sub_geom.topLeft())
+                top_left_in_view = view.mapFromGlobal(view.subtitle_item.mapToGlobal(QPoint(0, 0)))
                 rect_in_view = QRect(top_left_in_view, sub_geom.size())
                 view_rect = view.rect()
 

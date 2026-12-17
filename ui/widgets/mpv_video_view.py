@@ -31,7 +31,7 @@ def _is_own_overlay_window(target_view, widget) -> bool:
         return False
     if getattr(widget, "_target_view", None) is target_view:
         return True
-    for attr in ("subtitle_item", "blur_overlay", "mask_overlay", "logo_overlay", "text_overlay"):
+    for attr in ("_overlay_host", "subtitle_item", "blur_overlay", "mask_overlay", "logo_overlay", "text_overlay"):
         if getattr(target_view, attr, None) is widget:
             return True
     return False
@@ -105,6 +105,228 @@ def _clipped_view_local_rect(target_view: QWidget, local_rect: QRect | QRectF) -
     except Exception:
         pass
     return clipped
+
+
+class _PreviewOverlayHost(QWidget):
+    """Single OS-level overlay container hosting preview overlay children."""
+
+    def __init__(self, target_view):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_StyledBackground, False)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._target_view = target_view
+        self._main_window = None
+        self._embedded = False
+        self._suppressed = False
+        self._children: list[QWidget] = []
+        self._clipped_origin = QPoint(0, 0)
+        self._event_filters_installed = False
+        self.hide()
+
+    def attach_child(self, child: QWidget):
+        if child is not None and not any(c is child for c in self._children):
+            self._children.append(child)
+            child.installEventFilter(self)
+
+    def set_embedded(self, parent_view: QWidget):
+        self._embedded = True
+        self._target_view = parent_view
+        self.setParent(parent_view, Qt.Widget)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.update_visibility_and_input(sync_geometry=True)
+
+    def is_embedded(self) -> bool:
+        return bool(self._embedded)
+
+    def clipped_origin(self) -> QPoint:
+        return QPoint(self._clipped_origin)
+
+    def set_suppressed(self, suppressed: bool):
+        self._suppressed = bool(suppressed)
+        if self._suppressed:
+            self.hide()
+        else:
+            self.sync_to_view()
+
+    def has_visible_child(self) -> bool:
+        self._children = [c for c in self._children if _is_valid_qobject(c)]
+        return any(not c.isHidden() for c in self._children)
+
+    def has_editable_child(self) -> bool:
+        return any(
+            _is_valid_qobject(c) and not c.isHidden() and bool(getattr(c, "_editable", False))
+            for c in self._children
+        )
+
+    def _ensure_event_filters(self):
+        if not _is_valid_qobject(self._target_view):
+            return
+        if not self._event_filters_installed:
+            self._event_filters_installed = True
+            try:
+                self._target_view.installEventFilter(self)
+            except Exception:
+                pass
+        win = self._target_view.window()
+        if win is not self._main_window:
+            if _is_valid_qobject(self._main_window):
+                try:
+                    self._main_window.removeEventFilter(self)
+                except Exception:
+                    pass
+            self._main_window = win
+            if _is_valid_qobject(win):
+                try:
+                    win.removeEventFilter(self)
+                    win.installEventFilter(self)
+                except Exception:
+                    pass
+
+    def update_visibility_and_input(self, *, sync_geometry: bool = True) -> bool:
+        want_transparent = not self.has_editable_child()
+        if self.testAttribute(Qt.WA_TransparentForMouseEvents) != want_transparent:
+            self.setAttribute(Qt.WA_TransparentForMouseEvents, want_transparent)
+        if (
+            self._suppressed
+            or not _is_valid_qobject(self._target_view)
+            or _should_suppress_overlay(self._target_view)
+            or not self.has_visible_child()
+        ):
+            if self.isVisible():
+                self.hide()
+            return False
+        if sync_geometry:
+            clipped_rect = _clipped_view_local_rect(self._target_view, self._target_view.rect())
+            if clipped_rect.width() <= 2 or clipped_rect.height() <= 2:
+                if self.isVisible():
+                    self.hide()
+                return False
+            self._clipped_origin = clipped_rect.topLeft()
+            target_geom = (
+                clipped_rect
+                if self._embedded
+                else QRect(self._target_view.mapToGlobal(clipped_rect.topLeft()), clipped_rect.size())
+            )
+            if self.geometry() != target_geom:
+                self.setGeometry(target_geom)
+        if not self.isVisible():
+            self.show()
+        if self._embedded:
+            self.raise_()
+        return True
+
+    def sync_to_view(self) -> bool:
+        if not _is_valid_qobject(self._target_view):
+            self.hide()
+            return False
+        self._ensure_event_filters()
+        if self._suppressed or _should_suppress_overlay(self._target_view):
+            self.hide()
+            return False
+        clipped_rect = _clipped_view_local_rect(self._target_view, self._target_view.rect())
+        if clipped_rect.width() <= 2 or clipped_rect.height() <= 2:
+            self.hide()
+            return False
+        self._clipped_origin = clipped_rect.topLeft()
+        target_geom = (
+            clipped_rect
+            if self._embedded
+            else QRect(self._target_view.mapToGlobal(clipped_rect.topLeft()), clipped_rect.size())
+        )
+        if self.geometry() != target_geom:
+            self.setGeometry(target_geom)
+        return self.update_visibility_and_input(sync_geometry=False)
+
+    def _suspend_hosted_children(self):
+        text_overlay = (
+            getattr(self._target_view, "text_overlay", None)
+            if _is_valid_qobject(self._target_view)
+            else None
+        )
+        for child in self._children:
+            if not _is_valid_qobject(child):
+                continue
+            if hasattr(child, "_suspended"):
+                child._suspended = True
+            if child is text_overlay:
+                child._suppressed = True
+
+    def paintEvent(self, event):
+        if self._embedded:
+            return
+        painter = QPainter(self)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        painter.fillRect(event.rect(), QColor(0, 0, 0, 0))
+
+    def eventFilter(self, watched, event):
+        if not _is_valid_qobject(self):
+            return False
+        try:
+            if any(c is watched for c in self._children):
+                if event.type() in (QEvent.ShowToParent, QEvent.HideToParent):
+                    self.update_visibility_and_input(sync_geometry=True)
+                return False
+            if not _is_valid_qobject(self._target_view):
+                self.hide()
+                return False
+            event_type = event.type()
+            if watched is self._target_view:
+                if event_type in (QEvent.Move, QEvent.Resize, QEvent.Show):
+                    self.sync_to_view()
+                elif event_type == QEvent.Hide:
+                    self.hide()
+            elif watched is self._main_window:
+                if event_type in (QEvent.Move, QEvent.Resize, QEvent.Show):
+                    self.sync_to_view()
+                elif event_type == QEvent.Hide:
+                    self._suspend_hosted_children()
+                    self.hide()
+                elif event_type == QEvent.WindowStateChange:
+                    if bool(self._main_window.windowState() & Qt.WindowMinimized):
+                        self._suspend_hosted_children()
+                        self.hide()
+                    else:
+                        QTimer.singleShot(
+                            0,
+                            lambda: self._target_view._restore_subtitle_overlay()
+                            if _is_valid_qobject(self._target_view)
+                            else None,
+                        )
+                elif event_type in (QEvent.WindowDeactivate, getattr(QEvent.Type, "WindowBlocked", None)):
+                    active_win = QApplication.activeWindow()
+                    if (
+                        (event_type == QEvent.WindowDeactivate and active_win is watched)
+                        or _is_own_overlay_window(self._target_view, active_win)
+                        or _is_own_popup_menu(self._target_view, active_win)
+                        or _is_own_popup_menu(self._target_view, QApplication.activePopupWidget())
+                    ):
+                        return False
+                    self._suspend_hosted_children()
+                    self.hide()
+                elif event_type == QEvent.WindowActivate:
+                    QTimer.singleShot(
+                        0,
+                        lambda: self._target_view._restore_subtitle_overlay()
+                        if _is_valid_qobject(self._target_view)
+                        else None,
+                    )
+        except (RuntimeError, ReferenceError):
+            return False
+        return False
+
+
+def _overlay_host_for(widget) -> _PreviewOverlayHost | None:
+    try:
+        parent = widget.parentWidget()
+    except (RuntimeError, ReferenceError):
+        return None
+    return parent if isinstance(parent, _PreviewOverlayHost) else None
 
 
 def _draw_layer_badge(painter: QPainter, rect: QRectF, label: str, accent_color: QColor, active: bool = False) -> None:
@@ -188,7 +410,7 @@ class _SubtitleOverlayWidget(QWidget):
         self._editable = False
         self._suppressed = False
         self._drag_grab_offset = QPointF()
-        self._target_view = parent
+        self._target_view = None if isinstance(parent, _PreviewOverlayHost) else parent
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setCursor(Qt.ArrowCursor)
@@ -220,6 +442,9 @@ class _SubtitleOverlayWidget(QWidget):
         self.setCursor(Qt.OpenHandCursor if self._editable else Qt.ArrowCursor)
         if self._target_view is not None and hasattr(self._target_view, "_sync_overlay_stack_order"):
             self._target_view._sync_overlay_stack_order()
+        host = _overlay_host_for(self)
+        if host is not None:
+            host.update_visibility_and_input(sync_geometry=False)
 
     def set_suppressed(self, suppressed: bool):
         """Temporarily keep this top-level overlay below modal dialogs."""
@@ -334,6 +559,17 @@ class _SubtitleOverlayWidget(QWidget):
         event.ignore()
 
     def sync_to_view(self):
+        host = _overlay_host_for(self)
+        if host is not None:
+            if not _is_valid_qobject(self._target_view):
+                self.hide()
+                return
+            if _should_suppress_overlay(self._target_view):
+                self.hide()
+                host.sync_to_view()
+                return
+            host.sync_to_view()
+            return
         if not self.is_top_level_overlay() or self._target_view is None:
             return
         # Position is set by MpvVideoView.reposition_subtitle(). This keeps
@@ -693,11 +929,15 @@ class _BlurRegionOverlayWindow(QWidget):
     # single effect, so every entry deliberately resolves to one colour.
     COLORS = [BLUR_COLOR] * 5
 
-    def __init__(self, on_region_changed=None, on_edit_finished=None):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None):
+        window_flags = Qt.Widget if parent is not None else (
+            Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
+        )
+        super().__init__(parent, window_flags)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_NoSystemBackground, True)
-        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        if parent is None:
+            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.NoFocus)
         self.setMouseTracking(True)
         self._regions: list[QRectF] = []
@@ -751,7 +991,7 @@ class _BlurRegionOverlayWindow(QWidget):
                     view.destroyed.connect(self._on_target_view_destroyed)
                 except Exception:
                     pass
-            if view.window():
+            if _overlay_host_for(self) is None and view.window():
                 new_win = view.window()
                 if self._main_window is not None and self._main_window is not new_win:
                     try:
@@ -779,6 +1019,9 @@ class _BlurRegionOverlayWindow(QWidget):
         else:
             self.hide()
         self.update()
+        host = _overlay_host_for(self)
+        if host is not None:
+            host.update_visibility_and_input(sync_geometry=False)
         if self._target_view is not None and hasattr(self._target_view, "_sync_overlay_stack_order"):
             self._target_view._sync_overlay_stack_order()
 
@@ -858,6 +1101,32 @@ class _BlurRegionOverlayWindow(QWidget):
     def sync_to_view(self):
         if not _is_valid_qobject(self._target_view):
             self.hide()
+            return
+        host = _overlay_host_for(self)
+        if host is not None:
+            if _should_suppress_overlay(self._target_view):
+                self._suspended = True
+                self.hide()
+                host.sync_to_view()
+                return
+            self._suspended = False
+            if not self._should_show_overlay():
+                self.hide()
+                return
+            host.sync_to_view()
+            target_rect = self._target_view.rect()
+            clipped_rect = _clipped_view_local_rect(self._target_view, target_rect)
+            if clipped_rect.width() <= 2 or clipped_rect.height() <= 2:
+                self.hide()
+                return
+            self._offset_x = float(target_rect.left() - clipped_rect.left())
+            self._offset_y = float(target_rect.top() - clipped_rect.top())
+            local_geom = clipped_rect.translated(-host.clipped_origin())
+            if self.geometry() != local_geom:
+                self.setGeometry(local_geom)
+            self.show()
+            host.update_visibility_and_input(sync_geometry=False)
+            self.update()
             return
         if _should_suppress_overlay(self._target_view):
             self.hide()
@@ -1171,9 +1440,10 @@ class _BlurRegionOverlayWindow(QWidget):
         # backing surface before repainting; otherwise stale pixels from a
         # prior active region can remain as dark rectangles in inactive
         # regions after the timeline selection changes.
-        painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
-        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        if self.parentWidget() is None:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         for index, _region in enumerate(self._regions):
             rect = self.region_rect(index)
             if rect.width() <= 0 or rect.height() <= 0:
@@ -1228,8 +1498,8 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
     logoDeleted = Signal()
     logoEditFinished = Signal()
 
-    def __init__(self, on_region_changed=None, on_edit_finished=None):
-        super().__init__(on_region_changed=on_region_changed, on_edit_finished=on_edit_finished)
+    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None):
+        super().__init__(on_region_changed=on_region_changed, on_edit_finished=on_edit_finished, parent=parent)
         self._pixmap = None
         self._pixmap_cache: dict[tuple[str, int, int], QPixmap] = {}
         self._logo_items: list[dict] = []
@@ -1256,6 +1526,9 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
         elif not self._regions:
             self.hide()
         self.update()
+        host = _overlay_host_for(self)
+        if host is not None:
+            host.update_visibility_and_input(sync_geometry=False)
         if self._target_view is not None and hasattr(self._target_view, "_sync_overlay_stack_order"):
             self._target_view._sync_overlay_stack_order()
 
@@ -1280,6 +1553,32 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
         """Keep the logo image positioned even when edit handles are hidden."""
         if not _is_valid_qobject(self._target_view):
             self.hide()
+            return
+        host = _overlay_host_for(self)
+        if host is not None:
+            if _should_suppress_overlay(self._target_view):
+                self._suspended = True
+                self.hide()
+                host.sync_to_view()
+                return
+            self._suspended = False
+            if not self._logical_visible or not self._regions:
+                self.hide()
+                return
+            host.sync_to_view()
+            target_rect = self._target_view.rect()
+            clipped_rect = _clipped_view_local_rect(self._target_view, target_rect)
+            if clipped_rect.width() <= 2 or clipped_rect.height() <= 2:
+                self.hide()
+                return
+            self._offset_x = float(target_rect.left() - clipped_rect.left())
+            self._offset_y = float(target_rect.top() - clipped_rect.top())
+            local_geom = clipped_rect.translated(-host.clipped_origin())
+            if self.geometry() != local_geom:
+                self.setGeometry(local_geom)
+            self.show()
+            host.update_visibility_and_input(sync_geometry=False)
+            self.update()
             return
         if _should_suppress_overlay(self._target_view):
             self.hide()
@@ -1308,6 +1607,8 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
 
     def attach_to_view(self, view: QWidget):
         super().attach_to_view(view)
+        if _overlay_host_for(self) is not None:
+            return
         if view is not None:
             try:
                 view.installEventFilter(self)
@@ -1471,9 +1772,10 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
         painter.setRenderHint(QPainter.Antialiasing)
         if getattr(self, "_offset_x", 0.0) != 0.0 or getattr(self, "_offset_y", 0.0) != 0.0:
             painter.translate(self._offset_x, self._offset_y)
-        painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
-        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        if self.parentWidget() is None:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         if self._target_view is not None:
             painter.setClipRect(self._target_view.get_preview_canvas_rect())
         for index, _region in enumerate(self._regions):
@@ -1549,8 +1851,8 @@ class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
     # Mask overlay accent colour (used for the border + handles).
     ACCENT = QColor(201, 140, 90)  # M1 mask colour
 
-    def __init__(self, on_region_changed=None, on_edit_finished=None):
-        super().__init__(on_region_changed=on_region_changed, on_edit_finished=on_edit_finished)
+    def __init__(self, on_region_changed=None, on_edit_finished=None, parent=None):
+        super().__init__(on_region_changed=on_region_changed, on_edit_finished=on_edit_finished, parent=parent)
         self._fill_color = QColor(201, 140, 90)
         self._sync_timer = None
         self._mask_images = {}
@@ -1633,6 +1935,8 @@ class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
 
     def attach_to_view(self, view: QWidget):
         super().attach_to_view(view)
+        if _overlay_host_for(self) is not None:
+            return
         # Re-sync on view resize/move (the blur overlay already filters
         # the main window; we additionally filter the target view so
         # the mask follows when only the view is resized).
@@ -1695,9 +1999,10 @@ class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
         painter.setRenderHint(QPainter.Antialiasing)
         if getattr(self, "_offset_x", 0.0) != 0.0 or getattr(self, "_offset_y", 0.0) != 0.0:
             painter.translate(self._offset_x, self._offset_y)
-        painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
-        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        if self.parentWidget() is None:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         if self._target_view is not None:
             painter.setClipRect(self._target_view.get_preview_canvas_rect())
         for index, _region in enumerate(self._regions):
@@ -1755,10 +2060,16 @@ class _TextLayerOverlayWindow(QWidget):
     layerSelected = Signal(str)
     layerMoved = Signal(str, float, float)
 
-    def __init__(self):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+    def __init__(self, parent=None):
+        window_flags = Qt.Widget if parent is not None else (
+            Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
+        )
+        super().__init__(parent, window_flags)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        if parent is None:
+            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
         self._target_view, self._items, self._active_id = None, [], ""
         self._drag_id, self._drag_offset, self._suppressed = "", QPointF(), False
         self._editable = False
@@ -1787,7 +2098,7 @@ class _TextLayerOverlayWindow(QWidget):
                     view.destroyed.connect(self._on_target_view_destroyed)
                 except Exception:
                     pass
-            if view.window():
+            if _overlay_host_for(self) is None and view.window():
                 new_win = view.window()
                 if self._main_window is not None and self._main_window is not new_win:
                     try:
@@ -1855,6 +2166,9 @@ class _TextLayerOverlayWindow(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents, not self._editable)
         self._update_input_mask()
         self.update()
+        host = _overlay_host_for(self)
+        if host is not None:
+            host.update_visibility_and_input(sync_geometry=False)
         if self._target_view is not None and hasattr(self._target_view, "_sync_overlay_stack_order"):
             self._target_view._sync_overlay_stack_order()
 
@@ -1874,6 +2188,37 @@ class _TextLayerOverlayWindow(QWidget):
     def sync_to_view(self):
         if not _is_valid_qobject(self._target_view):
             self.hide()
+            return
+        host = _overlay_host_for(self)
+        if host is not None:
+            if self._suppressed or _should_suppress_overlay(self._target_view):
+                self.hide()
+                host.sync_to_view()
+                return
+            if not self._items:
+                self.hide()
+                return
+            host.sync_to_view()
+            canvas = self._target_view.get_preview_canvas_rect()
+            if canvas.width() <= 0 or canvas.height() <= 0:
+                self.hide()
+                return
+            canvas_rect = canvas.toRect() if hasattr(canvas, "toRect") else canvas
+            clipped_rect = _clipped_view_local_rect(self._target_view, canvas_rect)
+            if clipped_rect.width() <= 2 or clipped_rect.height() <= 2:
+                self.hide()
+                return
+            self._canvas_width = float(max(1, canvas_rect.width()))
+            self._canvas_height = float(max(1, canvas_rect.height()))
+            self._offset_x = float(canvas_rect.left() - clipped_rect.left())
+            self._offset_y = float(canvas_rect.top() - clipped_rect.top())
+            local_geom = clipped_rect.translated(-host.clipped_origin())
+            if self.geometry() != local_geom:
+                self.setGeometry(local_geom)
+            self._update_input_mask()
+            self.show()
+            host.update_visibility_and_input(sync_geometry=False)
+            self.update()
             return
         if _should_suppress_overlay(self._target_view):
             self.hide()
@@ -2102,9 +2447,11 @@ class MpvVideoView(QWidget):
         self._subtitle_track_visible = True
         self._logo_track_visible = True
         self._last_subtitle_reposition_state = None
-        # A top-level overlay is required here: MPV renders into a native
-        # child window that can otherwise cover ordinary Qt child widgets.
-        self.subtitle_item = _SubtitleOverlayWidget()
+        # A single top-level overlay host covers MPV's native child window
+        # and avoids per-layer OS window thrashing.
+        self._overlay_host = _PreviewOverlayHost(self)
+        self.subtitle_item = _SubtitleOverlayWidget(parent=self._overlay_host)
+        self._overlay_host.attach_child(self.subtitle_item)
         self.subtitle_item.attach_to_view(self)
         self.subtitle_item.positionDragStarted.connect(self.subtitleDragStarted.emit)
         self.subtitle_item.positionDragFinished.connect(self.subtitlePositionChanged.emit)
@@ -2123,12 +2470,16 @@ class MpvVideoView(QWidget):
         self.blur_overlay = _BlurRegionOverlayWindow(
             on_region_changed=self.blurRegionChanged.emit,
             on_edit_finished=self.blurEditFinished.emit,
+            parent=self._overlay_host,
         )
+        self._overlay_host.attach_child(self.blur_overlay)
         self._blur_event_filter_installed = False
         self.mask_overlay = _MaskRegionOverlayWindow(
             on_region_changed=self.maskRegionChanged.emit,
             on_edit_finished=self.maskEditFinished.emit,
+            parent=self._overlay_host,
         )
+        self._overlay_host.attach_child(self.mask_overlay)
         # Forward the overlay's internal delete signal to the public
         # MpvVideoView.maskDeleted signal so the main window can react
         # to X-button clicks on the mask overlay. Without this the
@@ -2176,14 +2527,23 @@ class MpvVideoView(QWidget):
         subtitle = getattr(self, "subtitle_item", None)
         if subtitle is not None and _is_valid_qobject(subtitle):
             valid_overlays.append(subtitle)
+        host = getattr(self, "_overlay_host", None)
         if _should_suppress_overlay(self):
             self._applied_overlay_stack = None
+            if host is not None and _is_valid_qobject(host):
+                try:
+                    host.hide()
+                except Exception:
+                    pass
             for o in valid_overlays:
                 try:
                     o.hide()
                 except Exception:
                     pass
             return
+
+        if host is not None and _is_valid_qobject(host):
+            host.update_visibility_and_input(sync_geometry=True)
 
         visible = [o for o in valid_overlays if o.isVisible()]
         if explicit_order:
@@ -2238,6 +2598,9 @@ class MpvVideoView(QWidget):
         self._update_video_surface_mask()
         self.video_surface.lower()
         self._sync_overlay_stack_order()
+        host = getattr(self, "_overlay_host", None)
+        if host is not None and _is_valid_qobject(host) and host.is_embedded():
+            host.raise_()
         self.ratio_badge.raise_()
 
     def _update_preview_clip_mask(self):
@@ -2279,7 +2642,10 @@ class MpvVideoView(QWidget):
     def set_text_layers(self, layers, active_id=""):
         """Update every ordinary text layer visible above the MPV surface."""
         if self.text_overlay is None:
-            self.text_overlay = _TextLayerOverlayWindow()
+            host = getattr(self, "_overlay_host", None)
+            self.text_overlay = _TextLayerOverlayWindow(parent=host)
+            if host is not None:
+                host.attach_child(self.text_overlay)
             self._text_overlay = self.text_overlay
             self.text_overlay.attach_to_view(self)
             self.text_overlay.layerSelected.connect(self.textLayerSelected.emit)
@@ -2302,6 +2668,9 @@ class MpvVideoView(QWidget):
         self.video_surface.setGeometry(self._video_surface_rect())
         self._sync_preview_stack()
         self._last_subtitle_reposition_state = None
+        host = getattr(self, "_overlay_host", None)
+        if host is not None and _is_valid_qobject(host):
+            host.sync_to_view()
         self.reposition_subtitle()
         self._update_ratio_badge()
         self.blur_overlay.sync_to_view()
@@ -2317,14 +2686,20 @@ class MpvVideoView(QWidget):
 
     def moveEvent(self, event):
         super().moveEvent(event)
-        self.reposition_subtitle()
-        self.blur_overlay.sync_to_view()
-        self.mask_overlay.sync_to_view()
+        host = getattr(self, "_overlay_host", None)
+        if host is not None and _is_valid_qobject(host):
+            host.sync_to_view()
+        if _overlay_host_for(self.subtitle_item) is None:
+            self.reposition_subtitle()
+        if _overlay_host_for(self.blur_overlay) is None:
+            self.blur_overlay.sync_to_view()
+        if _overlay_host_for(self.mask_overlay) is None:
+            self.mask_overlay.sync_to_view()
 
     def showEvent(self, event):
         super().showEvent(event)
         self._applied_overlay_stack = None
-        if not self._blur_event_filter_installed:
+        if not self._blur_event_filter_installed and _overlay_host_for(self.blur_overlay) is None:
             self._blur_event_filter_installed = True
             _win = self.window()
             if _win:
@@ -2338,6 +2713,9 @@ class MpvVideoView(QWidget):
         is_loading = getattr(win, "_project_loading_in_progress", False)
         self.video_surface.setGeometry(self._video_surface_rect())
         self.video_surface.setVisible(not is_loading)
+        host = getattr(self, "_overlay_host", None)
+        if host is not None and _is_valid_qobject(host):
+            host.sync_to_view()
         self._sync_preview_stack()
         self._update_ratio_badge()
         self.reposition_subtitle()
@@ -2379,10 +2757,17 @@ class MpvVideoView(QWidget):
                     blocked_type = getattr(QEvent.Type, "WindowBlocked", None)
                     if event_type != QEvent.WindowDeactivate and event_type != blocked_type:
                         return False
-                    if (_is_own_overlay_window(self, QApplication.activeWindow())
-                            or _is_own_popup_menu(self, QApplication.activeWindow())
-                            or _is_own_popup_menu(self, QApplication.activePopupWidget())):
+                    active_win = QApplication.activeWindow()
+                    if (
+                        (event_type == QEvent.WindowDeactivate and active_win is watched)
+                        or _is_own_overlay_window(self, active_win)
+                        or _is_own_popup_menu(self, active_win)
+                        or _is_own_popup_menu(self, QApplication.activePopupWidget())
+                    ):
                         return False
+                    host = getattr(self, "_overlay_host", None)
+                    if host is not None and _is_valid_qobject(host):
+                        host.hide()
                     self.subtitle_item.hide()
                     if self.text_overlay is not None:
                         self.text_overlay.hide()
@@ -2399,6 +2784,11 @@ class MpvVideoView(QWidget):
         modal = QApplication.activeModalWidget()
         if modal is not None and modal.isVisible():
             return
+
+        host = getattr(self, "_overlay_host", None)
+        if host is not None and _is_valid_qobject(host):
+            host._suppressed = False
+            host.sync_to_view()
 
         for attr in ("blur_overlay", "mask_overlay", "logo_overlay"):
             ov = getattr(self, attr, None)
@@ -2447,6 +2837,12 @@ class MpvVideoView(QWidget):
 
     def closeEvent(self, event):
         self._hide_all_overlays()
+        host = getattr(self, "_overlay_host", None)
+        if host is not None and _is_valid_qobject(host) and not host.is_embedded():
+            try:
+                host.close()
+            except Exception:
+                pass
         super().closeEvent(event)
 
     def hideEvent(self, event):
@@ -2454,6 +2850,12 @@ class MpvVideoView(QWidget):
         super().hideEvent(event)
 
     def _hide_all_overlays(self):
+        host = getattr(self, "_overlay_host", None)
+        if host is not None and _is_valid_qobject(host):
+            try:
+                host.hide()
+            except Exception:
+                pass
         for attr in ("subtitle_item", "blur_overlay", "mask_overlay", "logo_overlay", "text_overlay"):
             overlay = getattr(self, attr, None)
             if overlay is not None and _is_valid_qobject(overlay):
@@ -2708,8 +3110,12 @@ class MpvVideoView(QWidget):
         item._offset_y = float(raw_box.top() - clipped_box.top())
         item._canvas_size = rect.size().toSize()
 
+        host = _overlay_host_for(item)
         if item.is_top_level_overlay():
             target_position = self.mapToGlobal(clipped_box.topLeft())
+        elif host is not None:
+            host.sync_to_view()
+            target_position = clipped_box.topLeft() - host.clipped_origin()
         else:
             target_position = clipped_box.topLeft()
         target_size = (int(clipped_box.width()), int(clipped_box.height()))
@@ -2848,6 +3254,9 @@ class MpvVideoView(QWidget):
             ov = getattr(self, attr, None)
             if ov is not None and hasattr(ov, "set_review_mode"):
                 ov.set_review_mode(bool(in_review))
+        host = getattr(self, "_overlay_host", None)
+        if host is not None and _is_valid_qobject(host):
+            host.update_visibility_and_input(sync_geometry=False)
 
     def clear_blur_region(self):
         self.blur_overlay.clear_region()
@@ -2904,10 +3313,14 @@ class MpvVideoView(QWidget):
                 r = self.logo_overlay.get_logo_rect()
                 if r.width() > 0 and r.height() > 0:
                     self.logoMoved.emit(r.x(), r.y(), r.width(), r.height())
+            host = getattr(self, "_overlay_host", None)
             self.logo_overlay = _LogoRegionOverlayWindow(
                 on_region_changed=_on_logo_region_changed,
                 on_edit_finished=self.logoEditFinished.emit,
+                parent=host,
             )
+            if host is not None:
+                host.attach_child(self.logo_overlay)
             self.logo_overlay.logoDeleted.connect(self.logoDeleted.emit)
         self.logo_overlay.set_pixmap(path)
         self.logo_overlay.add_logo(x, y, w, h)
@@ -2916,11 +3329,9 @@ class MpvVideoView(QWidget):
         self.logo_overlay.sync_to_view()
         self._logo_overlay = self.logo_overlay
         self._sync_overlay_stack_order()
-        # Delayed syncs in case the view geometry isn't ready yet
+        # Delayed sync in case the view geometry isn't ready yet
         logo_ov = self.logo_overlay
         QTimer.singleShot(50, lambda: logo_ov.sync_to_view() if _is_valid_qobject(logo_ov) else None)
-        QTimer.singleShot(200, lambda: logo_ov.sync_to_view() if _is_valid_qobject(logo_ov) else None)
-        QTimer.singleShot(500, lambda: logo_ov.sync_to_view() if _is_valid_qobject(logo_ov) else None)
 
     def set_logos(self, logos, *, active_index: int = 0, editable: bool = True):
         """Render all L1 logos; only the selected layer is editable."""

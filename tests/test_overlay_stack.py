@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QWidget
 
 import test_performance_queue as harness
 from app.capcut.draft_export import DraftExporter
@@ -143,3 +144,172 @@ class OverlayStackTests(unittest.TestCase):
         self.assertAlmostEqual(mapped["y"] * 180, 36)
         self.assertAlmostEqual(mapped["height"] * 180, 108)
         self.assertEqual(mapped["image_crop"], (248, 140, 0, 16))
+
+
+class UnifiedOverlayHostTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_mpv_video_view_uses_single_top_level_overlay_host(self):
+        from ui.widgets.mpv_video_view import MpvVideoView
+
+        container = QWidget()
+        view = None
+        try:
+            container.resize(800, 600)
+            view = MpvVideoView(container, native_surface=False)
+            view.setGeometry(0, 0, 640, 360)
+            view.set_video_dimensions(1920, 1080)
+            view.set_logo("", 0.1, 0.1, 0.2, 0.2)
+            view.set_text_layers([{"id": "t1", "text": "Hello", "x": 100, "y": 100, "visible": True}])
+
+            host = getattr(view, "_overlay_host", None)
+            self.assertIsNotNone(host)
+            self.assertIsNone(host.parentWidget())
+            self.assertTrue(bool(host.windowFlags() & Qt.Tool))
+
+            overlays = [
+                view.subtitle_item,
+                view.blur_overlay,
+                view.mask_overlay,
+                view.logo_overlay,
+                view.text_overlay,
+            ]
+            for ov in overlays:
+                self.assertIsNotNone(ov)
+                self.assertIs(ov.parentWidget(), host)
+                self.assertFalse(bool(ov.windowFlags() & Qt.Tool))
+
+            tool_windows = [w for w in [host, *overlays] if bool(w.windowFlags() & Qt.Tool)]
+            self.assertEqual(tool_windows, [host])
+        finally:
+            if view is not None:
+                view.close()
+                view.deleteLater()
+            container.close()
+            container.deleteLater()
+            self.app.processEvents()
+
+    def test_hosted_logo_and_mask_have_no_polling_sync_timer(self):
+        from ui.widgets.mpv_video_view import MpvVideoView
+
+        container = QWidget()
+        view = None
+        try:
+            view = MpvVideoView(container, native_surface=False)
+            view.set_logo("", 0.1, 0.1, 0.2, 0.2)
+            view.set_mask_regions(
+                [{"x": 0.2, "y": 0.2, "width": 0.3, "height": 0.2}],
+                active_index=0,
+                editable=False,
+            )
+
+            self.assertIsNone(view.logo_overlay._sync_timer)
+            self.assertIsNone(view.mask_overlay._sync_timer)
+        finally:
+            if view is not None:
+                view.close()
+                view.deleteLater()
+            container.close()
+            container.deleteLater()
+            self.app.processEvents()
+
+    def test_host_visibility_and_click_through_follow_children(self):
+        from ui.widgets.mpv_video_view import MpvVideoView
+
+        container = QWidget()
+        dummy_modal = QWidget()
+        view = None
+        try:
+            container.resize(800, 600)
+            view = MpvVideoView(container, native_surface=False)
+            view.setGeometry(0, 0, 640, 360)
+
+            with patch.object(QApplication, "activePopupWidget", return_value=None), \
+                    patch.object(QApplication, "activeModalWidget", return_value=None):
+                container.show()
+                container.activateWindow()
+                view.show()
+                self.app.processEvents()
+                view.set_video_dimensions(1920, 1080)
+
+                self.assertFalse(view._overlay_host.isVisible())
+                self.assertTrue(view._overlay_host.testAttribute(Qt.WA_TransparentForMouseEvents))
+
+                view.subtitle_item.set_text("Caption")
+                view.set_subtitle_editable(False)
+                view.reposition_subtitle()
+                view.subtitle_item.show()
+                self.app.processEvents()
+
+                self.assertTrue(view._overlay_host.isVisible())
+                self.assertTrue(view._overlay_host.testAttribute(Qt.WA_TransparentForMouseEvents))
+
+                view.set_subtitle_editable(True)
+                view.reposition_subtitle()
+                self.app.processEvents()
+
+                self.assertTrue(view._overlay_host.isVisible())
+                self.assertFalse(view._overlay_host.testAttribute(Qt.WA_TransparentForMouseEvents))
+
+                container._project_loading_in_progress = True
+                view._overlay_host.sync_to_view()
+                self.assertFalse(view._overlay_host.isVisible())
+
+                container._project_loading_in_progress = False
+                view._overlay_host.sync_to_view()
+                self.assertTrue(view._overlay_host.isVisible())
+
+                with patch.object(QApplication, "activeModalWidget", return_value=dummy_modal):
+                    view._overlay_host.sync_to_view()
+                    self.assertFalse(view._overlay_host.isVisible())
+
+                view._overlay_host.sync_to_view()
+                self.assertTrue(view._overlay_host.isVisible())
+
+                view._hide_all_overlays()
+                self.app.processEvents()
+                self.assertFalse(view._overlay_host.isVisible())
+        finally:
+            dummy_modal.close()
+            dummy_modal.deleteLater()
+            if view is not None:
+                view.close()
+                view.deleteLater()
+            container.close()
+            container.deleteLater()
+            self.app.processEvents()
+
+    def test_static_video_view_embeds_overlay_host_as_child_widget(self):
+        from ui.widgets.performance_preview import StaticVideoView
+
+        container = QWidget()
+        view = None
+        try:
+            container.resize(800, 600)
+            view = StaticVideoView(container)
+            view.setGeometry(0, 0, 640, 360)
+            view.set_logo("", 0.1, 0.1, 0.2, 0.2)
+            view.set_text_layers([{"id": "t1", "text": "Hello", "x": 100, "y": 100, "visible": True}])
+
+            self.assertIs(view._overlay_host.parentWidget(), view)
+            self.assertFalse(bool(view._overlay_host.windowFlags() & Qt.Tool))
+
+            overlays = [
+                view.subtitle_item,
+                view.blur_overlay,
+                view.mask_overlay,
+                view.logo_overlay,
+                view.text_overlay,
+            ]
+            for ov in overlays:
+                self.assertIsNotNone(ov)
+                self.assertIs(ov.parentWidget(), view._overlay_host)
+        finally:
+            if view is not None:
+                view.close()
+                view.deleteLater()
+            container.close()
+            container.deleteLater()
+            self.app.processEvents()
