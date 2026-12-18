@@ -363,3 +363,37 @@ class UnifiedOverlayHostTests(unittest.TestCase):
             container.close()
             container.deleteLater()
             self.app.processEvents()
+
+    def test_preview_clip_masks_skip_rebuild_when_size_unchanged(self):
+        from ui.widgets.mpv_video_view import MpvVideoView
+
+        container = QWidget()
+        view = None
+        try:
+            container.resize(900, 600)
+            view = MpvVideoView(container, native_surface=False)
+            view.setGeometry(0, 0, 640, 360)
+            view.set_video_dimensions(1920, 1080)
+            self.app.processEvents()
+
+            with patch.object(view, "setMask") as view_mask, \
+                    patch.object(view.video_surface, "setMask") as surf_mask:
+                view._sync_preview_stack()
+                view._sync_preview_stack()
+                view_mask.assert_not_called()
+                surf_mask.assert_not_called()
+
+                view.setGeometry(0, 0, 800, 450)
+                view.video_surface.setGeometry(view._video_surface_rect())
+                view._sync_preview_stack()
+                self.app.processEvents()
+
+                self.assertEqual(view_mask.call_count, 1)
+                self.assertEqual(surf_mask.call_count, 1)
+        finally:
+            if view is not None:
+                view.close()
+                view.deleteLater()
+            container.close()
+            container.deleteLater()
+            self.app.processEvents()

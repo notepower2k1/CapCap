@@ -2607,10 +2607,13 @@ class MpvVideoView(QWidget):
 
     def _update_preview_clip_mask(self):
         """Clip native MPV content to the rounded preview frame on Windows."""
-        if self.width() <= 0 or self.height() <= 0:
+        size = self.size()
+        if size.width() <= 0 or size.height() <= 0:
+            return
+        if getattr(self, "_last_preview_clip_mask_size", None) == size:
             return
         try:
-            bitmap = QBitmap(self.size())
+            bitmap = QBitmap(size)
             bitmap.fill(Qt.color0)
             painter = QPainter(bitmap)
             painter.setRenderHint(QPainter.Antialiasing, True)
@@ -2619,6 +2622,7 @@ class MpvVideoView(QWidget):
             painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 10, 10)
             painter.end()
             self.setMask(bitmap)
+            self._last_preview_clip_mask_size = QSize(size)
         except Exception:
             # Masking is cosmetic; never prevent video playback if a native
             # window platform does not support it.
@@ -2626,10 +2630,13 @@ class MpvVideoView(QWidget):
 
     def _update_video_surface_mask(self):
         """Round the native MPV child so it follows the device-frame corners."""
-        if self.video_surface.width() <= 0 or self.video_surface.height() <= 0:
+        size = self.video_surface.size()
+        if size.width() <= 0 or size.height() <= 0:
+            return
+        if getattr(self, "_last_video_surface_mask_size", None) == size:
             return
         try:
-            bitmap = QBitmap(self.video_surface.size())
+            bitmap = QBitmap(size)
             bitmap.fill(Qt.color0)
             painter = QPainter(bitmap)
             painter.setRenderHint(QPainter.Antialiasing, True)
@@ -2638,6 +2645,7 @@ class MpvVideoView(QWidget):
             painter.drawRoundedRect(self.video_surface.rect().adjusted(1, 1, -1, -1), 8, 8)
             painter.end()
             self.video_surface.setMask(bitmap)
+            self._last_video_surface_mask_size = QSize(size)
         except Exception:
             pass
 
