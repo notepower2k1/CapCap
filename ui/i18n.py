@@ -2592,6 +2592,12 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Loading Launcher...": "Đang tải màn hình khởi động...",
     "Loading Editor engine...": "Đang nạp sẵn trình chỉnh sửa...",
     "Ready!": "Sẵn sàng!",
+    "List": "Danh sách",
+    "Edit": "Chỉnh sửa",
+    "Tools": "Công cụ",
+    "Import external translated SRT subtitles into this project.": "Nhập file phụ đề SRT đã dịch từ bên ngoài vào dự án này.",
+    "Automatically freeze video frames on all cues where dubbed voice exceeds clip duration.": "Tự động đóng băng khung hình ở tất cả câu có giọng lồng tiếng dài hơn clip.",
+    "Revert all freeze frames and restore video and subtitles to original timing.": "Hoàn tác toàn bộ freeze frame và khôi phục video cùng phụ đề về thời gian gốc.",
 }
 
 

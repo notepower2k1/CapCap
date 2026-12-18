@@ -108,6 +108,10 @@ from views.model_settings_dialog import (
 from widgets.progress_dialog import BackgroundableProgressDialog
 from widgets.spin_boxes import ReliableDoubleSpinBox
 from widgets.subtitle_editor_dialog import SubtitleEditorDialog
+try:
+    from ui.widgets.subtitle_list_view import SubtitleListView
+except ImportError:
+    from widgets.subtitle_list_view import SubtitleListView
 from runtime_paths import app_path, asset_path, bundle_root, models_path, workspace_root
 from runtime_profile import is_remote_profile
 from worker_adapters import (
@@ -7415,6 +7419,13 @@ class VideoTranslatorGUI(QMainWindow):
                     "manual_highlights": list(translated.get("manual_highlights", [])),
                     "extended_duration": float(reference.get("extended_duration", 0.0) or 0.0),
                     "time_warp_id": str(reference.get("time_warp_id", "") or ""),
+                    "warp_type": str(reference.get("warp_type", "freeze") or "freeze"),
+                    "warp_speed": float(reference.get("warp_speed", 1.0) or 1.0),
+                    "speaker": str(
+                        reference.get("speaker", "")
+                        or (reference.get("metadata", {}) if isinstance(reference.get("metadata", {}), dict) else {}).get("speaker", "")
+                        or ""
+                    ),
                     "_audio_end": float(reference.get("_audio_end", 0.0) or 0.0),
                     "_tts_dirty": bool(reference.get("_tts_dirty", False) or translated.get("_tts_dirty", False)),
                 }
@@ -7581,6 +7592,8 @@ class VideoTranslatorGUI(QMainWindow):
         button.setEnabled(has_selection)
 
     def _clear_segment_editor_rows(self):
+        self._persistent_segment_card = None
+        self._last_segment_editor_highlight_state = None
         if not hasattr(self, "segment_editor_layout"):
             return
         while self.segment_editor_layout.count():
@@ -7681,6 +7694,57 @@ class VideoTranslatorGUI(QMainWindow):
         self.set_selected_segment_index(index, sync_ui=True)
         if hasattr(self, "timeline"):
             self.timeline.set_active_segment_index(index)
+
+    def on_subtitle_list_segment_clicked(self, index: int):
+        self.on_timeline_segment_selected(index)
+        timeline = getattr(self, "timeline", None)
+        seg_indices = getattr(timeline, "_segment_indices", None)
+        if timeline is not None and isinstance(seg_indices, dict):
+            subtitle_layer_id = next(
+                (str(layer_id) for layer_id, idx in seg_indices.items() if int(idx) == int(index)),
+                "",
+            )
+            if subtitle_layer_id:
+                timeline._selected_layer_id = subtitle_layer_id
+                if hasattr(timeline, "update"):
+                    timeline.update()
+        if not self._preview_is_playing():
+            rows = self._segment_editor_display_rows()
+            target_row = next((r for r in rows if int(r.get("segment_index", -1)) == int(index)), None)
+            if target_row is not None:
+                start_ms = max(0, int(round(float(target_row.get("start", 0.0) or 0.0) * 1000.0)))
+                try:
+                    if hasattr(self, "media_player") and self.media_player is not None:
+                        self.media_player.setPosition(start_ms)
+                except Exception:
+                    pass
+                try:
+                    if timeline is not None and hasattr(timeline, "set_position"):
+                        timeline.set_position(start_ms)
+                except Exception:
+                    pass
+                if hasattr(self, "refresh_timed_layer_preview"):
+                    self.refresh_timed_layer_preview(start_ms)
+                if hasattr(self, "update_playback_subtitle_highlight"):
+                    self.update_playback_subtitle_highlight(start_ms)
+                if hasattr(self, "schedule_seek_frame_preview"):
+                    self.schedule_seek_frame_preview()
+
+    def on_subtitle_list_segment_double_clicked(self, index: int):
+        self.on_subtitle_list_segment_clicked(index)
+        tabs = getattr(self, "subtitle_inspector_tabs", None)
+        if isinstance(tabs, QTabWidget) and tabs.count() > 1:
+            tabs.setCurrentIndex(1)
+
+    def on_subtitle_inspector_tab_changed(self, tab_index: int):
+        if int(tab_index) == 1:
+            if getattr(self, "_segment_editor_card_dirty", False) or not isinstance(getattr(self, "_persistent_segment_card", None), dict):
+                self._segment_editor_card_dirty = False
+                self.sync_segment_editor_rows()
+        elif int(tab_index) == 0:
+            list_view = getattr(self, "subtitle_list_view", None)
+            if isinstance(list_view, SubtitleListView):
+                list_view.set_selected_index(int(getattr(self, "_selected_segment_index", -1)), ensure_visible=True)
 
     def _set_layer_timing_controls(self, prefix: str, layer) -> None:
         """Populate an overlay inspector's Start/End controls without edits."""
@@ -12367,7 +12431,12 @@ class VideoTranslatorGUI(QMainWindow):
         except ValueError:
             current_pos = 0
         target_pos = max(0, min(len(valid_indexes) - 1, current_pos + int(direction)))
-        self.set_selected_segment_index(valid_indexes[target_pos], sync_ui=True)
+        target_index = valid_indexes[target_pos]
+        click_handler = getattr(self, "on_subtitle_list_segment_clicked", None)
+        if callable(click_handler):
+            click_handler(target_index)
+        else:
+            self.set_selected_segment_index(target_index, sync_ui=True)
 
     def _find_segment_editor_row(self, segment_index: int):
         for row in getattr(self, "_segment_editor_rows", []):
@@ -12462,12 +12531,24 @@ class VideoTranslatorGUI(QMainWindow):
             if hasattr(self, "audio_inspector_regenerate_voice_btn"):
                 self.audio_inspector_regenerate_voice_btn.setText(t("Regenerate voice"))
                 self.audio_inspector_regenerate_voice_btn.setEnabled(False)
+            if hasattr(self, "subtitle_prev_cue_btn") and self.subtitle_prev_cue_btn is not None:
+                self.subtitle_prev_cue_btn.setEnabled(False)
+            if hasattr(self, "subtitle_next_cue_btn") and self.subtitle_next_cue_btn is not None:
+                self.subtitle_next_cue_btn.setEnabled(False)
             return
 
         selected_index = self._get_effective_selected_segment_index(rows)
         if selected_index < 0 or selected_index >= count:
             selected_index = int(rows[0].get("segment_index", 0))
         self._selected_segment_index = selected_index
+        valid_indexes = [int(r.get("segment_index", i)) for i, r in enumerate(rows)]
+        sel_pos = valid_indexes.index(selected_index) if selected_index in valid_indexes else 0
+        prev_btn = getattr(self, "subtitle_prev_cue_btn", None)
+        if prev_btn is not None:
+            prev_btn.setEnabled(sel_pos > 0)
+        next_btn = getattr(self, "subtitle_next_cue_btn", None)
+        if next_btn is not None:
+            next_btn.setEnabled(sel_pos < len(valid_indexes) - 1)
         if hasattr(self, "subtitle_inspector_summary_label"):
             lbl = self.subtitle_inspector_summary_label
             lbl.setText(f"#{selected_index + 1} / {count}")
@@ -12622,6 +12703,400 @@ class VideoTranslatorGUI(QMainWindow):
         if active_index >= 0:
             self.set_selected_segment_index(active_index, sync_ui=False)
 
+    def _build_persistent_segment_card(self, *, is_portrait: bool, diarization_enabled: bool, speaker_ids: list[str]) -> dict:
+        card = QFrame(self.segment_editor_container if hasattr(self, "segment_editor_container") else None)
+        # No border on the subtitle display frame - blends into
+        # the inspector shell.
+        card.setFrameShape(QFrame.NoFrame)
+        has_speakers = bool(diarization_enabled and speaker_ids)
+        layout_signature = (bool(is_portrait), has_speakers, tuple(speaker_ids))
+        card._bound_segment_index = 0
+        card._layout_signature = layout_signature
+
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(4, 4, 4, 4)
+        card_layout.setSpacing(6)
+
+        start_label = QLabel("")
+        start_label.setObjectName("timingChip")
+        end_label = QLabel("")
+        end_label.setObjectName("timingChip")
+
+        original_label = QLabel("", card)
+        original_label.setWordWrap(True)
+        original_label.setObjectName("helperLabel")
+
+        speaker_indicator = None
+        speaker_combo = None
+        if has_speakers:
+            speaker_indicator = QLabel()
+            speaker_indicator.setFixedSize(10, 10)
+            speaker_combo = QComboBox()
+            for position, speaker_id in enumerate(speaker_ids):
+                speaker_combo.addItem(f"{self._speaker_display_name(speaker_id, position)} · {speaker_id}", speaker_id)
+            speaker_combo.setEnabled(bool(speaker_ids))
+            speaker_combo.setToolTip(
+                t("Assign this subtitle segment to a detected speaker.")
+                if speaker_ids else t("Run Speaker Diarization first to assign a speaker.")
+            )
+            speaker_combo.currentIndexChanged.connect(
+                lambda _value, c=card, combo=speaker_combo: self.on_segment_speaker_changed(
+                    int(getattr(c, "_bound_segment_index", 0)), str(combo.currentData() or "")
+                )
+            )
+
+        speed_label = QLabel(t("Speed:") if has_speakers else t("Voice Speed:"))
+        speed_label.setObjectName("helperLabel")
+        speed_spin = ReliableDoubleSpinBox()
+        speed_spin.setRange(0.5, 3.0)
+        speed_spin.setSingleStep(0.1)
+        speed_spin.setDecimals(2)
+        speed_spin.setValue(1.0)
+        speed_spin.setSuffix("x")
+        speed_spin.setFixedWidth(75 if has_speakers else 85)
+        speed_spin.setFixedHeight(26)
+        speed_spin.setStyleSheet("QDoubleSpinBox { padding: 2px 4px; border-radius: 6px; }")
+        speed_spin.valueChanged.connect(
+            lambda val, c=card: self.on_segment_voice_speed_changed(
+                int(getattr(c, "_bound_segment_index", 0)), val
+            )
+        )
+
+        # Video Freeze / Extension controls (both groups built once and toggled via visibility)
+        badge_lbl = QLabel()
+        revert_btn = QPushButton(t("❌ Revert"))
+        revert_btn.setFixedHeight(26)
+        revert_btn.setStyleSheet(
+            "QPushButton { background: #331f24; color: #fca5a5; border: 1px solid #662a34; "
+            "border-radius: 6px; padding: 2px 8px; font-size: 11px; } "
+            "QPushButton:hover { background: #4a272f; border-color: #f87171; }"
+        )
+        revert_btn.setToolTip(t("Restore original 1.0x speed and duration for this segment and ripple shift timeline back (-Δt)"))
+        revert_btn.clicked.connect(
+            lambda _=False, c=card: self.revert_segment_video_extension(int(getattr(c, "_bound_segment_index", 0)))
+        )
+
+        ext_label = QLabel(t("Adjust video:"))
+        ext_label.setObjectName("helperLabel")
+        ext_spin = ReliableDoubleSpinBox()
+        ext_spin.setRange(0.1, 30.0)
+        ext_spin.setSingleStep(0.5)
+        ext_spin.setDecimals(1)
+        ext_spin.setValue(1.0)
+        ext_spin.setSuffix("s")
+        ext_spin.setFixedWidth(85)
+        ext_spin.setFixedHeight(26)
+        ext_spin.setStyleSheet("QDoubleSpinBox { padding: 2px 4px; border-radius: 6px; }")
+
+        extend_slow_btn = QPushButton(t("+ Slow"))
+        extend_slow_btn.setFixedHeight(26)
+        extend_slow_btn.setStyleSheet(
+            "QPushButton { background: #26174a; color: #c4b5fd; border: 1px solid #5b21b6; "
+            "border-radius: 6px; padding: 2px 8px; font-size: 11px; } "
+            "QPushButton:hover { background: #3b1d75; border-color: #8b5cf6; }"
+        )
+        extend_slow_btn.setToolTip(t("Slow down video for this segment by the selected duration (+Δt)"))
+        extend_slow_btn.clicked.connect(
+            lambda _=False, c=card, sp=ext_spin: self.extend_segment_video(
+                int(getattr(c, "_bound_segment_index", 0)), sp.value(), warp_type="slow"
+            )
+        )
+
+        extend_btn = QPushButton(t("+ Freeze"))
+        extend_btn.setFixedHeight(26)
+        extend_btn.setStyleSheet(
+            "QPushButton { background: #133246; color: #7dd3fc; border: 1px solid #1f506e; "
+            "border-radius: 6px; padding: 2px 8px; font-size: 11px; } "
+            "QPushButton:hover { background: #1a435e; border-color: #38bdf8; }"
+        )
+        extend_btn.setToolTip(t("Extend the last frame of this segment by the selected duration and ripple shift subsequent segments (+Δt)"))
+        extend_btn.clicked.connect(
+            lambda _=False, c=card, sp=ext_spin: self.extend_segment_video(
+                int(getattr(c, "_bound_segment_index", 0)), sp.value(), warp_type="freeze"
+            )
+        )
+
+        fit_voice_btn = QPushButton(t("⚡ Fit Voice"))
+        fit_voice_btn.setFixedHeight(26)
+        fit_voice_btn._fit_duration = 0.0
+        fit_voice_btn.clicked.connect(
+            lambda _=False, c=card, btn=fit_voice_btn: (
+                self.extend_segment_video(
+                    int(getattr(c, "_bound_segment_index", 0)),
+                    float(getattr(btn, "_fit_duration", 0.0)),
+                    warp_type="slow",
+                )
+                if float(getattr(btn, "_fit_duration", 0.0)) > 0.0
+                else None
+            )
+        )
+
+        video_btn_container = None
+        if is_portrait:
+            compact_controls = QHBoxLayout()
+            compact_controls.setContentsMargins(0, 0, 0, 0)
+            compact_controls.setSpacing(10)
+            compact_controls.addWidget(start_label)
+            compact_controls.addWidget(end_label)
+            sep1 = QLabel("|")
+            sep1.setStyleSheet("color: #2b3d52;")
+            compact_controls.addWidget(sep1)
+            if has_speakers:
+                compact_controls.addWidget(speaker_indicator)
+                compact_controls.addWidget(speaker_combo)
+            compact_controls.addWidget(speed_label)
+            compact_controls.addWidget(speed_spin)
+            sep2 = QLabel("|")
+            sep2.setStyleSheet("color: #2b3d52;")
+            compact_controls.addWidget(sep2)
+            compact_controls.addWidget(badge_lbl)
+            compact_controls.addWidget(revert_btn)
+            compact_controls.addWidget(ext_label)
+            compact_controls.addWidget(ext_spin)
+            compact_controls.addWidget(extend_slow_btn)
+            compact_controls.addWidget(extend_btn)
+            compact_controls.addWidget(fit_voice_btn)
+            compact_controls.addStretch(1)
+            card_layout.addLayout(compact_controls)
+        else:
+            speaker_speed_row = QHBoxLayout()
+            speaker_speed_row.setContentsMargins(0, 0, 0, 0)
+            speaker_speed_row.setSpacing(8)
+            if has_speakers:
+                speaker_speed_row.addWidget(speaker_indicator)
+                speaker_speed_row.addWidget(QLabel(t("Speaker:")))
+                speaker_speed_row.addWidget(speaker_combo, 1)
+            speaker_speed_row.addWidget(speed_label)
+            speaker_speed_row.addWidget(speed_spin)
+            if not has_speakers:
+                speaker_speed_row.addStretch()
+
+            video_ext_row = QHBoxLayout()
+            video_ext_row.setContentsMargins(0, 0, 0, 0)
+            video_ext_row.setSpacing(6)
+            video_ext_row.addWidget(badge_lbl)
+            video_ext_row.addWidget(revert_btn)
+            video_ext_row.addWidget(ext_label)
+            video_ext_row.addWidget(ext_spin)
+            video_ext_row.addStretch()
+
+            video_btn_container = QWidget(card)
+            video_btn_row = QHBoxLayout(video_btn_container)
+            video_btn_row.setContentsMargins(0, 0, 0, 0)
+            video_btn_row.setSpacing(6)
+            video_btn_row.addWidget(extend_slow_btn)
+            video_btn_row.addWidget(extend_btn)
+            video_btn_row.addWidget(fit_voice_btn)
+            video_btn_row.addStretch()
+
+            timing_meta_layout = QHBoxLayout()
+            timing_meta_layout.setContentsMargins(0, 0, 0, 0)
+            timing_meta_layout.setSpacing(12)
+            timing_meta_layout.addWidget(start_label)
+            timing_meta_layout.addWidget(end_label)
+            timing_meta_layout.addStretch()
+
+            card_layout.addLayout(speaker_speed_row)
+            card_layout.addLayout(video_ext_row)
+            card_layout.addWidget(video_btn_container)
+            card_layout.addLayout(timing_meta_layout)
+
+        card_layout.addWidget(original_label)
+
+        try:
+            from ui.widgets.subtitle_text_fields import add_subtitle_text_fields
+        except ImportError:
+            from widgets.subtitle_text_fields import add_subtitle_text_fields
+        fields = add_subtitle_text_fields(
+            card_layout,
+            "",
+            on_edit=lambda editor, c=card: self.on_segment_translation_edited(
+                int(getattr(c, "_bound_segment_index", 0)), editor
+            ),
+            on_selection=lambda editor, c=card: self._update_segment_highlight_button_state(
+                int(getattr(c, "_bound_segment_index", 0)), editor
+            ),
+            on_highlight=lambda editor, c=card: self.add_segment_manual_highlight(
+                int(getattr(c, "_bound_segment_index", 0)), editor
+            ),
+            compact=is_portrait,
+        )
+
+        return {
+            "layout_signature": layout_signature,
+            "frame": card,
+            "start_label": start_label,
+            "end_label": end_label,
+            "original_label": original_label,
+            "speaker_indicator": speaker_indicator,
+            "speaker_combo": speaker_combo,
+            "speed_label": speed_label,
+            "speed_spin": speed_spin,
+            "badge_lbl": badge_lbl,
+            "revert_btn": revert_btn,
+            "ext_label": ext_label,
+            "ext_spin": ext_spin,
+            "extend_slow_btn": extend_slow_btn,
+            "extend_btn": extend_btn,
+            "fit_voice_btn": fit_voice_btn,
+            "video_btn_container": video_btn_container,
+            "translated_editor": fields["translated_editor"],
+            "highlight_button": fields["highlight_button"],
+            "highlight_placeholder": fields["highlight_placeholder"],
+            "highlight_chip_layout": fields["highlight_chip_layout"],
+            "is_portrait": bool(is_portrait),
+            "diarization_enabled": has_speakers,
+        }
+
+    def _bind_persistent_segment_card(self, handle: dict, row: dict, *, is_playing: bool = False) -> None:
+        idx = int(row.get("segment_index", 0))
+        card = handle["frame"]
+        card._bound_segment_index = idx
+
+        handle["start_label"].setText(t("Start  {time}", time=self.format_timestamp(row["start"])))
+        handle["end_label"].setText(t("End  {time}", time=self.format_timestamp(row["end"])))
+
+        original_text = str(row.get("original", "") or "")
+        original_label = handle["original_label"]
+        original_label.setText(original_text)
+        original_label.setVisible(bool(original_text.strip()))
+
+        speaker_combo = handle.get("speaker_combo")
+        speaker_indicator = handle.get("speaker_indicator")
+        if speaker_combo is not None:
+            segment_source = getattr(self, "current_translated_segments", None)
+            if not isinstance(segment_source, list) or not segment_source:
+                segment_source = getattr(self, "current_segments", None)
+            selected_speaker = ""
+            if isinstance(segment_source, list) and 0 <= idx < len(segment_source):
+                seg_item = segment_source[idx]
+                if isinstance(seg_item, dict):
+                    selected_speaker = str(seg_item.get("speaker", "") or "").strip()
+            if not selected_speaker:
+                selected_speaker = str(row.get("speaker", "") or "").strip()
+            if speaker_indicator is not None:
+                speaker_indicator.setStyleSheet(
+                    "background: %s; border-radius: 5px; border: 1px solid #dcecff;"
+                    % (self._speaker_timeline_color_hex(selected_speaker) if selected_speaker else "#53657d")
+                )
+            speaker_combo.blockSignals(True)
+            try:
+                combo_index = speaker_combo.findData(selected_speaker)
+                speaker_combo.setCurrentIndex(combo_index if combo_index >= 0 else 0)
+            finally:
+                speaker_combo.blockSignals(False)
+
+        speed_spin = handle["speed_spin"]
+        speed_spin.blockSignals(True)
+        try:
+            speed_spin.setValue(float(row.get("voice_speed", 1.0)))
+        finally:
+            speed_spin.blockSignals(False)
+        if (
+            row.get("action_taken") in ("smart_fit", "force_fit")
+            or "force_fit" in str(row.get("action_taken") or "")
+            or row.get("_auto_fit_applied")
+        ):
+            speed_spin.setToolTip(t("Voice speed adjusted to fit subtitle duration."))
+        else:
+            speed_spin.setToolTip("")
+
+        ext_dur = float(row.get("extended_duration", 0.0) or 0.0)
+        is_extended = ext_dur > 0.0
+        badge_lbl = handle["badge_lbl"]
+        revert_btn = handle["revert_btn"]
+        ext_label = handle["ext_label"]
+        ext_spin = handle["ext_spin"]
+        extend_slow_btn = handle["extend_slow_btn"]
+        extend_btn = handle["extend_btn"]
+        fit_voice_btn = handle["fit_voice_btn"]
+        video_btn_container = handle.get("video_btn_container")
+
+        badge_lbl.setVisible(is_extended)
+        revert_btn.setVisible(is_extended)
+        ext_label.setVisible(not is_extended)
+        ext_spin.setVisible(not is_extended)
+        extend_slow_btn.setVisible(not is_extended)
+        extend_btn.setVisible(not is_extended)
+        fit_voice_btn.setVisible(not is_extended)
+        if video_btn_container is not None:
+            video_btn_container.setVisible(not is_extended)
+
+        if is_extended:
+            w_type = str(row.get("warp_type", "freeze") or "freeze").lower()
+            if w_type == "slow":
+                sp_val = float(row.get("warp_speed", 1.0) or 1.0)
+                badge_lbl.setText(t("🐢 Slow {speed:.2f}x (+{duration:.1f}s)", speed=sp_val, duration=ext_dur))
+                badge_lbl.setStyleSheet(
+                    "background: #2e1065; color: #d8b4fe; border: 1px solid #7e22ce; "
+                    "border-radius: 6px; padding: 3px 8px; font-weight: bold; font-size: 11px;"
+                )
+                badge_lbl.setToolTip(t("Video for this segment is slowed down to {speed:.2f}x (+{duration:.2f}s)", speed=sp_val, duration=ext_dur))
+            else:
+                badge_lbl.setText(t("⏸ Freeze (+{duration:.1f}s)", duration=ext_dur))
+                badge_lbl.setStyleSheet(
+                    "background: #103444; color: #5eead4; border: 1px solid #146c78; "
+                    "border-radius: 6px; padding: 3px 8px; font-weight: bold; font-size: 11px;"
+                )
+                badge_lbl.setToolTip(t("This segment's video is extended by freeze frame (+{duration:.2f}s)", duration=ext_dur))
+        else:
+            if is_playing:
+                audio_end = float(row.get("_audio_end", 0.0) or 0.0)
+            else:
+                try:
+                    audio_end = float(self._get_segment_audio_end(row, idx) or 0.0)
+                except Exception:
+                    audio_end = 0.0
+            seg_end = float(row.get("end", 0.0) or 0.0)
+            excess = round(audio_end - seg_end, 2)
+            if excess > 0.05:
+                dur_with_buffer = round(excess + 0.15, 2)
+                fit_voice_btn.setText(t("⚡ Fit Voice (Slow +{duration:.1f}s)", duration=dur_with_buffer))
+                fit_voice_btn.setStyleSheet(
+                    "QPushButton { background: #262c16; color: #bef264; border: 1px solid #485c21; "
+                    "border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: bold; } "
+                    "QPushButton:hover { background: #353f1d; border-color: #a3e635; }"
+                )
+                fit_voice_btn.setToolTip(
+                    t("Slow down video by {duration:.2f}s (+0.15s breathing buffer) to fit dubbed voiceover smoothly", duration=excess)
+                )
+                fit_voice_btn.setEnabled(True)
+                fit_voice_btn._fit_duration = dur_with_buffer
+            else:
+                fit_voice_btn.setText(t("⚡ Fit Voice"))
+                fit_voice_btn.setStyleSheet(
+                    "QPushButton { background: #182230; color: #53657d; border: 1px solid #24354b; "
+                    "border-radius: 6px; padding: 2px 8px; font-size: 11px; }"
+                )
+                fit_voice_btn.setToolTip(t("Automatically slow video to fit voiceover (active when voiceover exceeds segment duration)"))
+                fit_voice_btn.setEnabled(False)
+                fit_voice_btn._fit_duration = 0.0
+
+        translated_editor = handle["translated_editor"]
+        next_text = str(row.get("translated", "") or "")
+        if translated_editor.toPlainText() != next_text:
+            translated_editor.blockSignals(True)
+            try:
+                translated_editor.setPlainText(next_text)
+            finally:
+                translated_editor.blockSignals(False)
+
+        self._segment_editor_rows = [
+            {
+                "segment_index": idx,
+                "frame": card,
+                "original_label": original_label,
+                "translated_editor": translated_editor,
+                "highlight_button": handle["highlight_button"],
+                "highlight_placeholder": handle["highlight_placeholder"],
+                "highlight_chip_layout": handle["highlight_chip_layout"],
+                "original": row.get("original", ""),
+            }
+        ]
+        self._update_segment_highlight_button_state(idx, translated_editor)
+        self._sync_segment_highlight_chip_row(idx)
+        self._update_segment_spoken_status(idx)
+
     def sync_segment_editor_rows(self):
         if not hasattr(self, "segment_editor_layout") or getattr(self, "_syncing_segment_editor", False):
             return
@@ -12631,22 +13106,24 @@ class VideoTranslatorGUI(QMainWindow):
 
         self._syncing_segment_editor = True
         try:
-            parent_scroll_bar = None
-            saved_scroll_pos = 0
-            if hasattr(self, "subtitle_inspector_card") and self.subtitle_inspector_card:
-                p = self.subtitle_inspector_card.parent()
-                while p:
-                    if isinstance(p, QScrollArea):
-                        parent_scroll_bar = p.verticalScrollBar()
-                        saved_scroll_pos = parent_scroll_bar.value()
-                        break
-                    p = p.parent()
-
-            self._clear_segment_editor_rows()
-            self._segment_editor_rows = []
             rows = self._segment_editor_display_rows()
-            self._update_subtitle_inspector_summary(rows)
+            is_portrait = getattr(self, "_workspace_layout_mode", "landscape") == "portrait"
+
+            list_view = getattr(self, "subtitle_list_view", None)
+            if isinstance(list_view, SubtitleListView):
+                list_view.set_compact(is_portrait)
+                list_view.set_rows(rows)
+                list_view.setVisible(bool(rows))
+
+            empty_lbl = getattr(self, "subtitle_list_empty_label", None)
+            if isinstance(empty_lbl, QLabel):
+                empty_lbl.setVisible(not bool(rows))
+
             if not rows:
+                self._segment_editor_card_dirty = False
+                self._update_subtitle_inspector_summary(rows)
+                self._clear_segment_editor_rows()
+                self._segment_editor_rows = []
                 empty_state = QFrame(self.segment_editor_container if hasattr(self, "segment_editor_container") else None)
                 empty_state.setObjectName("statusCard")
                 empty_state.setMinimumHeight(180)
@@ -12672,295 +13149,84 @@ class VideoTranslatorGUI(QMainWindow):
                 return
 
             selected_index = self._get_effective_selected_segment_index(rows)
-            visible_rows = [row for row in rows if int(row.get("segment_index", -1)) == selected_index]
-            if not visible_rows:
-                visible_rows = [rows[0]]
-                selected_index = int(visible_rows[0].get("segment_index", 0))
+            row = next((r for r in rows if int(r.get("segment_index", -1)) == selected_index), None)
+            if row is None:
+                row = rows[0]
+                selected_index = int(row.get("segment_index", 0))
             self._update_subtitle_inspector_summary(rows)
 
-            is_portrait = getattr(self, "_workspace_layout_mode", "landscape") == "portrait"
-            show_original = True
-            for row in visible_rows:
-                idx = int(row.get("segment_index", 0))
-                card = QFrame(self.segment_editor_container if hasattr(self, "segment_editor_container") else None)
-                # No border on the subtitle display frame - blends into
-                # the inspector shell.
-                card.setFrameShape(QFrame.NoFrame)
-                card_layout = QVBoxLayout(card)
-                card_layout.setContentsMargins(4, 4, 4, 4)
-                card_layout.setSpacing(6)
+            tabs = getattr(self, "subtitle_inspector_tabs", None)
+            edit_tab_active = (not isinstance(tabs, QTabWidget)) or tabs.currentIndex() == 1
+            try:
+                raw_playing = self._preview_is_playing()
+                playing = raw_playing if isinstance(raw_playing, bool) else False
+            except Exception:
+                playing = False
+            if playing and not edit_tab_active:
+                self._segment_editor_card_dirty = True
+                if isinstance(list_view, SubtitleListView):
+                    list_view.set_selected_index(selected_index, ensure_visible=False)
+                return
+            self._segment_editor_card_dirty = False
 
-                # Start/End timing chips
-                timing_meta_layout = QHBoxLayout()
-                timing_meta_layout.setContentsMargins(0, 0, 0, 0)
-                timing_meta_layout.setSpacing(12)
-                start_label = QLabel(t("Start  {time}", time=self.format_timestamp(row["start"])))
-                start_label.setObjectName("timingChip")
-                end_label = QLabel(t("End  {time}", time=self.format_timestamp(row["end"])))
-                end_label.setObjectName("timingChip")
-                timing_meta_layout.addWidget(start_label)
-                timing_meta_layout.addWidget(end_label)
-                timing_meta_layout.addStretch()
+            speaker_ids = list(self._detected_speaker_ids() or [])
+            diarization_enabled = (
+                hasattr(self, "is_speaker_diarization_enabled") and bool(self.is_speaker_diarization_enabled())
+            ) or bool(speaker_ids)
+            target_sig = (bool(is_portrait), bool(diarization_enabled and speaker_ids), tuple(speaker_ids))
 
-                original_label = QLabel(row["original"] or "", card)
-                original_label.setWordWrap(True)
-                original_label.setObjectName("helperLabel")
-                original_label.setVisible(show_original and bool(row["original"].strip()))
+            handle = getattr(self, "_persistent_segment_card", None)
+            can_reuse = (
+                isinstance(handle, dict)
+                and isinstance(handle.get("frame"), QFrame)
+                and handle.get("layout_signature") == target_sig
+                and self.segment_editor_layout.indexOf(handle["frame"]) >= 0
+            )
 
-                # Speaker assignment and voice speed
-                speaker_speed_row = QHBoxLayout()
-                speaker_speed_row.setContentsMargins(0, 0, 0, 0)
-                speaker_speed_row.setSpacing(8)
-
-                speaker_ids = self._detected_speaker_ids()
-                diarization_enabled = (
-                    hasattr(self, "is_speaker_diarization_enabled") and self.is_speaker_diarization_enabled()
-                ) or bool(speaker_ids)
-                if diarization_enabled and speaker_ids:
-                    segment_source = self.current_translated_segments or self.current_segments or []
-                    selected_speaker = ""
-                    if 0 <= idx < len(segment_source):
-                        selected_speaker = str(segment_source[idx].get("speaker", "") or "").strip()
-                    speaker_indicator = QLabel()
-                    speaker_indicator.setFixedSize(10, 10)
-                    speaker_indicator.setStyleSheet(
-                        "background: %s; border-radius: 5px; border: 1px solid #dcecff;"
-                        % (self._speaker_timeline_color_hex(selected_speaker) if selected_speaker else "#53657d")
-                    )
-                    speaker_speed_row.addWidget(speaker_indicator)
-                    speaker_speed_row.addWidget(QLabel(t("Speaker:")))
-                    speaker_combo = QComboBox()
-                    for position, speaker_id in enumerate(speaker_ids):
-                        speaker_combo.addItem(f"{self._speaker_display_name(speaker_id, position)} · {speaker_id}", speaker_id)
-                    combo_index = speaker_combo.findData(selected_speaker)
-                    if combo_index >= 0:
-                        speaker_combo.setCurrentIndex(combo_index)
-                    speaker_combo.setEnabled(bool(speaker_ids))
-                    speaker_combo.setToolTip(
-                        t("Assign this subtitle segment to a detected speaker.")
-                        if speaker_ids else t("Run Speaker Diarization first to assign a speaker.")
-                    )
-                    speaker_combo.currentIndexChanged.connect(
-                        lambda _value, segment_index=idx, combo=speaker_combo: self.on_segment_speaker_changed(
-                            segment_index, str(combo.currentData() or "")
-                        )
-                    )
-                    speaker_speed_row.addWidget(speaker_combo, 1)
-
-                speed_label = QLabel(t("Speed:") if (diarization_enabled and speaker_ids) else t("Voice Speed:"))
-                speed_label.setObjectName("helperLabel")
-                speed_spin = ReliableDoubleSpinBox()
-                speed_spin.setRange(0.5, 3.0)
-                speed_spin.setSingleStep(0.1)
-                speed_spin.setDecimals(2)
-                speed_spin.setValue(float(row.get("voice_speed", 1.0)))
-                speed_spin.setSuffix("x")
-                speed_spin.setFixedWidth(75 if (diarization_enabled and speaker_ids) else 85)
-                speed_spin.setFixedHeight(26)
-                speed_spin.setStyleSheet("QDoubleSpinBox { padding: 2px 4px; border-radius: 6px; }")
-                if (
-                    row.get("action_taken") in ("smart_fit", "force_fit")
-                    or "force_fit" in str(row.get("action_taken") or "")
-                    or row.get("_auto_fit_applied")
-                ):
-                    speed_spin.setToolTip(t("Voice speed adjusted to fit subtitle duration."))
-                speed_spin.valueChanged.connect(
-                    lambda val, idx=idx: self.on_segment_voice_speed_changed(idx, val)
-                )
-                speaker_speed_row.addWidget(speed_label)
-                speaker_speed_row.addWidget(speed_spin)
-                if not (diarization_enabled and speaker_ids):
-                    speaker_speed_row.addStretch()
-
-                # Video Freeze / Extension controls
-                ext_dur = float(row.get("extended_duration", 0.0) or 0.0)
-                video_ext_row = QHBoxLayout()
-                video_ext_row.setContentsMargins(0, 0, 0, 0)
-                video_ext_row.setSpacing(6)
-
-                if ext_dur > 0.0:
-                    w_type = str(row.get("warp_type", "freeze") or "freeze").lower()
-                    if w_type == "slow":
-                        sp_val = float(row.get("warp_speed", 1.0) or 1.0)
-                        badge_lbl = QLabel(t("🐢 Slow {speed:.2f}x (+{duration:.1f}s)", speed=sp_val, duration=ext_dur))
-                        badge_lbl.setStyleSheet(
-                            "background: #2e1065; color: #d8b4fe; border: 1px solid #7e22ce; "
-                            "border-radius: 6px; padding: 3px 8px; font-weight: bold; font-size: 11px;"
-                        )
-                        badge_lbl.setToolTip(t("Video for this segment is slowed down to {speed:.2f}x (+{duration:.2f}s)", speed=sp_val, duration=ext_dur))
-                    else:
-                        badge_lbl = QLabel(t("⏸ Freeze (+{duration:.1f}s)", duration=ext_dur))
-                        badge_lbl.setStyleSheet(
-                            "background: #103444; color: #5eead4; border: 1px solid #146c78; "
-                            "border-radius: 6px; padding: 3px 8px; font-weight: bold; font-size: 11px;"
-                        )
-                        badge_lbl.setToolTip(t("This segment's video is extended by freeze frame (+{duration:.2f}s)", duration=ext_dur))
-                    revert_btn = QPushButton(t("❌ Revert"))
-                    revert_btn.setFixedHeight(26)
-                    revert_btn.setStyleSheet(
-                        "QPushButton { background: #331f24; color: #fca5a5; border: 1px solid #662a34; "
-                        "border-radius: 6px; padding: 2px 8px; font-size: 11px; } "
-                        "QPushButton:hover { background: #4a272f; border-color: #f87171; }"
-                    )
-                    revert_btn.setToolTip(t("Restore original 1.0x speed and duration for this segment and ripple shift timeline back (-Δt)"))
-                    revert_btn.clicked.connect(lambda _=False, i=idx: self.revert_segment_video_extension(i))
-                    video_ext_row.addWidget(badge_lbl)
-                    video_ext_row.addWidget(revert_btn)
-                    video_ext_row.addStretch()
+            if can_reuse:
+                if isinstance(self, VideoTranslatorGUI):
+                    self._bind_persistent_segment_card(handle, row, is_playing=playing)
                 else:
-                    ext_label = QLabel(t("Adjust video:"))
-                    ext_label.setObjectName("helperLabel")
-                    ext_spin = ReliableDoubleSpinBox()
-                    ext_spin.setRange(0.1, 30.0)
-                    ext_spin.setSingleStep(0.5)
-                    ext_spin.setDecimals(1)
-                    ext_spin.setValue(1.0)
-                    ext_spin.setSuffix("s")
-                    ext_spin.setFixedWidth(85)
-                    ext_spin.setFixedHeight(26)
-                    ext_spin.setStyleSheet("QDoubleSpinBox { padding: 2px 4px; border-radius: 6px; }")
+                    VideoTranslatorGUI._bind_persistent_segment_card(self, handle, row, is_playing=playing)
+            else:
+                parent_scroll_bar = None
+                saved_scroll_pos = 0
+                if hasattr(self, "subtitle_inspector_card") and self.subtitle_inspector_card:
+                    p = self.subtitle_inspector_card.parent()
+                    while p:
+                        if isinstance(p, QScrollArea):
+                            parent_scroll_bar = p.verticalScrollBar()
+                            saved_scroll_pos = parent_scroll_bar.value()
+                            break
+                        p = p.parent()
 
-                    extend_slow_btn = QPushButton(t("+ Slow"))
-                    extend_slow_btn.setFixedHeight(26)
-                    extend_slow_btn.setStyleSheet(
-                        "QPushButton { background: #26174a; color: #c4b5fd; border: 1px solid #5b21b6; "
-                        "border-radius: 6px; padding: 2px 8px; font-size: 11px; } "
-                        "QPushButton:hover { background: #3b1d75; border-color: #8b5cf6; }"
+                self._clear_segment_editor_rows()
+                self._segment_editor_rows = []
+                if isinstance(self, VideoTranslatorGUI):
+                    handle = self._build_persistent_segment_card(
+                        is_portrait=is_portrait,
+                        diarization_enabled=bool(diarization_enabled and speaker_ids),
+                        speaker_ids=speaker_ids,
                     )
-                    extend_slow_btn.setToolTip(t("Slow down video for this segment by the selected duration (+Δt)"))
-                    extend_slow_btn.clicked.connect(
-                        lambda _=False, i=idx, sp=ext_spin: self.extend_segment_video(i, sp.value(), warp_type="slow")
-                    )
-
-                    extend_btn = QPushButton(t("+ Freeze"))
-                    extend_btn.setFixedHeight(26)
-                    extend_btn.setStyleSheet(
-                        "QPushButton { background: #133246; color: #7dd3fc; border: 1px solid #1f506e; "
-                        "border-radius: 6px; padding: 2px 8px; font-size: 11px; } "
-                        "QPushButton:hover { background: #1a435e; border-color: #38bdf8; }"
-                    )
-                    extend_btn.setToolTip(t("Extend the last frame of this segment by the selected duration and ripple shift subsequent segments (+Δt)"))
-                    extend_btn.clicked.connect(
-                        lambda _=False, i=idx, sp=ext_spin: self.extend_segment_video(i, sp.value(), warp_type="freeze")
-                    )
-
-                    # Fit Voice button (with breathing buffer +0.15s, default slow-motion)
-                    audio_end = self._get_segment_audio_end(row, idx)
-                    seg_end = float(row.get("end", 0.0) or 0.0)
-                    excess = round(audio_end - seg_end, 2)
-                    fit_voice_btn = QPushButton()
-                    fit_voice_btn.setFixedHeight(26)
-                    if excess > 0.05:
-                        dur_with_buffer = round(excess + 0.15, 2)
-                        fit_voice_btn.setText(t("⚡ Fit Voice (Slow +{duration:.1f}s)", duration=dur_with_buffer))
-                        fit_voice_btn.setStyleSheet(
-                            "QPushButton { background: #262c16; color: #bef264; border: 1px solid #485c21; "
-                            "border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: bold; } "
-                            "QPushButton:hover { background: #353f1d; border-color: #a3e635; }"
-                        )
-                        fit_voice_btn.setToolTip(
-                            t("Slow down video by {duration:.2f}s (+0.15s breathing buffer) to fit dubbed voiceover smoothly", duration=excess)
-                        )
-                        fit_voice_btn.setEnabled(True)
-                        fit_voice_btn.clicked.connect(
-                            lambda _=False, i=idx, dur=dur_with_buffer: self.extend_segment_video(i, dur, warp_type="slow")
-                        )
-                    else:
-                        fit_voice_btn.setText(t("⚡ Fit Voice"))
-                        fit_voice_btn.setStyleSheet(
-                            "QPushButton { background: #182230; color: #53657d; border: 1px solid #24354b; "
-                            "border-radius: 6px; padding: 2px 8px; font-size: 11px; }"
-                        )
-                        fit_voice_btn.setToolTip(t("Automatically slow video to fit voiceover (active when voiceover exceeds segment duration)"))
-                        fit_voice_btn.setEnabled(False)
-
-                    video_ext_row.addWidget(ext_label)
-                    video_ext_row.addWidget(ext_spin)
-                    video_ext_row.addStretch()
-
-                    video_btn_row = QHBoxLayout()
-                    video_btn_row.setContentsMargins(0, 0, 0, 0)
-                    video_btn_row.setSpacing(6)
-                    video_btn_row.addWidget(extend_slow_btn)
-                    video_btn_row.addWidget(extend_btn)
-                    video_btn_row.addWidget(fit_voice_btn)
-                    video_btn_row.addStretch()
-
-                if is_portrait:
-                    compact_controls = QHBoxLayout()
-                    compact_controls.setContentsMargins(0, 0, 0, 0)
-                    compact_controls.setSpacing(10)
-                    # Add timing chips
-                    compact_controls.addWidget(start_label)
-                    compact_controls.addWidget(end_label)
-                    sep1 = QLabel("|")
-                    sep1.setStyleSheet("color: #2b3d52;")
-                    compact_controls.addWidget(sep1)
-                    # Add speaker / speed
-                    if diarization_enabled and speaker_ids:
-                        compact_controls.addWidget(speaker_indicator)
-                        compact_controls.addWidget(speaker_combo)
-                    compact_controls.addWidget(speed_label)
-                    compact_controls.addWidget(speed_spin)
-                    sep2 = QLabel("|")
-                    sep2.setStyleSheet("color: #2b3d52;")
-                    compact_controls.addWidget(sep2)
-                    # Add video extension controls
-                    if ext_dur > 0.0:
-                        compact_controls.addWidget(badge_lbl)
-                        compact_controls.addWidget(revert_btn)
-                    else:
-                        compact_controls.addWidget(ext_label)
-                        compact_controls.addWidget(ext_spin)
-                        compact_controls.addWidget(extend_slow_btn)
-                        compact_controls.addWidget(extend_btn)
-                        compact_controls.addWidget(fit_voice_btn)
-                    compact_controls.addStretch(1)
-                    card_layout.addLayout(compact_controls)
                 else:
-                    # Existing landscape logic
-                    card_layout.addLayout(speaker_speed_row)
-                    card_layout.addLayout(video_ext_row)
-                    if ext_dur <= 0.0:
-                        card_layout.addLayout(video_btn_row)
-                    card_layout.addLayout(timing_meta_layout)
+                    handle = VideoTranslatorGUI._build_persistent_segment_card(
+                        self,
+                        is_portrait=is_portrait,
+                        diarization_enabled=bool(diarization_enabled and speaker_ids),
+                        speaker_ids=speaker_ids,
+                    )
+                self.segment_editor_layout.addWidget(handle["frame"], 0)
+                self._persistent_segment_card = handle
+                if isinstance(self, VideoTranslatorGUI):
+                    self._bind_persistent_segment_card(handle, row, is_playing=playing)
+                else:
+                    VideoTranslatorGUI._bind_persistent_segment_card(self, handle, row, is_playing=playing)
+                if parent_scroll_bar is not None:
+                    parent_scroll_bar.setValue(saved_scroll_pos)
 
-                card_layout.addWidget(original_label)
-
-                # The QTabWidget wrapper (with the "Subtitle" tab label
-                # and the horizontal tab bar / "hr" beneath it) has been
-                # removed. The translated editor + highlight actions are
-                # placed directly in the card layout.
-                from ui.widgets.subtitle_text_fields import add_subtitle_text_fields
-                fields = add_subtitle_text_fields(card_layout, row["translated"],
-                    on_edit=lambda editor, idx=idx: self.on_segment_translation_edited(idx, editor),
-                    on_selection=lambda editor, idx=idx: self._update_segment_highlight_button_state(idx, editor),
-                    on_highlight=lambda editor, idx=idx: self.add_segment_manual_highlight(idx, editor),
-                    compact=is_portrait)
-                translated_editor = fields["translated_editor"]
-                highlight_btn = fields["highlight_button"]
-                highlight_placeholder = fields["highlight_placeholder"]
-                highlight_chip_layout = fields["highlight_chip_layout"]
-
-                self.segment_editor_layout.addWidget(card, 0)
-                self._segment_editor_rows.append(
-                    {
-                        "segment_index": idx,
-                        "frame": card,
-                        "original_label": original_label,
-                        "translated_editor": translated_editor,
-                        "highlight_button": highlight_btn,
-                        "highlight_placeholder": highlight_placeholder,
-                        "highlight_chip_layout": highlight_chip_layout,
-                    }
-                )
-                self._update_segment_highlight_button_state(idx, translated_editor)
-                self._sync_segment_highlight_chip_row(idx)
-                self._update_segment_spoken_status(idx)
-
+            if isinstance(list_view, SubtitleListView):
+                list_view.set_selected_index(selected_index, ensure_visible=not playing)
             self._set_segment_editor_highlight(selected_index)
-            if parent_scroll_bar is not None:
-                parent_scroll_bar.setValue(saved_scroll_pos)
         finally:
             self._syncing_segment_editor = False
 
@@ -13042,6 +13308,12 @@ class VideoTranslatorGUI(QMainWindow):
         self._reconcile_manual_highlights(target_seg)
         self.current_translated_segment_models = self._dict_segments_to_models(self.current_translated_segments, translated=True)
         self._sync_segment_highlight_chip_row(index)
+        list_view = getattr(self, "subtitle_list_view", None)
+        if isinstance(list_view, SubtitleListView):
+            rows = self._segment_editor_display_rows()
+            updated_row = next((r for r in rows if int(r.get("segment_index", -1)) == int(index)), None)
+            if updated_row is not None:
+                list_view.update_row(index, updated_row)
         self._sync_hidden_translated_text_from_segments()
         self.schedule_live_subtitle_preview_refresh()
         single_line = bool(getattr(self, "subtitle_single_line_cb", None) and self.subtitle_single_line_cb.isChecked())
@@ -13556,14 +13828,28 @@ class VideoTranslatorGUI(QMainWindow):
         for row in rows:
             row_index = int(row.get("segment_index", -1))
             if row_index == active_index:
-                row["frame"].setStyleSheet("QFrame#statusCard { background-color: #153149; border: 1px solid #5fb9ff; border-radius: 14px; }")
                 target_frame = row["frame"]
+                break
+        state = (int(active_index), id(target_frame) if target_frame is not None else 0)
+        if getattr(self, "_last_segment_editor_highlight_state", None) == state:
+            return
+        self._last_segment_editor_highlight_state = state
+        for row in rows:
+            row_index = int(row.get("segment_index", -1))
+            if row_index == active_index:
+                row["frame"].setStyleSheet("QFrame#statusCard { background-color: #153149; border: 1px solid #5fb9ff; border-radius: 14px; }")
             else:
                 row["frame"].setStyleSheet("")
         # Scroll the outer inspector card so the highlighted segment
         # is visible. The inner segment_editor_scroll was flattened;
         # the QScrollArea wrapping the subtitle card is at stack index 0.
-        if target_frame is not None and hasattr(self, "inspector_stack"):
+        try:
+            playing = bool(self._preview_is_playing())
+        except Exception:
+            playing = False
+        tabs = getattr(self, "subtitle_inspector_tabs", None)
+        edit_tab_active = (not isinstance(tabs, QTabWidget)) or tabs.currentIndex() == 1
+        if not playing and edit_tab_active and target_frame is not None and hasattr(self, "inspector_stack"):
             try:
                 scroll = self.inspector_stack.widget(0)
                 if scroll is not None and hasattr(scroll, "ensureWidgetVisible"):
@@ -14524,6 +14810,22 @@ class VideoTranslatorGUI(QMainWindow):
             self.refresh_timed_layer_preview()
         except Exception:
             pass
+        if (
+            not is_playing
+            and (
+                isinstance(getattr(self, "_persistent_segment_card", None), dict)
+                or getattr(self, "_segment_editor_card_dirty", False)
+            )
+            and int(getattr(self, "_selected_segment_index", -1)) >= 0
+        ):
+            tabs = getattr(self, "subtitle_inspector_tabs", None)
+            edit_tab_active = (not isinstance(tabs, QTabWidget)) or tabs.currentIndex() == 1
+            if edit_tab_active:
+                try:
+                    self._segment_editor_card_dirty = False
+                    self.sync_segment_editor_rows()
+                except Exception:
+                    pass
         # Disable UI collapse toggles during playback to prevent Qt layout
         # disruption while video frames are being rendered.
         try:
@@ -16151,7 +16453,9 @@ class VideoTranslatorGUI(QMainWindow):
                                   if int(index) == int(active_index)), "")
         if subtitle_layer_id and self.timeline._selected_layer_id != subtitle_layer_id:
             self.timeline._selected_layer_id = subtitle_layer_id
-            self.on_timeline_layer_selected(subtitle_layer_id)
+        list_view = getattr(self, "subtitle_list_view", None)
+        if isinstance(list_view, SubtitleListView):
+            list_view.set_active_index(active_index, auto_scroll=True)
         if active_index != getattr(self, "_selected_segment_index", -1):
             self.set_selected_segment_index(active_index, sync_ui=True)
 
@@ -16176,6 +16480,9 @@ class VideoTranslatorGUI(QMainWindow):
                 return
             segments = self.live_preview_segments or self.get_active_segments()
             active_index = self._find_active_segment_index(position_ms, segments)
+            list_view = getattr(self, "subtitle_list_view", None)
+            if isinstance(list_view, SubtitleListView):
+                list_view.set_active_index(active_index, auto_scroll=bool(self._preview_is_playing()))
             self.timeline.set_active_segment_index(active_index)
             inspector_visible = self._is_subtitle_inspector_details_visible()
             self._follow_playback_subtitle_selection(active_index)
@@ -16192,16 +16499,26 @@ class VideoTranslatorGUI(QMainWindow):
                     target_editor = self.transcript_text
 
                 self._set_segment_editor_highlight(active_index)
-                self._set_editor_highlight(self.translated_text, active_index if target_editor is self.translated_text else -1)
-                self._set_editor_highlight(self.transcript_text, active_index if target_editor is self.transcript_text else -1)
+                translated_editor = getattr(self, "translated_text", None)
+                if translated_editor is not None and translated_editor.isVisible():
+                    self._set_editor_highlight(translated_editor, active_index if target_editor is translated_editor else -1)
+                transcript_editor = getattr(self, "transcript_text", None)
+                if transcript_editor is not None and transcript_editor.isVisible():
+                    self._set_editor_highlight(transcript_editor, active_index if target_editor is transcript_editor else -1)
 
             # Update live overlay text for faster feedback
             if hasattr(self, "video_view"):
+                subtitle_overlay_changed = False
                 if getattr(self, "_preview_video_has_burned_subtitles", False):
                     self._last_live_subtitle_highlight_key = None
-                    self.video_view.subtitle_item.set_text("")
-                    if self.video_view.subtitle_item.isVisible():
+                    was_visible = self.video_view.subtitle_item.isVisible()
+                    prev_text = getattr(self.video_view.subtitle_item, "current_text", "")
+                    if prev_text:
+                        self.video_view.subtitle_item.set_text("")
+                    if was_visible:
                         self.video_view.subtitle_item.hide()
+                    if was_visible or prev_text:
+                        subtitle_overlay_changed = True
                 else:
                     active_indices = self._find_active_segment_indices(position_ms, segments)
                     if active_indices:
@@ -16232,6 +16549,7 @@ class VideoTranslatorGUI(QMainWindow):
                             self._last_live_subtitle_highlight_key = highlight_key
                             if not self.video_view.subtitle_item.isVisible():
                                 self.video_view.subtitle_item.show()
+                            subtitle_overlay_changed = True
                     else:
                         self._last_live_subtitle_highlight_key = None
                         # Keep a real subtitle visible while paused so it
@@ -16240,10 +16558,16 @@ class VideoTranslatorGUI(QMainWindow):
                         if not self.media_player.is_playing():
                             self._show_subtitle_drag_layer(segments)
                         else:
-                             self.video_view.subtitle_item.set_text("")
-                             if self.video_view.subtitle_item.isVisible():
-                                 self.video_view.subtitle_item.hide()
-                self.video_view.reposition_subtitle()
+                            was_visible = self.video_view.subtitle_item.isVisible()
+                            prev_text = getattr(self.video_view.subtitle_item, "current_text", "")
+                            if prev_text:
+                                self.video_view.subtitle_item.set_text("")
+                            if was_visible:
+                                self.video_view.subtitle_item.hide()
+                            if was_visible or prev_text:
+                                subtitle_overlay_changed = True
+                if subtitle_overlay_changed:
+                    self.video_view.reposition_subtitle()
         except Exception as exc:
             self.log(f"[Preview] subtitle highlight skipped: {exc}")
 

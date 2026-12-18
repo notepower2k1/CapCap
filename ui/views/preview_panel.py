@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSplitter,
     QStackedWidget,
+    QTabWidget,
     QTextEdit,
     QToolButton,
     QVBoxLayout,
@@ -31,6 +32,11 @@ from widgets import MpvVideoView, VideoView
 from utils.icon_utils import load_icon
 from utils.media_backend import is_mpv_backend_available
 from ui.help import bind_help
+
+try:
+    from ui.widgets.subtitle_list_view import SubtitleListView
+except ImportError:
+    from widgets.subtitle_list_view import SubtitleListView
 
 try:
     import shiboken6
@@ -1835,12 +1841,130 @@ def build_preview_panel(gui):
     inspector_card.setMinimumWidth(450)
     inspector_card.setMaximumWidth(600)
     inspector_layout = QVBoxLayout(inspector_card)
-    inspector_layout.setContentsMargins(10, 6, 10, 6)
+    inspector_layout.setContentsMargins(8, 6, 8, 6)
     inspector_layout.setSpacing(6)
 
+    gui.subtitle_inspector_tabs = QTabWidget(inspector_card)
+    gui.subtitle_inspector_tabs.setObjectName("subtitleInspectorTabs")
+    gui.subtitle_inspector_tabs.setDocumentMode(True)
+    gui.subtitle_inspector_tabs.setUsesScrollButtons(False)
+    gui.subtitle_inspector_tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+    gui.subtitle_inspector_tabs.setStyleSheet(
+        """
+        QTabWidget#subtitleInspectorTabs::pane {
+            border: 1px solid #243850;
+            border-radius: 10px;
+            background: #0d1624;
+            top: -1px;
+        }
+        QTabWidget#subtitleInspectorTabs QTabBar::tab {
+            background: #172537;
+            color: #9bb1cb;
+            padding: 6px 12px;
+            border: 1px solid #243850;
+            border-bottom: none;
+            border-top-left-radius: 8px;
+            border-top-right-radius: 8px;
+            min-width: 74px;
+            font-size: 12px;
+            font-weight: 600;
+            margin-right: 2px;
+        }
+        QTabWidget#subtitleInspectorTabs QTabBar::tab:selected {
+            background: #0d1624;
+            color: #4ecdc4;
+            border-color: #35506f;
+        }
+        QTabWidget#subtitleInspectorTabs QTabBar::tab:hover:!selected {
+            background: #1d3047;
+            color: #dbeafe;
+        }
+        """
+    )
+
+    # --- Tab 0: List ---
+    list_tab = QWidget(gui.subtitle_inspector_tabs)
+    gui.subtitle_list_tab = list_tab
+    list_tab_layout = QVBoxLayout(list_tab)
+    list_tab_layout.setContentsMargins(6, 6, 6, 6)
+    list_tab_layout.setSpacing(4)
+    gui.subtitle_list_view = SubtitleListView(list_tab)
+    gui.subtitle_list_view.setObjectName("subtitleListView")
+    gui.subtitle_list_view.hide()
+    if hasattr(gui, "on_subtitle_list_segment_clicked"):
+        gui.subtitle_list_view.segmentClicked.connect(gui.on_subtitle_list_segment_clicked)
+    if hasattr(gui, "on_subtitle_list_segment_double_clicked"):
+        gui.subtitle_list_view.segmentDoubleClicked.connect(gui.on_subtitle_list_segment_double_clicked)
+    list_tab_layout.addWidget(gui.subtitle_list_view, 1)
+    gui.subtitle_list_empty_label = QLabel(
+        t("Subtitle editor will appear here once transcript or translation is ready."),
+        list_tab,
+    )
+    gui.subtitle_list_empty_label.setObjectName("helperLabel")
+    gui.subtitle_list_empty_label.setWordWrap(True)
+    gui.subtitle_list_empty_label.setAlignment(Qt.AlignCenter)
+    list_tab_layout.addWidget(gui.subtitle_list_empty_label, 1)
+
+    # --- Tab 1: Edit ---
+    edit_scroll = QScrollArea(gui.subtitle_inspector_tabs)
+    edit_scroll.setWidgetResizable(True)
+    edit_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    edit_scroll.setFrameShape(QFrame.NoFrame)
+    edit_scroll.setMinimumHeight(140)
+    edit_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+    gui.subtitle_edit_tab = edit_scroll
+    edit_page_content = QWidget()
+    edit_page_layout = QVBoxLayout(edit_page_content)
+    edit_page_layout.setContentsMargins(8, 8, 8, 8)
+    edit_page_layout.setSpacing(6)
+
     inspector_header = QHBoxLayout()
-    inspector_header.setSpacing(8)
+    inspector_header.setSpacing(6)
     inspector_header.setContentsMargins(0, 0, 0, 0)
+    _nav_btn_style = """
+        QPushButton#subtitleCueNavBtn {
+            background-color: #1b2d43;
+            color: #e6f2ff;
+            border: 1px solid #304b69;
+            border-radius: 6px;
+            padding: 0px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        QPushButton#subtitleCueNavBtn:hover:enabled {
+            background-color: #27405d;
+            border-color: #4ecdc4;
+            color: #ffffff;
+        }
+        QPushButton#subtitleCueNavBtn:pressed:enabled {
+            background-color: #152437;
+        }
+        QPushButton#subtitleCueNavBtn:disabled {
+            background-color: #121d2c;
+            color: rgba(155, 177, 203, 95);
+            border-color: #1d2f44;
+        }
+    """
+    gui.subtitle_prev_cue_btn = QPushButton("◀", edit_page_content)
+    gui.subtitle_prev_cue_btn.setObjectName("subtitleCueNavBtn")
+    gui.subtitle_prev_cue_btn.setFixedSize(28, 26)
+    gui.subtitle_prev_cue_btn.setCursor(Qt.PointingHandCursor)
+    gui.subtitle_prev_cue_btn.setStyleSheet(_nav_btn_style)
+    gui.subtitle_prev_cue_btn.setToolTip(t("Previous"))
+    gui.subtitle_prev_cue_btn.setEnabled(False)
+    if hasattr(gui, "step_selected_segment"):
+        gui.subtitle_prev_cue_btn.clicked.connect(lambda: gui.step_selected_segment(-1))
+    inspector_header.addWidget(gui.subtitle_prev_cue_btn)
+    gui.subtitle_next_cue_btn = QPushButton("▶", edit_page_content)
+    gui.subtitle_next_cue_btn.setObjectName("subtitleCueNavBtn")
+    gui.subtitle_next_cue_btn.setFixedSize(28, 26)
+    gui.subtitle_next_cue_btn.setCursor(Qt.PointingHandCursor)
+    gui.subtitle_next_cue_btn.setStyleSheet(_nav_btn_style)
+    gui.subtitle_next_cue_btn.setToolTip(t("Next"))
+    gui.subtitle_next_cue_btn.setEnabled(False)
+    if hasattr(gui, "step_selected_segment"):
+        gui.subtitle_next_cue_btn.clicked.connect(lambda: gui.step_selected_segment(1))
+    inspector_header.addWidget(gui.subtitle_next_cue_btn)
     gui.subtitle_inspector_summary_label = QLabel("")
     gui.subtitle_inspector_summary_label.setObjectName("subtitleSummaryBadge")
     gui.subtitle_inspector_summary_label.setAlignment(Qt.AlignCenter)
@@ -1856,65 +1980,66 @@ def build_preview_panel(gui):
     gui.subtitle_inspector_tts_status_label.setVisible(False)
     inspector_header.addWidget(gui.subtitle_inspector_tts_status_label)
     inspector_header.addStretch(1)
-    inspector_layout.addLayout(inspector_header)
-    restore_timing_row = QHBoxLayout()
-    gui.restore_subtitle_timing_btn = QPushButton(t("Restore timing"))
+    edit_page_layout.addLayout(inspector_header)
+
+    inspector_voice_actions_row = QHBoxLayout()
+    inspector_voice_actions_row.setSpacing(8)
+    gui.restore_subtitle_timing_btn = QPushButton(t("Restore timing"), edit_page_content)
     gui.restore_subtitle_timing_btn.setToolTip(t("Restore start and end from the last completed processing run."))
     gui.restore_subtitle_timing_btn.setEnabled(False)
     gui.restore_subtitle_timing_btn.clicked.connect(lambda: gui.restore_subtitle_timing())
-    restore_timing_row.addWidget(gui.restore_subtitle_timing_btn)
-    restore_timing_row.addStretch(1)
-    inspector_layout.addLayout(restore_timing_row)
-
-    # --- Action buttons at top ---
-    inspector_actions_row = QHBoxLayout()
-    inspector_actions_row.setSpacing(8)
-    gui.rewrite_translation_btn = QPushButton("Rewrite")
-    gui.subtitle_editor_btn = QPushButton("Subtitle Editor")
-    gui.import_translation_btn = QPushButton("Import SRT")
-    gui.normalizer_dict_btn = QPushButton("Normalizer Dictionary")
-    gui.normalizer_dict_btn.setToolTip("Project-specific Piper pronunciation dictionary")
-    gui.audio_inspector_regenerate_voice_btn = QPushButton("Regenerate voice", inspector_card)
+    gui.audio_inspector_regenerate_voice_btn = QPushButton("Regenerate voice", edit_page_content)
     gui.audio_inspector_regenerate_voice_btn.setToolTip(
         t("Re-generate the dubbed voice for this segment and patch audio in-place")
     )
-    gui.rewrite_translation_btn.setEnabled(False)
-    gui.subtitle_editor_btn.setEnabled(False)
-    gui.normalizer_dict_btn.setEnabled(False)
     gui.audio_inspector_regenerate_voice_btn.setEnabled(False)
-    gui.rewrite_translation_btn.setVisible(False)
-    gui.subtitle_editor_btn.setVisible(False)
-    gui.normalizer_dict_btn.setVisible(False)
     gui.audio_inspector_regenerate_voice_btn.setVisible(True)
-    gui.subtitle_editor_btn.clicked.connect(gui.open_subtitle_editor)
-    inspector_actions_row.addWidget(gui.rewrite_translation_btn)
-    inspector_actions_row.addWidget(gui.subtitle_editor_btn)
-    inspector_actions_row.addWidget(gui.normalizer_dict_btn)
-    inspector_actions_row.addStretch(1)
-    inspector_layout.addLayout(inspector_actions_row)
-    gui.inspector_actions_row = inspector_actions_row
-
-    # Keep the voice-generation action on its own row.  The other subtitle
-    # review actions can have long labels as well, and placing all of them in
-    # one row caused the Regenerate voice label to be clipped in the compact
-    # inspector.  The same button instance is retained so its visibility,
-    # enablement, and existing signal wiring are unchanged.
-    inspector_voice_actions_row = QHBoxLayout()
-    inspector_voice_actions_row.setSpacing(8)
-    inspector_voice_actions_row.addWidget(gui.import_translation_btn)
+    inspector_voice_actions_row.addWidget(gui.restore_subtitle_timing_btn)
     inspector_voice_actions_row.addWidget(gui.audio_inspector_regenerate_voice_btn)
     inspector_voice_actions_row.addStretch(1)
-    inspector_layout.addLayout(inspector_voice_actions_row)
     gui.inspector_voice_actions_row = inspector_voice_actions_row
+    edit_page_layout.addLayout(inspector_voice_actions_row)
+
+    gui.segment_editor_container = QWidget(edit_page_content)
+    gui.segment_editor_container.setObjectName("segmentEditorContainer")
+    gui.segment_editor_layout = QVBoxLayout(gui.segment_editor_container)
+    gui.segment_editor_layout.setContentsMargins(0, 0, 0, 0)
+    gui.segment_editor_layout.setSpacing(10)
+    edit_page_layout.addWidget(gui.segment_editor_container, 0)
+    edit_page_layout.addStretch(1)
+    edit_scroll.setWidget(edit_page_content)
+
+    # --- Tab 2: Tools ---
+    tools_scroll = QScrollArea(gui.subtitle_inspector_tabs)
+    tools_scroll.setWidgetResizable(True)
+    tools_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    tools_scroll.setFrameShape(QFrame.NoFrame)
+    tools_scroll.setMinimumHeight(140)
+    tools_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+    gui.subtitle_tools_tab = tools_scroll
+    tools_page_content = QWidget()
+    tools_page_layout = QVBoxLayout(tools_page_content)
+    tools_page_layout.setContentsMargins(10, 10, 10, 10)
+    tools_page_layout.setSpacing(10)
+
+    gui.import_translation_btn = QPushButton("Import SRT", tools_page_content)
+    tools_page_layout.addWidget(gui.import_translation_btn)
+    import_helper_label = QLabel(
+        t("Import external translated SRT subtitles into this project."),
+        tools_page_content,
+    )
+    import_helper_label.setObjectName("helperLabel")
+    import_helper_label.setWordWrap(True)
+    tools_page_layout.addWidget(import_helper_label)
 
     inspector_warp_actions_row = QHBoxLayout()
     inspector_warp_actions_row.setSpacing(8)
-    gui.batch_fit_voice_btn = QPushButton("⚡ Auto-Fit All Voice")
+    gui.batch_fit_voice_btn = QPushButton("⚡ Auto-Fit All Voice", tools_page_content)
     gui.batch_fit_voice_btn.setToolTip(
         "Automatically freeze frame at all segments where voiceover exceeds video duration (+0.15s buffer)"
     )
     gui.batch_fit_voice_btn.setEnabled(False)
-    gui.revert_all_freezes_btn = QPushButton("↺ Revert All Freezes")
+    gui.revert_all_freezes_btn = QPushButton("↺ Revert All Freezes", tools_page_content)
     gui.revert_all_freezes_btn.setToolTip(
         "Revert all freeze frames and restore video and subtitles to original media timing"
     )
@@ -1926,21 +2051,61 @@ def build_preview_panel(gui):
     inspector_warp_actions_row.addWidget(gui.batch_fit_voice_btn)
     inspector_warp_actions_row.addWidget(gui.revert_all_freezes_btn)
     inspector_warp_actions_row.addStretch(1)
-    inspector_layout.addLayout(inspector_warp_actions_row)
+    tools_page_layout.addLayout(inspector_warp_actions_row)
     gui.inspector_warp_actions_row = inspector_warp_actions_row
+
+    batch_fit_helper_label = QLabel(
+        t("Automatically freeze video frames on all cues where dubbed voice exceeds clip duration."),
+        tools_page_content,
+    )
+    batch_fit_helper_label.setObjectName("helperLabel")
+    batch_fit_helper_label.setWordWrap(True)
+    tools_page_layout.addWidget(batch_fit_helper_label)
+
+    revert_freezes_helper_label = QLabel(
+        t("Revert all freeze frames and restore video and subtitles to original timing."),
+        tools_page_content,
+    )
+    revert_freezes_helper_label.setObjectName("helperLabel")
+    revert_freezes_helper_label.setWordWrap(True)
+    tools_page_layout.addWidget(revert_freezes_helper_label)
+
+    inspector_actions_row = QHBoxLayout()
+    inspector_actions_row.setSpacing(8)
+    gui.rewrite_translation_btn = QPushButton("Rewrite", tools_page_content)
+    gui.subtitle_editor_btn = QPushButton("Subtitle Editor", tools_page_content)
+    gui.normalizer_dict_btn = QPushButton("Normalizer Dictionary", tools_page_content)
+    gui.normalizer_dict_btn.setToolTip("Project-specific Piper pronunciation dictionary")
+    gui.rewrite_translation_btn.setEnabled(False)
+    gui.subtitle_editor_btn.setEnabled(False)
+    gui.normalizer_dict_btn.setEnabled(False)
+    gui.rewrite_translation_btn.setVisible(False)
+    gui.subtitle_editor_btn.setVisible(False)
+    gui.normalizer_dict_btn.setVisible(False)
+    gui.subtitle_editor_btn.clicked.connect(gui.open_subtitle_editor)
+    inspector_actions_row.addWidget(gui.rewrite_translation_btn)
+    inspector_actions_row.addWidget(gui.subtitle_editor_btn)
+    inspector_actions_row.addWidget(gui.normalizer_dict_btn)
+    inspector_actions_row.addStretch(1)
+    tools_page_layout.addLayout(inspector_actions_row)
+    gui.inspector_actions_row = inspector_actions_row
+
+    tools_page_layout.addStretch(1)
+    tools_scroll.setWidget(tools_page_content)
+
+    gui.subtitle_inspector_tabs.addTab(list_tab, "List")
+    gui.subtitle_inspector_tabs.addTab(edit_scroll, "Edit")
+    gui.subtitle_inspector_tabs.addTab(tools_scroll, "Tools")
+    gui.subtitle_inspector_tabs.setCurrentIndex(0)
+    if hasattr(gui, "on_subtitle_inspector_tab_changed"):
+        gui.subtitle_inspector_tabs.currentChanged.connect(gui.on_subtitle_inspector_tab_changed)
+    inspector_layout.addWidget(gui.subtitle_inspector_tabs, 1)
 
     # The original transcript is shown immediately above the editable
     # "Text shown on screen" field inside the selected subtitle card.  Do
     # not add a second shared copy below the toolbar.
     gui.inspector_shared_original_label = None
     gui.inspector_original_text_label = None
-
-    gui.segment_editor_container = QWidget()
-    gui.segment_editor_container.setObjectName("segmentEditorContainer")
-    gui.segment_editor_layout = QVBoxLayout(gui.segment_editor_container)
-    gui.segment_editor_layout.setContentsMargins(0, 0, 0, 0)
-    gui.segment_editor_layout.setSpacing(10)
-    inspector_layout.addWidget(gui.segment_editor_container, 1)
 
     # --- Audio Track Inspector ---
     # Compact card: header + volume slider + mute/solo + gain/speed. The
