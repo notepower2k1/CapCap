@@ -149,7 +149,7 @@ Thay đổi sau bản 9.1.0 ngày 24/11/2026.
 ## Cải tiến
 
 - **GPT/Gemini Web:** Giữ hội thoại trong từng cửa sổ, giảm gửi lặp prompt; chỉ bổ sung ngữ cảnh khi có thay đổi.
-- **OmniVoice:** Nâng audio.cpp lên v0.9.6, giữ model Q8 và CUDA 12. [Benchmark trên RTX 2060](docs/omnivoice-runtime-benchmark-2026-11-29.md) giảm thời gian khoảng 26% với CUDA, 16% với Vulkan.
+- **OmniVoice:** Nâng audio.cpp lên v0.9.6, giữ model Q8 và CUDA 12. Benchmark trên RTX 2060 giảm thời gian khoảng 26% với CUDA, 16% với Vulkan.
 - **ElevenLabs:** Lọc giọng theo ngôn ngữ và ghi nhớ danh sách model.
 - Tối ưu Fit Voice, giảm vẽ lại timeline, gọn giao diện cài đặt và bỏ tự động tô từ khóa.
 
@@ -281,7 +281,7 @@ Chi tiết: [Phụ đề song ngữ](docs/subtitle-presentation.md) · [CapCut W
 - **Thông tin GPU lỗi làm mất lựa chọn tăng tốc**: Sửa đọc dung lượng VRAM và giữ khả năng chọn GPU khi chỉ phần thông tin hiển thị bị lỗi; bổ sung thông báo hướng dẫn khắc phục.
 - **Nhãn phiên bản launcher còn hiển thị V8**: Cập nhật tiêu đề, hộp thông tin và dòng phiên bản sang CapCap V9 / Version 9.0.0.
 
-Hướng dẫn: [Xuất / nhập project CapCap](docs/resource-packages.md) · [Xuất project CapCut](docs/capcut-draft-export.md) · [Dịch qua trình duyệt](browser_extension/README.md) · [OmniVoice](docs/omnivoice-audio-cpp.md) · [Quality / Performance](docs/performance-mode.md). [Ghi chú kiểm thử và tình trạng bản build](docs/release-validation-9.0.0.md).
+Hướng dẫn: [Xuất / nhập project CapCap](docs/resource-packages.md) · [Xuất project CapCut](docs/capcut-draft-export.md) · [Dịch qua trình duyệt](browser_extension/README.md) · [OmniVoice](docs/omnivoice-audio-cpp.md) · [Quality / Performance](docs/performance-mode.md).
 
 ---
 

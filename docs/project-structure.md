@@ -1,6 +1,6 @@
 # Project Structure
 
-Version 9.0.0 also includes `browser_extension/` (Manifest V3 worker, content script, popup, app-logo icons and DOM/session tests), `app/translation/providers/browser_bridge_provider.py` (localhost bridge and browser AI provider), and `app/utils/browser_extension_utils.py` (runtime file collection and frozen/source install paths). The canonical `CapCap.spec` packages only extension runtime files, excluding Node dependencies and tests.
+CapCap includes a direct browser AI integration: `browser_extension/` (Manifest V3 worker, content script, popup, app-logo icons and DOM/session tests), `app/translation/providers/browser_bridge_provider.py` (localhost HTTP bridge and browser AI provider), and `app/utils/browser_extension_utils.py` (runtime file collection and frozen/source install paths). The canonical `CapCap.spec` packages only extension runtime files, excluding Node dependencies and tests.
 
 ```text
 CapCap/
@@ -15,6 +15,8 @@ CapCap/
 │   ├── views/                 # Launcher, panels, preview, timeline, inspectors
 │   │   └── processing_queue.py # Queue controls, processing vs export, project transfer
 │   ├── widgets/               # Native MPV preview and custom Qt widgets
+│   │   └── subtitle_list_view.py # Virtualized subtitle cue list
+│   ├── onboarding/            # Startup splash screen, first-run welcome dialog, coachmark tour
 │   ├── worker_adapters/       # QThread background worker adapters
 │   └── utils/                 # UI, media, audio engine, and settings helpers
 ├── app/
@@ -34,15 +36,24 @@ CapCap/
 │   │   └── voice_edit_service.py # Shared grouped TTS and per-cue metadata merging
 │   ├── queue_worker.py        # Isolated process/full/export entrypoint; no editor/player
 │   ├── layers/                # Timeline track and layer domain models
+│   │   └── logo_motion.py     # Shared preview/FFmpeg logo watermark motion math
 │   ├── vieneu_tts.py          # VieNeu TTS and voice cloning integration
 │   ├── ocr_processor.py       # OCR subtitle extraction
 │   ├── whisper_processor.py   # Faster-Whisper integration
 │   └── sensevoice_processor.py
-├── tests/                     # Comprehensive automated test suite (350+ unit tests)
+├── browser_extension/         # Manifest V3 bridge for Gemini/ChatGPT Web
+│   ├── manifest.json          # Extension manifest (runtime files packaged in installer)
+│   ├── background.js          # Service worker and localhost bridge session handling
+│   ├── content.js             # DOM automation for Gemini/ChatGPT pages
+│   ├── popup.html / popup.js  # Extension popup and connection/display-mode controls
+│   └── README.md              # Extension setup and troubleshooting
+├── tests/                     # Automated Python and extension test suite
 │   ├── test_portrait_workspace.py # Tests for adaptive 9:16 layout
 │   ├── test_performance_queue.py # Queue, render separation, still/OCR editing, lifecycle
 │   ├── test_video_data_cleanup.py # Cleanup with real Windows file locks
 │   ├── test_translation_context_review.py # Tests for pronoun review & feedback
+│   ├── test_browser_bridge_provider.py # Localhost bridge provider tests
+│   ├── test_browser_extension_bundle.py # Packaged extension runtime file tests
 │   └── ...
 ├── bin/                       # FFmpeg, MPV, on-demand CUDA runtime
 ├── installer/                 # Inno Setup script (CapCap_Setup.iss) and vc_redist.x64.exe
@@ -50,6 +61,7 @@ CapCap/
 ├── assets/                    # Icons, fonts, previews, voice samples, and image assets
 │   ├── preview_1.png          # 16:9 Landscape workspace screenshot
 │   ├── preview_2.png          # 9:16 Portrait workspace screenshot
+│   ├── sample/                # Bundled onboarding sample video & pre-translated cues
 │   ├── voices/                # Reference voice samples for cloning and preview
 │   └── capcut/                # CapCut voice metadata definitions
 ├── docs/                      # Focused project documentation

@@ -35,7 +35,7 @@ CapCap automatically optimizes its workspace layout based on the video's aspect 
 
 1. Open CapCap, choose **Quality**, then select **CPU** or **GPU** mode in the launcher.
 2. Create or open a video project. **Prepare** completes once the video is analyzed and ready.
-3. In **Settings**, choose a Subtitle Source: **Audio** (SenseVoice or Faster-Whisper) or **Video** (RapidOCR or Windows Media OCR). This choice is saved per-project. OCR reads duration metadata without decoding the whole video first, then measures whether seeking or sequential sampling is cheaper while preserving sample frame indices. See the [before/after benchmark](ocr-benchmark-2026-11-10.md).
+3. In **Settings**, choose a Subtitle Source: **Audio** (SenseVoice or Faster-Whisper) or **Video** (RapidOCR or Windows Media OCR). This choice is saved per-project. OCR reads duration metadata without decoding the whole video first, then measures whether seeking or sequential sampling is cheaper while preserving sample frame indices.
 4. Set source and target languages, then select a translation provider.
 5. Use **Generate**:
    - **Full Pipeline**: Runs Transcript → Translate → TTS end-to-end automatically.
@@ -44,6 +44,14 @@ CapCap automatically optimizes its workspace layout based on the video's aspect 
 6. Review subtitles, speaker assignments, typography, and timed visual layers in the editor.
 7. Use **Fast Preview** to check a five-second rendered sample, or playback smoothly in real-time.
 8. Click **Export** to render the final localized video. For a **CapCut Draft**, use **More → Export Resources → Export to CapCut**.
+
+### First-run onboarding
+
+- An animated CapCap splash screen appears at startup while FFmpeg, hardware detection, and the Resource Manager warm up in the background.
+- On first run, choose **Beginner** or **Experienced**:
+  - **Beginner** opens a guided Coachmark tour on the bundled sample project (pre-translated sample cues) and starts in CPU mode for a predictable first run.
+  - **Experienced** goes straight to the normal workspace.
+- **Manage Resources** shows Installed / Not downloaded counters and status filter tabs (Installed / Not downloaded), highlights each card by status, and displays the GPU CUDA 12.8 runtime callout for one-click on-demand download.
 
 ### Languages and voices
 
@@ -76,7 +84,7 @@ Saving these settings does not change an imported transcript or start a new tran
 
 ## AI Translation, Presets & Pronoun Control
 
-### Gemini / ChatGPT browser translation (Version 9.0.0)
+### Gemini / ChatGPT browser translation
 
 1. Open **Settings → Translation**, select **Direct Browser AI**, and choose Gemini or ChatGPT.
 2. Click **Quick Install Extension**. In Chrome/Edge extension management, enable Developer mode and load the folder copied by CapCap. The installed application includes this folder; source checkouts use `browser_extension/`.
@@ -140,6 +148,10 @@ CapCap includes an advanced AI dialogue analysis and pronoun consistency framewo
 
 ## Transcript & Subtitle Editing
 
+- The Subtitle Inspector has three tabs:
+  - **List**: a virtualized full-height cue list for long projects. Single-click a cue to select/seek; double-click a cue to jump to its details in **Edit**.
+  - **Edit**: per-cue details (text, timing, speaker, voice/speed), `◀`/`▶` buttons to move between cues, timing restore, and in-place voice regeneration. The active cue card stays persistent without rebuilding the list, keeping playback stutter-free.
+  - **Tools**: batch actions such as **Import SRT**, **Auto-Fit All Voice**, and **Revert All Freezes**, plus utility tools.
 - Select a TS1 segment to edit its text, timing, speaker, or voice speed in the Subtitle Inspector.
 - **In-Place Voice Regeneration (Tạo lại TTS tức thì)**: If you edit a subtitle line or modify its voice/speed, the segment is flagged with an indicator. Click the regenerate button (`Tạo lại TTS`) on that segment or inspector to re-synthesize speech immediately without re-rendering the rest of the timeline.
 - Use **+ Layer → Subtitle Segment** to add a missing subtitle at the playhead.
@@ -159,6 +171,7 @@ CapCap includes an advanced AI dialogue analysis and pronoun consistency framewo
 ## Timeline Editing & Visual Layers
 
 - **Visual Layers**: Add Blur, Logo, Mask, and Text layers to the timeline. Each layer supports custom coordinates, edge resizing, duration trimming, and timeline splitting.
+- **Logo Watermark Motion**: In the **L1 Logo** layer inspector, choose a **Motion** mode from 7 options: **Static**, **Left → Right**, **Right → Left**, **Top → Bottom**, **Bottom → Top**, **Diagonal ↘**, and **Bounce (DVD)**. Use the **Motion speed** slider to control movement speed. Motion is evaluated identically in the live Preview and FFmpeg Export.
 - **Export Without Subtitles**: You can add and position visual layers (e.g. logo watermark, blur regions) and export the video directly even if no subtitles or audio tracks exist.
 - Use **Select Range** to create an interval on the ruler. Clear it when finished.
 - Use the lock icon in an editable track header to prevent accidental edits.

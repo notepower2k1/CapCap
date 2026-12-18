@@ -23,27 +23,16 @@
 
 ---
 
-## New in 9.4.0
-
-* Compare OCR with speech transcription, detect subtitle regions, and work with multiple text regions.
-* Check names, find and replace across episodes, and share pronunciation dictionaries within a series.
-* Smoother timelines, three RapidOCR quality levels, and improved Vietnamese numeric readings in Piper.
-* Interactive in-app guides, Supporter keys, and a notification bell.
-* [Read the full release notes](docs/releases/9.4.0.md).
-
----
-
 ## ✨ Highlights
 
+* 🔄 **Guided 5-Step Pipeline:** Prepare → Transcribe (hybrid OCR + STT with multi-region subtitle detection) → Translate → Voice-over (TTS) → Export.
+* 🧠 **AI Translation & [Series Memory](docs/series-memory.md):** Direct Browser AI (Gemini / ChatGPT extension), API (Google AI Studio, OpenAI, DeepSeek), Ollama (offline), and Google/Bing translation, with pronoun control plus reusable character profiles and terminology across episodes.
+* 🎙️ **Multi-Voice TTS & BGM Separation:** ElevenLabs, Piper (offline), Edge TTS, CapCut TTS, VieNeu TTS (voice cloning), and OmniVoice; separates speech from background music (BGM) to preserve original soundtracks.
+* 🎬 **3-Tab Subtitle Inspector & Multi-Track Timeline:** Virtualized `List`, `Edit`, and `Tools` tabs with instant in-place voice regeneration. Logo (continuous watermark motion modes and DVD bounce), Blur, Mask, and Text layers on a unified overlay preview.
 * **[Video Layout](docs/video-layout.md):** Hook + subtitles, title + part, cinematic frames; solid/image/blur backgrounds, rounded corners and shadows saved with the project.
-
-* 🔄 **Guided 5-Step Pipeline:** Prepare → Transcribe (STT / OCR) → Translate → Voice-over (TTS) → Export.
 * 🗂️ **Quality / Performance:** Choose the full editor or a still-frame editor for long videos. Performance processes a sequential queue with independent settings per video, manual rendering, and optional automatic export after processing.
 * 📱 **Adaptive Workspace (16:9 & 9:16):** Automatically switches layout between landscape videos (YouTube/Cinema) and portrait videos (TikTok, Shorts, Reels).
-* 🧠 **Context-Aware AI Translation & Pronoun Consistency:** Integrates Gemini 2.5, GPT-4o, DeepSeek, Ollama (offline), and Google/Bing Web Translate. Automatically infers character relationships and supports interactive natural-language feedback.
-* 🎙️ **Multi-Voice TTS & BGM Separation:** Supports ElevenLabs TTS (studio-grade quality), Piper (offline), Edge TTS, CapCut TTS, and VieNeu TTS (voice cloning). Separates speech from background music (BGM) to preserve original soundtracks.
-* 🎬 **Multi-Track Timeline Editor:** Visual subtitle editing, Logo, Blur, Mask, and Text overlays. Supports instant in-place voice regeneration for edited subtitle lines.
-* 🧠 **[Series Memory](docs/series-memory.md):** Reuse character profiles, addressing rules and terminology across episodes, with voice-based character suggestions for manual review.
+* 🧭 **Startup & First-Run Onboarding:** Animated splash screen, interactive Coachmark tour on a bundled sample project, and a Resource Manager with clear Installed / Not downloaded status.
 * ⚡ **High-Speed Hardware Rendering:** Automatically selects an available NVIDIA NVENC, Intel Quick Sync, AMD AMF or CPU encoder. Supports standalone audio track export (Voice, BGM, Mix) and export to **CapCut Draft** projects.
 
 ---

@@ -2,10 +2,10 @@
 
 ## System requirements
 
-Version **9.0.0** includes the browser extension runtime files in the installer. Browser AI translation needs Chrome/Edge running with the unpacked extension enabled and an authenticated Gemini/ChatGPT session; no API key is required for this provider. Node.js is needed only to run extension development tests, not to use the extension. See [setup](../browser_extension/README.md).
+The installer includes the browser extension runtime files for browser AI translation. Browser AI translation needs Chrome/Edge running with the unpacked extension enabled and an authenticated Gemini/ChatGPT session; no API key is required for this provider. Node.js is needed only to run extension development tests, not to use the extension. See [setup](../browser_extension/README.md).
 
 - Windows 10 / Windows 11 (64-bit)
-- Python 3.11 when running from source
+- Python 3.11 or 3.12 when running from source
 - FFmpeg and libmpv are included in the application resources
 - Microsoft Visual C++ 2015-2022 Redistributable (x64) (version >= 14.20) for `libmpv-2.dll` (installer available at `installer\vc_redist.x64.exe` or download from [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe))
 - CPU mode works reliably on systems without a dedicated NVIDIA GPU
@@ -30,7 +30,7 @@ Requirements:
 
 ## Resource Manager
 
-Open **Manage Resources** from the launcher or Settings. It reports each resource as Ready, Partial, or Missing and provides automatic 1-click downloads with live progress tracking:
+Open **Manage Resources** from the launcher or Settings. It reports each resource as Ready, Partial, or Missing and provides automatic 1-click downloads with live progress tracking. The window shows Installed / Not downloaded counters with filter tabs (**Installed** / **Not downloaded**), highlights resource cards by status, and displays the GPU CUDA 12.8 runtime callout for one-click download:
 
 | Resource | Target folder | Description |
 | --- | --- | --- |

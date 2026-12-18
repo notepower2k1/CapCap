@@ -12,7 +12,7 @@ Extension chỉ bỏ phần prompt chung khi xác nhận vẫn đúng phiên d�
 
 Các luồng song song nhận cùng hướng dẫn ngữ cảnh/nhân vật đã phân tích và giữ lịch sử riêng trong từng luồng; không chia sẻ câu trả lời giữa các cửa sổ đang chạy. Chạy hai batch có thể giảm thời gian chờ, nhưng tốc độ còn tùy dịch vụ và giới hạn tài khoản AI. Nếu bị giới hạn yêu cầu, chuyển về một batch.
 
-Thử trực tiếp ngày 10/11: GPT và Gemini đều hoàn tất mức 4 batch × 40 câu bằng bản thử nghiệm, chưa gặp giới hạn yêu cầu trong lượt đo. Gemini cần các cửa sổ hiện rõ: popup bị che có thể giữ trạng thái animation/đang trả lời dù dữ liệu đã có. Không thu nhỏ hoặc che kín cửa sổ dịch khi thử song song. Xem [báo cáo và giới hạn của phép thử](../docs/browser-parallel-live-test-2026-11-10.md). Sau lượt thử, đã mở lựa chọn 1–4 trong ứng dụng và nâng giới hạn extension lên 4; chưa tự bố trí cửa sổ, mặc định vẫn chạy tuần tự.
+Khi chạy song song (tối đa 4 batch), Gemini cần các cửa sổ hiển thị rõ ràng và không bị thu nhỏ hoặc che kín (popup bị che có thể giữ trạng thái đang trả lời dù dữ liệu đã về); ứng dụng hiện chưa tự bố trí cửa sổ và mặc định vẫn chạy tuần tự (1 batch).
 
 Trong bản cài, dùng **Cài đặt → Dịch thuật → Quick Install Extension** để lấy đúng thư mục được đóng gói (có thể nằm trong `_internal/browser_extension`). Đường dẫn `browser_extension/` bên dưới là thư mục tương đối khi chạy từ source. **Sau khi cập nhật CapCap, vào `chrome://extensions` hoặc `edge://extensions`, bấm Reload tiện ích CapCap rồi tải lại các tab AI đã mở.** Nếu đã copy extension sang thư mục khác, cập nhật các file trong bản sao đó trước khi Reload. Nếu đường dẫn thư mục extension thay đổi, dùng Load unpacked từ thư mục mới; Reload thư mục chứa bản cũ sẽ vẫn chạy code cũ.
 

@@ -23,27 +23,16 @@
 
 ---
 
-## Mới trong 9.4.0
-
-* Kết hợp OCR và chép lời, tự tìm vùng phụ đề và hỗ trợ nhiều vùng chữ.
-* Kiểm tra tên, tìm/thay thế và dùng chung từ điển phát âm giữa các tập.
-* Timeline mượt hơn, RapidOCR có ba mức chất lượng và Piper cải thiện cách đọc tiếng Việt.
-* Hướng dẫn tương tác trong app, key Supporter và chuông thông báo.
-* [Xem đầy đủ tính năng mới, cải tiến và sửa lỗi](docs/releases/9.4.0.md).
-
----
-
 ## ✨ Điểm nổi bật
 
+* 🔄 **Quy trình 5 bước trực quan:** Chuẩn bị → Chép lời (OCR + STT lai, tự nhận diện nhiều vùng phụ đề) → Dịch AI → Lồng tiếng (TTS) → Xuất video.
+* 🧠 **Dịch thuật AI & [Bộ nhớ series](docs/series-memory.md):** Dịch trực tiếp qua trình duyệt (tiện ích Gemini / ChatGPT), API (Google AI Studio, OpenAI, DeepSeek), Ollama (offline) và Google/Bing; kiểm soát xưng hô, dùng lại hồ sơ nhân vật và thuật ngữ giữa các tập.
+* 🎙️ **Lồng tiếng đa giọng & tách nhạc nền:** ElevenLabs, Piper (offline), Edge TTS, CapCut TTS, VieNeu TTS (nhân bản giọng) và OmniVoice; tự động tách giọng gốc và giữ trọn nhạc nền (BGM).
+* 🎬 **Trình chỉnh phụ đề 3 tab & Timeline đa tầng:** Tab `Danh sách` ảo hóa, `Chỉnh sửa` và `Công cụ`; tạo lại giọng đọc tức thì ngay tại chỗ. Phủ Logo (các chế độ chuyển động watermark liên tục và Bounce kiểu DVD), Blur, Mask, Text trên một lớp xem trước hợp nhất.
 * **[Bố cục video](docs/video-layout.md):** Hook + phụ đề, tiêu đề + part, khung điện ảnh; nền màu/ảnh/nền mờ, bo góc và đổ bóng, lưu theo project.
-* **[Bộ nhớ series](docs/series-memory.md):** Dùng lại hồ sơ nhân vật, xưng hô và thuật ngữ giữa các tập; gợi ý nhân vật theo giọng để kiểm tra và xác nhận.
-
-* 🔄 **Quy trình 5 bước trực quan:** Chuẩn bị → Chép lời (STT / OCR) → Dịch AI → Lồng tiếng (TTS) → Xuất video.
 * 🗂️ **Quality / Performance:** Chọn editor đầy đủ hoặc giao diện frame tĩnh cho video dài. Performance có hàng đợi chạy tuần tự, lưu cấu hình từng video và cho phép xuất video riêng khi cần hoặc tự xuất sau xử lý.
 * 📱 **Giao diện tự thích ứng (16:9 & 9:16):** Tự động nhận diện và tối ưu bố cục chuyên biệt cho video ngang (YouTube, Phim) hoặc video dọc (TikTok, Shorts, Reels).
-* 🧠 **Dịch thuật AI chuẩn ngữ cảnh & xưng hô:** Tích hợp Gemini 2.5, GPT-4o, DeepSeek, Ollama (offline) cùng Google/Bing Dịch. Tự động phân tích quan hệ nhân vật và cho phép góp ý xưng hô bằng lời.
-* 🎙️ **Lồng tiếng & Tách nhạc nền thông minh:** Hỗ trợ ElevenLabs TTS (chất lượng phòng thu), Piper (offline), Edge TTS, CapCut TTS và VieNeu TTS (nhân bản giọng). Tự động tách giọng gốc và giữ trọn nhạc nền (BGM).
-* 🎬 **Biên tập Timeline đa tầng chuyên nghiệp:** Chỉnh sửa phụ đề trực quan, thêm Logo, Làm mờ (Blur), Mặt nạ (Mask), Văn bản (Text). Cho phép tạo lại giọng đọc tức thì cho từng câu vừa sửa.
+* 🧭 **Khởi động & hướng dẫn lần đầu:** Màn hình chào có hiệu ứng, tour Coachmark tương tác trên project mẫu đi kèm và trình quản lý tài nguyên hiển thị rõ trạng thái Đã cài / Chưa tải.
 * ⚡ **Xuất video siêu tốc:** Tự chọn bộ mã hóa phù hợp NVIDIA NVENC, Intel Quick Sync, AMD AMF hoặc CPU; hỗ trợ xuất riêng file âm thanh (Voice, BGM, Mix) hoặc xuất sang dự án **CapCut Draft** để dựng tiếp.
 
 ---

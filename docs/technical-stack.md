@@ -2,7 +2,7 @@
 
 | Area | Technology |
 | --- | --- |
-| Desktop UI | PySide6; full Quality editor with adaptive 16:9/9:16 layouts, or Performance editor with a virtual subtitle table |
+| Desktop UI | PySide6; full Quality editor with adaptive 16:9/9:16 layouts and 3-tab Subtitle Inspector (virtualized `SubtitleListView`), or Performance editor with a virtual subtitle table |
 | Video preview | Quality: libmpv with Qt Multimedia fallback; Performance: FFmpeg still frame with Qt layer editors |
 | Background work | QThread workers; sequential queue uses one isolated subprocess per video |
 | Audio transcription | Faster-Whisper / CTranslate2, SenseVoice / Sherpa-ONNX |
@@ -29,12 +29,17 @@
   - Automatically switches between widescreen Landscape (16:9) and vertical Portrait (9:16) layouts without relying on disk cache.
   - In 9:16 mode, the preview video gets a dedicated full-width right column while the Subtitle Inspector controls collapse horizontally beside a compact 204px layer toolbar.
 - **AI Translation & Dialogue Context Orchestration**:
-  - Version 9.0.0 adds a localhost HTTP bridge and Manifest V3 extension for Gemini/ChatGPT Web. DOM automation submits prompts and returns numbered subtitles or character analysis; sequential batches share a session. Separate-window mode is the default. Gemini temporary mode is verified before sending when requested.
+  - Includes a localhost HTTP bridge and Manifest V3 extension for Gemini/ChatGPT Web. DOM automation submits prompts and returns numbered subtitles or character analysis; sequential batches share a session. Separate-window mode is the default. Gemini temporary mode is verified before sending when requested.
   - Employs a multi-pass pipeline: Pass 1 analyzes the dialogue cues to build a Character Profile and strict Two-Way Address Rules (`learn_dialogue_context`), supporting interactive user feedback and draft re-analysis.
   - Employs `RollingContextLedger` across sequential subtitle batches to ensure pronoun continuity and maintain preceding dialogue context without batch-boundary drift.
   - Supports Google AI Studio (Gemini 2.5/1.5), OpenAI (GPT-4o), DeepSeek, Ollama (local offline models), and free web providers (Google Translate, Bing Translate) with automated HTTP 429 failover.
+- **Startup & Onboarding**:
+  - An animated startup splash screen pre-warms FFmpeg, hardware detection, and the Resource Manager before the main window appears.
 - **Media Preview Architecture**:
   - Primary preview engine uses `libmpv` for high-framerate, hardware-accelerated playback and frame-accurate timeline seeking. Pre-initializes GPU context before window display to eliminate main-thread freezing.
+  - A single consolidated `_PreviewOverlayHost` hosts the Subtitle, Blur, Mask, Logo, and Text overlays. For Blur and Mask, MPV effect graph rebuilds are deferred until dragging ends (drag-only rebuilds) to keep playback responsive.
+  - Logo watermark motion is evaluated by shared math (`app/layers/logo_motion.py`) identically in the Qt preview and FFmpeg `overlay` expressions.
+  - The 3-tab Subtitle Inspector uses a virtualized `SubtitleListView` and a persistent zero-rebuild cue card in the Edit tab for stutter-free playback.
   - Requires Microsoft Visual C++ Redistributable (x64) >= 14.20 for `libmpv-2.dll` (`installer\vc_redist.x64.exe`).
 - **GPU Acceleration & Memory Management**:
   - Faster-Whisper uses CUDA when available with optional batched inference controls. Chunked transcription uses one reusable GPU model for all chunks, including long videos. CPU transcription remains available when CUDA is unavailable or CPU mode is selected.

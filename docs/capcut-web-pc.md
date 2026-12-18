@@ -26,7 +26,7 @@ CAPCUT_PC_PATH=
 
 ## Chất lượng STT/TTS
 
-Cả Web và PC cùng nhận các [cải thiện ngôn ngữ STT, timestamp từng từ và kiểm tra TTS](capcut-speech-quality.md). Với STT tiếng Việt/Anh hoặc các ngôn ngữ ngoài tiếng Trung, chọn rõ ngôn ngữ đầu vào. Auto Detect vẫn dùng luồng cũ.
+Cả Web và PC cùng nhận các cải thiện ngôn ngữ STT, timestamp từng từ và kiểm tra TTS. Với STT tiếng Việt/Anh hoặc các ngôn ngữ ngoài tiếng Trung, chọn rõ ngôn ngữ đầu vào. Auto Detect vẫn dùng luồng cũ.
 
 ## Log chẩn đoán
 
