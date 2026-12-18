@@ -10,6 +10,7 @@ for directory in (ROOT, ROOT / "app", ROOT / "ui"):
         sys.path.insert(0, str(directory))
 from translation.errors import TranslationProviderError, TranslationValidationError
 from translation.providers.browser_bridge_provider import BrowserBridgePolisherProvider, BrowserAITimeoutError
+from translation.srt_utils import parse_numbered_line_items
 
 
 class TestBrowserFormatRetry(unittest.TestCase):
@@ -116,3 +117,49 @@ class TestBrowserFormatRetry(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 self.run_batch(provider, is_canceled=lambda: canceled[0])
         self.assertEqual(execute.call_count, 1)
+
+    def test_parse_numbered_line_items_strips_trailing_paragraph_after_blank_line(self):
+        raw_echo = (
+            "12. Câu trước\n"
+            "13. Cái chuyện này mà còn phải hỏi à?\n\n"
+            "Translate these Chinese (zh-Hans)->Vietnamese (vi) subtitles for a Short Drama / Douyin / Fast-Paced video."
+        )
+        self.assertEqual(
+            parse_numbered_line_items(raw_echo),
+            [(12, "Câu trước"), (13, "Cái chuyện này mà còn phải hỏi à?")],
+        )
+
+        raw_closing = (
+            "13. Cái chuyện này mà còn phải hỏi à?\n\n"
+            "Hy vọng bản dịch này hữu ích!"
+        )
+        self.assertEqual(
+            parse_numbered_line_items(raw_closing),
+            [(13, "Cái chuyện này mà còn phải hỏi à?")],
+        )
+
+    def test_parse_numbered_line_items_strips_inline_or_next_line_echoed_prompt_header(self):
+        same_line = (
+            "13. Cái chuyện này mà còn phải hỏi à? "
+            "Translate these Chinese (zh-Hans)->Vietnamese (vi) subtitles for a Short Drama / Douyin / Fast-Paced…"
+        )
+        self.assertEqual(
+            parse_numbered_line_items(same_line),
+            [(13, "Cái chuyện này mà còn phải hỏi à?")],
+        )
+
+        next_line = (
+            "13. Cái chuyện này mà còn phải hỏi à?\n"
+            "Translate these Chinese (zh-Hans)->Vietnamese (vi) OCR text blocks for a Short Drama"
+        )
+        self.assertEqual(
+            parse_numbered_line_items(next_line),
+            [(13, "Cái chuyện này mà còn phải hỏi à?")],
+        )
+
+    def test_parse_numbered_line_items_preserves_single_newline_wrap(self):
+        raw = "1. Line one\nLine two\n2. Next cue"
+        self.assertEqual(
+            parse_numbered_line_items(raw),
+            [(1, "Line one Line two"), (2, "Next cue")],
+        )

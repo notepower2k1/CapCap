@@ -91,6 +91,12 @@ def validate_texts(texts: list[str], expected_len: int) -> bool:
     return all(isinstance(text, str) and text.strip() for text in texts)
 
 
+_PROMPT_HEADER_ECHO_RE = re.compile(
+    r"Translate\s+these\s+[^\n]{0,80}->[^\n]{0,80}(?:subtitles|OCR\s+text\s+blocks)\b.*$",
+    re.IGNORECASE,
+)
+
+
 def _deduplicate_numbered_items(items: list[tuple[int, str]]) -> list[tuple[int, str]]:
     """Deduplicate numbered line items by ID keeping the last occurrence."""
     if not items:
@@ -125,9 +131,14 @@ def parse_numbered_line_items(raw: str) -> list[tuple[int, str]]:
         for raw_line in body.splitlines():
             stripped = raw_line.strip()
             if not stripped:
+                if body_lines:
+                    break
                 continue
+            if body_lines and _PROMPT_HEADER_ECHO_RE.match(stripped):
+                break
             body_lines.append(stripped)
         normalized = " ".join(body_lines).strip()
+        normalized = re.sub(r"\s+" + _PROMPT_HEADER_ECHO_RE.pattern, "", normalized, flags=re.IGNORECASE).strip()
         while True:
             nested = re.match(r"^\s*\d+\.\s*(.+?)\s*$", normalized)
             if not nested:

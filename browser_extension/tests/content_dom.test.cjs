@@ -599,3 +599,26 @@ test('CAPCAP_TRANSLATE emits CAPCAP_TASK_RESULT with task_id via chrome.runtime.
     assert.equal(backup.text, '1. Translation');
   } finally { env.dom.window.close(); }
 });
+
+test('Gemini.getResponseText strips thoughts, chrome/footer, and visually-hidden prompt previews', () => {
+  const { dom, gemini } = load(`
+    <model-response>
+      <model-thoughts><p>Thinking notes...</p></model-thoughts>
+      <response-container-header>
+        <div class="cdk-visually-hidden">Translate these Chinese (zh-Hans)->Vietnamese (vi) subtitles for a Short Drama / Douyin / Fast-Paced…</div>
+      </response-container-header>
+      <message-content>
+        <ol><li>Cái chuyện này mà còn phải hỏi à?</li></ol>
+        <span class="cdk-visually-hidden">Translate these Chinese (zh-Hans)->Vietnamese (vi) subtitles for a Short Drama / Douyin / Fast-Paced…</span>
+      </message-content>
+      <response-container-footer>
+        <p>Footer notice</p>
+        <div class="response-footer">Translate these Chinese (zh-Hans)->Vietnamese (vi) subtitles for a Short Drama / Douyin / Fast-Paced…</div>
+      </response-container-footer>
+    </model-response>
+  `);
+  try {
+    const text = gemini.getResponseText(gemini.latestReply());
+    assert.equal(text, '1. Cái chuyện này mà còn phải hỏi à?');
+  } finally { dom.window.close(); }
+});

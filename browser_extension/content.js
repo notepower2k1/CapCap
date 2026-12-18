@@ -204,9 +204,9 @@
     if (!el) return "";
     const clone = el.cloneNode(true);
 
-    // Remove UI noise elements (icons, feedback buttons, action menus)
+    // Remove UI noise elements (icons, feedback buttons, action menus, hidden elements, Gemini thoughts/chrome)
     const noise = clone.querySelectorAll(
-      "button, mat-icon, .actions-container, .response-feedback, [aria-hidden='true']"
+      "button, mat-icon, .actions-container, .response-feedback, [aria-hidden='true'], [hidden], .cdk-visually-hidden, .sr-only, .visually-hidden, model-thoughts, .thoughts-container, response-container-header, response-container-footer, .response-header, .response-footer, message-actions, tts-control"
     );
     noise.forEach((n) => n.remove());
 
@@ -820,7 +820,14 @@
 
     getResponseText(el, jsonReplyKey = "") {
       if (!el) return "";
-      return extractJsonCode(el, jsonReplyKey) || extractTextWithListNumbers(el);
+      const json = extractJsonCode(el, jsonReplyKey);
+      if (json) return json;
+      const blocks = Array.from(el.querySelectorAll('message-content, .model-response-text, .markdown'));
+      const roots = blocks.filter((block) => !blocks.some((other) =>
+        other !== block && other.contains(block)
+      ));
+      const text = roots.map(extractTextWithListNumbers).filter(Boolean).join("\n\n");
+      return text || extractTextWithListNumbers(el);
     },
 
     latestReply() {
