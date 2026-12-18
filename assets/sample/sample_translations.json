@@ -1,0 +1,156 @@
+{
+  "ocr": [
+    {
+      "source": "你住哪啊",
+      "vi": "Em ở đâu thế?",
+      "en": "Where do you live?"
+    },
+    {
+      "source": "走吧",
+      "vi": "Đi thôi.",
+      "en": "Let's go."
+    },
+    {
+      "source": "你咋能看上他呢",
+      "vi": "Sao em lại để mắt tới hắn ta được chứ?",
+      "en": "How could you fall for him?"
+    },
+    {
+      "source": "不是这个",
+      "vi": "Không phải chuyện đó.",
+      "en": "It's not that."
+    },
+    {
+      "source": "我刚看那小子满脸全坑",
+      "vi": "Anh vừa nhìn thấy thằng nhóc đó mặt đầy rỗ.",
+      "en": "I just saw that guy's face full of acne scars."
+    },
+    {
+      "source": "人不可貌相你知道吗",
+      "vi": "Tốt gỗ hơn tốt nước sơn, anh biết không?",
+      "en": "Don't judge a book by its cover, you know?"
+    },
+    {
+      "source": "人不可貌相就是当初对你很好",
+      "vi": "Ý là lúc đầu đối xử với em rất tốt.",
+      "en": "That just means he treated you well at first."
+    },
+    {
+      "source": "现在不知道为什么",
+      "vi": "Bây giờ chẳng hiểu sao.",
+      "en": "Now, for some reason,"
+    },
+    {
+      "source": "就对你这么不好",
+      "vi": "Lại đối xử tệ với em như vậy.",
+      "en": "he treats you so badly."
+    },
+    {
+      "source": "哎你咋知道",
+      "vi": "Ê, sao anh biết hay vậy?",
+      "en": "Hey, how did you know?"
+    },
+    {
+      "source": "你太了解他了",
+      "vi": "Em hiểu rõ hắn quá rồi đấy.",
+      "en": "You know him too well."
+    },
+    {
+      "source": "他对你好你俩也不能黄啊",
+      "vi": "Hắn đối xử tốt với em thì hai đứa đâu đến nỗi chia tay.",
+      "en": "If he treated you well, you two wouldn't have broken up."
+    },
+    {
+      "source": "你这玩意还要人问呐",
+      "vi": "Cái chuyện này mà còn phải hỏi à?",
+      "en": "Does that even need to be asked?"
+    }
+  ],
+  "sensevoice": [
+    {
+      "source": "走啊，你住你住哪啊，",
+      "vi": "Đi thôi, em ở đâu thế?",
+      "en": "Let's go, where do you live?"
+    },
+    {
+      "source": "没事。",
+      "vi": "Không có gì đâu.",
+      "en": "It's nothing."
+    },
+    {
+      "source": "是的啊啊上走吧。",
+      "vi": "Ừ, đi thôi nào.",
+      "en": "Yeah, let's go."
+    },
+    {
+      "source": "你咋没看到他呢？",
+      "vi": "Sao em lại để mắt tới hắn ta chứ?",
+      "en": "How could you fall for him?"
+    },
+    {
+      "source": "じあ。",
+      "vi": "Không phải đâu.",
+      "en": "Not that."
+    },
+    {
+      "source": "我刚看那小人满脸全坑。",
+      "vi": "Anh vừa thấy thằng nhóc đó mặt đầy rỗ.",
+      "en": "I just saw that guy's face full of scars."
+    },
+    {
+      "source": "有貌相，",
+      "vi": "Đừng trông mặt mà bắt hình dong,",
+      "en": "Don't judge by looks,"
+    },
+    {
+      "source": "你知道吗？",
+      "vi": "anh biết không?",
+      "en": "you know?"
+    },
+    {
+      "source": "人不有貌相，",
+      "vi": "Không thể nhìn vẻ ngoài được,",
+      "en": "You can't judge by appearance,"
+    },
+    {
+      "source": "就是当初对你很好，",
+      "vi": "lúc đầu đối xử với em rất tốt,",
+      "en": "he treated you well at first,"
+    },
+    {
+      "source": "现在还不知道为什么不就对你这么不好。",
+      "vi": "bây giờ chẳng hiểu sao lại đối xử tệ với em như vậy.",
+      "en": "and now somehow treats you so badly."
+    },
+    {
+      "source": "是的。",
+      "vi": "Ê, sao anh biết hay vậy?",
+      "en": "Hey, how did you know?"
+    },
+    {
+      "source": "你太了解他了，",
+      "vi": "Anh hiểu rõ hắn quá rồi đấy,",
+      "en": "You know him too well,"
+    },
+    {
+      "source": "他对你好，",
+      "vi": "nếu hắn đối xử tốt với em,",
+      "en": "if he treated you well,"
+    },
+    {
+      "source": "你俩也不能黄啊。",
+      "vi": "thì hai đứa đâu đến nỗi chia tay.",
+      "en": "you two wouldn't have broken up."
+    },
+    {
+      "source": "う？",
+      "vi": "Hả?",
+      "en": "Huh?"
+    },
+    {
+      "source": "你这玩意儿还会人问呢。",
+      "vi": "Cái chuyện này mà còn phải hỏi à?",
+      "en": "Does that even need to be asked?"
+    }
+  ]
+}

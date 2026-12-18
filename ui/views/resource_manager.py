@@ -3,6 +3,7 @@ import os
 from PySide6.QtCore import QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -27,24 +28,48 @@ except ImportError:
 
 
 _STATUS_STYLES = {
-    "installed": ("Ready", "#3ddc97", "#1b3b2c"),
-    "partial":   ("Partial", "#f0b347", "#3b2f12"),
-    "missing":   ("Missing", "#ff6b6b", "#3b1a1a"),
+    "installed": ("✓", "Installed", "#7bf5c1", "#144532", "#3ddc97"),
+    "partial":   ("◐", "Partial", "#ffd278", "#4a3714", "#f5b942"),
+    "missing":   ("⬇", "Not downloaded", "#ff9999", "#4f1c25", "#ff6b6b"),
+}
+
+_CARD_STATUS_STYLES = {
+    "installed": "QFrame#resourceCard { background-color: #102620; border: 1px solid #266048; border-left: 4px solid #3ddc97; border-radius: 10px; }",
+    "partial":   "QFrame#resourceCard { background-color: #241f13; border: 1px solid #7d5f23; border-left: 4px solid #f5b942; border-radius: 10px; }",
+    "missing":   "QFrame#resourceCard { background-color: #26161d; border: 1px solid #823844; border-left: 4px solid #ff6b6b; border-radius: 10px; }",
 }
 
 
 def _status_pill_widget(status_key: str, parent: QWidget, label_override: str = "") -> QLabel:
     status = str(status_key or "").strip().lower()
-    default_label, fg, bg = _STATUS_STYLES.get(status, _STATUS_STYLES["missing"])
-    label = t(str(label_override or default_label).strip() or default_label)
-    pill = QLabel(label, parent)
+    if status not in _STATUS_STYLES:
+        status = "missing"
+    icon, default_label, fg, bg, border = _STATUS_STYLES[status]
+    raw_override = str(label_override or "").strip()
+    if not raw_override:
+        label = t(default_label)
+    elif status == "installed" and raw_override.lower() in {"ready", "installed"}:
+        label = t("Installed")
+    elif status == "missing" and raw_override.lower() in {"missing", "not downloaded"}:
+        label = t("Not downloaded")
+    else:
+        label = t(raw_override)
+    pill = QLabel(f"{icon} {label}", parent)
     pill.setAlignment(Qt.AlignCenter)
     pill.setStyleSheet(
-        f"color: {fg}; background-color: {bg}; border: 1px solid {fg}55;"
-        f" border-radius: 10px; padding: 3px 12px; font-weight: 700; font-size: 12px;"
+        f"color: {fg}; background-color: {bg}; border: 1.5px solid {border};"
+        f" border-radius: 11px; padding: 3px 12px; font-weight: 700; font-size: 12px;"
     )
-    pill.setFixedHeight(24)
+    pill.setFixedHeight(26)
     return pill
+
+
+def _apply_card_status_style(card: QFrame, status_key: str) -> None:
+    status = str(status_key or "").strip().lower()
+    if status not in _CARD_STATUS_STYLES:
+        status = "missing"
+    card.setProperty("resourceStatus", status)
+    card.setStyleSheet(_CARD_STATUS_STYLES[status])
 
 
 def _open_url(url: str) -> bool:
@@ -110,6 +135,28 @@ def open_resource_manager(workspace_root: str = None, parent=None,
             font-weight: 700;
         }
         QPushButton#primaryBtn:hover { background-color: #224a6e; }
+        QFrame#resourceSummaryBar {
+            background-color: #132033; border: 1px solid #28415e; border-radius: 10px;
+        }
+        QLabel#summaryInstalledPill {
+            background-color: #143225; color: #9bf0c0; border: 1px solid #2e6e50;
+            border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 700;
+        }
+        QLabel#summaryMissingPill {
+            background-color: #352319; color: #ffd08a; border: 1px solid #7a4d2b;
+            border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 700;
+        }
+        QPushButton#filterPillBtn {
+            background-color: #17263a; color: #9fb3ca; border: 1px solid #2d4766;
+            border-radius: 8px; padding: 4px 12px; font-size: 12px; font-weight: 600; min-width: 0px;
+        }
+        QPushButton#filterPillBtn:hover { background-color: #20344d; color: #d7e3f4; }
+        QPushButton#filterPillBtn:checked {
+            background-color: #1a3a5c; color: #8ad7ff; border: 1px solid #4ecdc4; font-weight: 700;
+        }
+        QFrame#resourceNotesCard {
+            background-color: #101d2e; border: 1px solid #26415e; border-radius: 10px;
+        }
     """)
 
     layout = QVBoxLayout(dialog)
@@ -134,6 +181,76 @@ def open_resource_manager(workspace_root: str = None, parent=None,
     hint.setObjectName("resourceHint")
     hint.setWordWrap(True)
     layout.addWidget(hint)
+
+    summary_bar = QFrame(dialog)
+    summary_bar.setObjectName("resourceSummaryBar")
+    summary_layout = QHBoxLayout(summary_bar)
+    summary_layout.setContentsMargins(12, 8, 12, 8)
+    summary_layout.setSpacing(8)
+
+    installed_pill = QLabel(t("Installed: {count}", count=0), summary_bar)
+    installed_pill.setObjectName("summaryInstalledPill")
+    summary_layout.addWidget(installed_pill)
+
+    missing_pill = QLabel(t("Not downloaded: {count}", count=0), summary_bar)
+    missing_pill.setObjectName("summaryMissingPill")
+    summary_layout.addWidget(missing_pill)
+
+    summary_layout.addStretch(1)
+
+    filter_group = QButtonGroup(dialog)
+    filter_group.setExclusive(True)
+    btn_all = QPushButton(t("All"), summary_bar)
+    btn_installed = QPushButton(t("Installed"), summary_bar)
+    btn_missing = QPushButton(t("Not downloaded"), summary_bar)
+    for filter_btn in (btn_all, btn_installed, btn_missing):
+        filter_btn.setObjectName("filterPillBtn")
+        filter_btn.setCheckable(True)
+        filter_group.addButton(filter_btn)
+        summary_layout.addWidget(filter_btn)
+    btn_all.setChecked(True)
+    layout.addWidget(summary_bar)
+
+    dialog._summary_installed_label = installed_pill
+    dialog._summary_missing_label = missing_pill
+    dialog._filter_buttons = {
+        "all": btn_all,
+        "installed": btn_installed,
+        "missing": btn_missing,
+    }
+    dialog._filter_mode = "all"
+
+    notes_card = QFrame(dialog)
+    notes_card.setObjectName("resourceNotesCard")
+    notes_layout = QVBoxLayout(notes_card)
+    notes_layout.setContentsMargins(12, 8, 12, 8)
+    notes_layout.setSpacing(4)
+
+    cpu_note_label = QLabel(
+        t("Ready on CPU: SenseVoice, RapidOCR, and Default Vietnamese Voice are bundled — you can start right away."),
+        notes_card,
+    )
+    cpu_note_label.setWordWrap(True)
+    cpu_note_label.setStyleSheet("color: #cfe6ff; font-size: 12px;")
+    notes_layout.addWidget(cpu_note_label)
+
+    gpu_note_label = QLabel(
+        t("NVIDIA GPU note: to enable GPU mode for faster Whisper / OmniVoice, download the GPU Acceleration Pack (CUDA 12.8, ~1.6 GB) below."),
+        notes_card,
+    )
+    gpu_note_label.setWordWrap(True)
+    gpu_note_label.setStyleSheet("color: #ffd08a; font-size: 12px; font-weight: 600;")
+    notes_layout.addWidget(gpu_note_label)
+    dialog._gpu_note_label = gpu_note_label
+
+    optional_note_label = QLabel(
+        t("Optional models: Whisper, VieNeu-TTS, OmniVoice, and Speaker Diarization only need to be downloaded when you use them."),
+        notes_card,
+    )
+    optional_note_label.setWordWrap(True)
+    optional_note_label.setStyleSheet("color: #9fb3ca; font-size: 11px;")
+    notes_layout.addWidget(optional_note_label)
+    layout.addWidget(notes_card)
 
     tabs = QTabWidget(dialog)
     tabs.setObjectName("resourceTabs")
@@ -162,6 +279,9 @@ def open_resource_manager(workspace_root: str = None, parent=None,
     tabs.addTab(omni_scroll, "OmniVoice")
 
     dialog._resource_rows = {}
+    dialog._resource_sections = []
+    empty_labels = {"main": None, "omni": None}
+    filter_state = {"was_filtered": False}
     download_worker = [None]
     active_resource_id = [""]
     download_state = {"running": False}
@@ -261,9 +381,10 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         download_worker[0] = worker
         worker.start()
 
-    def _add_card(item, target_layout):
+    def _add_card(item, target_layout, *, tab: str = "main"):
         card = QFrame(dialog)
         card.setObjectName("resourceCard")
+        _apply_card_status_style(card, item.get("status", "missing"))
         outer = QVBoxLayout(card)
         outer.setContentsMargins(12, 10, 12, 10)
         outer.setSpacing(6)
@@ -392,6 +513,8 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         target_layout.addWidget(card)
         dialog._resource_rows[item["id"]] = {
             "item": item,
+            "card": card,
+            "tab": tab,
             "name_label": name_label,
             "status_pill": status_pill,
             "header_row": header_row,
@@ -399,6 +522,18 @@ def open_resource_manager(workspace_root: str = None, parent=None,
             "download_supported": download_supported,
             "download_label": download_label,
         }
+
+    def _format_section_title(section_entry, expanded: bool) -> str:
+        arrow = "▼ " if expanded else "▶ "
+        base = t(section_entry["title_key"])
+        total = int(section_entry.get("total_count", 0) or 0)
+        installed = int(section_entry.get("installed_count", 0) or 0)
+        if total <= 0:
+            return arrow + base
+        if installed == total:
+            return f"{arrow}{base}  ({installed}/{total} {t('Installed')})"
+        missing_count = total - installed
+        return f"{arrow}{base}  ({installed}/{total} {t('Installed')} · {missing_count} {t('Not downloaded')})"
 
     def _make_section(title_text, expanded):
         wrapper = QFrame()
@@ -409,7 +544,6 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         wrapper_layout.setSpacing(0)
 
         btn = QToolButton()
-        btn.setText(("▼ " if expanded else "▶ ") + t(title_text))
         btn.setCheckable(True)
         btn.setChecked(expanded)
         btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
@@ -424,21 +558,135 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         if not expanded:
             inner.setMaximumHeight(0)
 
-        btn.toggled.connect(lambda c: (
-            btn.setText(("▼ " if c else "▶ ") + t(title_text)),
-            inner.setVisible(c),
-            inner.setMaximumHeight(16777215 if c else 0),
+        section_entry = {
+            "wrapper": wrapper,
+            "btn": btn,
+            "inner": inner,
+            "resource_ids": [],
+            "default_expanded": bool(expanded),
+            "title_key": title_text,
+            "installed_count": 0,
+            "total_count": 0,
+        }
+        btn.setText(_format_section_title(section_entry, expanded))
+        btn.toggled.connect(lambda c, s=section_entry: (
+            s["btn"].setText(_format_section_title(s, c)),
+            s["inner"].setVisible(c),
+            s["inner"].setMaximumHeight(16777215 if c else 0),
         ))
         wrapper_layout.addWidget(btn)
         wrapper_layout.addWidget(inner)
-        return wrapper, inner_layout
+        dialog._resource_sections.append(section_entry)
+        return wrapper, inner_layout, section_entry
+
+    def _apply_filter(mode: str | None = None):
+        if mode is not None:
+            active_mode = mode if mode in dialog._filter_buttons else "all"
+            dialog._filter_mode = active_mode
+        else:
+            active_mode = dialog._filter_mode if dialog._filter_mode in dialog._filter_buttons else "all"
+            dialog._filter_mode = active_mode
+
+        target_btn = dialog._filter_buttons.get(active_mode)
+        if target_btn is not None and not target_btn.isChecked():
+            target_btn.setChecked(True)
+
+        visible_by_id = {}
+        tab_any_visible = {"main": False, "omni": False}
+        for resource_id, row in dialog._resource_rows.items():
+            status = str(row.get("item", {}).get("status", "missing")).strip().lower()
+            visible = (
+                active_mode == "all"
+                or (active_mode == "installed" and status == "installed")
+                or (active_mode == "missing" and status != "installed")
+            )
+            visible_by_id[resource_id] = visible
+            card = row.get("card")
+            if card is not None:
+                card.setVisible(visible)
+            if visible:
+                tab_key = row.get("tab", "main")
+                tab_any_visible[tab_key] = True
+
+        for section in dialog._resource_sections:
+            visible_count = sum(1 for rid in section.get("resource_ids", []) if visible_by_id.get(rid, False))
+            if visible_count == 0:
+                section["wrapper"].setVisible(False)
+            else:
+                section["wrapper"].setVisible(True)
+                if active_mode != "all":
+                    section["btn"].setChecked(True)
+                elif filter_state["was_filtered"]:
+                    section["btn"].setChecked(section["default_expanded"])
+
+        filter_state["was_filtered"] = (active_mode != "all")
+
+        for tab_key, empty_label in empty_labels.items():
+            if empty_label is not None:
+                empty_label.setVisible(not tab_any_visible.get(tab_key, False))
+
+    dialog._apply_filter = _apply_filter
+    for _mode, _filter_btn in dialog._filter_buttons.items():
+        _filter_btn.clicked.connect(lambda _checked=False, m=_mode: _apply_filter(m))
+
+    def _update_summary_and_notes(all_resources):
+        items = list(all_resources or [])
+        installed_count = sum(
+            1 for item in items
+            if str(item.get("status", "missing")).strip().lower() == "installed"
+        )
+        missing_count = len(items) - installed_count
+        installed_pill.setText(t("Installed: {count}", count=installed_count))
+        missing_pill.setText(t("Not downloaded: {count}", count=missing_count))
+
+        status_by_id = {
+            str(item.get("id", "")).strip(): str(item.get("status", "missing")).strip().lower()
+            for item in items
+            if item.get("id")
+        }
+        for rid, row in dialog._resource_rows.items():
+            status_by_id[rid] = str(
+                row.get("item", {}).get("status", status_by_id.get(rid, "missing"))
+            ).strip().lower()
+        for section_entry in dialog._resource_sections:
+            rids = section_entry.get("resource_ids", [])
+            section_entry["total_count"] = len(rids)
+            section_entry["installed_count"] = sum(
+                1 for rid in rids if status_by_id.get(rid, "missing") == "installed"
+            )
+            section_entry["btn"].setText(
+                _format_section_title(section_entry, section_entry["btn"].isChecked())
+            )
+
+        cuda_item = next(
+            (item for item in items if str(item.get("id", "")).strip() == "cuda:whisper"),
+            None,
+        )
+        cuda_installed = (
+            cuda_item is not None
+            and str(cuda_item.get("status", "missing")).strip().lower() == "installed"
+        )
+        if cuda_installed:
+            gpu_note_label.setStyleSheet("color: #9bf0c0; font-size: 12px; font-weight: 600;")
+            gpu_note_label.setText(
+                t("GPU mode ready: GPU Acceleration Pack (CUDA 12.8) is installed for NVIDIA GPU acceleration (Whisper & OmniVoice).")
+            )
+        else:
+            gpu_note_label.setStyleSheet("color: #ffd08a; font-size: 12px; font-weight: 600;")
+            gpu_note_label.setText(
+                t("NVIDIA GPU note: to enable GPU mode for faster Whisper / OmniVoice, download the GPU Acceleration Pack (CUDA 12.8, ~1.6 GB) below.")
+            )
+        _apply_filter()
 
     def _refresh():
-        resources = {item["id"]: item for item in service.list_resources()}
+        latest_list = list(service.list_resources())
+        resources = {item["id"]: item for item in latest_list}
         for resource_id, row in dialog._resource_rows.items():
             item = resources.get(resource_id, row.get("item", {}))
             row["item"] = item
             status = str(item.get("status", "missing")).strip().lower()
+            if row.get("card") is not None:
+                _apply_card_status_style(row["card"], status)
             _show_status_pill(row, status, str(item.get("status_label", "") or ""))
             row["download_supported"] = bool(
                 service.supports_auto_download(resource_id)
@@ -446,6 +694,11 @@ def open_resource_manager(workspace_root: str = None, parent=None,
             )
             is_active = bool(download_state["running"] and resource_id == active_resource_id[0])
             _set_download_button(row, active=is_active)
+        merged_resources = [resources.get(rid, row.get("item", {})) for rid, row in dialog._resource_rows.items()]
+        for item in latest_list:
+            if item.get("id") not in dialog._resource_rows:
+                merged_resources.append(item)
+        _update_summary_and_notes(merged_resources)
 
     def _populate():
         for target in (content_layout, omni_layout):
@@ -455,6 +708,7 @@ def open_resource_manager(workspace_root: str = None, parent=None,
                 if widget is not None:
                     widget.deleteLater()
         dialog._resource_rows = {}
+        dialog._resource_sections = []
 
         all_resources = service.list_resources()
         omni_items = [r for r in all_resources if str(r.get("id", "")).startswith("voice:omnivoice")]
@@ -471,7 +725,13 @@ def open_resource_manager(workspace_root: str = None, parent=None,
             note.setWordWrap(True)
             omni_layout.addWidget(note)
         for item in omni_items:
-            _add_card(item, omni_layout)
+            _add_card(item, omni_layout, tab="omni")
+        omni_empty_label = QLabel(t("No resources match this filter."), omni_content)
+        omni_empty_label.setObjectName("resourceHint")
+        omni_empty_label.setWordWrap(True)
+        omni_empty_label.hide()
+        omni_layout.addWidget(omni_empty_label)
+        empty_labels["omni"] = omni_empty_label
         omni_layout.addStretch()
         cpu_items = [r for r in resources if r.get("kind") in {"sensevoice", "whisper_cpu", "ocr"}]
         gpu_kinds = {"ai", "whisper", "cuda"}
@@ -480,9 +740,10 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         voice_items = [r for r in resources if r.get("kind") == "voice"]
 
         if cpu_items:
-            cpu_card, cpu_layout = _make_section("CPU Resource", expanded=True)
+            cpu_card, cpu_layout, cpu_section = _make_section("CPU Resource", expanded=True)
             for item in cpu_items:
-                _add_card(item, cpu_layout)
+                _add_card(item, cpu_layout, tab="main")
+                cpu_section["resource_ids"].append(item["id"])
             content_layout.addWidget(cpu_card)
 
         if gpu_items:
@@ -494,21 +755,31 @@ def open_resource_manager(workspace_root: str = None, parent=None,
             # Keep GPU resources expanded by default so the GPU Acceleration
             # Pack is immediately discoverable, even when the launcher starts
             # in CPU mode.  Users can still collapse the section manually.
-            gpu_card, gpu_layout = _make_section("GPU Resource", expanded=True)
+            gpu_card, gpu_layout, gpu_section = _make_section("GPU Resource", expanded=True)
             for item in gpu_items:
-                _add_card(item, gpu_layout)
+                _add_card(item, gpu_layout, tab="main")
+                gpu_section["resource_ids"].append(item["id"])
             content_layout.addWidget(gpu_card)
 
         if speaker_items:
-            speaker_card, speaker_layout = _make_section("Speaker Detection Resources", expanded=False)
+            speaker_card, speaker_layout, speaker_section = _make_section("Speaker Detection Resources", expanded=False)
             for item in speaker_items:
-                _add_card(item, speaker_layout)
+                _add_card(item, speaker_layout, tab="main")
+                speaker_section["resource_ids"].append(item["id"])
             content_layout.addWidget(speaker_card)
 
         for item in voice_items:
-            _add_card(item, content_layout)
+            _add_card(item, content_layout, tab="main")
 
+        content_empty_label = QLabel(t("No resources match this filter."), content)
+        content_empty_label.setObjectName("resourceHint")
+        content_empty_label.setWordWrap(True)
+        content_empty_label.hide()
+        content_layout.addWidget(content_empty_label)
+        empty_labels["main"] = content_empty_label
         content_layout.addStretch()
+
+        _update_summary_and_notes(all_resources)
 
     _populate()
 

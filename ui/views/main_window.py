@@ -10,6 +10,11 @@ from .start_panel import build_start_group
 from ui.help import bind_help, create_help_button, open_help, start_inspect_mode
 from ui.i18n import t
 
+try:
+    from onboarding import OnboardingTourOverlay, build_editor_onboarding_steps
+except ImportError:
+    from ui.onboarding import OnboardingTourOverlay, build_editor_onboarding_steps
+
 
 class _TitleBar(QFrame):
     def __init__(self, *args, **kwargs):
@@ -37,6 +42,7 @@ def build_main_window_ui(gui):
 
     sidebar_widget = _build_left_panel(gui)
     root_layout.addWidget(_build_header_bar(gui))
+    gui.onboarding_tour = OnboardingTourOverlay(gui)
 
     content_layout = QHBoxLayout()
     content_layout.setSpacing(15)
@@ -159,6 +165,8 @@ def _build_header_bar(gui):
     gui.help_guide_action.triggered.connect(lambda: open_help(None, context_widget=gui))
     gui.inspect_ui_action = more_menu.addAction(t("Inspect UI (Shift+F1)"))
     gui.inspect_ui_action.triggered.connect(lambda: start_inspect_mode(gui))
+    gui.quick_start_guide_action = more_menu.addAction(t("Quick Start Guide"))
+    gui.quick_start_guide_action.triggered.connect(lambda _checked=False: gui.start_editor_onboarding())
     gui.more_actions_btn.setMenu(more_menu)
     layout.addWidget(gui.more_actions_btn)
     gui.help_btn = create_help_button(header, "editor.window", compact=False)
@@ -410,6 +418,10 @@ def _connect_ui_signals(gui):
 
     # add_layer_btn uses QMenu (connected via actions in preview_panel.py)
     gui.result_review_controller.bind()
+    if hasattr(gui, "onboarding_tour"):
+        gui.onboarding_tour.step_action_requested.connect(gui._on_editor_onboarding_step_action)
+        gui.onboarding_tour.dismissed.connect(gui._on_editor_onboarding_dismissed)
+        gui.onboarding_tour.all_steps_completed.connect(gui._on_editor_onboarding_completed)
 
     gui.on_advanced_toggled(bool(getattr(gui, "toggle_advanced_btn", None) and gui.toggle_advanced_btn.isChecked()))
 

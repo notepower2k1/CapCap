@@ -130,6 +130,19 @@ try:
 except ImportError:
     from i18n import current_source_text, localize_widget_tree, set_current_source_text, t, qt_label
 
+try:
+    from ui.onboarding import (
+        build_editor_onboarding_steps,
+        consume_editor_onboarding_pending,
+        dismiss_onboarding,
+    )
+except ImportError:
+    from onboarding import (
+        build_editor_onboarding_steps,
+        consume_editor_onboarding_pending,
+        dismiss_onboarding,
+    )
+
 # Import our backend modules
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'app'))
 from video_processor import get_video_dimensions
@@ -534,6 +547,9 @@ class VideoTranslatorGUI(QMainWindow):
                 self.schedule_viewport_thumbnail_refresh(delay_ms=20)
             if hasattr(self, "schedule_viewport_waveform_refresh"):
                 self.schedule_viewport_waveform_refresh(delay_ms=20)
+        if getattr(self, "_pending_editor_tour", False):
+            self._pending_editor_tour = False
+            self.start_editor_onboarding(reset=True)
 
     def prepare_responsive_layout(self):
         """Apply only the target-screen responsive profile while hidden."""
@@ -817,6 +833,8 @@ class VideoTranslatorGUI(QMainWindow):
         from ui.utils.video_geometry import canvas_to_source_point
         layer.transform.x, layer.transform.y = canvas_to_source_point(self.video_view, float(x), float(y))
         self.schedule_timeline_project_persist()
+        if hasattr(self, "_complete_onboarding_step"):
+            self._complete_onboarding_step("preview_edit")
 
     def _configure_local_voice_mode_ui(self):
         if hasattr(self, "use_free_voice_radio"):
@@ -4491,6 +4509,8 @@ class VideoTranslatorGUI(QMainWindow):
         presentation = getattr(self, "subtitle_presentation_controller", None)
         if presentation is not None and isinstance(getattr(presentation, "cfg", None), dict) and presentation.cfg["mode"] == "bilingual":
             presentation.finish_drag(x_percent, y_percent)
+            if hasattr(self, "_complete_onboarding_step"):
+                self._complete_onboarding_step("preview_edit")
             return
         if self._preview_is_playing():
             return
@@ -4511,6 +4531,8 @@ class VideoTranslatorGUI(QMainWindow):
                 widget.setValue(value)
                 widget.blockSignals(False)
         self.on_subtitle_position_mode_changed()
+        if hasattr(self, "_complete_onboarding_step"):
+            self._complete_onboarding_step("preview_edit")
 
     def get_subtitle_position_config(self) -> dict:
         alignment_map = {
@@ -8511,6 +8533,8 @@ class VideoTranslatorGUI(QMainWindow):
         if self.commit_deferred_effect_editing(refresh=False):
             self._apply_mask_to_preview()
         self.schedule_timeline_project_persist(mask_state=True)
+        if hasattr(self, "_complete_onboarding_step"):
+            self._complete_onboarding_step("preview_edit")
 
     def _delete_mask_layer(self, layer):
         """Remove the mask layer from the M1 track and clean up."""
@@ -13747,6 +13771,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.commit_deferred_effect_editing(refresh=False)
         self.apply_preview_blur_region()
         self.schedule_timeline_project_persist(blur_state=True)
+        if hasattr(self, "_complete_onboarding_step"):
+            self._complete_onboarding_step("preview_edit")
 
     def toggle_ocr_region_editing(self, checked: bool):
         overlay = getattr(self, "ocr_region_overlay", None)
@@ -14510,6 +14536,25 @@ class VideoTranslatorGUI(QMainWindow):
         except Exception:
             pass
         QTimer.singleShot(0, self.refresh_ui_state)
+        tour = getattr(self, "onboarding_tour", None)
+        if tour is not None and tour.is_active():
+            active = tour.active_step()
+            active_id = active.step_id if active is not None else ""
+            if active_id == "try_playback":
+                if is_playing:
+                    self._onboarding_playback_started = True
+                    tour.set_step_status_hint(
+                        "try_playback",
+                        t("Playing sample video! Click Pause when ready to continue to the workflow."),
+                    )
+                    tour.sync()
+                elif getattr(self, "_onboarding_playback_started", False):
+                    self._onboarding_playback_started = False
+                    tour.set_step_status_hint("try_playback", "")
+                    tour.mark_step_completed("try_playback")
+            elif is_playing and active_id == "preview_edit":
+                if hasattr(self, "_complete_onboarding_step"):
+                    self._complete_onboarding_step("preview_edit")
 
     def persist_project_mask_state(self, *, regions=None):
         if getattr(self, "_is_cleaning_or_resetting", False):
@@ -15575,6 +15620,8 @@ class VideoTranslatorGUI(QMainWindow):
 
     def on_export_finished(self, output_path, error):
         self.preview_controller.on_export_finished(output_path, error)
+        if not error and output_path and hasattr(self, "_complete_onboarding_step"):
+            self._complete_onboarding_step("export")
 
     def on_quick_preview_ready(self, output_path, error):
         self.preview_controller.on_quick_preview_ready(output_path, error)
@@ -16805,12 +16852,16 @@ class VideoTranslatorGUI(QMainWindow):
 
     def on_transcription_finished(self, segments, error=""):
         self.subtitle_controller.on_transcription_finished(segments, error)
+        if not error and segments and hasattr(self, "_complete_onboarding_step"):
+            self._complete_onboarding_step("run_pipeline")
 
     def run_translation(self, show_prompt_dialog: bool = True, *, on_success=None):
         self.subtitle_controller.run_translation(show_prompt_dialog=show_prompt_dialog, on_success=on_success)
 
     def on_translation_finished(self, translated_srt, error, fallback_notice=""):
         self.subtitle_controller.on_translation_finished(translated_srt, error, fallback_notice)
+        if not error and translated_srt and hasattr(self, "_complete_onboarding_step"):
+            self._complete_onboarding_step("run_pipeline")
 
     def run_rewrite_translation(self):
         self.subtitle_controller.run_rewrite_translation()
@@ -17443,6 +17494,8 @@ class VideoTranslatorGUI(QMainWindow):
             self.processed_artifacts["voice_vi"] = voice_track
             self.update_project_artifact("voice_vi", voice_track)
             self.update_project_step("generate_tts", "done")
+            if hasattr(self, "_complete_onboarding_step"):
+                self._complete_onboarding_step("run_pipeline")
         if mixed and os.path.exists(mixed):
             self.last_mixed_vi_path = mixed
             self.processed_artifacts["mixed_vi"] = mixed
@@ -18226,6 +18279,9 @@ class VideoTranslatorGUI(QMainWindow):
             except Exception:
                 pass
         self._terminate_workers(close_media=False)
+        tour = getattr(self, "onboarding_tour", None)
+        if tour is not None:
+            tour.stop(emit_dismissed=False)
         self.hide()
         QApplication.setQuitOnLastWindowClosed(False)
         QTimer.singleShot(50, lambda: _relaunch_launcher(existing_window=self))
@@ -18430,6 +18486,8 @@ class VideoTranslatorGUI(QMainWindow):
         QTimer.singleShot(50, lambda: _check_finished(worker))
 
     def closeEvent(self, event):
+        if hasattr(self, "onboarding_tour") and self.onboarding_tour is not None:
+            self.onboarding_tour.cleanup()
         if hasattr(self, "subtitle_region_controller"):
             self.subtitle_region_controller.cancel()
         try:
@@ -18765,6 +18823,9 @@ class VideoTranslatorGUI(QMainWindow):
             if hasattr(self, "set_workspace_layout_mode"):
                 self.set_workspace_layout_mode(target_mode)
 
+            if consume_editor_onboarding_pending(getattr(self, "settings", None)):
+                self._pending_editor_tour = True
+
             # 4. Resolve initial layout geometry while hidden so first paint is already settled
             self.prepare_initial_editor_layout()
 
@@ -18982,10 +19043,143 @@ class VideoTranslatorGUI(QMainWindow):
             QTimer.singleShot(20, self, _deferred_load_media)
         except Exception as _load_err:
             if self._project_media_request is media_request:
+                self._pending_editor_tour = False
                 self._project_audio_switching = False
                 self._is_cleaning_or_resetting = False
                 self.hide_loading_overlay(fade=False)
             raise
+
+    def _is_onboarding_sample_active(self) -> bool:
+        candidates = [
+            getattr(self, "last_video_path", ""),
+            getattr(self, "_current_video_path", ""),
+            getattr(getattr(self, "current_project_state", None), "input_video", ""),
+        ]
+        for raw_path in candidates:
+            path = str(raw_path or "").strip()
+            if not path:
+                continue
+            parts = [p.lower() for p in os.path.normpath(path).replace("\\", "/").split("/") if p]
+            if "_onboarding_sample" in parts:
+                return True
+        return False
+
+    def start_editor_onboarding(self, *, reset: bool = True):
+        tour = getattr(self, "onboarding_tour", None)
+        if tour is None:
+            return
+        if getattr(self, "_project_loading_in_progress", False):
+            self._pending_editor_tour = True
+            return
+        self._pending_editor_tour = False
+        self._onboarding_playback_started = False
+        tour.start(
+            build_editor_onboarding_steps(),
+            target_resolver=self._resolve_editor_onboarding_target,
+        )
+        checker = getattr(self, "_is_onboarding_sample_active", None)
+        is_sample = (
+            checker()
+            if callable(checker)
+            else VideoTranslatorGUI._is_onboarding_sample_active(self)
+        )
+        if is_sample:
+            combo = getattr(self, "lang_whisper_combo", None)
+            if isinstance(combo, QComboBox):
+                idx_zh = combo.findData("zh")
+                if idx_zh >= 0:
+                    blocked = combo.blockSignals(True)
+                    try:
+                        combo.setCurrentIndex(idx_zh)
+                    finally:
+                        combo.blockSignals(blocked)
+            state = getattr(self, "current_project_state", None)
+            settings_dict = getattr(state, "settings", None) if state is not None else None
+            if isinstance(settings_dict, dict):
+                if str(settings_dict.get("transcription_engine", "") or "").strip().lower() in {"", "whisper"}:
+                    settings_dict["transcription_engine"] = "sensevoice"
+            tour.set_step_status_hint(
+                "setup_language",
+                t("Sample project uses built-in quality translation (no AI Web/API setup needed). For your own videos, choose Google Translate, AI Web, or API Key in Translation Settings."),
+            )
+
+    def _resolve_editor_onboarding_target(self, step):
+        step_id = step.step_id if hasattr(step, "step_id") else str(step or "")
+        if step_id == "intro_sidebar":
+            return (
+                getattr(self, "left_panel_scroll_area", None)
+                or getattr(self, "left_panel_container", None)
+            )
+        if step_id == "intro_preview":
+            return getattr(self, "preview_card", None)
+        if step_id == "intro_timeline":
+            return (
+                getattr(self, "timeline_card", None)
+                or getattr(self, "timeline", None)
+            )
+        if step_id == "try_playback":
+            if getattr(self, "_onboarding_playback_started", False):
+                return (
+                    getattr(self, "preview_card", None)
+                    or getattr(self, "play_btn", None)
+                )
+            return (
+                getattr(self, "play_btn", None)
+                or getattr(self, "preview_card", None)
+            )
+        if step_id == "setup_language":
+            return (
+                getattr(self, "workflow_page_containers", {}).get("language")
+                or getattr(self, "workflow_tab_buttons", {}).get("language")
+            )
+        if step_id == "setup_voice":
+            return (
+                getattr(self, "workflow_page_containers", {}).get("voice")
+                or getattr(self, "workflow_tab_buttons", {}).get("voice")
+            )
+        if step_id == "run_pipeline":
+            return getattr(self, "run_all_btn", None)
+        if step_id == "preview_edit":
+            return getattr(self, "preview_card", None)
+        if step_id == "export":
+            return getattr(self, "export_btn", None)
+        return None
+
+    def _on_editor_onboarding_step_action(self, step_id: str):
+        tour = getattr(self, "onboarding_tour", None)
+        if tour is None:
+            return
+        if tour.is_all_done():
+            self._on_editor_onboarding_dismissed()
+            return
+        if step_id in {
+            "intro_sidebar",
+            "intro_preview",
+            "intro_timeline",
+            "try_playback",
+            "setup_language",
+            "setup_voice",
+            "preview_edit",
+        }:
+            if step_id == "try_playback":
+                self._onboarding_playback_started = False
+                tour.set_step_status_hint("try_playback", "")
+            tour.mark_step_completed(step_id)
+
+    def _complete_onboarding_step(self, step_id: str):
+        tour = getattr(self, "onboarding_tour", None)
+        if tour is not None and tour.is_active():
+            tour.mark_step_completed(step_id)
+
+    def _on_editor_onboarding_dismissed(self):
+        self._onboarding_playback_started = False
+        dismiss_onboarding(getattr(self, "settings", None), mark_completed=True)
+        tour = getattr(self, "onboarding_tour", None)
+        if tour is not None:
+            tour.stop(emit_dismissed=False)
+
+    def _on_editor_onboarding_completed(self):
+        dismiss_onboarding(getattr(self, "settings", None), mark_completed=True)
 
 
 def _relaunch_launcher(existing_window=None):

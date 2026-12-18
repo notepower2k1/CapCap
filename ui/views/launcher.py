@@ -10,7 +10,7 @@ import subprocess
 
 import threading
 
-from PySide6.QtCore import Qt, QTimer, Signal, QThread
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal, QThread
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
@@ -37,6 +37,35 @@ except ImportError:
     from ui.i18n import get_language, language_items, localize_widget_tree, set_language, t
 
 from ui.help import bind_help, create_help_button, open_help
+
+try:
+    from ui.onboarding import (
+        OnboardingTourOverlay,
+        WelcomeOnboardingDialog,
+        build_launcher_onboarding_steps,
+        consume_preloaded_gpu_probe,
+        dismiss_onboarding,
+        is_launcher_onboarding_active,
+        mark_experienced_user,
+        prepare_onboarding_sample_video,
+        set_editor_onboarding_pending,
+        start_beginner_onboarding,
+        summarize_core_resources,
+    )
+except ImportError:
+    from onboarding import (
+        OnboardingTourOverlay,
+        WelcomeOnboardingDialog,
+        build_launcher_onboarding_steps,
+        consume_preloaded_gpu_probe,
+        dismiss_onboarding,
+        is_launcher_onboarding_active,
+        mark_experienced_user,
+        prepare_onboarding_sample_video,
+        set_editor_onboarding_pending,
+        start_beginner_onboarding,
+        summarize_core_resources,
+    )
 
 
 
@@ -532,6 +561,10 @@ class LauncherWindow(QDialog):
         set_language(get_language())
         self.selected_video = ""
         self.selected_device = "cuda"
+        self._welcome_checked = False
+        self._welcome_dialog = None
+        self._startup_gpu_probe = consume_preloaded_gpu_probe()
+        self._building_ui = True
         self._thumbnail_dir = os.path.join(workspace_root(), "temp", "launcher_thumbs")
 
         from runtime_paths import asset_path
@@ -562,7 +595,10 @@ class LauncherWindow(QDialog):
 
         from ui.controllers.supporter_controller import application_supporter_controller
         self._supporter_controller = application_supporter_controller()
-        self._build_ui()
+        try:
+            self._build_ui()
+        finally:
+            self._building_ui = False
         self._build_processing_modes()
         self._supporter_controller.changed.connect(self._update_supporter_badge)
         self._update_supporter_badge(self._supporter_controller.status)
@@ -671,6 +707,8 @@ class LauncherWindow(QDialog):
                 self.gpu_btn.setChecked(False)
                 self._set_selected_device("cpu")
                 self._validate_resources_for_device()
+                if hasattr(self, "onboarding_tour") and self.onboarding_tour.is_active():
+                    self.onboarding_tour.mark_step_completed("device_language")
             elif not self.gpu_btn.isChecked():
                 self.cpu_btn.setChecked(True)
 
@@ -679,6 +717,8 @@ class LauncherWindow(QDialog):
                 self.cpu_btn.setChecked(False)
                 self._set_selected_device("cuda")
                 self._validate_resources_for_device()
+                if hasattr(self, "onboarding_tour") and self.onboarding_tour.is_active():
+                    self.onboarding_tour.mark_step_completed("device_language")
             elif not self.cpu_btn.isChecked():
                 self.gpu_btn.setChecked(True)
 
@@ -842,6 +882,11 @@ class LauncherWindow(QDialog):
         header.addLayout(action_rows)
         root.addLayout(header)
 
+        self.onboarding_tour = OnboardingTourOverlay(self)
+        self.onboarding_tour.step_action_requested.connect(self._on_onboarding_step_action)
+        self.onboarding_tour.dismissed.connect(self._on_onboarding_dismissed)
+        self.onboarding_tour.all_steps_completed.connect(self._on_onboarding_completed)
+
         self.section_label = QLabel("Recent Projects")
         self.section_label.setStyleSheet("font-size: 14px; font-weight: 700; color: #8ad7ff;")
         root.addWidget(self.section_label)
@@ -874,6 +919,14 @@ class LauncherWindow(QDialog):
         self.supporter_btn.clicked.connect(self._on_supporter)
         bind_help(self.supporter_btn, "launcher.supporter")
         footer_row.addWidget(self.supporter_btn)
+        self.quick_start_btn = QPushButton(t("Quick Start"))
+        self.quick_start_btn.setMinimumHeight(32)
+        self.quick_start_btn.setStyleSheet(
+            "QPushButton {color:#8ad7ff; background:#142638; border:1px solid #34506f; border-radius:6px; padding:5px 14px;}"
+            "QPushButton:hover {background:#1d354d;}"
+        )
+        self.quick_start_btn.clicked.connect(self.open_onboarding_welcome)
+        footer_row.addWidget(self.quick_start_btn)
         footer_row.addStretch()
         self._footer_version_label = QLabel("Version 9.4.2")
         self._footer_version_label.setStyleSheet("color: #4a6382; font-size: 11px; font-weight: 600;")
@@ -953,6 +1006,190 @@ class LauncherWindow(QDialog):
             return
         set_language(code)
         self._retranslate_ui()
+        if hasattr(self, "onboarding_tour") and self.onboarding_tour.is_active():
+            self.onboarding_tour.mark_step_completed("device_language")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_welcome_checked", False):
+            self._welcome_checked = True
+            if is_launcher_onboarding_active():
+                self._show_launcher_onboarding()
+
+    def open_onboarding_welcome(self):
+        dlg = getattr(self, "_welcome_dialog", None)
+        if dlg is None:
+            dlg = WelcomeOnboardingDialog(self)
+            dlg.setWindowModality(Qt.WindowModal)
+            self._welcome_dialog = dlg
+
+            def _sync_language(code: str):
+                idx = self.language_combo.findData(code)
+                if idx >= 0:
+                    self.language_combo.blockSignals(True)
+                    self.language_combo.setCurrentIndex(idx)
+                    self.language_combo.blockSignals(False)
+                self._retranslate_ui()
+
+            def _on_choice(choice: str):
+                if choice == "beginner":
+                    start_beginner_onboarding()
+                    QTimer.singleShot(
+                        0,
+                        lambda: self._show_launcher_onboarding() if self.isVisible() else None,
+                    )
+                elif choice == "experienced":
+                    mark_experienced_user()
+                    if hasattr(self, "onboarding_tour"):
+                        self.onboarding_tour.stop(emit_dismissed=False)
+
+            dlg.language_changed.connect(_sync_language)
+            dlg.choice_selected.connect(_on_choice)
+        else:
+            idx = dlg.language_combo.findData(get_language())
+            if idx >= 0:
+                dlg.language_combo.blockSignals(True)
+                dlg.language_combo.setCurrentIndex(idx)
+                dlg.language_combo.blockSignals(False)
+            dlg.retranslate()
+        dlg.open()
+
+    def _resolve_onboarding_target(self, step):
+        step_id = step.step_id if hasattr(step, "step_id") else str(step or "")
+        if step_id == "device_language":
+            widgets = [
+                w
+                for w in (
+                    getattr(self, "language_combo", None),
+                    getattr(self, "cpu_btn", None),
+                    getattr(self, "gpu_btn", None),
+                )
+                if w is not None and w.isVisible() and w.width() > 0 and w.height() > 0
+            ]
+            if not widgets:
+                return None
+            combined = None
+            for w in widgets:
+                w_rect = QRect(w.mapTo(self, QPoint(0, 0)), w.size())
+                combined = w_rect if combined is None else combined.united(w_rect)
+            return combined
+        if step_id == "core_resources":
+            return getattr(self, "resource_btn", None)
+        if step_id == "open_sample":
+            return getattr(self, "new_btn", None)
+        return None
+
+    def _apply_launcher_onboarding_cpu_lock(self):
+        for btn_name in ("cpu_btn", "gpu_btn"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                btn.blockSignals(True)
+        try:
+            if getattr(self, "cpu_btn", None) is not None:
+                self.cpu_btn.setChecked(True)
+            if getattr(self, "gpu_btn", None) is not None:
+                self.gpu_btn.setChecked(False)
+                self.gpu_btn.setEnabled(False)
+        finally:
+            for btn_name in ("cpu_btn", "gpu_btn"):
+                btn = getattr(self, btn_name, None)
+                if btn is not None:
+                    btn.blockSignals(False)
+        self._set_selected_device("cpu")
+
+    def _show_launcher_onboarding(self):
+        self._apply_launcher_onboarding_cpu_lock()
+        self.onboarding_tour.start(
+            build_launcher_onboarding_steps(),
+            target_resolver=self._resolve_onboarding_target,
+        )
+        self._validate_resources_for_device()
+        self._refresh_launcher_onboarding_status()
+        dev_step = self.onboarding_tour._find_step("device_language")
+        if dev_step is not None and not dev_step.completed and not dev_step.skipped:
+            self.onboarding_tour.set_active_step("device_language")
+
+    def _refresh_launcher_onboarding_status(self, service=None):
+        if not hasattr(self, "onboarding_tour") or not self.onboarding_tour.is_active():
+            return
+        if service is None:
+            try:
+                service = self._resource_service()
+            except Exception:
+                return
+        summary = summarize_core_resources(service)
+        has_gpu = bool(getattr(self, "_last_has_gpu", False))
+        cuda_ready = bool(getattr(self, "_last_cuda_ready", False))
+        if summary["all_ready"]:
+            hint = t("Bundled SenseVoice, RapidOCR, and Default Voice are ready.")
+            if has_gpu and not cuda_ready:
+                hint = hint + "\n" + t(
+                    "NVIDIA GPU detected: download the GPU Acceleration Pack (CUDA 12.8) in Manage Resources to enable GPU mode."
+                )
+            elif has_gpu and cuda_ready:
+                hint = hint + "\n" + t("GPU Acceleration Pack (CUDA 12.8) is also ready.")
+            self.onboarding_tour.set_step_status_hint("core_resources", hint)
+            self.onboarding_tour.set_step_action_label("core_resources", "Next →")
+        else:
+            missing = ", ".join(t(label) for label in summary["missing_labels"])
+            self.onboarding_tour.set_step_status_hint(
+                "core_resources",
+                t("Missing core resources: {labels}", labels=missing),
+            )
+            self.onboarding_tour.set_step_action_label("core_resources", "Open Manage Resources")
+
+    def _on_onboarding_step_action(self, step_id: str):
+        if not hasattr(self, "onboarding_tour"):
+            return
+        if self.onboarding_tour.is_all_done():
+            self._on_onboarding_dismissed()
+            return
+        if step_id == "device_language":
+            self.onboarding_tour.mark_step_completed("device_language")
+        elif step_id == "core_resources":
+            step = self.onboarding_tour.active_step()
+            if step is not None and (step.completed or step.action_label_key == "Next →"):
+                self.onboarding_tour.mark_step_completed("core_resources")
+            else:
+                self._on_manage_resources()
+                self._refresh_launcher_onboarding_status()
+                self.onboarding_tour.sync()
+        elif step_id == "open_sample":
+            self._on_open_sample_project()
+
+    def _on_open_sample_project(self):
+        if hasattr(self, "ui_mode_combo") and self.ui_mode_combo.currentData() == "performance":
+            idx = self.ui_mode_combo.findData("quality")
+            if idx >= 0:
+                self.ui_mode_combo.setCurrentIndex(idx)
+        sample_path = prepare_onboarding_sample_video(workspace_root())
+        if not sample_path or not os.path.isfile(sample_path):
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, t("Sample Project"), t("Bundled sample video was not found."))
+            return
+        if hasattr(self, "onboarding_tour"):
+            self.onboarding_tour.mark_step_completed("open_sample")
+            self.onboarding_tour.stop(emit_dismissed=False)
+        set_editor_onboarding_pending(True)
+        self.selected_video = sample_path
+        self.accept()
+
+    def _on_onboarding_dismissed(self):
+        dismiss_onboarding(mark_completed=True)
+        if hasattr(self, "onboarding_tour"):
+            self.onboarding_tour.stop(emit_dismissed=False)
+        try:
+            self._validate_resources_for_device()
+        except Exception:
+            pass
+
+    def _on_onboarding_completed(self):
+        dismiss_onboarding(mark_completed=True)
+        if not hasattr(self, "onboarding_tour") or not self.onboarding_tour.is_active():
+            try:
+                self._validate_resources_for_device()
+            except Exception:
+                pass
 
     def _build_processing_modes(self):
         from PySide6.QtCore import QSettings
@@ -989,6 +1226,8 @@ class LauncherWindow(QDialog):
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.information(self,t("Processing"),t("Wait for the current video or stop the queue before closing."))
             return
+        if hasattr(self, "onboarding_tour"):
+            self.onboarding_tour.stop(emit_dismissed=False)
         super().reject()
 
 
@@ -1017,6 +1256,10 @@ class LauncherWindow(QDialog):
         self.open_project_btn.setText(t("Open Project Folder"))
         self.open_project_btn.setToolTip(t("Open the CapCap projects folder"))
         self.about_btn.setText(t("About / Help"))
+        if hasattr(self, "quick_start_btn"):
+            self.quick_start_btn.setText(t("Quick Start"))
+        if hasattr(self, "onboarding_tour"):
+            self.onboarding_tour.retranslate()
         if hasattr(self, "help_btn"):
             self.help_btn.setToolTip(t("Guide (F1) · Shift+F1 to inspect controls"))
         if hasattr(self, "_supporter_controller"):
@@ -1027,13 +1270,15 @@ class LauncherWindow(QDialog):
         self.loading_title.setText(t("Opening Project..."))
         self.loading_status_label.setText(t("Preparing workspace..."))
         self._load_recent()
-        if hasattr(self, "_missing_label"):
+        if hasattr(self, "_missing_label") and not getattr(self, "_building_ui", False):
             self._validate_resources_for_device()
 
     def set_project_loader(self, loader):
         self._project_loader = loader
 
     def show_loading(self, video_path: str):
+        if hasattr(self, "onboarding_tour"):
+            self.onboarding_tour.stop(emit_dismissed=False)
         if hasattr(self, "scroll"):
             self.scroll.hide()
         if hasattr(self, "section_label"):
@@ -1082,6 +1327,8 @@ class LauncherWindow(QDialog):
                 self._queue_panel.add_paths([self.selected_video])
             return
         if not self.selected_video or not os.path.exists(self.selected_video):
+            if hasattr(self, "onboarding_tour"):
+                self.onboarding_tour.stop(emit_dismissed=False)
             super().accept()
             return
 
@@ -1168,6 +1415,8 @@ class LauncherWindow(QDialog):
                 worker.wait(1000)
             except Exception:
                 pass
+        if hasattr(self, "onboarding_tour"):
+            self.onboarding_tour.cleanup()
         super().closeEvent(event)
 
     @staticmethod
@@ -1241,6 +1490,9 @@ class LauncherWindow(QDialog):
             print(f"[Launcher] Failed to load resource service: {exc}")
             self.new_btn.setEnabled(True)
             return
+        tour_active = hasattr(self, "onboarding_tour") and self.onboarding_tour.is_active()
+        if tour_active:
+            self._apply_launcher_onboarding_cpu_lock()
         device = self.selected_device
         is_ok, missing, advisory = self._launch_resource_state(service)
         self.new_btn.setEnabled(is_ok)
@@ -1250,7 +1502,7 @@ class LauncherWindow(QDialog):
         LauncherWindow._gpu_name = gpu_name if has_gpu else ""
         self._update_gpu_label(has_gpu, gpu_name, cuda_ready)
         gpu_usable = has_gpu and cuda_ready
-        self.gpu_btn.setEnabled(gpu_usable)
+        self.gpu_btn.setEnabled(gpu_usable and not tour_active)
         self.gpu_btn.setText(t("GPU (Recommended)") if gpu_usable else t("GPU (N/A)"))
         if device == "cuda" and not gpu_usable:
             self.new_btn.setEnabled(False)
@@ -1292,6 +1544,11 @@ class LauncherWindow(QDialog):
                 widget = item.widget()
                 if isinstance(widget, ProjectCard):
                     widget.set_open_enabled(is_ok and widget._mode_open_allowed)
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "onboarding_tour") and self.onboarding_tour.is_active():
+                self._refresh_launcher_onboarding_status(service)
         except Exception:
             pass
 
@@ -1373,6 +1630,20 @@ class LauncherWindow(QDialog):
         from views.resource_manager import open_resource_manager
         open_resource_manager(parent=self)
         self._validate_resources_for_device()
+        if hasattr(self, "onboarding_tour") and self.onboarding_tour.is_active():
+            self._refresh_launcher_onboarding_status()
+            active = self.onboarding_tour.active_step()
+            if active is not None and active.step_id == "core_resources":
+                all_ready = False
+                try:
+                    all_ready = bool(
+                        summarize_core_resources(self._resource_service())["all_ready"]
+                    )
+                except Exception:
+                    all_ready = False
+                if all_ready:
+                    self.onboarding_tour.mark_step_completed("core_resources")
+            self.onboarding_tour.sync()
 
     def _on_open_project_folder(self):
         from PySide6.QtWidgets import QMessageBox
@@ -1652,6 +1923,28 @@ class LauncherWindow(QDialog):
         dialog.exec()
 
     def _detect_gpu_with_cuda(self):
+        building_ui = bool(getattr(self, "_building_ui", False))
+        cached = getattr(self, "_startup_gpu_probe", None)
+        if cached is not None:
+            if not building_ui:
+                self._startup_gpu_probe = None
+        else:
+            cached = consume_preloaded_gpu_probe()
+            if cached is not None and building_ui:
+                self._startup_gpu_probe = cached
+        if cached is not None:
+            has_gpu, gpu_name, cuda_ready, diagnostic = cached
+            self._gpu_diagnostics = dict(diagnostic or {})
+            record = (
+                f"has_gpu={has_gpu}, gpu={gpu_name!r}, cuda_ready={cuda_ready}, "
+                f"reason={self._gpu_diagnostics.get('reason', '')}, "
+                f"torch={self._gpu_diagnostics.get('torch', 'not_needed')}; "
+                f"{self._gpu_diagnostics.get('detail', '')}"
+            )
+            if record != getattr(self, "_last_gpu_diagnostic_record", None):
+                self._last_gpu_diagnostic_record = record
+                print("[Launcher GPU] " + record.encode("ascii", "backslashreplace").decode("ascii"))
+            return bool(has_gpu), str(gpu_name or ""), bool(cuda_ready)
         has_gpu = False
         gpu_name = ""
         cuda_ready = False
@@ -1715,6 +2008,8 @@ class LauncherWindow(QDialog):
                 diagnostic.update(reason="pack_check_failed")
                 diagnostic["detail"] += f"; CUDA pack check {type(exc).__name__}: {exc}"
         self._gpu_diagnostics = diagnostic
+        if building_ui:
+            self._startup_gpu_probe = (bool(has_gpu), str(gpu_name or ""), bool(cuda_ready), dict(diagnostic))
         record = f"has_gpu={has_gpu}, gpu={gpu_name!r}, cuda_ready={cuda_ready}, reason={diagnostic['reason']}, torch={diagnostic['torch']}; {diagnostic['detail']}"
         if record != getattr(self, "_last_gpu_diagnostic_record", None):
             self._last_gpu_diagnostic_record = record

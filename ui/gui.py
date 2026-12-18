@@ -139,10 +139,19 @@ if __name__ == "__main__":
     if not _manage_child_processes():
         print("[Cleanup] Windows could not enable automatic child-process cleanup.", file=sys.stderr)
 
-from main_window import VideoTranslatorGUI
 from utils.display_utils import apply_application_dark_theme
 
 __all__ = ["VideoTranslatorGUI"]
+
+
+def __getattr__(name: str):
+    if name == "VideoTranslatorGUI":
+        try:
+            from ui.main_window import VideoTranslatorGUI
+        except ImportError:
+            from main_window import VideoTranslatorGUI
+        return VideoTranslatorGUI
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class _RuntimeLogCollector:
@@ -297,7 +306,7 @@ except ImportError:
     from ui.i18n import t
 
 
-def launch_editor_for_video(target_video: str, runtime_logs=None) -> VideoTranslatorGUI:
+def launch_editor_for_video(target_video: str, runtime_logs=None) -> "VideoTranslatorGUI":
     app_instance = QApplication.instance()
     if app_instance is not None:
         from ui.help import install_help_system
@@ -343,7 +352,30 @@ if __name__ == "__main__":
     from ui.help import install_help_system
     install_help_system(app)
 
-    from views.launcher import show_launcher, LauncherWindow
+    try:
+        from ui.onboarding import run_first_run_welcome_if_needed, run_startup_splash
+    except ImportError:
+        from onboarding import run_first_run_welcome_if_needed, run_startup_splash
+
+    def _import_canonical(primary: str, fallback: str, fromlist: list[str]):
+        try:
+            return __import__(primary, fromlist=fromlist)
+        except ImportError:
+            return __import__(fallback, fromlist=fromlist)
+
+    main_thread_steps = [
+        (78, "Loading Launcher...", lambda: _import_canonical("ui.views.launcher", "views.launcher", ["show_launcher"])),
+        (90, "Loading Editor engine...", lambda: _import_canonical("ui.main_window", "main_window", ["VideoTranslatorGUI"])),
+        (96, "Starting CapCap...", lambda: None),
+    ]
+    run_startup_splash(app, main_thread_steps=main_thread_steps)
+
+    try:
+        from ui.views.launcher import _load_recent_projects, show_launcher, LauncherWindow
+    except ImportError:
+        from views.launcher import _load_recent_projects, show_launcher, LauncherWindow
+
+    run_first_run_welcome_if_needed(has_recent_projects=bool(_load_recent_projects()))
 
     video_path = show_launcher(None)
     if not video_path:

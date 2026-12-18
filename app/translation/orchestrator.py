@@ -23,6 +23,7 @@ from .errors import TranslationConfigError, TranslationValidationError, translat
 from .models import TranslationResult
 from .prompt_loader import render_prompt
 from .prompt_context import active_translation_preset
+from .sample_translations import is_onboarding_sample_project, resolve_sample_translations
 from .providers import (
     BingWebTranslatorProvider,
     BrowserBridgePolisherProvider,
@@ -88,6 +89,40 @@ class TranslationOrchestrator:
             normalized_src = self._normalize_source_language(src_lang)
             warnings = []
             optimize_subtitles = False
+
+            if is_onboarding_sample_project(project_root):
+                sample_lines = resolve_sample_translations(source_texts, target_lang)
+                if sample_lines is not None and validate_texts(sample_lines, len(segments)):
+                    if status_callback:
+                        try:
+                            status_callback("Sample Translation (Built-in)", "")
+                        except Exception:
+                            pass
+                    translated_segments = clone_with_texts(
+                        segments, sample_lines, provider="sample_bundle", polished=True
+                    )
+                    if batch_callback:
+                        try:
+                            batch_callback(0, translated_segments)
+                        except Exception:
+                            pass
+                    return TranslationResult(
+                        success=True,
+                        segments=translated_segments,
+                        warnings=[],
+                        stage="sample_bundle",
+                        primary_provider="sample_bundle",
+                    )
+                if not override_provider or str(override_provider).strip().lower() in (
+                    "browser_ai",
+                    "gemini_web",
+                    "chatgpt_web",
+                    "google_ai_studio",
+                    "openai",
+                    "ollama",
+                ):
+                    override_provider = "google"
+                    enable_polish = False
 
             if override_provider == "google":
                 enable_polish = False
@@ -295,7 +330,7 @@ class TranslationOrchestrator:
             selected_provider = str(os.getenv("OPENAI_PROVIDER") or "google").strip().lower()
 
             # If Bing Translator is explicitly chosen
-            if selected_provider == "bing":
+            if selected_provider == "bing" and override_provider != "google":
                 return self._run_bing_translate(
                     segments=segments,
                     source_texts=source_texts,
