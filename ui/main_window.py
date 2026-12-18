@@ -54,6 +54,12 @@ from helpers import (
     validate_srt_text,
 )
 from video_processor import srt_to_ass
+from app.layers.logo_motion import (
+    evaluate_logo_motion,
+    get_layer_logo_motion,
+    is_logo_motion_active,
+    set_layer_logo_motion,
+)
 from audio_mixer import ffprobe_wav_duration
 from utils.display_utils import (
     apply_application_dark_theme,
@@ -7886,6 +7892,26 @@ class VideoTranslatorGUI(QMainWindow):
             "pixelate_size": int(getattr(layer, "pixelate_size", 12)),
         }
 
+    def _update_animated_logo_preview(self, time_seconds=None) -> None:
+        entries = getattr(self, "_animated_logo_entries", None)
+        if not entries:
+            return
+        if not bool(getattr(self, "_logo_track_preview_visible", True)):
+            return
+        video_view = getattr(self, "video_view", None)
+        update_fn = getattr(video_view, "update_logo_positions", None)
+        if not callable(update_fn):
+            return
+        t_sec = float(time_seconds) if time_seconds is not None else VideoTranslatorGUI._preview_layer_time(self)
+        rects = []
+        for entry in entries:
+            x, y = evaluate_logo_motion(
+                entry["x"], entry["y"], entry["width"], entry["height"],
+                t_sec, entry["start"], entry["motion"],
+            )
+            rects.append((x, y, entry["width"], entry["height"]))
+        update_fn(rects)
+
     def refresh_timed_layer_preview(self, position_ms=None) -> None:
         """Show only overlay layers whose timeline interval contains the playhead."""
         if not hasattr(self, "timeline") or not self.timeline._timeline:
@@ -7909,6 +7935,7 @@ class VideoTranslatorGUI(QMainWindow):
             and interval_cache.get("overlay_order") == overlay_order
             and interval_cache["stable_start"] <= time_seconds < interval_cache["stable_end"]
         ):
+            self._update_animated_logo_preview(time_seconds)
             return
         tracked = []
         stable_start = 0.0
@@ -7952,6 +7979,7 @@ class VideoTranslatorGUI(QMainWindow):
             "stable_end": stable_end,
         }
         if signature == prev_sig:
+            self._update_animated_logo_preview(time_seconds)
             self._timed_layer_preview_interval = interval_entry
             return
         self._timed_layer_preview_signature = signature
@@ -7968,6 +7996,7 @@ class VideoTranslatorGUI(QMainWindow):
         if not has_logo_layer:
             if hasattr(self.video_view, 'clear_logo'):
                 self.video_view.clear_logo()
+            self._animated_logo_entries = []
             self._logo_overlay_track = None
             self._logo_overlay_layer = None
         if not any(track.name == "M1" for track in self.timeline._timeline.tracks):
@@ -7989,6 +8018,7 @@ class VideoTranslatorGUI(QMainWindow):
                 if not bool(getattr(self, "_logo_track_preview_visible", True)):
                     if hasattr(self.video_view, "clear_logo"):
                         self.video_view.clear_logo()
+                    self._animated_logo_entries = []
                     continue
                 active = [l for l in track.layers if self._layer_is_active_at_preview_time(l, time_seconds)]
                 if active:
@@ -8001,6 +8031,7 @@ class VideoTranslatorGUI(QMainWindow):
                     self._show_logo_overlay(track, target, editable=is_selected_logo, active_layers=active)
                 elif hasattr(self.video_view, "clear_logo"):
                     self.video_view.clear_logo()
+                    self._animated_logo_entries = []
             elif str(getattr(track, "name", "")) == "M1":
                 active_layers = [l for l in track.layers if self._layer_is_active_at_preview_time(l, time_seconds)]
                 # Keep the selected region in the editor overlay, but remove
@@ -8299,7 +8330,10 @@ class VideoTranslatorGUI(QMainWindow):
         self.video_view.logoMoved.connect(_moved_handler)
         self.video_view.logoDeleted.connect(_deleted_handler)
 
+        time_seconds = VideoTranslatorGUI._preview_layer_time(self)
         logos = []
+        animated_entries = []
+        has_any_motion = False
         active_index = 0
         if active_layers is None:
             active_layers = [item for item in track.layers if self._layer_is_active_at_preview_time(item)]
@@ -8314,18 +8348,34 @@ class VideoTranslatorGUI(QMainWindow):
                 logo_rotation = float(getattr(candidate_transform, "rotation", 0.0) or 0.0)
             else:
                 logo_x, logo_y, logo_w, logo_h, logo_rotation = 0.1, 0.1, 0.2, 0.2, 0.0
+            layer_start = max(0.0, float(getattr(candidate, "start", 0.0) or 0.0))
+            motion = get_layer_logo_motion(candidate)
+            if is_logo_motion_active(motion):
+                has_any_motion = True
+            eval_x, eval_y = evaluate_logo_motion(
+                logo_x, logo_y, logo_w, logo_h, time_seconds, layer_start, motion,
+            )
             logos.append({
-                "source": source, "x": logo_x, "y": logo_y,
+                "source": source, "x": eval_x, "y": eval_y,
                 "width": logo_w, "height": logo_h,
                 "opacity": float(getattr(candidate, "opacity", 1.0) or 1.0),
                 "rotation": logo_rotation,
             })
+            animated_entries.append({
+                "layer": candidate,
+                "x": logo_x, "y": logo_y,
+                "width": logo_w, "height": logo_h,
+                "start": layer_start,
+                "motion": motion,
+            })
             if candidate is layer:
                 active_index = len(logos) - 1
         if not logos:
+            self._animated_logo_entries = []
             if hasattr(self.video_view, "clear_logo"):
                 self.video_view.clear_logo()
             return
+        self._animated_logo_entries = animated_entries if has_any_motion else []
         self.video_view.set_logos(
             logos,
             active_index=active_index,
@@ -8377,6 +8427,7 @@ class VideoTranslatorGUI(QMainWindow):
             self._show_logo_overlay(remaining_track, remaining_layer)
         elif hasattr(self, "video_view") and hasattr(self.video_view, "clear_logo"):
             self.video_view.clear_logo()
+            self._animated_logo_entries = []
         try:
             self.persist_current_timeline_project_data()
         except Exception:
@@ -8390,15 +8441,23 @@ class VideoTranslatorGUI(QMainWindow):
             return
         try:
             from app.layers.transform import Transform
+            rotation = float(getattr(getattr(layer, "transform", None), "rotation", 0.0) or 0.0)
             transform = Transform(
                 x=float(x) * 100.0,
                 y=float(y) * 100.0,
                 scale_x=float(w) / 0.2 if 0.2 > 0 else 1.0,
                 scale_y=float(h) / 0.2 if 0.2 > 0 else 1.0,
+                rotation=rotation,
             )
             layer.transform = transform
         except Exception:
             pass
+        for entry in getattr(self, "_animated_logo_entries", []) or []:
+            if entry.get("layer") is layer:
+                entry["x"] = float(x)
+                entry["y"] = float(y)
+                entry["width"] = float(w)
+                entry["height"] = float(h)
         # Coalesce the disk write while the overlay emits drag events.
         self.schedule_timeline_project_persist()
 
@@ -9286,6 +9345,22 @@ class VideoTranslatorGUI(QMainWindow):
             self.logo_inspector_rotation_slider.blockSignals(False)
         if hasattr(self, "logo_inspector_rotation_value_label"):
             self.logo_inspector_rotation_value_label.setText(f"{int(round(rotation))}°")
+        motion = get_layer_logo_motion(layer)
+        mode = motion["mode"]
+        speed_pct = max(5, min(100, int(round(motion["speed"] * 100.0))))
+        if hasattr(self, "logo_inspector_motion_combo"):
+            self.logo_inspector_motion_combo.blockSignals(True)
+            mode_index = self.logo_inspector_motion_combo.findData(mode)
+            if mode_index >= 0:
+                self.logo_inspector_motion_combo.setCurrentIndex(mode_index)
+            self.logo_inspector_motion_combo.blockSignals(False)
+        if hasattr(self, "logo_inspector_motion_speed_slider"):
+            self.logo_inspector_motion_speed_slider.blockSignals(True)
+            self.logo_inspector_motion_speed_slider.setValue(speed_pct)
+            self.logo_inspector_motion_speed_slider.setEnabled(mode != "none")
+            self.logo_inspector_motion_speed_slider.blockSignals(False)
+        if hasattr(self, "logo_inspector_motion_speed_value_label"):
+            self.logo_inspector_motion_speed_value_label.setText(f"{speed_pct}%")
         if hasattr(self, "logo_inspector_summary_label"):
             tname = getattr(track, "name", "L1 Logo")
             lname = getattr(layer, "name", "Logo")
@@ -9388,14 +9463,48 @@ class VideoTranslatorGUI(QMainWindow):
             if hasattr(self, "video_view") and hasattr(self.video_view, "set_logo_rotation"):
                 self.video_view.set_logo_rotation(rotation)
 
+        def _on_motion_changed(index, l=None):
+            if l is None:
+                l = getattr(self, "_logo_overlay_layer", None)
+            if l is None:
+                return
+            mode = str(self.logo_inspector_motion_combo.currentData() or "none")
+            set_layer_logo_motion(l, mode)
+            if hasattr(self, "logo_inspector_motion_speed_slider"):
+                self.logo_inspector_motion_speed_slider.setEnabled(mode != "none")
+            self._timed_layer_preview_signature = None
+            self.refresh_timed_layer_preview()
+            self.schedule_timeline_project_persist()
+
+        def _on_motion_speed_changed(value, l=None):
+            if l is None:
+                l = getattr(self, "_logo_overlay_layer", None)
+            if l is None:
+                return
+            speed_pct = int(value)
+            speed = max(0.02, min(2.0, float(speed_pct) / 100.0))
+            mode = get_layer_logo_motion(l)["mode"]
+            set_layer_logo_motion(l, mode, speed=speed)
+            if hasattr(self, "logo_inspector_motion_speed_value_label"):
+                self.logo_inspector_motion_speed_value_label.setText(f"{speed_pct}%")
+            self._timed_layer_preview_signature = None
+            self.refresh_timed_layer_preview()
+            self.schedule_timeline_project_persist()
+
         # Store handlers so we can disconnect on re-wire.
         self._logo_opacity_handler = _on_opacity_changed
         self._logo_rotation_handler = _on_rotation_changed
+        self._logo_motion_handler = _on_motion_changed
+        self._logo_motion_speed_handler = _on_motion_speed_changed
 
         if hasattr(self, "logo_inspector_opacity_slider"):
             self.logo_inspector_opacity_slider.valueChanged.connect(_on_opacity_changed)
         if hasattr(self, "logo_inspector_rotation_slider"):
             self.logo_inspector_rotation_slider.valueChanged.connect(_on_rotation_changed)
+        if hasattr(self, "logo_inspector_motion_combo"):
+            self.logo_inspector_motion_combo.currentIndexChanged.connect(_on_motion_changed)
+        if hasattr(self, "logo_inspector_motion_speed_slider"):
+            self.logo_inspector_motion_speed_slider.valueChanged.connect(_on_motion_speed_changed)
 
     def _select_video_layer_for_inspector(self):
         timeline = getattr(self, "timeline", None)

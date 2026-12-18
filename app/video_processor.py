@@ -9,6 +9,7 @@ import tempfile
 from collections import deque
 from functools import lru_cache
 
+from app.layers.logo_motion import build_ffmpeg_logo_overlay_xy
 from audio_output import audio_encoding_args
 from runtime_paths import asset_path, bin_path, temp_path
 from video_filter_chain import (
@@ -2172,7 +2173,17 @@ def _append_logo_image_parts(filter_parts, current_label, logo_layers, video_w, 
         # Overlay logo on video
         next_label = f"with_logo{i}"
         timing = f":enable='between(t,{start:.3f},{end:.3f})'" if end > start else ""
-        filter_parts.append(f"[{current_label}][{logo_label}]overlay={logo_x}:{logo_y}{timing}[{next_label}]")
+        overlay_xy = build_ffmpeg_logo_overlay_xy(
+            logo_x=logo_x,
+            logo_y=logo_y,
+            logo_w=max(1, logo_w),
+            logo_h=max(1, logo_h),
+            video_w=int(video_w),
+            video_h=int(video_h),
+            start_seconds=start,
+            motion=logo.get("motion"),
+        )
+        filter_parts.append(f"[{current_label}][{logo_label}]overlay={overlay_xy}{timing}[{next_label}]")
         current_label = next_label
         logo_input_idx += 1
     return current_label

@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 from widgets.spin_boxes import ReliableDoubleSpinBox
 
+from app.layers.logo_motion import LOGO_MOTION_MODES
 from runtime_paths import asset_path
 from widgets import MpvVideoView, VideoView
 from utils.icon_utils import load_icon
@@ -2411,6 +2412,40 @@ def build_preview_panel(gui):
         "Rotate the logo in degrees (-180 to 180)."
     )
     logo_layout.addWidget(gui.logo_inspector_rotation_slider)
+
+    # --- Motion ---
+    motion_label = QLabel("Motion")
+    motion_label.setObjectName("sectionTitle")
+    logo_layout.addWidget(motion_label)
+
+    gui.logo_inspector_motion_combo = QComboBox()
+    for mode_key, mode_label in LOGO_MOTION_MODES:
+        gui.logo_inspector_motion_combo.addItem(t(mode_label), mode_key)
+    gui.logo_inspector_motion_combo.setToolTip(
+        "Choose a continuous watermark motion direction for the logo."
+    )
+    logo_layout.addWidget(gui.logo_inspector_motion_combo)
+
+    # --- Motion speed ---
+    motion_speed_header = QHBoxLayout()
+    motion_speed_label = QLabel("Motion speed")
+    motion_speed_label.setObjectName("sectionTitle")
+    motion_speed_header.addWidget(motion_speed_label)
+    motion_speed_header.addStretch(1)
+    gui.logo_inspector_motion_speed_value_label = QLabel("15%")
+    gui.logo_inspector_motion_speed_value_label.setMinimumWidth(44)
+    gui.logo_inspector_motion_speed_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    motion_speed_header.addWidget(gui.logo_inspector_motion_speed_value_label)
+    logo_layout.addLayout(motion_speed_header)
+
+    gui.logo_inspector_motion_speed_slider = QSlider(Qt.Horizontal)
+    gui.logo_inspector_motion_speed_slider.setRange(5, 100)
+    gui.logo_inspector_motion_speed_slider.setValue(15)
+    gui.logo_inspector_motion_speed_slider.setEnabled(False)
+    gui.logo_inspector_motion_speed_slider.setToolTip(
+        "Movement speed across the video frame (% of frame per second)."
+    )
+    logo_layout.addWidget(gui.logo_inspector_motion_speed_slider)
 
     gui.logo_inspector_tip_label = QLabel(
         "Tip: drag the logo on the video preview to reposition it; "

@@ -2598,6 +2598,16 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Import external translated SRT subtitles into this project.": "Nhập file phụ đề SRT đã dịch từ bên ngoài vào dự án này.",
     "Automatically freeze video frames on all cues where dubbed voice exceeds clip duration.": "Tự động đóng băng khung hình ở tất cả câu có giọng lồng tiếng dài hơn clip.",
     "Revert all freeze frames and restore video and subtitles to original timing.": "Hoàn tác toàn bộ freeze frame và khôi phục video cùng phụ đề về thời gian gốc.",
+    "Motion": "Chuyển động",
+    "Motion speed": "Tốc độ di chuyển",
+    "Left → Right": "Trái → Phải",
+    "Right → Left": "Phải → Trái",
+    "Top → Bottom": "Trên → Dưới",
+    "Bottom → Top": "Dưới → Trên",
+    "Diagonal ↘": "Chéo ↘",
+    "Bounce (DVD)": "Nảy khung (DVD)",
+    "Choose a continuous watermark motion direction for the logo.": "Chọn hướng di chuyển liên tục cho logo kiểu watermark.",
+    "Movement speed across the video frame (% of frame per second).": "Tốc độ di chuyển trên khung hình video (% khung hình mỗi giây).",
 }
 
 

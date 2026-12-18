@@ -1728,6 +1728,29 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
             return QRectF(0.0, 0.0, 0.0, 0.0)
         return QRectF(self._regions[self._active_index])
 
+    def set_logo_positions(self, rects):
+        if not rects or len(rects) != len(self._regions):
+            return False
+        changed = False
+        for i, (x, y, w, h) in enumerate(rects):
+            nx = float(x)
+            ny = float(y)
+            nw = max(0.01, float(w))
+            nh = max(0.01, float(h))
+            old = self._regions[i]
+            if (
+                abs(old.x() - nx) > 1e-5
+                or abs(old.y() - ny) > 1e-5
+                or abs(old.width() - nw) > 1e-5
+                or abs(old.height() - nh) > 1e-5
+            ):
+                self._regions[i] = QRectF(nx, ny, nw, nh)
+                changed = True
+        if changed:
+            self.update()
+            return True
+        return False
+
     def add_logo(self, x=0.1, y=0.1, w=0.2, h=0.2):
         self._regions = [QRectF(x, y, w, h)]
         self._active_index = 0
@@ -3362,6 +3385,11 @@ class MpvVideoView(QWidget):
         if hasattr(self, "logo_overlay") and self.logo_overlay is not None:
             self.logo_overlay.set_logo_rect(x, y, w, h)
             self.logo_overlay.sync_to_view()
+
+    def update_logo_positions(self, rects) -> bool:
+        if getattr(self, "logo_overlay", None) is not None and hasattr(self.logo_overlay, "set_logo_positions"):
+            return bool(self.logo_overlay.set_logo_positions(rects))
+        return False
 
     def set_logo_opacity(self, opacity: float):
         if hasattr(self, "logo_overlay") and self.logo_overlay is not None:

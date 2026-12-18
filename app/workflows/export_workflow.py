@@ -3,6 +3,7 @@ import re
 import sys
 import time
 
+from app.layers.logo_motion import normalize_logo_motion
 from services import EngineRuntime, ProjectService
 
 
@@ -337,6 +338,7 @@ class ExportWorkflow:
                                     "rotation": float(transform.get("rotation", 0.0)),
                                     "start": max(0.0, float(layer.get("start", 0.0))),
                                     "end": max(0.0, float(layer.get("end", 0.0))),
+                                    "motion": normalize_logo_motion((layer.get("metadata") or {}).get("motion")),
                                 })
                                 print(f"[Export] Added logo layer: source={source}, x={x}, y={y}, w={w}, h={h}")
             
