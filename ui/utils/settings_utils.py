@@ -164,6 +164,9 @@ def save_user_settings(gui):
     s.setValue("browser_ai_platform", os.getenv("CAPCAP_BROWSER_AI_PLATFORM", "gemini"))
     s.setValue("browser_ai_temp_chat", os.getenv("CAPCAP_BROWSER_AI_TEMP_CHAT", "1"))
     s.setValue("browser_ai_workers", os.getenv("CAPCAP_BROWSER_AI_WORKERS", "1"))
+    s.setValue("browser_ai_gemini_account", os.getenv("CAPCAP_BROWSER_AI_GEMINI_ACCOUNT", "0"))
+    s.setValue("browser_ai_gemini_model", os.getenv("CAPCAP_BROWSER_AI_GEMINI_MODEL", ""))
+    s.setValue("browser_ai_chatgpt_model", os.getenv("CAPCAP_BROWSER_AI_CHATGPT_MODEL", ""))
 
 
 def load_user_settings(gui):
@@ -231,6 +234,9 @@ def load_user_settings(gui):
         ("CAPCAP_BROWSER_AI_PLATFORM", "browser_ai_platform", "gemini"),
         ("CAPCAP_BROWSER_AI_TEMP_CHAT", "browser_ai_temp_chat", "1"),
         ("CAPCAP_BROWSER_AI_WORKERS", "browser_ai_workers", "1"),
+        ("CAPCAP_BROWSER_AI_GEMINI_ACCOUNT", "browser_ai_gemini_account", "0"),
+        ("CAPCAP_BROWSER_AI_GEMINI_MODEL", "browser_ai_gemini_model", ""),
+        ("CAPCAP_BROWSER_AI_CHATGPT_MODEL", "browser_ai_chatgpt_model", ""),
     ):
         v = str(os.getenv(env_k) or s.value(s_k, def_v) or def_v).strip()
         os.environ[env_k] = v

@@ -294,6 +294,13 @@ class BrowserBridgeServer(http.server.ThreadingHTTPServer):
                 state["platform"] = default_plat
                 state["platform_label"] = default_label
                 state["temporary_chat"] = temp_chat
+                state["gemini_account_index"] = normalize_gemini_account_index(
+                    os.getenv("CAPCAP_BROWSER_AI_GEMINI_ACCOUNT", "0")
+                )
+                if default_plat == "chatgpt":
+                    state["browser_model"] = str(os.getenv("CAPCAP_BROWSER_AI_CHATGPT_MODEL", "")).strip()
+                else:
+                    state["browser_model"] = str(os.getenv("CAPCAP_BROWSER_AI_GEMINI_MODEL", "")).strip()
 
             state["status_text"] = state.get("status_message", "")
             state["translated_subs"] = state.get("completed_cues", 0)
@@ -682,16 +689,79 @@ def _allow_browser_foreground_focus() -> None:
         pass
 
 
-def request_open_web_tab(platform: str = "gemini", temporary_chat: bool = True) -> dict:
+def normalize_gemini_account_index(value) -> str:
+    """Normalize a Gemini Google account index into the range "0".."9"."""
+    if value is None:
+        return "0"
+    try:
+        text = str(value).strip()
+        if not text:
+            return "0"
+        index = int(text)
+    except (TypeError, ValueError):
+        return "0"
+    if index < 0:
+        return "0"
+    return str(min(9, max(0, index)))
+
+
+def build_browser_ai_url(
+    platform: str = "gemini",
+    *,
+    temporary_chat: bool = True,
+    account_index: str | int | None = None,
+    model: str | None = None,
+) -> str:
+    """Build the target web AI URL for the platform, account and model selection."""
+    plat_str = (platform or "gemini").strip().lower()
+    platform_norm = "chatgpt" if ("chatgpt" in plat_str or "gpt" in plat_str) else "gemini"
+
+    if platform_norm == "chatgpt":
+        clean_model = str(model or "").strip()
+        params = []
+        if temporary_chat:
+            params.append("temporary-chat=true")
+        if clean_model:
+            params.append("model=" + urllib.parse.quote(clean_model, safe=""))
+        if not params:
+            return "https://chatgpt.com/"
+        return "https://chatgpt.com/?" + "&".join(params)
+
+    acct = normalize_gemini_account_index(account_index)
+    if acct == "0":
+        return "https://gemini.google.com/app"
+    return f"https://gemini.google.com/u/{acct}/app"
+
+
+def request_open_web_tab(
+    platform: str = "gemini",
+    temporary_chat: bool = True,
+    account_index: str | int | None = None,
+    model: str | None = None,
+) -> dict:
     """Request the browser to open the target AI web chat tab."""
     server = ensure_bridge_server_running()
     plat_str = (platform or "gemini").strip().lower()
     platform_norm = "chatgpt" if ("chatgpt" in plat_str or "gpt" in plat_str) else "gemini"
 
     if platform_norm == "chatgpt":
-        url = "https://chatgpt.com/?temporary-chat=true" if temporary_chat else "https://chatgpt.com/"
+        if model is None:
+            model = os.getenv("CAPCAP_BROWSER_AI_CHATGPT_MODEL", "")
+        account_norm = "0"
     else:
-        url = "https://gemini.google.com/app"
+        if account_index is None:
+            account_index = os.getenv("CAPCAP_BROWSER_AI_GEMINI_ACCOUNT", "0")
+        if model is None:
+            model = os.getenv("CAPCAP_BROWSER_AI_GEMINI_MODEL", "")
+        account_norm = normalize_gemini_account_index(account_index)
+
+    clean_model = str(model or "").strip()
+    url = build_browser_ai_url(
+        platform_norm,
+        temporary_chat=bool(temporary_chat),
+        account_index=account_norm,
+        model=clean_model,
+    )
 
     if server.extension_connected:
         _allow_browser_foreground_focus()
@@ -699,12 +769,172 @@ def request_open_web_tab(platform: str = "gemini", temporary_chat: bool = True) 
             "type": "open_tab",
             "platform": platform_norm,
             "temporary_chat": bool(temporary_chat),
+            "account_index": account_norm,
+            "model": clean_model,
             "url": url,
         })
         return {"ok": True, "via": "extension", "url": url}
     else:
         webbrowser.open(url)
         return {"ok": True, "via": "webbrowser", "url": url}
+
+
+def request_detect_web_models(
+    platform: str = "gemini",
+    *,
+    temporary_chat: bool = True,
+    account_index: str | int | None = None,
+    timeout: float = 25.0,
+) -> dict:
+    """Ask the connected browser extension to scan available models for a platform."""
+    server = ensure_bridge_server_running()
+    if not server.extension_connected:
+        return {"ok": False, "models": [], "error": "Browser AI Extension is not connected."}
+
+    plat_str = (platform or "gemini").strip().lower()
+    platform_norm = "chatgpt" if ("chatgpt" in plat_str or "gpt" in plat_str) else "gemini"
+    if platform_norm == "chatgpt":
+        account_norm = "0"
+    else:
+        if account_index is None:
+            account_index = os.getenv("CAPCAP_BROWSER_AI_GEMINI_ACCOUNT", "0")
+        account_norm = normalize_gemini_account_index(account_index)
+
+    url = build_browser_ai_url(
+        platform_norm,
+        temporary_chat=bool(temporary_chat),
+        account_index=account_norm,
+        model="",
+    )
+    _allow_browser_foreground_focus()
+    try:
+        task_id, event = server.enqueue_task(
+            task_type="list_models",
+            payload={
+                "platform": platform_norm,
+                "temporary_chat": bool(temporary_chat),
+                "account_index": account_norm,
+                "url": url,
+            },
+            timeout=float(timeout),
+        )
+    except Exception as exc:
+        return {"ok": False, "models": [], "error": str(exc)}
+
+    if not event.wait(timeout=timeout):
+        try:
+            server.cancel_task(task_id)
+        except Exception:
+            pass
+        return {"ok": False, "models": [], "error": "Timed out waiting for browser models."}
+
+    result = server.get_task_result(task_id) or {}
+    if not result.get("success", False):
+        return {"ok": False, "models": [], "error": result.get("error") or "Unknown error"}
+
+    raw_text = result.get("text") or ""
+    if isinstance(raw_text, (dict, list)):
+        parsed = raw_text
+    else:
+        try:
+            parsed = json.loads(str(raw_text).strip())
+        except (TypeError, ValueError):
+            return {"ok": False, "models": [], "error": "Invalid model list response from browser."}
+
+    if isinstance(parsed, list):
+        raw_models = parsed
+        active_model = ""
+        account_email = ""
+    elif isinstance(parsed, dict):
+        raw_models = parsed.get("models") if isinstance(parsed.get("models"), list) else []
+        active_model = parsed.get("active_model") or ""
+        account_email = parsed.get("account_email") or ""
+    else:
+        return {"ok": False, "models": [], "error": "Invalid model list response from browser."}
+
+    models = []
+    seen = set()
+    for item in raw_models:
+        if isinstance(item, dict):
+            model_id = str(item.get("id") or "").strip()
+            label = str(item.get("label") or "").strip()
+        elif isinstance(item, str):
+            model_id = item.strip()
+            label = ""
+        else:
+            continue
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        models.append({"id": model_id, "label": label or model_id})
+
+    return {
+        "ok": True,
+        "models": models,
+        "active_model": str(active_model or "").strip(),
+        "account_email": str(account_email or "").strip(),
+    }
+
+
+def request_detect_gemini_accounts(*, max_accounts: int = 8, timeout: float = 20.0) -> dict:
+    """Ask the connected browser extension to scan signed-in Gemini Google accounts."""
+    server = ensure_bridge_server_running()
+    if not server.extension_connected:
+        return {"ok": False, "accounts": [], "error": "Browser AI Extension is not connected."}
+
+    try:
+        max_accounts_norm = max(1, min(10, int(max_accounts)))
+    except (TypeError, ValueError):
+        max_accounts_norm = 8
+
+    try:
+        task_id, event = server.enqueue_task(
+            task_type="list_accounts",
+            payload={"platform": "gemini", "max_accounts": max_accounts_norm},
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return {"ok": False, "accounts": [], "error": str(exc)}
+
+    if not event.wait(timeout=timeout):
+        try:
+            server.cancel_task(task_id)
+        except Exception:
+            pass
+        return {"ok": False, "accounts": [], "error": "Timed out waiting for Google accounts."}
+
+    result = server.get_task_result(task_id) or {}
+    if not result.get("success", False):
+        return {"ok": False, "accounts": [], "error": result.get("error") or "Unknown error"}
+
+    raw_text = result.get("text") or ""
+    if isinstance(raw_text, (dict, list)):
+        parsed = raw_text
+    else:
+        try:
+            parsed = json.loads(str(raw_text).strip())
+        except (TypeError, ValueError):
+            return {"ok": False, "accounts": [], "error": "Invalid account list response from browser."}
+
+    if isinstance(parsed, list):
+        raw_accounts = parsed
+    elif isinstance(parsed, dict):
+        raw_accounts = parsed.get("accounts") if isinstance(parsed.get("accounts"), list) else []
+    else:
+        return {"ok": False, "accounts": [], "error": "Invalid account list response from browser."}
+
+    by_index = {}
+    for item in raw_accounts:
+        if not isinstance(item, dict):
+            continue
+        index = normalize_gemini_account_index(item.get("index"))
+        if index in by_index:
+            continue
+        email = str(item.get("email") or "").strip()
+        by_index[index] = {"index": index, "email": email}
+
+    accounts = sorted(by_index.values(), key=lambda entry: int(entry["index"]))
+    return {"ok": True, "accounts": accounts}
 
 
 class BrowserBridgePolisherProvider:
@@ -720,6 +950,8 @@ class BrowserBridgePolisherProvider:
         provider_id: str = "browser_ai",
         platform: str | None = None,
         temporary_chat: bool | None = None,
+        account_index: str | int | None = None,
+        model: str | None = None,
         bridge_server: BrowserBridgeServer | RemoteBridgeClient | None = None,
     ):
         if platform is None:
@@ -731,11 +963,30 @@ class BrowserBridgePolisherProvider:
         else:
             temporary_chat = bool(temporary_chat)
 
+        if platform_norm == "chatgpt":
+            if model is None:
+                model = os.getenv("CAPCAP_BROWSER_AI_CHATGPT_MODEL", "")
+            account_norm = "0"
+        else:
+            if account_index is None:
+                account_index = os.getenv("CAPCAP_BROWSER_AI_GEMINI_ACCOUNT", "0")
+            if model is None:
+                model = os.getenv("CAPCAP_BROWSER_AI_GEMINI_MODEL", "")
+            account_norm = normalize_gemini_account_index(account_index)
+
         self.provider_id = provider_id
         self.platform = platform_norm
         self.temporary_chat = temporary_chat
+        self.account_index = account_norm
+        self.browser_model = str(model or "").strip()
         self.display_name = "ChatGPT Web" if self.platform == "chatgpt" else "Gemini Web"
-        self.model_name = f"{self.display_name} ({'Temp Chat' if self.temporary_chat else 'Standard'})"
+        if self.browser_model:
+            self.model_name = (
+                f"{self.display_name} [{self.browser_model}] "
+                f"({'Temp Chat' if self.temporary_chat else 'Standard'})"
+            )
+        else:
+            self.model_name = f"{self.display_name} ({'Temp Chat' if self.temporary_chat else 'Standard'})"
         self._session_id = f"sess-{uuid.uuid4().hex}"
         self.parallel_batches = False
         self._pending_lock = threading.RLock()
@@ -765,12 +1016,14 @@ class BrowserBridgePolisherProvider:
             server.enqueue_fire_and_forget_task({
                 "type": "cleanup_session", "platform": self.platform,
                 "session_id": session_id, "close_owned": True,
+                "account_index": self.account_index, "model": self.browser_model,
             })
         if self.temporary_chat:
             server.enqueue_fire_and_forget_task({
                 "type": "cleanup_session",
                 "platform": self.platform,
                 "session_id": self._session_id,
+                "account_index": self.account_index, "model": self.browser_model,
             })
             self._session_id = f"sess-{int(time.time() * 1000)}-{os.getpid()}"
         server.update_sync_state(
@@ -960,6 +1213,8 @@ class BrowserBridgePolisherProvider:
                 payload={
                     "platform": self.platform,
                     "temporary_chat": self.temporary_chat,
+                    "account_index": self.account_index,
+                    "model": self.browser_model,
                     "session_id": session_id,
                     "isolated": isolated,
                     "keep_open": isolated,
@@ -1061,6 +1316,7 @@ class BrowserBridgePolisherProvider:
             server.enqueue_fire_and_forget_task({
                 "type": "cleanup_session", "platform": self.platform,
                 "session_id": self._session_id, "close_owned": True,
+                "account_index": self.account_index, "model": self.browser_model,
             })
 
     def generate_text(

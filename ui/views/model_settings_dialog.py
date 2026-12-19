@@ -97,9 +97,38 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 padding: 8px 10px;
                 min-height: 18px;
             }
-            QComboBox::drop-down {
+            QComboBox:editable {
+                padding-right: 30px;
+            }
+            QComboBox QLineEdit {
+                background: transparent;
                 border: none;
+                padding: 0px;
+                margin: 0px;
+                min-height: 0px;
+            }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
                 width: 28px;
+                border: none;
+                border-left: 1px solid #243955;
+                border-top-right-radius: 10px;
+                border-bottom-right-radius: 10px;
+                background-color: transparent;
+            }
+            QComboBox::drop-down:hover {
+                background-color: #1c2e47;
+            }
+            QComboBox::down-arrow {
+                width: 0px;
+                height: 0px;
+                border-left: 5px solid transparent;
+                border-right: 5px solid transparent;
+                border-top: 6px solid #9fb3ca;
+            }
+            QComboBox::down-arrow:hover {
+                border-top-color: #f8fbff;
             }
             QComboBox QAbstractItemView {
                 background-color: #132033;
@@ -894,12 +923,27 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         new_browser_platform = str(translation_fields.browser_platform.currentData() or "gemini").strip().lower()
         new_browser_temp_chat = "1" if translation_fields.browser_temp_chat.isChecked() else "0"
         new_browser_workers = translation_fields.browser_workers.currentData() or "1"
+        new_browser_gemini_account = str(
+            translation_fields.browser_gemini_account.currentData() or "0"
+        ).strip()
+        new_browser_gemini_model = str(
+            translation_fields.browser_models.get("gemini", "") or ""
+        ).strip()
+        new_browser_chatgpt_model = str(
+            translation_fields.browser_models.get("chatgpt", "") or ""
+        ).strip()
         gui.settings.setValue("browser_ai_platform", new_browser_platform)
         gui.settings.setValue("browser_ai_temp_chat", new_browser_temp_chat)
         gui.settings.setValue("browser_ai_workers", new_browser_workers)
+        gui.settings.setValue("browser_ai_gemini_account", new_browser_gemini_account)
+        gui.settings.setValue("browser_ai_gemini_model", new_browser_gemini_model)
+        gui.settings.setValue("browser_ai_chatgpt_model", new_browser_chatgpt_model)
         os.environ["CAPCAP_BROWSER_AI_PLATFORM"] = new_browser_platform
         os.environ["CAPCAP_BROWSER_AI_TEMP_CHAT"] = new_browser_temp_chat
         os.environ["CAPCAP_BROWSER_AI_WORKERS"] = new_browser_workers
+        os.environ["CAPCAP_BROWSER_AI_GEMINI_ACCOUNT"] = new_browser_gemini_account
+        os.environ["CAPCAP_BROWSER_AI_GEMINI_MODEL"] = new_browser_gemini_model
+        os.environ["CAPCAP_BROWSER_AI_CHATGPT_MODEL"] = new_browser_chatgpt_model
         gui.settings.setValue("translation_provider", new_provider)
         gui.settings.setValue("translation_preset_id", new_preset)
         os.environ["OPENAI_PROVIDER"] = new_provider
@@ -917,6 +961,9 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 "CAPCAP_BROWSER_AI_PLATFORM": new_browser_platform,
                 "CAPCAP_BROWSER_AI_TEMP_CHAT": new_browser_temp_chat,
                 "CAPCAP_BROWSER_AI_WORKERS": new_browser_workers,
+                "CAPCAP_BROWSER_AI_GEMINI_ACCOUNT": new_browser_gemini_account,
+                "CAPCAP_BROWSER_AI_GEMINI_MODEL": new_browser_gemini_model,
+                "CAPCAP_BROWSER_AI_CHATGPT_MODEL": new_browser_chatgpt_model,
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
         elif new_provider == "google_ai_studio":

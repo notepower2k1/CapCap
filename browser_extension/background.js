@@ -225,19 +225,106 @@ async function sendMessageWithInjection(tabId, message) {
   }
 }
 
+function normalizeAccountIndex(val) {
+  if (val === null || val === undefined) return "0";
+  const text = String(val).trim();
+  if (!text) return "0";
+  if (!/^[+-]?\d+$/.test(text)) return "0";
+  const num = parseInt(text, 10);
+  if (!Number.isFinite(num) || num < 0) return "0";
+  return String(Math.min(9, Math.max(0, num)));
+}
+
+function buildPlatformUrl(platform, { temporaryChat = true, accountIndex = "0", model = "" } = {}) {
+  const platStr = String(platform || "gemini").trim().toLowerCase();
+  const isChatGPT = platStr.includes("chatgpt") || platStr.includes("gpt");
+  if (isChatGPT) {
+    const params = [];
+    if (temporaryChat) params.push("temporary-chat=true");
+    const cleanModel = String(model || "").trim();
+    if (cleanModel) {
+      const encodedModel = encodeURIComponent(cleanModel)
+        .replace(/[!'()*]/g, (ch) => "%" + ch.charCodeAt(0).toString(16).toUpperCase());
+      params.push("model=" + encodedModel);
+    }
+    return params.length ? `https://chatgpt.com/?${params.join("&")}` : "https://chatgpt.com/";
+  }
+  const acct = normalizeAccountIndex(accountIndex);
+  return acct === "0" ? "https://gemini.google.com/app" : `https://gemini.google.com/u/${acct}/app`;
+}
+
+function extractGeminiAccountEmailFromHtml(html) {
+  const text = String(html || "");
+  try {
+    const wizMatch = text.match(
+      /\\?"oPEP7c\\?"\s*:\s*\\?"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\\?"/i
+    );
+    if (wizMatch && wizMatch[1]) return wizMatch[1].trim();
+  } catch (_) {}
+  try {
+    const ariaLabelRegex = /aria-label\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let match;
+    while ((match = ariaLabelRegex.exec(text)) !== null) {
+      const label = match[1] || match[2] || "";
+      const emailMatch = label.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+      if (emailMatch) return emailMatch[0].trim();
+    }
+  } catch (_) {}
+  try {
+    const lower = text.toLowerCase();
+    const ariaIndex = lower.indexOf("aria-label");
+    if (ariaIndex !== -1) {
+      const ariaChunk = text.slice(ariaIndex, ariaIndex + 400);
+      const emailMatch = ariaChunk.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+      if (emailMatch) return emailMatch[0].trim();
+    }
+  } catch (_) {}
+  return "";
+}
+
+function extractGeminiGaiaIdFromHtml(html) {
+  const text = String(html || "");
+  try {
+    const match = text.match(/\\?"S06Grb\\?"\s*:\s*\\?"([^"\\]+)\\?"/i);
+    if (match && match[1]) return match[1].trim();
+  } catch (_) {}
+  return "";
+}
+
+function tabMatchesGeminiAccount(url, accountIndex) {
+  if (!url) return false;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (_) {
+    return false;
+  }
+  if (!parsed.hostname.includes("gemini.google.com")) return false;
+  const acct = normalizeAccountIndex(accountIndex);
+  const path = parsed.pathname || "";
+  if (acct === "0") {
+    return path === "/app" || path.startsWith("/app/") || path.startsWith("/u/0/");
+  }
+  return path.startsWith(`/u/${acct}/`);
+}
+
+function tabMatchesChatGPTModel(url, model) {
+  const clean = String(model || "").trim();
+  if (!clean) return true;
+  try {
+    return new URL(url).searchParams.get("model") === clean;
+  } catch (_) {
+    return false;
+  }
+}
+
 /**
  * Find or create a matching tab for platform
  */
-async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = true, foreground = false, isolated = false, preserveConversation = false) {
+async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = true, foreground = false, isolated = false, preserveConversation = false, accountIndex = "0", model = "") {
   const isChatGPT = platform === "chatgpt";
   const targetDomainPattern = isChatGPT ? ["chatgpt.com", "chat.openai.com"] : ["gemini.google.com"];
-  const chatgptTempUrl = "https://chatgpt.com/?temporary-chat=true";
-  const chatgptNormalUrl = "https://chatgpt.com/";
-  const geminiUrl = "https://gemini.google.com/app";
-
-  const targetUrl = isChatGPT
-    ? (temporaryChat ? chatgptTempUrl : chatgptNormalUrl)
-    : geminiUrl;
+  const targetUrl = buildPlatformUrl(platform, { temporaryChat, accountIndex, model });
 
   // --- Dedicated Window Mode ---
   // (a) If sessionTabs[sessionId] still exists and URL matches platform domain -> reuse it WITHOUT stealing focus
@@ -248,10 +335,18 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
       if (existingTab && existingTab.url) {
         const matches = targetDomainPattern.some((d) => existingTab.url.includes(d));
         if (matches) {
-          // If ChatGPT and requires temporary chat, ensure url has parameter
-          if (!preserveConversation && isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
-            await chrome.tabs.update(existingTab.id, { url: targetUrl });
-            await waitForTabLoad(existingTab.id);
+          if (!isChatGPT) {
+            if (!tabMatchesGeminiAccount(existingTab.url, accountIndex)) {
+              await chrome.tabs.update(existingTab.id, { url: targetUrl });
+              await waitForTabLoad(existingTab.id);
+            }
+          } else if (!preserveConversation) {
+            const needsTempNavigate = temporaryChat && !existingTab.url.includes("temporary-chat=true");
+            const needsModelNavigate = !!model && !tabMatchesChatGPTModel(existingTab.url, model);
+            if (needsTempNavigate || needsModelNavigate) {
+              await chrome.tabs.update(existingTab.id, { url: targetUrl });
+              await waitForTabLoad(existingTab.id);
+            }
           }
           await ensureWindowVisible(sessionWindows[sessionId] || existingTab.windowId, { focus: false });
           return existingTab.id;
@@ -274,9 +369,18 @@ async function getOrCreateTabForPlatform(platform, sessionId, temporaryChat = tr
         const matches = targetDomainPattern.some((d) => pinnedTab.url.includes(d));
         if (matches) {
           sessionTabs[sessionId] = pinnedTab.id;
-          if (!preserveConversation && isChatGPT && temporaryChat && !pinnedTab.url.includes("temporary-chat=true")) {
-            await chrome.tabs.update(pinnedTab.id, { url: targetUrl });
-            await waitForTabLoad(pinnedTab.id);
+          if (!isChatGPT) {
+            if (!tabMatchesGeminiAccount(pinnedTab.url, accountIndex)) {
+              await chrome.tabs.update(pinnedTab.id, { url: targetUrl });
+              await waitForTabLoad(pinnedTab.id);
+            }
+          } else if (!preserveConversation) {
+            const needsTempNavigate = temporaryChat && !pinnedTab.url.includes("temporary-chat=true");
+            const needsModelNavigate = !!model && !tabMatchesChatGPTModel(pinnedTab.url, model);
+            if (needsTempNavigate || needsModelNavigate) {
+              await chrome.tabs.update(pinnedTab.id, { url: targetUrl });
+              await waitForTabLoad(pinnedTab.id);
+            }
           }
           await ensureWindowVisible(pinned.windowId || pinnedTab.windowId, { focus: false });
           return pinnedTab.id;
@@ -464,13 +568,10 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
       const platform = task.platform;
       const isChatGPT = platform === "chatgpt";
       const temporaryChat = task.temporary_chat !== false;
+      const accountIndex = normalizeAccountIndex(task.account_index);
+      const model = String(task.model || "").trim();
       const targetDomainPattern = isChatGPT ? ["chatgpt.com", "chat.openai.com"] : ["gemini.google.com"];
-      const chatgptTempUrl = "https://chatgpt.com/?temporary-chat=true";
-      const chatgptNormalUrl = "https://chatgpt.com/";
-      const geminiUrl = "https://gemini.google.com/app";
-      const targetUrl = isChatGPT
-        ? (temporaryChat ? chatgptTempUrl : chatgptNormalUrl)
-        : geminiUrl;
+      const targetUrl = buildPlatformUrl(platform, { temporaryChat, accountIndex, model });
 
       let tabId;
 
@@ -483,9 +584,18 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           if (existingTab && existingTab.url) {
             const matches = targetDomainPattern.some((d) => existingTab.url.includes(d));
             if (matches) {
-              if (isChatGPT && temporaryChat && !existingTab.url.includes("temporary-chat=true")) {
-                await chrome.tabs.update(existingTab.id, { url: targetUrl });
-                await waitForTabLoad(existingTab.id);
+              if (!isChatGPT) {
+                if (!tabMatchesGeminiAccount(existingTab.url, accountIndex)) {
+                  await chrome.tabs.update(existingTab.id, { url: targetUrl });
+                  await waitForTabLoad(existingTab.id);
+                }
+              } else {
+                const needsTempNavigate = temporaryChat && !existingTab.url.includes("temporary-chat=true");
+                const needsModelNavigate = !!model && !tabMatchesChatGPTModel(existingTab.url, model);
+                if (needsTempNavigate || needsModelNavigate) {
+                  await chrome.tabs.update(existingTab.id, { url: targetUrl });
+                  await waitForTabLoad(existingTab.id);
+                }
               }
               const winId = pinned.windowId || existingTab.windowId;
               await ensureWindowVisible(winId, { focus: true });
@@ -537,7 +647,184 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
       if (currentTask && currentTask.id === task.id) {
         currentTask.tabId = tabId;
       }
+      if (!isChatGPT && model) {
+        try {
+          await sendMessageWithInjection(tabId, {
+            action: "CAPCAP_SELECT_MODEL",
+            platform: "gemini",
+            model: String(task.model).trim()
+          });
+        } catch (_) {
+          // Model selection is best-effort; never fail opening the tab.
+        }
+      }
       await postResult(task.id, true, "opened");
+      return;
+    }
+
+    if (task.type === "list_models") {
+      const platform = task.platform === "chatgpt" ? "chatgpt" : "gemini";
+      const isChatGPT = platform === "chatgpt";
+      const temporaryChat = task.temporary_chat !== false;
+      const accountIndex = normalizeAccountIndex(task.account_index);
+      const targetDomainPattern = isChatGPT ? ["chatgpt.com", "chat.openai.com"] : ["gemini.google.com"];
+      const targetUrl = buildPlatformUrl(platform, { temporaryChat, accountIndex, model: "" });
+
+      let tabId = null;
+      const pinned = pinnedWindows[platform];
+      if (pinned && pinned.tabId) {
+        try {
+          const existingTab = await chrome.tabs.get(pinned.tabId);
+          if (existingTab && existingTab.url) {
+            const matchesDomain = targetDomainPattern.some((d) => existingTab.url.includes(d));
+            const matchesAccount = isChatGPT || tabMatchesGeminiAccount(existingTab.url, accountIndex);
+            if (matchesDomain && matchesAccount) {
+              const winId = pinned.windowId || existingTab.windowId;
+              await ensureWindowVisible(winId, { focus: true });
+              tabId = existingTab.id;
+            }
+          }
+        } catch (e) {
+          delete pinnedWindows[platform];
+        }
+      }
+
+      let createdTempWindowId = null;
+      let createdTempTabId = null;
+      try {
+        if (!tabId) {
+          console.log(`[CapCap Bridge] Creating temporary window for list_models ${platform}: ${targetUrl}`);
+          try {
+            const win = await chrome.windows.create({
+              url: targetUrl,
+              type: "popup",
+              focused: true,
+              width: 960,
+              height: 760
+            });
+            createdTempWindowId = win.id;
+            await ensureWindowVisible(win.id, { focus: true });
+            const createdTabId = (win.tabs && win.tabs[0] && win.tabs[0].id) ||
+              (await chrome.tabs.query({ windowId: win.id }))[0]?.id;
+            if (!createdTabId) {
+              throw new Error("Created window did not return a valid tab");
+            }
+            tabId = createdTabId;
+            await waitForTabLoad(tabId);
+            await new Promise((r) => setTimeout(r, 2000));
+          } catch (winErr) {
+            if (createdTempWindowId) {
+              try {
+                await chrome.windows.remove(createdTempWindowId);
+              } catch (_) {}
+              createdTempWindowId = null;
+            }
+            console.warn("[CapCap Bridge] chrome.windows.create failed in list_models, falling back to tab:", winErr);
+            const newTab = await chrome.tabs.create({ url: targetUrl, active: true });
+            createdTempTabId = newTab.id;
+            tabId = newTab.id;
+            await waitForTabLoad(tabId);
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+        }
+
+        if (currentTask && currentTask.id === task.id) {
+          currentTask.tabId = tabId;
+        }
+
+        let resp;
+        try {
+          resp = await sendMessageWithInjection(tabId, {
+            action: "CAPCAP_LIST_MODELS",
+            platform,
+            account_index: accountIndex
+          });
+        } catch (err) {
+          await postResult(task.id, false, "", err.message || String(err));
+          return;
+        }
+        if (!resp) {
+          await postResult(task.id, false, "", "No response received from page content script");
+          return;
+        }
+        if (resp.ok === false || resp.error) {
+          await postResult(task.id, false, "", resp.error || "Failed to list models");
+          return;
+        }
+        await postResult(task.id, true, JSON.stringify(resp));
+        return;
+      } finally {
+        if (createdTempWindowId) {
+          try {
+            await chrome.windows.remove(createdTempWindowId);
+          } catch (_) {}
+        }
+        if (createdTempTabId) {
+          try {
+            await chrome.tabs.remove(createdTempTabId);
+          } catch (_) {}
+        }
+        if (currentTask && currentTask.id === task.id) {
+          currentTask.tabId = null;
+        }
+      }
+    }
+
+    if (task.type === "list_accounts") {
+      const rawMax = parseInt(task.max_accounts, 10);
+      const maxAccounts = Number.isFinite(rawMax) ? Math.max(1, Math.min(10, rawMax)) : 8;
+      const accounts = [];
+      const seenEmails = new Set();
+      const seenGaiaIds = new Set();
+
+      for (let i = 0; i < maxAccounts; i++) {
+        const url = i === 0
+          ? "https://gemini.google.com/u/0/app"
+          : `https://gemini.google.com/u/${i}/app`;
+        try {
+          const resp = await fetch(url, { credentials: "include", redirect: "follow" });
+          if (!resp || !resp.ok) break;
+          let finalUrl;
+          try {
+            finalUrl = new URL(resp.url);
+          } catch (_) {
+            break;
+          }
+          if (finalUrl.hostname !== "gemini.google.com") break;
+          if (i > 0 && !String(resp.url || "").includes(`/u/${i}/`)) break;
+          const html = await resp.text();
+          const email = extractGeminiAccountEmailFromHtml(html);
+          const gaiaId = extractGeminiGaiaIdFromHtml(html);
+          if (i > 0) {
+            if (!email && !gaiaId) break;
+            if (email && seenEmails.has(email.toLowerCase())) break;
+            if (gaiaId && seenGaiaIds.has(gaiaId)) break;
+          }
+          accounts.push({ index: String(i), email: email || "" });
+          if (email) seenEmails.add(email.toLowerCase());
+          if (gaiaId) seenGaiaIds.add(gaiaId);
+        } catch (_) {
+          break;
+        }
+      }
+
+      if (accounts.length === 0 && pinnedWindows.gemini && pinnedWindows.gemini.tabId) {
+        try {
+          const resp = await sendMessageWithInjection(pinnedWindows.gemini.tabId, {
+            action: "CAPCAP_LIST_MODELS",
+            platform: "gemini",
+            account_index: "0"
+          });
+          const email = String((resp && resp.account_email) || "").trim();
+          if (email) {
+            accounts.push({ index: "0", email });
+          }
+        } catch (_) {
+          // Return an empty account list cleanly when the pinned tab cannot be queried.
+        }
+      }
+
+      await postResult(task.id, true, JSON.stringify({ accounts }));
       return;
     }
 
@@ -576,6 +863,9 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
 
       const isChatGPT = task.platform === "chatgpt";
       const temporaryChat = task.temporary_chat !== false;
+      const accountIndex = normalizeAccountIndex(task.account_index);
+      const model = String(task.model || "").trim();
+      const resetUrl = buildPlatformUrl(task.platform, { temporaryChat, accountIndex, model });
       const tabId = sessionId ? sessionTabs[sessionId] : null;
       if (currentTask && currentTask.id === task.id) {
         currentTask.tabId = tabId || null;
@@ -591,14 +881,14 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
         }
         if (isChatGPT) {
           try {
-            await chrome.tabs.update(tabId, { url: "https://chatgpt.com/?temporary-chat=true" });
+            await chrome.tabs.update(tabId, { url: resetUrl });
           } catch (_) {}
         } else {
           try {
             await sendMessageWithInjection(tabId, { action: "CAPCAP_CLEANUP_CHAT" });
           } catch (e) {
             try {
-              await chrome.tabs.update(tabId, { url: "https://gemini.google.com/app" });
+              await chrome.tabs.update(tabId, { url: resetUrl });
             } catch (_) {}
           }
         }
@@ -615,13 +905,13 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           } catch (e) {
             // Reset url to clean view as fallback
             try {
-              await chrome.tabs.update(tabId, { url: "https://gemini.google.com/app" });
+              await chrome.tabs.update(tabId, { url: resetUrl });
             } catch (_) {}
           }
         } else {
           // ChatGPT: Reset to clean temporary chat
           try {
-            await chrome.tabs.update(tabId, { url: "https://chatgpt.com/?temporary-chat=true" });
+            await chrome.tabs.update(tabId, { url: resetUrl });
           } catch (_) {}
         }
       }
@@ -632,6 +922,8 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
 
     if (task.type === "translate") {
       const temporaryChat = task.temporary_chat !== false;
+      const accountIndex = normalizeAccountIndex(task.account_index);
+      const model = String(task.model || "").trim();
       const sessionId = task.session_id || "default";
 
       const runTranslate = async () => {
@@ -667,7 +959,7 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           }
           delete contextSessions[task.platform];
         }
-        const tabId = await getOrCreateTabForPlatform(task.platform, sessionId, temporaryChat, false, !!task.isolated, !!task.reuse_chat);
+        const tabId = await getOrCreateTabForPlatform(task.platform, sessionId, temporaryChat, false, !!task.isolated, !!task.reuse_chat, accountIndex, model);
         if (currentTask && currentTask.id === task.id) {
           currentTask.tabId = tabId;
         }
@@ -688,9 +980,7 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           if (!fresh?.success) {
             // If the site's New chat control changed, navigate in the SAME tab.
             // A verified empty chat is required before sending any prompt.
-            const url = task.platform === "chatgpt"
-              ? (temporaryChat ? "https://chatgpt.com/?temporary-chat=true" : "https://chatgpt.com/")
-              : "https://gemini.google.com/app";
+            const url = buildPlatformUrl(task.platform, { temporaryChat, accountIndex, model });
             await chrome.tabs.update(tabId, { url });
             await waitForTabLoad(tabId);
             fresh = await sendMessageWithInjection(tabId, {
@@ -714,7 +1004,8 @@ async function handleTask(task, currentTask = { id: task.id, tabId: null }) {
           session_id: sessionId,
           task_id: task.id,
           expected_cues: task.expected_cues || 0,
-          json_reply_key: task.json_reply_key
+          json_reply_key: task.json_reply_key,
+          model: String(task.model || "").trim()
         });
 
         if (!resp) {
@@ -992,10 +1283,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       try {
         const platform = request.platform;
         const temporaryChat = request.temporary_chat !== false;
-        const targetUrl =
-          platform === "chatgpt"
-            ? (temporaryChat ? "https://chatgpt.com/?temporary-chat=true" : "https://chatgpt.com/")
-            : "https://gemini.google.com/app";
+        const targetUrl = buildPlatformUrl(platform, {
+          temporaryChat,
+          accountIndex: request.account_index,
+          model: request.model
+        });
 
         const tab = await chrome.tabs.create({ url: targetUrl, active: true });
         sendResponse({ success: true, tabId: tab.id });

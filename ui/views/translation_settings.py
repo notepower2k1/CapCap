@@ -1,13 +1,78 @@
+import json
 import os
+import sys
+import threading
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
 from ui.i18n import t
+
+try:
+    from translation.providers import browser_bridge_provider as _browser_bridge_provider
+except Exception:
+    try:
+        from app.translation.providers import browser_bridge_provider as _browser_bridge_provider
+    except Exception:
+        _browser_bridge_provider = None
+
+if _browser_bridge_provider is not None:
+    request_open_web_tab = getattr(_browser_bridge_provider, "request_open_web_tab", None)
+    request_detect_web_models = getattr(_browser_bridge_provider, "request_detect_web_models", None)
+    request_detect_gemini_accounts = getattr(_browser_bridge_provider, "request_detect_gemini_accounts", None)
+else:
+    request_open_web_tab = None
+    request_detect_web_models = None
+    request_detect_gemini_accounts = None
+
+if request_open_web_tab is None:
+    def request_open_web_tab(platform="gemini", temporary_chat=True, account_index=None, model=None):
+        return {"ok": False}
+
+if request_detect_web_models is None:
+    def request_detect_web_models(platform="gemini", *, temporary_chat=True, account_index=None, timeout=25.0):
+        return {"ok": False, "models": [], "error": "Browser AI bridge is unavailable."}
+
+if request_detect_gemini_accounts is None:
+    def request_detect_gemini_accounts(timeout=25.0):
+        return {"ok": False, "accounts": [], "error": "Browser AI bridge is unavailable."}
+
+
+_ORIGINAL_BRIDGE_CALLABLES = {
+    "request_open_web_tab": request_open_web_tab,
+    "request_detect_web_models": request_detect_web_models,
+    "request_detect_gemini_accounts": request_detect_gemini_accounts,
+}
+
+
+def _resolve_bridge_callable(attr_name):
+    """Resolve a bridge function, honoring patches on either loaded module alias."""
+    local_current = globals().get(attr_name)
+    local_original = _ORIGINAL_BRIDGE_CALLABLES.get(attr_name)
+    if local_current is not None and local_current is not local_original:
+        return local_current
+    for module_name in ("ui.views.translation_settings", "views.translation_settings"):
+        other_module = sys.modules.get(module_name)
+        if other_module is None or other_module is sys.modules.get(__name__):
+            continue
+        other_current = getattr(other_module, attr_name, None)
+        other_original = getattr(other_module, "_ORIGINAL_BRIDGE_CALLABLES", {}).get(attr_name)
+        if other_current is not None and other_original is not None and other_current is not other_original:
+            return other_current
+    if _browser_bridge_provider is not None:
+        provider_current = getattr(_browser_bridge_provider, attr_name, None)
+        if provider_current is not None and provider_current is not local_original:
+            return provider_current
+    return local_current
+
+
+class _ScanSignals(QObject):
+    finished = Signal(str, str, dict)
+    accounts_finished = Signal(dict)
 
 
 @dataclass(frozen=True)
@@ -20,6 +85,25 @@ class TranslationSettingsFields:
     browser_platform: QComboBox
     browser_temp_chat: QCheckBox
     browser_workers: QComboBox
+    browser_gemini_account: QComboBox
+    browser_model: QComboBox
+    browser_models: dict
+
+
+def _normalize_ui_account_index(value) -> str:
+    try:
+        index = int(str(value).strip())
+    except (TypeError, ValueError):
+        return "0"
+    return str(index) if 0 <= index <= 4 else "0"
+
+
+def _normalize_account_cache_index(value) -> str:
+    try:
+        index = int(str(value).strip())
+    except (TypeError, ValueError):
+        return "0"
+    return str(index) if 0 <= index <= 9 else "0"
 
 
 def build_translation_settings(dialog, content, layout, settings, log) -> TranslationSettingsFields:
@@ -27,12 +111,10 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
         from translation.providers.browser_bridge_provider import (
             ensure_bridge_server_running,
             get_bridge_status,
-            request_open_web_tab,
         )
         ensure_bridge_server_running()
     except Exception:
         get_bridge_status = lambda: {"ok": False, "extension_connected": False}
-        request_open_web_tab = lambda platform="gemini", temporary_chat=True: {"ok": False}
 
     provider_layout = QHBoxLayout()
     provider_label = QLabel(t("Translator Provider:"), content)
@@ -124,6 +206,219 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
     browser_platform_layout.addWidget(browser_platform_combo, 1)
     browser_ai_layout.addLayout(browser_platform_layout)
 
+    initial_gemini_account = _normalize_ui_account_index(
+        os.getenv("CAPCAP_BROWSER_AI_GEMINI_ACCOUNT") or settings.value("browser_ai_gemini_account", "0")
+    )
+    browser_models = {
+        "gemini": str(
+            os.getenv("CAPCAP_BROWSER_AI_GEMINI_MODEL")
+            or settings.value("browser_ai_gemini_model", "")
+            or ""
+        ).strip(),
+        "chatgpt": str(
+            os.getenv("CAPCAP_BROWSER_AI_CHATGPT_MODEL")
+            or settings.value("browser_ai_chatgpt_model", "")
+            or ""
+        ).strip(),
+    }
+
+    def _parse_cached_models(raw):
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        cached = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            model_id = str(entry.get("id", "") or "").strip()
+            if not model_id:
+                continue
+            label = str(entry.get("label", "") or model_id).strip() or model_id
+            cached.append({"id": model_id, "label": label})
+        return cached
+
+    def _load_cached_models(platform, account_index="0"):
+        platform_norm = "chatgpt" if str(platform).strip().lower() == "chatgpt" else "gemini"
+        if platform_norm == "chatgpt":
+            keys = ["browser_ai_chatgpt_models_cache"]
+        else:
+            account_norm = _normalize_account_cache_index(account_index)
+            keys = [f"browser_ai_gemini_models_cache_u{account_norm}"]
+            if account_norm == "0":
+                keys.append("browser_ai_gemini_models_cache")
+        for key in keys:
+            cached = _parse_cached_models(settings.value(key, ""))
+            if cached:
+                return cached
+        return []
+
+    def _save_cached_models(platform, models, account_index="0"):
+        platform_norm = "chatgpt" if str(platform).strip().lower() == "chatgpt" else "gemini"
+        serialized = json.dumps(list(models or []), ensure_ascii=False)
+        if platform_norm == "chatgpt":
+            settings.setValue("browser_ai_chatgpt_models_cache", serialized)
+            return
+        account_norm = _normalize_account_cache_index(account_index)
+        settings.setValue(f"browser_ai_gemini_models_cache_u{account_norm}", serialized)
+        if account_norm == "0":
+            settings.setValue("browser_ai_gemini_models_cache", serialized)
+
+    def _load_cached_gemini_accounts():
+        raw = settings.value("browser_ai_gemini_accounts_cache", "[]")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        cached = []
+        seen = set()
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            raw_index = str(entry.get("index", "") or "").strip()
+            if not raw_index:
+                continue
+            index = _normalize_account_cache_index(raw_index)
+            if index in seen:
+                continue
+            seen.add(index)
+            email = str(entry.get("email", "") or "").strip()
+            cached.append({"index": index, "email": email})
+        return cached
+
+    def _save_cached_gemini_accounts(accounts):
+        cleaned = []
+        seen = set()
+        for entry in list(accounts or []):
+            if not isinstance(entry, dict):
+                continue
+            raw_index = str(entry.get("index", "") or "").strip()
+            if not raw_index:
+                continue
+            index = _normalize_account_cache_index(raw_index)
+            if index in seen:
+                continue
+            seen.add(index)
+            email = str(entry.get("email", "") or "").strip()
+            cleaned.append({"index": index, "email": email})
+        settings.setValue(
+            "browser_ai_gemini_accounts_cache",
+            json.dumps(cleaned, ensure_ascii=False),
+        )
+
+    browser_gemini_account_widget = QWidget(browser_ai_widget)
+    browser_gemini_account_widget.setObjectName("browserAIGeminiAccountWidget")
+    browser_gemini_account_outer_layout = QVBoxLayout(browser_gemini_account_widget)
+    browser_gemini_account_outer_layout.setContentsMargins(0, 0, 0, 0)
+    browser_gemini_account_outer_layout.setSpacing(4)
+    browser_gemini_account_layout = QHBoxLayout()
+    browser_gemini_account_label = QLabel(t("Google Account:"), browser_gemini_account_widget)
+    browser_gemini_account_combo = QComboBox(browser_gemini_account_widget)
+    browser_gemini_account_combo.setObjectName("browserAIGeminiAccountComboBox")
+    browser_gemini_account_combo.setToolTip(
+        t("Select which signed-in Google account (/u/0, /u/1, ...) Gemini Web opens in your browser profile.")
+    )
+    scan_accounts_btn = QPushButton(t("Scan Accounts"), browser_gemini_account_widget)
+    scan_accounts_btn.setObjectName("browserAIScanAccountsBtn")
+    browser_gemini_account_layout.addWidget(browser_gemini_account_label)
+    browser_gemini_account_layout.addWidget(browser_gemini_account_combo, 1)
+    browser_gemini_account_layout.addWidget(scan_accounts_btn)
+    browser_gemini_account_outer_layout.addLayout(browser_gemini_account_layout)
+    browser_account_status_label = QLabel(browser_gemini_account_widget)
+    browser_account_status_label.setObjectName("browserAIAccountStatusLabel")
+    browser_account_status_label.setWordWrap(True)
+    browser_account_status_label.setVisible(False)
+    browser_gemini_account_outer_layout.addWidget(browser_account_status_label)
+    browser_ai_layout.addWidget(browser_gemini_account_widget)
+
+    def _gemini_account_label(index, email):
+        if index == "0":
+            if email:
+                return t("Default (/u/0 — {email})", email=email)
+            return t("Default (/u/0 — primary account)")
+        if email:
+            return t("Account {index} (/u/{index} — {email})", index=index, email=email)
+        return t("Account {index} (/u/{index})", index=index)
+
+    def _populate_gemini_account_combo(selected_index=None):
+        if selected_index is None:
+            selected_index = browser_gemini_account_combo.currentData()
+        selected = _normalize_account_cache_index(selected_index or "0")
+        cached_accounts = _load_cached_gemini_accounts()
+        blocked = browser_gemini_account_combo.blockSignals(True)
+        try:
+            browser_gemini_account_combo.clear()
+            seen = set()
+            if cached_accounts:
+                for entry in cached_accounts:
+                    index = entry["index"]
+                    if index in seen:
+                        continue
+                    seen.add(index)
+                    browser_gemini_account_combo.addItem(
+                        _gemini_account_label(index, entry.get("email", "")),
+                        index,
+                    )
+            else:
+                for account_index in ("0", "1", "2", "3", "4"):
+                    seen.add(account_index)
+                    browser_gemini_account_combo.addItem(
+                        _gemini_account_label(account_index, ""),
+                        account_index,
+                    )
+            if selected not in seen:
+                browser_gemini_account_combo.addItem(
+                    _gemini_account_label(selected, ""),
+                    selected,
+                )
+            idx_selected = browser_gemini_account_combo.findData(selected)
+            browser_gemini_account_combo.setCurrentIndex(idx_selected if idx_selected >= 0 else 0)
+        finally:
+            browser_gemini_account_combo.blockSignals(blocked)
+
+    browser_chatgpt_account_hint = QLabel(
+        t("To switch ChatGPT accounts, use another Chrome/Edge profile or sign in via 'Open Web AI Tab'."),
+        browser_ai_widget,
+    )
+    browser_chatgpt_account_hint.setObjectName("browserAIChatGPTAccountHint")
+    browser_chatgpt_account_hint.setWordWrap(True)
+    browser_chatgpt_account_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+    browser_ai_layout.addWidget(browser_chatgpt_account_hint)
+
+    browser_model_row = QHBoxLayout()
+    browser_model_label = QLabel(t("Web AI Model:"), browser_ai_widget)
+    browser_model_combo = QComboBox(browser_ai_widget)
+    browser_model_combo.setObjectName("browserAIModelComboBox")
+    browser_model_combo.setEditable(True)
+    browser_model_combo.setInsertPolicy(QComboBox.NoInsert)
+    browser_model_combo.lineEdit().setPlaceholderText(t("Default on web (recommended)"))
+    browser_model_combo.setToolTip(
+        t(
+            "Leave empty or choose 'Default on web' to use the browser's active model, click 'Scan Models' "
+            "to detect models from your signed-in account, or type a model name/slug manually."
+        )
+    )
+    scan_models_btn = QPushButton(t("Scan Models"), browser_ai_widget)
+    scan_models_btn.setObjectName("browserAIScanModelsBtn")
+    browser_model_row.addWidget(browser_model_label)
+    browser_model_row.addWidget(browser_model_combo, 1)
+    browser_model_row.addWidget(scan_models_btn)
+    browser_ai_layout.addLayout(browser_model_row)
+
+    browser_model_status_label = QLabel(browser_ai_widget)
+    browser_model_status_label.setObjectName("browserAIModelStatusLabel")
+    browser_model_status_label.setWordWrap(True)
+    browser_model_status_label.setVisible(False)
+    browser_ai_layout.addWidget(browser_model_status_label)
+
     browser_temp_chat_cb = QCheckBox(t("Temporary chat / Do not save chat history (prevents chat clutter)"), browser_ai_widget)
     initial_temp_chat = str(os.getenv("CAPCAP_BROWSER_AI_TEMP_CHAT", settings.value("browser_ai_temp_chat", "1"))).strip().lower() not in ("0", "false", "no")
     browser_temp_chat_cb.setChecked(initial_temp_chat)
@@ -165,16 +460,307 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
             ext_status_label.setText(t("⚪ Browser Extension Not Connected — Click 'Quick Install Extension' below"))
             ext_status_label.setStyleSheet("color: #fbbf24; font-weight: 500;")
 
-    def _on_browser_settings_changed():
+    active_plat = browser_platform_combo.currentData() or "gemini"
+    active_gemini_account = initial_gemini_account
+    gemini_account_models = {active_gemini_account: browser_models.get("gemini", "")}
+    _scan_state = {
+        "closed": False,
+        "scanning": False,
+        "scanning_accounts": False,
+        "populating": False,
+    }
+
+    def _sync_browser_env():
         plat = browser_platform_combo.currentData() or "gemini"
         temp_chat = browser_temp_chat_cb.isChecked()
         os.environ["CAPCAP_BROWSER_AI_PLATFORM"] = plat
         os.environ["CAPCAP_BROWSER_AI_TEMP_CHAT"] = "1" if temp_chat else "0"
         os.environ["CAPCAP_BROWSER_AI_WORKERS"] = browser_workers_combo.currentData() or "1"
+        os.environ["CAPCAP_BROWSER_AI_GEMINI_ACCOUNT"] = str(
+            browser_gemini_account_combo.currentData() or "0"
+        )
+        os.environ["CAPCAP_BROWSER_AI_GEMINI_MODEL"] = str(browser_models.get("gemini", "") or "")
+        os.environ["CAPCAP_BROWSER_AI_CHATGPT_MODEL"] = str(browser_models.get("chatgpt", "") or "")
 
-    browser_platform_combo.currentIndexChanged.connect(_on_browser_settings_changed)
+    def _on_browser_settings_changed(*_args):
+        _sync_browser_env()
+
+    def _current_browser_model_value():
+        default_label = t("Default on web (recommended)")
+        raw_text = browser_model_combo.currentText()
+        text = raw_text.strip()
+        idx = browser_model_combo.currentIndex()
+        if idx == 0 and (not text or text == default_label):
+            return ""
+        if idx > 0 and raw_text == browser_model_combo.itemText(idx):
+            return str(browser_model_combo.itemData(idx) or "").strip()
+        if not text or text == default_label:
+            return ""
+        return text
+
+    def _populate_browser_model_combo(platform):
+        platform_norm = "chatgpt" if str(platform).strip().lower() == "chatgpt" else "gemini"
+        account_norm = "0"
+        if platform_norm == "gemini":
+            account_norm = _normalize_account_cache_index(browser_gemini_account_combo.currentData() or "0")
+        model = str(browser_models.get(platform_norm, "") or "").strip()
+        _scan_state["populating"] = True
+        blocked_combo = browser_model_combo.blockSignals(True)
+        line_edit = browser_model_combo.lineEdit()
+        blocked_edit = line_edit.blockSignals(True) if line_edit is not None else False
+        try:
+            browser_model_combo.clear()
+            browser_model_combo.addItem(t("Default on web (recommended)"), "")
+            cached_ids = set()
+            for entry in _load_cached_models(platform_norm, account_norm):
+                model_id = str(entry.get("id", "") or "").strip()
+                if not model_id or model_id in cached_ids:
+                    continue
+                cached_ids.add(model_id)
+                label = str(entry.get("label", "") or model_id).strip() or model_id
+                browser_model_combo.addItem(label, model_id)
+            if model and model not in cached_ids:
+                browser_model_combo.addItem(model, model)
+            if model:
+                idx = browser_model_combo.findData(model)
+                if idx >= 0:
+                    browser_model_combo.setCurrentIndex(idx)
+                else:
+                    browser_model_combo.setCurrentIndex(0)
+                    browser_model_combo.setEditText(model)
+            else:
+                browser_model_combo.setCurrentIndex(0)
+        finally:
+            if line_edit is not None:
+                line_edit.blockSignals(blocked_edit)
+            browser_model_combo.blockSignals(blocked_combo)
+            _scan_state["populating"] = False
+
+    def _apply_browser_platform_visibility():
+        plat = browser_platform_combo.currentData() or "gemini"
+        browser_gemini_account_widget.setVisible(plat == "gemini")
+        browser_chatgpt_account_hint.setVisible(plat == "chatgpt")
+
+    def _set_scan_status(message, color="#fbbf24"):
+        text = str(message or "")
+        browser_model_status_label.setText(text)
+        if text:
+            browser_model_status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+        else:
+            browser_model_status_label.setStyleSheet("")
+        browser_model_status_label.setVisible(bool(text))
+
+    def _set_account_status(message, color="#fbbf24"):
+        text = str(message or "")
+        browser_account_status_label.setText(text)
+        if text:
+            browser_account_status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+        else:
+            browser_account_status_label.setStyleSheet("")
+        browser_account_status_label.setVisible(bool(text))
+
+    def _on_browser_platform_changed(*_args):
+        nonlocal active_plat
+        new_plat = browser_platform_combo.currentData() or "gemini"
+        if new_plat == active_plat:
+            _sync_browser_env()
+            return
+        browser_models[active_plat] = _current_browser_model_value()
+        if active_plat == "gemini":
+            gemini_account_models[active_gemini_account] = browser_models["gemini"]
+        active_plat = new_plat
+        if active_plat == "gemini":
+            browser_models["gemini"] = gemini_account_models.get(active_gemini_account, "")
+        _apply_browser_platform_visibility()
+        _populate_browser_model_combo(active_plat)
+        _set_scan_status("")
+        _sync_browser_env()
+
+    def _on_browser_model_changed(*_args):
+        if _scan_state["populating"]:
+            return
+        plat = browser_platform_combo.currentData() or "gemini"
+        value = _current_browser_model_value()
+        browser_models[plat] = value
+        if plat == "gemini":
+            gemini_account_models[active_gemini_account] = value
+        _sync_browser_env()
+
+    def _on_gemini_account_changed(*_args):
+        nonlocal active_gemini_account
+        new_account = _normalize_account_cache_index(browser_gemini_account_combo.currentData() or "0")
+        if new_account != active_gemini_account:
+            if active_plat == "gemini":
+                gemini_account_models[active_gemini_account] = _current_browser_model_value()
+            active_gemini_account = new_account
+            browser_models["gemini"] = gemini_account_models.get(active_gemini_account, "")
+            if active_plat == "gemini":
+                _populate_browser_model_combo("gemini")
+                _set_scan_status("")
+        _sync_browser_env()
+
+    _scan_signals = _ScanSignals(dialog)
+
+    def _on_scan_finished(platform, account_index, result):
+        if _scan_state["closed"]:
+            return
+        _scan_state["scanning"] = False
+        scan_models_btn.setEnabled(True)
+        scan_models_btn.setText(t("Scan Models"))
+        platform_norm = "chatgpt" if str(platform).strip().lower() == "chatgpt" else "gemini"
+        account_norm = _normalize_account_cache_index(account_index)
+        res = result if isinstance(result, dict) else {}
+        raw_models = res.get("models") if isinstance(res.get("models"), list) else []
+        cleaned_models = []
+        for entry in raw_models:
+            if not isinstance(entry, dict):
+                continue
+            model_id = str(entry.get("id", "") or "").strip()
+            if not model_id:
+                continue
+            label = str(entry.get("label", "") or model_id).strip() or model_id
+            cleaned_models.append({"id": model_id, "label": label})
+        if res.get("ok") and cleaned_models:
+            _save_cached_models(platform_norm, cleaned_models, account_norm)
+            current_platform = browser_platform_combo.currentData() or "gemini"
+            current_account = _normalize_account_cache_index(browser_gemini_account_combo.currentData() or "0")
+            if current_platform == platform_norm and current_account == account_norm:
+                _populate_browser_model_combo(platform_norm)
+                browser_model_combo.hidePopup()
+            preview = ", ".join(model["id"] for model in cleaned_models[:4])
+            if len(cleaned_models) > 4:
+                preview += ", ..."
+            message = f"{t('Found {count} models', count=len(cleaned_models))}: {preview}"
+            account_email = str(res.get("account_email", "") or "").strip()
+            if account_email:
+                message = f"{message} · {account_email}"
+            _set_scan_status(message, "#34d399")
+            return
+        error_text = str(res.get("error", "") or "").strip()
+        if error_text:
+            _set_scan_status(t("Could not scan models: {error}", error=error_text), "#fbbf24")
+        else:
+            _set_scan_status(t("No models found. You can still type a model name manually."), "#fbbf24")
+
+    _scan_signals.finished.connect(_on_scan_finished)
+
+    def _on_accounts_scan_finished(result):
+        if _scan_state["closed"]:
+            return
+        _scan_state["scanning_accounts"] = False
+        scan_accounts_btn.setEnabled(True)
+        scan_accounts_btn.setText(t("Scan Accounts"))
+        res = result if isinstance(result, dict) else {}
+        raw_accounts = res.get("accounts") if isinstance(res.get("accounts"), list) else []
+        cleaned_accounts = []
+        seen_accounts = set()
+        for entry in raw_accounts:
+            if not isinstance(entry, dict):
+                continue
+            raw_index = str(entry.get("index", entry.get("account_index", "")) or "").strip()
+            if not raw_index:
+                continue
+            index = _normalize_account_cache_index(raw_index)
+            if index in seen_accounts:
+                continue
+            seen_accounts.add(index)
+            email = str(entry.get("email", entry.get("account_email", "")) or "").strip()
+            cleaned_accounts.append({"index": index, "email": email})
+        if res.get("ok") and cleaned_accounts:
+            _save_cached_gemini_accounts(cleaned_accounts)
+            current_selected = browser_gemini_account_combo.currentData() or "0"
+            _populate_gemini_account_combo(current_selected)
+            _sync_browser_env()
+            preview_parts = []
+            for account in cleaned_accounts[:4]:
+                part = f"/u/{account['index']}"
+                if account["email"]:
+                    part += f" ({account['email']})"
+                preview_parts.append(part)
+            preview = ", ".join(preview_parts)
+            if len(cleaned_accounts) > 4:
+                preview += ", ..."
+            message = f"{t('Found {count} Google accounts', count=len(cleaned_accounts))}: {preview}"
+            _set_account_status(message, "#34d399")
+            return
+        error_text = str(res.get("error", "") or "").strip()
+        if error_text:
+            _set_account_status(t("Could not scan accounts: {error}", error=error_text), "#fbbf24")
+        else:
+            _set_account_status(t("No signed-in Google accounts detected."), "#fbbf24")
+
+    _scan_signals.accounts_finished.connect(_on_accounts_scan_finished)
+
+    def _scan_gemini_accounts():
+        if _scan_state["scanning_accounts"] or _scan_state["closed"]:
+            return
+        _scan_state["scanning_accounts"] = True
+        scan_accounts_btn.setEnabled(False)
+        scan_accounts_btn.setText(t("Scanning..."))
+        _set_account_status(t("Scanning signed-in Google accounts..."), "#fbbf24")
+
+        def _worker():
+            detect_accounts = _resolve_bridge_callable("request_detect_gemini_accounts")
+            try:
+                res = detect_accounts()
+            except Exception as exc:
+                res = {"ok": False, "accounts": [], "error": str(exc)}
+            if not isinstance(res, dict):
+                res = {"ok": False, "accounts": [], "error": "Invalid response from browser extension."}
+            try:
+                _scan_signals.accounts_finished.emit(res)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _scan_web_models():
+        if _scan_state["scanning"] or _scan_state["closed"]:
+            return
+        plat = browser_platform_combo.currentData() or "gemini"
+        temp_chat = browser_temp_chat_cb.isChecked()
+        acct = str(browser_gemini_account_combo.currentData() or "0")
+        _scan_state["scanning"] = True
+        scan_models_btn.setEnabled(False)
+        scan_models_btn.setText(t("Scanning..."))
+        _set_scan_status(t("Scanning models from browser..."), "#fbbf24")
+
+        def _worker():
+            detect_models = _resolve_bridge_callable("request_detect_web_models")
+            try:
+                res = detect_models(
+                    platform=plat,
+                    temporary_chat=temp_chat,
+                    account_index=acct,
+                )
+            except Exception as exc:
+                res = {"ok": False, "models": [], "error": str(exc)}
+            if not isinstance(res, dict):
+                res = {"ok": False, "models": [], "error": "Invalid response from browser extension."}
+            try:
+                _scan_signals.finished.emit(plat, acct, res)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    scan_models_btn.clicked.connect(_scan_web_models)
+    scan_accounts_btn.clicked.connect(_scan_gemini_accounts)
+    dialog.finished.connect(lambda *_args: _scan_state.__setitem__("closed", True))
+
+    _populate_gemini_account_combo(initial_gemini_account)
+    _apply_browser_platform_visibility()
+    _populate_browser_model_combo(active_plat)
+    _sync_browser_env()
+
+    browser_platform_combo.currentIndexChanged.connect(_on_browser_platform_changed)
     browser_temp_chat_cb.toggled.connect(_on_browser_settings_changed)
     browser_workers_combo.currentIndexChanged.connect(_on_browser_settings_changed)
+    browser_gemini_account_combo.currentIndexChanged.connect(_on_gemini_account_changed)
+    browser_model_combo.currentTextChanged.connect(_on_browser_model_changed)
+    browser_model_combo.currentIndexChanged.connect(_on_browser_model_changed)
+    if browser_model_combo.lineEdit() is not None:
+        browser_model_combo.lineEdit().textChanged.connect(_on_browser_model_changed)
 
     def _install_extension():
         from app.utils.browser_extension_utils import get_browser_extension_dir
@@ -201,9 +787,19 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
     def _open_web_tab():
         plat = browser_platform_combo.currentData() or "gemini"
         temp_chat = browser_temp_chat_cb.isChecked()
-        os.environ["CAPCAP_BROWSER_AI_PLATFORM"] = plat
-        os.environ["CAPCAP_BROWSER_AI_TEMP_CHAT"] = "1" if temp_chat else "0"
-        request_open_web_tab(platform=plat, temporary_chat=temp_chat)
+        acct = str(browser_gemini_account_combo.currentData() or "0")
+        browser_models[plat] = _current_browser_model_value()
+        _sync_browser_env()
+        open_web_tab = _resolve_bridge_callable("request_open_web_tab")
+        try:
+            open_web_tab(
+                platform=plat,
+                temporary_chat=temp_chat,
+                account_index=acct,
+                model=browser_models[plat],
+            )
+        except TypeError:
+            open_web_tab(platform=plat, temporary_chat=temp_chat)
 
     ext_btn_row = QHBoxLayout()
     install_ext_btn = QPushButton(t("Quick Install Extension"), browser_ai_widget)
@@ -395,4 +991,7 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
         browser_platform=browser_platform_combo,
         browser_temp_chat=browser_temp_chat_cb,
         browser_workers=browser_workers_combo,
+        browser_gemini_account=browser_gemini_account_combo,
+        browser_model=browser_model_combo,
+        browser_models=browser_models,
     )

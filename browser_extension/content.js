@@ -95,6 +95,155 @@
       (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
   }
 
+  const IGNORED_TEXT_SELECTOR = 'mat-icon, svg, .material-icons, .material-symbols-outlined, .google-symbols';
+
+  function extractCleanTextLines(el) {
+    if (!el) return [];
+    try {
+      const parts = [];
+      const blockTags = /^(DIV|P|LI|H[1-6]|TR|SECTION|ARTICLE|OPTION|MAT-OPTION|BUTTON|A)$/i;
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          const text = String(node.nodeValue || "").replace(/[ \t]+/g, " ");
+          if (text) parts.push(text);
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        if (node.matches && node.matches(IGNORED_TEXT_SELECTOR)) return;
+        const tag = (node.tagName || "").toUpperCase();
+        if (tag === "SCRIPT" || tag === "STYLE") return;
+        if (tag === "BR") {
+          parts.push("\n");
+          return;
+        }
+        const isBlock = blockTags.test(tag);
+        if (isBlock) parts.push("\n");
+        for (const child of node.childNodes) walk(child);
+        if (isBlock) parts.push("\n");
+      };
+      walk(el);
+      return parts.join("")
+        .replace(/\r/g, "")
+        .split("\n")
+        .map((line) => line.replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+    } catch (_) {
+      try {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll(IGNORED_TEXT_SELECTOR).forEach((node) => node.remove());
+        return String(clone.textContent || "")
+          .replace(/\r/g, "")
+          .split("\n")
+          .map((line) => line.replace(/\s+/g, " ").trim())
+          .filter(Boolean);
+      } catch (_) {
+        return [];
+      }
+    }
+  }
+
+  const GEMINI_MODEL_ITEM_SELECTOR = [
+    '[data-test-id^="bard-mode-option"]',
+    'button.bard-mode-list-button',
+    '.cdk-overlay-container [role="menuitem"]',
+    '.cdk-overlay-container [role="menuitemradio"]',
+    '.cdk-overlay-container [role="option"]',
+    '.cdk-overlay-container .mat-mdc-menu-item',
+    '.cdk-overlay-container button[mat-menu-item]',
+    '[role="menuitem"]',
+    '[role="menuitemradio"]',
+    '[role="option"]',
+    '.mat-mdc-menu-item'
+  ].join(', ');
+  const GEMINI_MODEL_WORD_RE = /(gemini|fast|flash|thinking|pro|ultra|deep\s*research|nhanh|tư\s*duy|suy\s*luận|2\.5|2\.0|3\.0)/i;
+  const GEMINI_GENERIC_MENU_ACTION_RE = /^(new chat|cuộc trò chuyện mới|đoạn chat mới|new conversation|settings|cài đặt|help|trợ giúp|sign out|đăng xuất)$/i;
+  const GEMINI_OVERLAY_MODEL_ITEM_SELECTOR = [
+    '.cdk-overlay-container [data-test-id^="bard-mode-option"]',
+    '.cdk-overlay-container button.bard-mode-list-button',
+    '.cdk-overlay-container [role="menuitem"]',
+    '.cdk-overlay-container [role="menuitemradio"]',
+    '.cdk-overlay-container [role="option"]',
+    '.cdk-overlay-container .mat-mdc-menu-item',
+    '.cdk-overlay-container button[mat-menu-item]'
+  ].join(', ');
+
+  function queryGeminiModelMenuItems() {
+    try {
+      const overlayItems = Array.from(document.querySelectorAll(GEMINI_OVERLAY_MODEL_ITEM_SELECTOR))
+        .filter(isVisibleElement);
+      if (overlayItems.length > 0) return overlayItems;
+      return Array.from(document.querySelectorAll(GEMINI_MODEL_ITEM_SELECTOR))
+        .filter(isVisibleElement);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function waitForGeminiModelMenuItems(timeoutMs = 2500) {
+    const deadline = Date.now() + timeoutMs;
+    let items = [];
+    while (Date.now() < deadline) {
+      items = queryGeminiModelMenuItems();
+      if (items.length > 0) break;
+      await sleep(150);
+    }
+    if (items.length === 0) return [];
+    await sleep(150);
+    const refreshed = queryGeminiModelMenuItems();
+    return refreshed.length > 0 ? refreshed : items;
+  }
+
+  function extractGeminiModelOption(item) {
+    if (!item) return null;
+    try {
+      let explicitTitle = "";
+      try {
+        const titleEl = item.querySelector(
+          '.mode-title, [data-test-id*="mode-title"], [data-test-id="title"], .gds-label-l, .gds-title-s'
+        );
+        if (titleEl) {
+          explicitTitle = extractCleanTextLines(titleEl).join(" ").replace(/\s+/g, " ").trim();
+        }
+      } catch (_) {}
+      const lines = extractCleanTextLines(item);
+      if (!lines.length) return null;
+
+      let id = "";
+      let summaryLines = [];
+      if (explicitTitle && !GEMINI_GENERIC_MENU_ACTION_RE.test(explicitTitle)) {
+        id = explicitTitle;
+        const seenLines = new Set([explicitTitle.toLowerCase()]);
+        summaryLines = lines.filter((line) => {
+          const key = String(line || "").trim().toLowerCase();
+          if (!key || seenLines.has(key)) return false;
+          seenLines.add(key);
+          return true;
+        });
+      } else if (lines.length >= 2 && lines[0].length > 20 && lines[1].length <= 24) {
+        id = lines[1];
+        summaryLines = [lines[0], ...lines.slice(2)];
+      } else {
+        id = lines[0];
+        summaryLines = lines.slice(1);
+      }
+
+      id = String(id || "").trim();
+      if (!id) return null;
+      if (GEMINI_GENERIC_MENU_ACTION_RE.test(id)) return null;
+      const summary = summaryLines.join(" ").replace(/\s+/g, " ").trim();
+      return { id, label: summary ? `${id} — ${summary.slice(0, 160)}` : id };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const CHATGPT_HIDDEN_MODEL_TAGS = new Set([
+    "hidden", "internal", "alpha", "deprecated", "system", "watermark", "fallback"
+  ]);
+  const CHATGPT_HIDDEN_MODEL_SLUG_RE = /(^chatgpt_alpha|alpha_model|reserved_gate|[-_]wm$|[-_]fallback$|^research$|^deep[-_]?research$)/i;
+  const CHATGPT_HIDDEN_MODEL_TITLE_RE = /(multisys_rollout|newly\s+create|reserved_gate)/i;
+
   const STREAMING_SELECTOR = '[aria-busy="true"], [data-is-streaming="true"], [data-message-status="in_progress"], [data-talvt-turn-state="in_progress"], .result-streaming, .streaming';
   const REPLY_ACTION_SELECTOR = [
     'button[data-testid="copy-turn-action-button"]', 'button[data-test-id="copy-button"]',
@@ -759,6 +908,128 @@
         expectedCues,
         jsonReplyKey
       });
+    },
+
+    findModelSwitcherButton() {
+      try {
+        const selector = [
+          '[data-testid="model-switcher-dropdown-button"]',
+          'button[aria-label*="Model selector" i]',
+          'button[aria-label*="Chọn mô hình" i]'
+        ].join(', ');
+        return Array.from(document.querySelectorAll(selector)).find(isVisibleElement) || null;
+      } catch (_) {
+        return null;
+      }
+    },
+
+    async listModels() {
+      const models = [];
+      const seen = new Set();
+      let activeModel = "";
+      let accountEmail = "";
+
+      const addModel = (rawId, rawLabel) => {
+        const id = String(rawId || "").trim();
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        models.push({ id, label: String(rawLabel || "").trim() || id });
+      };
+
+      try {
+        const switcherButton = this.findModelSwitcherButton();
+        if (switcherButton) {
+          const text = extractCleanTextLines(switcherButton).join(" ").trim();
+          if (text) activeModel = text;
+        }
+      } catch (_) {}
+
+      try {
+        const sessionResp = await fetch("/api/auth/session", { credentials: "include" });
+        if (sessionResp && sessionResp.ok) {
+          const sessionData = await sessionResp.json().catch(() => null);
+          if (sessionData) {
+            accountEmail = String(sessionData?.user?.email || "").trim();
+            const accessToken = sessionData?.accessToken || "";
+            const headers = {};
+            if (accessToken) headers["Authorization"] = `Bearer ${accessToken}`;
+            const modelsResp = await fetch("/backend-api/models", {
+              credentials: "include",
+              headers
+            });
+            if (modelsResp && modelsResp.ok) {
+              const data = await modelsResp.json().catch(() => null);
+              const list = Array.isArray(data?.models) ? data.models : [];
+              for (const m of list) {
+                if (!m) continue;
+                if (m.is_visible === false || m.visible === false ||
+                    m.available === false || m.is_available === false) continue;
+                if (Array.isArray(m.tags) && m.tags.some((tag) =>
+                  CHATGPT_HIDDEN_MODEL_TAGS.has(String(tag || "").trim().toLowerCase())
+                )) continue;
+                const slug = String(m.slug || m.id || "").trim();
+                if (!slug) continue;
+                if (CHATGPT_HIDDEN_MODEL_SLUG_RE.test(slug)) continue;
+                const title = String(m.title || "").trim();
+                if (CHATGPT_HIDDEN_MODEL_TITLE_RE.test(title)) continue;
+                addModel(slug, title ? `${title} (${slug})` : slug);
+              }
+              if (data && data.default_model_slug) {
+                activeModel = activeModel || String(data.default_model_slug).trim();
+              }
+            }
+          }
+        }
+      } catch (_) {
+        // Fall back to the model switcher DOM below.
+      }
+
+      if (models.length === 0) {
+        try {
+          let button = this.findModelSwitcherButton();
+          const buttonDeadline = Date.now() + 5000;
+          while (!button && Date.now() < buttonDeadline) {
+            await sleep(250);
+            button = this.findModelSwitcherButton();
+          }
+          if (button) {
+            if (!activeModel) {
+              const buttonText = extractCleanTextLines(button).join(" ").trim();
+              if (buttonText) activeModel = buttonText;
+            }
+            button.click();
+            await sleep(250);
+            let items = [];
+            const menuDeadline = Date.now() + 2000;
+            while (Date.now() < menuDeadline) {
+              const visibleItems = Array.from(
+                document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')
+              ).filter(isVisibleElement);
+              if (visibleItems.length > 0) {
+                items = visibleItems;
+                break;
+              }
+              await sleep(150);
+            }
+            for (const item of items) {
+              const lines = extractCleanTextLines(item);
+              if (!lines.length) continue;
+              const id = lines[0];
+              addModel(id, lines.join(" "));
+            }
+            try {
+              const esc = new KeyboardEvent("keydown", {
+                key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true
+              });
+              document.dispatchEvent(esc);
+              button.dispatchEvent(esc);
+              await sleep(150);
+            } catch (_) {}
+          }
+        } catch (_) {}
+      }
+
+      return { ok: true, models, active_model: activeModel, account_email: accountEmail };
     }
   };
 
@@ -900,6 +1171,180 @@
       } catch (err) {
         console.warn("[CapCap Content] Gemini cleanup error:", err);
         return false;
+      }
+    },
+
+    findModelSwitcherButton() {
+      try {
+        const selectors = [
+          'button[data-test-id="bard-mode-menu-button"]',
+          '[data-test-id="bard-mode-menu-button"] button',
+          '[data-test-id="bard-mode-menu-button"]',
+          'bard-mode-switcher button',
+          '[data-test-id*="mode-switcher"] button',
+          'button.input-area-switch',
+          'button.logo-pill-btn',
+          'button[aria-label*="model" i]',
+          'button[aria-label*="mô hình" i]',
+          'button[aria-label*="mode" i]',
+          'button[aria-label*="chế độ" i]'
+        ];
+        for (const sel of selectors) {
+          const found = Array.from(document.querySelectorAll(sel)).find(isVisibleElement);
+          if (found) return found;
+        }
+        const candidateButtons = Array.from(document.querySelectorAll('button, [role="button"]'))
+          .filter(isVisibleElement);
+        for (const btn of candidateButtons) {
+          if (btn.closest('nav, [role="navigation"], side-navigation-content')) continue;
+          const actionSignature = [
+            btn.getAttribute("aria-label") || "",
+            btn.getAttribute("data-test-id") || "",
+            btn.getAttribute("data-testid") || "",
+            btn.id || "",
+            typeof btn.className === "string" ? btn.className : ""
+          ].join(" ");
+          if (/(send|gửi|micro|microphone|\bmic\b|upload|attach|voice|ghi âm)/i.test(actionSignature) ||
+              btn.matches?.('button.send-button, [data-test-id="send-button"], button[data-test-id*="send"]')) {
+            continue;
+          }
+          const compact = extractCleanTextLines(btn).join(" ").replace(/\s+/g, " ").trim();
+          if (!compact || compact.length > 45) continue;
+          const ariaLabel = btn.getAttribute("aria-label") || "";
+          if (!GEMINI_MODEL_WORD_RE.test(compact) && !GEMINI_MODEL_WORD_RE.test(ariaLabel)) continue;
+          const hasPopup = btn.hasAttribute("aria-haspopup");
+          const inModelArea = !!btn.closest('input-area-v2, bard-mode-switcher, header, .input-area-container');
+          if (hasPopup || inModelArea) return btn;
+        }
+      } catch (_) {}
+      return null;
+    },
+
+    async _closeModelMenu(switcher) {
+      try {
+        const menuOpen = () => Array.from(document.querySelectorAll(GEMINI_MODEL_ITEM_SELECTOR)).some(isVisibleElement);
+        const esc = new KeyboardEvent("keydown", {
+          key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true
+        });
+        document.dispatchEvent(esc);
+        if (switcher) switcher.dispatchEvent(esc);
+        await sleep(150);
+        if (menuOpen()) {
+          const awayTarget = document.body || document.documentElement;
+          if (awayTarget) {
+            awayTarget.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+            awayTarget.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+            awayTarget.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+          }
+          await sleep(150);
+        }
+      } catch (_) {}
+    },
+
+    async listModels() {
+      const result = { ok: true, models: [], active_model: "", account_email: "" };
+      try {
+        let switcher = this.findModelSwitcherButton();
+        const switcherDeadline = Date.now() + 8000;
+        while (!switcher && Date.now() < switcherDeadline) {
+          await sleep(300);
+          switcher = this.findModelSwitcherButton();
+        }
+        if (switcher) {
+          result.active_model = extractCleanTextLines(switcher).join(" ")
+            .replace(/\s+/g, " ").trim();
+        }
+        try {
+          const avatar = document.querySelector('a[aria-label*="@"], button[aria-label*="@"]');
+          const ariaLabel = avatar ? (avatar.getAttribute("aria-label") || "") : "";
+          const emailMatch = ariaLabel.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+          if (emailMatch) result.account_email = emailMatch[0];
+        } catch (_) {}
+        if (!switcher) return result;
+
+        try {
+          switcher.click();
+          await sleep(250);
+          const items = await waitForGeminiModelMenuItems(2500);
+
+          const seen = new Set();
+          for (const item of items) {
+            const option = extractGeminiModelOption(item);
+            if (!option || seen.has(option.id)) continue;
+            seen.add(option.id);
+            result.models.push(option);
+          }
+        } finally {
+          await this._closeModelMenu(switcher);
+        }
+      } catch (_) {}
+      if (result.models.length === 0 && result.active_model) {
+        result.models.push({ id: result.active_model, label: result.active_model });
+      }
+      return result;
+    },
+
+    async selectModel(requestedModel) {
+      try {
+        const requested = String(requestedModel || "").trim();
+        if (!requested) return { selected: false, skipped: true };
+        const requestedLower = requested.toLowerCase();
+        let switcher = this.findModelSwitcherButton();
+        const switcherDeadline = Date.now() + 5000;
+        while (!switcher && Date.now() < switcherDeadline) {
+          await sleep(250);
+          switcher = this.findModelSwitcherButton();
+        }
+        if (switcher) {
+          const activeText = extractCleanTextLines(switcher).join(" ")
+            .replace(/\s+/g, " ").trim().toLowerCase();
+          if (activeText && (
+            activeText === requestedLower ||
+            activeText.includes(requestedLower) ||
+            requestedLower.includes(activeText)
+          )) {
+            return { selected: true, already_active: true };
+          }
+        }
+        if (!switcher) return { selected: false };
+
+        let match = null;
+        let selected = false;
+        try {
+          switcher.click();
+          await sleep(250);
+          const rawItems = await waitForGeminiModelMenuItems(2500);
+          const items = rawItems
+            .map((item) => {
+              const option = extractGeminiModelOption(item);
+              const lines = extractCleanTextLines(item);
+              if (!option || !lines.length) return null;
+              return {
+                item,
+                id: option.id.toLowerCase(),
+                full: lines.join(" ").toLowerCase()
+              };
+            })
+            .filter(Boolean);
+          match = items.find(({ id, full }) =>
+            id === requestedLower || full === requestedLower
+          )?.item || items.find(({ id, full }) =>
+            id.includes(requestedLower) || full.includes(requestedLower)
+          )?.item || null;
+          if (match) {
+            match.click();
+            await sleep(250);
+            selected = true;
+            return { selected: true };
+          }
+        } finally {
+          if (!selected) {
+            await this._closeModelMenu(switcher);
+          }
+        }
+        return { selected: false };
+      } catch (_) {
+        return { selected: false };
       }
     },
 
@@ -1112,6 +1557,35 @@
       return true;
     }
 
+    if (request.action === "CAPCAP_LIST_MODELS") {
+      (async () => {
+        try {
+          const isChatGPT = request.platform === "chatgpt";
+          const resp = isChatGPT ? await ChatGPT.listModels() : await Gemini.listModels();
+          sendResponse(resp);
+        } catch (err) {
+          sendResponse({ ok: false, models: [], error: err?.message || String(err) });
+        }
+      })();
+      return true;
+    }
+
+    if (request.action === "CAPCAP_SELECT_MODEL") {
+      (async () => {
+        try {
+          if (request.platform === "chatgpt") {
+            sendResponse({ selected: true });
+            return;
+          }
+          const resp = await Gemini.selectModel(request.model);
+          sendResponse(resp);
+        } catch (_) {
+          sendResponse({ selected: false });
+        }
+      })();
+      return true;
+    }
+
     if (request.action === "CAPCAP_TRANSLATE") {
       abortRequested = false;
       completedReply = null;
@@ -1154,6 +1628,9 @@
           if (isChatGPT) {
             resultText = await ChatGPT.typeAndSend(prompt, platform, jsonReplyKey, sendOptions);
           } else {
+            if (!continuing && request.model) {
+              try { await Gemini.selectModel(request.model); } catch (_) {}
+            }
             resultText = await Gemini.typeAndSend(prompt, platform, request.temporary_chat !== false, jsonReplyKey, sendOptions);
           }
 
