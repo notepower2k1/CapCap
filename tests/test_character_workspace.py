@@ -439,6 +439,83 @@ def test_ocr_mode_runs_speaker_detection_worker(tmp_path):
     gui.deleteLater()
 
 
+def test_multi_speaker_mode_checkbox_enable_persist_and_forward(tmp_path):
+    from i18n import t
+
+    gui, controller, dialog = editor_for(tmp_path)
+    dialog.reject()
+    gui.get_transcription_engine = lambda: "whisper"
+    gui.ensure_current_project = lambda: gui.current_project_state
+    gui._detected_speaker_ids = lambda: []
+    panel = controller.build_panel()
+
+    layout = panel.layout()
+    assert layout.itemAt(0).widget() is gui.speaker_diarization_cb
+    assert layout.itemAt(1).layout() is not None
+    assert layout.itemAt(1).layout().itemAt(1).widget() is gui.speaker_diarization_mode_combo
+    assert layout.itemAt(2).widget() is gui.character_context_cb
+
+    combo = gui.speaker_diarization_mode_combo
+    assert not gui.speaker_diarization_cb.isChecked()
+    assert not combo.isEnabled()
+    assert not controller.diarization_mode_label.isEnabled()
+
+    gui.speaker_diarization_cb.setChecked(True)
+    assert combo.isEnabled()
+    assert controller.diarization_mode_label.isEnabled()
+
+    project_file = str(Path(gui.current_project_state.project_root) / "project.json")
+    combo.setCurrentIndex(combo.findData("multi"))
+    saved = gui.project_service.load_project(project_file)
+    assert saved.settings["character_analysis_options"] == {
+        "speakers": True, "context": False, "diarization_mode": "multi",
+    }
+
+    combo.setCurrentIndex(combo.findData("gender_2"))
+    saved = gui.project_service.load_project(project_file)
+    assert saved.settings["character_analysis_options"] == {
+        "speakers": True, "context": False, "diarization_mode": "gender_2",
+    }
+
+    with patch("ui.controllers.character_controller.CharacterAnalysisWorker") as worker_cls:
+        controller.run(speakers=True, context=False)
+    worker_cls.assert_called_once()
+    assert worker_cls.call_args.kwargs["diarization_mode"] == "gender_2"
+    assert worker_cls.call_args.kwargs["project_root"] == controller.root()
+
+    combo.setCurrentIndex(combo.findData("standard"))
+    saved = gui.project_service.load_project(project_file)
+    assert saved.settings["character_analysis_options"] == {
+        "speakers": True, "context": False,
+    }
+
+    worker = SimpleNamespace(
+        isInterruptionRequested=lambda: False,
+        requestInterruption=MagicMock(),
+        audio=str(Path(gui.current_project_state.project_root) / "source" / "extracted_audio.wav"),
+        diarization_mode="gender_2",
+    )
+    gui.character_analysis_thread = worker
+    controller.finished(
+        controller.root(), True, worker,
+        {"workspace": None, "turns": [
+            {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "gender": "male"},
+            {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_01", "gender": "female"},
+        ]},
+        deepcopy(gui.current_segments), "",
+    )
+    profiles = controller.workspace()["profiles"]
+    assert profiles["SPEAKER_00"]["name"] == t("Male voice")
+    assert profiles["SPEAKER_00"]["gender"] == "male"
+    assert profiles["SPEAKER_01"]["name"] == t("Female voice")
+    assert profiles["SPEAKER_01"]["gender"] == "female"
+    if controller.dialog is not None:
+        controller.dialog.close()
+        controller.dialog.deleteLater()
+    panel.deleteLater()
+    gui.deleteLater()
+
+
 def test_worker_reports_clear_error_when_source_video_has_no_audio(tmp_path):
     from i18n import t
 
@@ -464,3 +541,157 @@ def test_worker_reports_clear_error_when_source_video_has_no_audio(tmp_path):
     result, _rows, error = captured[0]
     assert result is None
     assert t("The source video has no audio track for speaker detection. Assign speaker labels manually instead.") in error
+
+
+def test_panel_summary_shows_colored_characters_and_unassigned_count(tmp_path):
+    from i18n import t
+    from ui.views.editor.timeline_palette import UNASSIGNED_SUBTITLE_FILL
+
+    gui, controller, dialog = editor_for(tmp_path)
+    dialog.reject()
+    gui.get_transcription_engine = lambda: "whisper"
+    gui.current_segments[1]["speaker"] = ""
+    gui.current_segments[1].setdefault("metadata", {})["speaker"] = ""
+    panel = controller.build_panel()
+    assert controller.summary.textFormat() == Qt.RichText
+    text = controller.summary.text()
+    assert gui._speaker_timeline_color_hex("SPEAKER_00") in text
+    assert t("Unassigned") in text
+    assert "(1)" in text
+    assert UNASSIGNED_SUBTITLE_FILL in text
+    assert f"color:{UNASSIGNED_SUBTITLE_FILL};" in text
+
+    gui.current_segments[1]["speaker"] = "SPEAKER_01"
+    gui.current_segments[1].setdefault("metadata", {})["speaker"] = "SPEAKER_01"
+    controller.refresh()
+    text = controller.summary.text()
+    assert t("Unassigned") not in text
+    assert UNASSIGNED_SUBTITLE_FILL not in text
+    panel.deleteLater()
+    gui.deleteLater()
+
+
+def test_character_editor_colors_match_timeline_across_list_table_and_dropdown(tmp_path):
+    from ui.views.editor.timeline_palette import UNASSIGNED_SUBTITLE_FILL
+
+    gui, controller, dialog = editor_for(tmp_path)
+    speaker_color = gui._speaker_timeline_color_hex("SPEAKER_00")
+    unassigned_item = dialog.people.item(1)
+    assert unassigned_item.foreground().color().name() == UNASSIGNED_SUBTITLE_FILL
+    assert not unassigned_item.icon().isNull()
+    speaker_item = dialog.people.item(2)
+    assert speaker_item.foreground().color().name() == speaker_color
+    assert not speaker_item.icon().isNull()
+    assert dialog.model.data(dialog.model.index(0, 1), Qt.ForegroundRole).name() == speaker_color
+    assert not dialog.model.data(dialog.model.index(0, 1), Qt.DecorationRole).isNull()
+    assert not dialog.target.itemIcon(0).isNull()
+    dialog.reject()
+    gui.deleteLater()
+
+
+def test_save_editor_syncs_translated_speakers_even_when_source_unchanged_and_clears_unmatched(tmp_path):
+    from workflows.prepare_workflow import PrepareWorkflow
+
+    gui, controller, dialog = editor_for(tmp_path)
+    dialog.reject()
+    gui.current_segments[0]["speaker"] = "SPEAKER_01"
+    gui.current_segments[0].setdefault("metadata", {})["speaker"] = "SPEAKER_01"
+    gui.current_translated_segments[0]["speaker"] = ""
+    gui.current_translated_segments[0].setdefault("metadata", {})["speaker"] = ""
+    dialog = CharacterEditor(controller)
+    assert dialog.save()
+    assert gui.current_translated_segments[0]["speaker"] == "SPEAKER_01"
+    assert gui.current_translated_segments[0]["metadata"]["speaker"] == "SPEAKER_01"
+    gui._sync_segment_models_from_current_segments.assert_called()
+    gui.timeline.set_segments.assert_called()
+    dialog.reject()
+    gui.deleteLater()
+
+    cues = [
+        {"start": 0.0, "end": 1.0, "text": "A", "speaker": "SPEAKER_00",
+         "metadata": {"speaker": "SPEAKER_00"}},
+        {"start": 1.0, "end": 2.0, "text": "B", "speaker": "SPEAKER_01",
+         "metadata": {"speaker": "SPEAKER_01"}},
+    ]
+    turns = [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}]
+    labeled = PrepareWorkflow._apply_speaker_labels(cues, turns, clear_unmatched=True)
+    assert labeled[0]["speaker"] == "SPEAKER_00"
+    assert labeled[1]["speaker"] == ""
+    assert labeled[1]["metadata"]["speaker"] == ""
+    assert cues[1]["speaker"] == "SPEAKER_01"
+    cleared = PrepareWorkflow._apply_speaker_labels(cues, [], clear_unmatched=True)
+    assert [cue["speaker"] for cue in cleared] == ["", ""]
+    assert all(cue["metadata"]["speaker"] == "" for cue in cleared)
+    preserved = PrepareWorkflow._apply_speaker_labels(cues, [])
+    assert [cue["speaker"] for cue in preserved] == ["SPEAKER_00", "SPEAKER_01"]
+
+
+def test_combined_analyze_reuses_up_to_date_speakers_for_same_audio_and_mode(tmp_path):
+    from services.speaker_diarization_service import SpeakerDiarizationService
+    from workflows.prepare_workflow import PrepareWorkflow
+
+    gui, controller, dialog = editor_for(tmp_path)
+    dialog.reject()
+    gui.get_transcription_engine = lambda: "whisper"
+    gui.ensure_current_project = lambda: gui.current_project_state
+    gui._detected_speaker_ids = lambda: ["SPEAKER_00"]
+    panel = controller.build_panel()
+    gui.speaker_diarization_cb.setChecked(True)
+    gui.character_context_cb.setChecked(True)
+    combo = gui.speaker_diarization_mode_combo
+
+    state = gui.current_project_state
+    root = controller.root()
+    audio = Path(root) / "source" / "extracted_audio.wav"
+    audio.parent.mkdir(parents=True, exist_ok=True)
+    audio.write_bytes(b"audio")
+    state.set_artifact("extracted_audio", str(audio))
+    state.set_setting(
+        "speaker_diarization_signature",
+        PrepareWorkflow._speaker_diarization_signature(
+            str(audio),
+            SpeakerDiarizationService.cache_key(mode="standard"),
+        ),
+    )
+
+    def cleanup_run():
+        controller.busy = False
+        if controller.dialog is not None:
+            controller.dialog.close()
+            controller.dialog.deleteLater()
+            controller.dialog = None
+
+    # Same audio and mode: reuse speaker labels, run context analysis only.
+    with patch("ui.controllers.character_controller.CharacterAnalysisWorker") as worker_cls, \
+         patch.object(QMessageBox, "question") as question:
+        controller.run()
+        question.assert_not_called()
+        worker_cls.assert_called_once()
+        assert worker_cls.call_args.args[3] is False
+        assert worker_cls.call_args.args[4] is True
+    cleanup_run()
+
+    # Different diarization mode invalidates the saved signature.
+    combo.setCurrentIndex(combo.findData("gender_2"))
+    with patch("ui.controllers.character_controller.CharacterAnalysisWorker") as worker_cls, \
+         patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as question:
+        controller.run()
+        question.assert_called_once()
+        worker_cls.assert_called_once()
+        assert worker_cls.call_args.args[3] is True
+        assert worker_cls.call_args.args[4] is True
+    cleanup_run()
+
+    # Speakers-only run must still confirm and re-detect even for the saved mode.
+    combo.setCurrentIndex(combo.findData("standard"))
+    gui.character_context_cb.setChecked(False)
+    with patch("ui.controllers.character_controller.CharacterAnalysisWorker") as worker_cls, \
+         patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as question:
+        controller.run()
+        question.assert_called_once()
+        worker_cls.assert_called_once()
+        assert worker_cls.call_args.args[3] is True
+        assert worker_cls.call_args.args[4] is False
+    cleanup_run()
+    panel.deleteLater()
+    gui.deleteLater()

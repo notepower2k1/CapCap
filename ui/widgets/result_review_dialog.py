@@ -168,6 +168,10 @@ class ResultReviewDialog(QDialog):
         bind_help(self.shorten_button, "subtitle_shortening.dialog")
         self.shorten_button.clicked.connect(lambda: controller.shortening.open(self.selected_items()))
         detail_layout.addWidget(self.shorten_button)
+        self.ai_qa_button = QPushButton(t("AI content check"))
+        if hasattr(controller, "ai_qa") and controller.ai_qa is not None:
+            self.ai_qa_button.clicked.connect(controller.ai_qa.open)
+        detail_layout.addWidget(self.ai_qa_button)
         split.addWidget(detail)
         split.setSizes([700, 350])
         layout.addWidget(split, 1)

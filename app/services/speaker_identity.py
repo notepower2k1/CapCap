@@ -140,6 +140,22 @@ class SpeakerIdentityService:
                 return path
         return candidates[0]
 
+    def ensure_model(self, project_root="", *, progress=lambda *_: None) -> Path:
+        model = self.model_path()
+        if not model.is_file():
+            from services.resource_download_service import ResourceDownloadService
+            progress("download", 0, 1)
+            model = Path(join_root("models", "speaker_identity", MODEL_NAME))
+            base_dir = (str(Path(project_root).parent.parent)
+                        if project_root else str(Path(models_path("speaker_identity")).parent.parent))
+            ResourceDownloadService(base_dir)._download_file(
+                MODEL_URL, str(model), lambda percent, *_: progress("download", percent, 100),
+                "Downloading speaker matching model...", sha256=MODEL_SHA256)
+        with model.open("rb") as source_model:
+            if hashlib.file_digest(source_model, "sha256").hexdigest() != MODEL_SHA256:
+                raise ValueError("Speaker matching model is incomplete. Download it again.")
+        return model
+
     def extract(self, audio_path, cues, project_root, *, progress=lambda *_: None, is_canceled=lambda: False):
         import numpy as np
         import soundfile as sf
@@ -167,17 +183,7 @@ class SpeakerIdentityService:
         with _MODEL_LOCK:
             if is_canceled():
                 raise InterruptedError("canceled")
-            model = self.model_path()
-            if not model.is_file():
-                from services.resource_download_service import ResourceDownloadService
-                progress("download", 0, 1)
-                model = Path(join_root("models", "speaker_identity", MODEL_NAME))
-                ResourceDownloadService(str(Path(project_root).parent.parent))._download_file(
-                    MODEL_URL, str(model), lambda percent, *_: progress("download", percent, 100),
-                    "Downloading speaker matching model...", sha256=MODEL_SHA256)
-            with model.open("rb") as source_model:
-                if hashlib.file_digest(source_model, "sha256").hexdigest() != MODEL_SHA256:
-                    raise ValueError("Speaker matching model is incomplete. Download it again.")
+            model = self.ensure_model(project_root, progress=progress)
             import sherpa_onnx
             config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(model), num_threads=2, provider="cpu")
             if not config.validate():

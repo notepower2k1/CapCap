@@ -289,10 +289,24 @@ class PrepareWorkflow:
         return not is_sensevoice and is_remote_profile()
 
     @staticmethod
-    def _apply_speaker_labels(segments: list[dict], speaker_turns: list[dict]) -> list[dict]:
+    def _apply_speaker_labels(
+        segments: list[dict],
+        speaker_turns: list[dict],
+        *,
+        clear_unmatched: bool = False,
+    ) -> list[dict]:
         """Assign each transcript cue to the speaker with the most overlap."""
+        def _clear_speaker(item: dict) -> None:
+            item["speaker"] = ""
+            if isinstance(item.get("metadata"), dict):
+                item["metadata"] = dict(item["metadata"], speaker="")
+
         if not speaker_turns:
-            return [dict(segment) for segment in (segments or [])]
+            copied = [dict(segment) for segment in (segments or [])]
+            if clear_unmatched:
+                for item in copied:
+                    _clear_speaker(item)
+            return copied
         labeled = []
         for segment in segments or []:
             item = dict(segment)
@@ -300,6 +314,8 @@ class PrepareWorkflow:
                 start = float(item.get("start", 0.0))
                 end = max(start, float(item.get("end", start)))
             except (TypeError, ValueError):
+                if clear_unmatched:
+                    _clear_speaker(item)
                 labeled.append(item)
                 continue
             best_speaker = ""
@@ -316,6 +332,8 @@ class PrepareWorkflow:
                 item["speaker"] = best_speaker
                 if isinstance(item.get("metadata"), dict):
                     item["metadata"] = dict(item["metadata"], speaker=best_speaker)
+            elif clear_unmatched:
+                _clear_speaker(item)
             labeled.append(item)
         return labeled
 

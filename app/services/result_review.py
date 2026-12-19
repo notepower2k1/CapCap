@@ -10,10 +10,11 @@ import shutil
 import tempfile
 from app.voice_timing_status import voice_timing_status
 
-VERSION = 4
+VERSION = 5
 GROUPS = ("subtitles", "voice", "layers", "resources")
-DEFAULT_LIMITS = dict(min_duration=.6, max_cps=20., max_cjk_cps=12., critical_cps_factor=1.5,
-                      overlap=.05, voice_speed=1.5,
+DEFAULT_LIMITS = dict(min_duration=.6, max_cps=22., critical_cps=28., min_read_speed_chars=12,
+                      max_cjk_cps=12., critical_cjk_cps=16., min_cjk_read_speed_chars=6,
+                      critical_cps_factor=1.5, overlap=.05, voice_speed=1.5,
                       min_free_bytes=512 * 1024 * 1024)
 ATTENTION_CODES = {"invalid_timing", "past_end", "empty_text", "empty_track", "stale_voice",
                    "missing_voice", "voice_overlap", "voice_past_end", "off_canvas",
@@ -447,7 +448,16 @@ def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False, m
                 "Create or import subtitles for this visible track.", dict(kind=role))
         intervals = []
         language = snapshot.get("secondary_language" if role == "secondary" else "language", "")
-        cps_limit = limits["max_cjk_cps"] if str(language).split("-")[0] in {"zh", "ja", "ko"} else limits["max_cps"]
+        is_cjk = str(language).split("-")[0] in {"zh", "ja", "ko"}
+        overrides = snapshot.get("limits") or {}
+        cps_limit = limits["max_cjk_cps"] if is_cjk else limits["max_cps"]
+        crit_key = "critical_cjk_cps" if is_cjk else "critical_cps"
+        crit_limit = limits.get(crit_key)
+        crit_limit = float(crit_limit) if crit_limit is not None else cps_limit * limits["critical_cps_factor"]
+        if crit_key not in overrides:
+            crit_limit = max(crit_limit, cps_limit * 1.25)
+        min_chars = int(limits.get("min_cjk_read_speed_chars", 6) if is_cjk
+                        else limits.get("min_read_speed_chars", 12))
         for index, row in enumerate(rows):
             check()
             target = target_for(row, role, index)
@@ -464,12 +474,14 @@ def evaluate(snapshot, *, progress=lambda *args: None, canceled=lambda: False, m
                 if end - start < limits["min_duration"]:
                     add("subtitles", "short_cue", "Subtitle appears briefly",
                         "Visible for {seconds:.2f}s; review whether it can be read in time.", target, seconds=end-start)
-                speed = len(re.sub(r"\s", "", text)) / (end-start)
-                if speed > cps_limit:
-                    add("subtitles", "read_speed", "Reading speed is high",
-                        "About {speed:.1f} characters/s; the suggested threshold is {limit:g}.", target,
-                        severity="attention" if speed > cps_limit * limits["critical_cps_factor"] else "suggestion",
-                        speed=speed, limit=cps_limit)
+                char_count = len(re.sub(r"\s", "", text)) if is_cjk else len(" ".join(text.split()))
+                if char_count > min_chars:
+                    speed = char_count / (end-start)
+                    if speed > cps_limit:
+                        add("subtitles", "read_speed", "Reading speed is high",
+                            "About {speed:.1f} characters/s; the suggested threshold is {limit:g}.", target,
+                            severity="attention" if speed > crit_limit else "suggestion",
+                            speed=speed, limit=cps_limit)
             if not text:
                 add("subtitles", "empty_text", "Subtitle text is empty", "Review this cue's content.", target)
             style = snapshot.get("render_styles", {}).get(role)

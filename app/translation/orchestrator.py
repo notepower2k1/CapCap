@@ -655,6 +655,21 @@ class TranslationOrchestrator:
         return self._run_video_analysis(generate, source, override_provider, progress, is_canceled,
                                         json_reply_key="rewrites", reuse_conversation=True)
 
+    def audit_subtitles(self, source, *, override_provider="", progress, is_canceled, batch_callback=None):
+        from functools import partial
+        from .ai_subtitle_qa import run_ai_subtitle_qa
+
+        generate = partial(run_ai_subtitle_qa, batch_callback=batch_callback)
+        return self._run_video_analysis(
+            generate,
+            source,
+            override_provider,
+            progress,
+            is_canceled,
+            json_reply_key="findings",
+            reuse_conversation=True,
+        )
+
     def suggest_video_hooks(self, summary, *, override_provider="", progress, is_canceled):
         from .video_summary import generate_video_hooks
 

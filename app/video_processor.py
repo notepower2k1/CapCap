@@ -1882,20 +1882,34 @@ def _valid_text_image_layers(text_image_layers):
     ]
 
 
-def _append_text_image_filter_parts(filter_parts, current_label, text_image_layers, input_start_index):
+def _append_text_image_filter_parts(filter_parts, current_label, text_image_layers, input_start_index, video_w=None, video_h=None):
     """Composite cropped Qt TextLayer PNGs in their timeline intervals."""
     for index, layer in enumerate(text_image_layers):
         input_index = input_start_index + index
         x = int(round(float(layer.get("x", 0) or 0)))
         y = int(round(float(layer.get("y", 0) or 0)))
+        w_px = max(1, int(round(float(layer.get("width", 1) or 1))))
+        h_px = max(1, int(round(float(layer.get("height", 1) or 1))))
+        canvas_w = int(layer.get("canvas_w") or video_w or 1920)
+        canvas_h = int(layer.get("canvas_h") or video_h or 1080)
         start = max(0.0, float(layer.get("start", 0.0) or 0.0))
         end = float(layer.get("end", 0.0) or 0.0)
         image_label = f"text_image_{index}"
         next_label = f"with_text_image_{index}"
         filter_parts.append(f"[{input_index}:v]format=rgba[{image_label}]")
         timing = f":enable='between(t,{start:.3f},{end:.3f})'" if end > start else ""
+        overlay_xy = build_ffmpeg_logo_overlay_xy(
+            logo_x=x,
+            logo_y=y,
+            logo_w=w_px,
+            logo_h=h_px,
+            video_w=canvas_w,
+            video_h=canvas_h,
+            start_seconds=start,
+            motion=layer.get("motion"),
+        )
         filter_parts.append(
-            f"[{current_label}][{image_label}]overlay={x}:{y}{timing}[{next_label}]"
+            f"[{current_label}][{image_label}]overlay={overlay_xy}{timing}[{next_label}]"
         )
         current_label = next_label
     return current_label
@@ -2035,7 +2049,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
             filter_parts.append(f"[{current_label}]{_ass_filter_expression(text_ass_path)}[text_ass]")
             current_label = "text_ass"
         current_label = _append_text_image_filter_parts(
-            filter_parts, current_label, text_image_layers, 1
+            filter_parts, current_label, text_image_layers, 1, video_w, video_h
         )
         filter_parts.append(f"[{current_label}]null[out]")
         filter_complex = ";".join(part for part in filter_parts if part)
@@ -2281,7 +2295,7 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
         if text_ass_path and os.path.exists(text_ass_path):
             filter_parts.append(f"[{label}]{_ass_filter_expression(text_ass_path)}[text_ass]")
             label = "text_ass"
-        return _append_text_image_filter_parts(filter_parts, label, text_image_layers, text_input)
+        return _append_text_image_filter_parts(filter_parts, label, text_image_layers, text_input, video_w, video_h)
 
     if order:
         for group in order:

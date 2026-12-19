@@ -817,6 +817,22 @@ class VideoTranslatorGUI(QMainWindow):
                     pass
             self.video_view.maskEditFinished.connect(self.on_mask_edit_finished)
             self._mask_edit_finished_signal_bound = True
+        if hasattr(self, "video_view") and hasattr(self.video_view, "logoEditFinished"):
+            if getattr(self, "_logo_edit_finished_signal_bound", False):
+                try:
+                    self.video_view.logoEditFinished.disconnect(self._on_visual_layer_edit_finished)
+                except Exception:
+                    pass
+            self.video_view.logoEditFinished.connect(self._on_visual_layer_edit_finished)
+            self._logo_edit_finished_signal_bound = True
+        if hasattr(self, "video_view") and hasattr(self.video_view, "textEditFinished"):
+            if getattr(self, "_text_edit_finished_signal_bound", False):
+                try:
+                    self.video_view.textEditFinished.disconnect(self._on_visual_layer_edit_finished)
+                except Exception:
+                    pass
+            self.video_view.textEditFinished.connect(self._on_visual_layer_edit_finished)
+            self._text_edit_finished_signal_bound = True
         if hasattr(self, "video_view") and hasattr(self.video_view, "subtitlePositionChanged"):
             if not getattr(self, "_subtitle_position_drag_signal_bound", False):
                 if hasattr(self.video_view, "subtitleDragStarted"):
@@ -840,6 +856,10 @@ class VideoTranslatorGUI(QMainWindow):
         layer = next((item for item in self._text_layers() if item.id == layer_id), None)
         if layer is None:
             return
+        if not isinstance(getattr(self, "_visual_layer_drag_before", None), dict):
+            capture = getattr(self, "_capture_visual_layers_snapshot", None)
+            if callable(capture):
+                self._visual_layer_drag_before = capture()
         from ui.utils.video_geometry import canvas_to_source_point
         layer.transform.x, layer.transform.y = canvas_to_source_point(self.video_view, float(x), float(y))
         self.schedule_timeline_project_persist()
@@ -5236,12 +5256,25 @@ class VideoTranslatorGUI(QMainWindow):
             restore_package_output_controls(self, state)
         self._restore_video_mirror_state(state)
         # Restore the language pair before filtering this project's engines/voices.
+        language_pair_changed = False
         for combo_name, field in (("lang_whisper_combo", "source_language"), ("lang_target_combo", "target_language")):
             combo = getattr(self, combo_name, None)
             if isinstance(combo, QComboBox):
                 index = combo.findData(str(getattr(state, field, "") or ""))
-                if index >= 0:
-                    combo.setCurrentIndex(index)
+                if isinstance(index, int) and index >= 0 and combo.currentIndex() != index:
+                    with QSignalBlocker(combo):
+                        combo.setCurrentIndex(index)
+                    language_pair_changed = True
+        if language_pair_changed:
+            # Run the language handlers once after both combos are restored
+            # instead of paying for two full voice-catalog refreshes.
+            for handler_name in ("on_source_language_changed", "on_target_language_changed"):
+                handler = getattr(self, handler_name, None)
+                if callable(handler):
+                    try:
+                        handler()
+                    except Exception:
+                        pass
         self._allow_post_pipeline_preview_assets = False
         # Subtitle Source is stored only with this project.  Old projects
         # without a value start from the normal default instead of inheriting
@@ -5298,10 +5331,29 @@ class VideoTranslatorGUI(QMainWindow):
         self.current_translated_segments = []
         if hasattr(self, "audio_source_edit"):
             self.audio_source_edit.clear()
-        if hasattr(self, "transcript_text"):
-            self.transcript_text.clear()
-        if hasattr(self, "translated_text"):
-            self.translated_text.clear()
+        previous_hidden_sync = getattr(self, "_syncing_hidden_editor_text", False)
+        if not isinstance(previous_hidden_sync, bool):
+            previous_hidden_sync = False
+        self._syncing_hidden_editor_text = True
+        hidden_text_blockers = []
+        try:
+            for hidden_name in ("transcript_text", "translated_text"):
+                hidden_editor = getattr(self, hidden_name, None)
+                if hidden_editor is None:
+                    continue
+                if isinstance(hidden_editor, QWidget):
+                    hidden_text_blockers.append(QSignalBlocker(hidden_editor))
+                clear_fn = getattr(hidden_editor, "clear", None)
+                if callable(clear_fn):
+                    clear_fn()
+        finally:
+            self._syncing_hidden_editor_text = previous_hidden_sync
+            for blocker in hidden_text_blockers:
+                try:
+                    blocker.unblock()
+                except Exception:
+                    pass
+            hidden_text_blockers.clear()
         self._saved_timeline_model_restored = False
         if hasattr(self, "timeline"):
             self.timeline.set_segments([])
@@ -5351,14 +5403,46 @@ class VideoTranslatorGUI(QMainWindow):
                 self.audio_source_edit.setText(self.last_extracted_audio)
             elif self.last_vocals_path and os.path.exists(self.last_vocals_path):
                 self.audio_source_edit.setText(self.last_vocals_path)
-        if self.current_segments:
-            self.transcript_text.setText(self.format_to_srt(self.current_segments))
-        if self.current_translated_segments:
-            self.translated_text.setText(self.format_to_srt(self.current_translated_segments))
+        previous_hidden_sync = getattr(self, "_syncing_hidden_editor_text", False)
+        if not isinstance(previous_hidden_sync, bool):
+            previous_hidden_sync = False
+        self._syncing_hidden_editor_text = True
+        hidden_text_blockers = []
+        try:
+            if self.current_segments:
+                hidden_editor = getattr(self, "transcript_text", None)
+                if hidden_editor is not None:
+                    if isinstance(hidden_editor, QWidget):
+                        hidden_text_blockers.append(QSignalBlocker(hidden_editor))
+                    set_text_fn = getattr(hidden_editor, "setText", None)
+                    if callable(set_text_fn):
+                        set_text_fn(self.format_to_srt(self.current_segments))
+            if self.current_translated_segments:
+                hidden_editor = getattr(self, "translated_text", None)
+                if hidden_editor is not None:
+                    if isinstance(hidden_editor, QWidget):
+                        hidden_text_blockers.append(QSignalBlocker(hidden_editor))
+                    set_text_fn = getattr(hidden_editor, "setText", None)
+                    if callable(set_text_fn):
+                        set_text_fn(self.format_to_srt(self.current_translated_segments))
+        finally:
+            self._syncing_hidden_editor_text = previous_hidden_sync
+            for blocker in hidden_text_blockers:
+                try:
+                    blocker.unblock()
+                except Exception:
+                    pass
+            hidden_text_blockers.clear()
         if self.current_translated_segments or self.current_segments:
-            self._enable_post_pipeline_preview_assets(refresh=True)
-            self.apply_segments_to_timeline()
-            self.set_selected_segment_index(0, sync_ui=True)
+            self._enable_post_pipeline_preview_assets(refresh=False)
+            self._selected_segment_index = 0
+            self._defer_live_subtitle_preview_sync = True
+            try:
+                self.apply_segments_to_timeline()
+            finally:
+                self._defer_live_subtitle_preview_sync = False
+            self.sync_segment_editor_rows()
+            self.sync_live_subtitle_preview()
             if self.isVisible():
                 QApplication.processEvents()
         else:
@@ -7655,6 +7739,149 @@ class VideoTranslatorGUI(QMainWindow):
                 pass
 
     MAX_TIMELINE_HISTORY_DEPTH = 30
+    _VISUAL_UNDO_TRACK_NAMES = ("L1 Logo", "M1", "B1", "T1 Text")
+
+    def _capture_visual_layers_snapshot(self) -> dict:
+        timeline = getattr(self, "timeline", None)
+        model = getattr(timeline, "_timeline", None)
+        visual_names = getattr(self, "_VISUAL_UNDO_TRACK_NAMES", None)
+        if not isinstance(visual_names, tuple):
+            visual_names = VideoTranslatorGUI._VISUAL_UNDO_TRACK_NAMES
+        tracks = []
+        for track in getattr(model, "tracks", None) or []:
+            if str(getattr(track, "name", "")) not in visual_names:
+                continue
+            to_dict = getattr(track, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    tracks.append(copy.deepcopy(to_dict()))
+                except Exception:
+                    pass
+        return {
+            "tracks": tracks,
+            "selected_layer_id": str(getattr(timeline, "_selected_layer_id", "") or ""),
+        }
+
+    def _on_visual_layer_edit_finished(self) -> None:
+        before = getattr(self, "_visual_layer_drag_before", None)
+        self._visual_layer_drag_before = None
+        if not isinstance(before, dict):
+            return
+        after = self._capture_visual_layers_snapshot()
+        if not isinstance(after, dict):
+            return
+        if before.get("tracks") != after.get("tracks"):
+            push = getattr(self, "_push_timeline_undo_entry", None)
+            if callable(push):
+                push({"type": "visual_layers", "before": before, "after": after})
+
+    def _apply_visual_layers_history(self, entry: dict, *, use_after: bool) -> None:
+        timeline = getattr(self, "timeline", None)
+        model = getattr(timeline, "_timeline", None)
+        if timeline is None or model is None:
+            return
+        snap = entry.get("after" if use_after else "before") or {}
+        from app.layers.timeline import Track
+
+        restored_tracks = []
+        for data in snap.get("tracks", []) or []:
+            if not isinstance(data, dict):
+                continue
+            try:
+                restored_tracks.append(Track.from_dict(copy.deepcopy(data)))
+            except Exception:
+                continue
+        visual_names = getattr(self, "_VISUAL_UNDO_TRACK_NAMES", None)
+        if not isinstance(visual_names, tuple):
+            visual_names = VideoTranslatorGUI._VISUAL_UNDO_TRACK_NAMES
+        current_tracks = list(getattr(model, "tracks", None) or [])
+        first_visual_index = None
+        for index, track in enumerate(current_tracks):
+            if str(getattr(track, "name", "")) in visual_names:
+                first_visual_index = index
+                break
+        kept_tracks = [
+            track for track in current_tracks
+            if str(getattr(track, "name", "")) not in visual_names
+        ]
+        if first_visual_index is None:
+            insert_index = len(kept_tracks)
+        else:
+            insert_index = sum(
+                1 for track in current_tracks[:first_visual_index]
+                if str(getattr(track, "name", "")) not in visual_names
+            )
+        model.tracks[:] = (
+            kept_tracks[:insert_index] + restored_tracks + kept_tracks[insert_index:]
+        )
+        if hasattr(timeline, "_track_heights"):
+            try:
+                for track in restored_tracks:
+                    if str(getattr(track, "name", "")) in visual_names:
+                        timeline._track_heights[track.id] = int(
+                            getattr(track, "height", 80) or 80
+                        )
+            except Exception:
+                pass
+        selected_layer_id = str(snap.get("selected_layer_id", "") or "")
+        timeline._selected_layer_id = selected_layer_id
+        self._timed_layer_preview_signature = None
+        self._animated_logo_entries = []
+        self._has_animated_text_layers = False
+        redraw = getattr(timeline, "_redraw", None)
+        if callable(redraw):
+            redraw()
+        viewport = getattr(timeline, "viewport", None)
+        try:
+            viewport_obj = viewport() if callable(viewport) else viewport
+            update_fn = getattr(viewport_obj, "update", None)
+            if callable(update_fn):
+                update_fn()
+        except Exception:
+            pass
+        refresh_fn = getattr(self, "refresh_timed_layer_preview", None)
+        if callable(refresh_fn):
+            try:
+                refresh_fn()
+            except Exception:
+                pass
+        blur_fn = getattr(self, "apply_preview_blur_region", None)
+        if callable(blur_fn):
+            try:
+                blur_fn(force=True)
+            except Exception:
+                pass
+        mask_fn = getattr(self, "_apply_mask_to_preview", None)
+        if callable(mask_fn):
+            try:
+                mask_fn()
+            except Exception:
+                pass
+        selected_exists = any(
+            str(getattr(layer, "id", "") or "") == selected_layer_id
+            for track in list(getattr(model, "tracks", None) or [])
+            for layer in list(getattr(track, "layers", None) or [])
+        )
+        if selected_layer_id and selected_exists:
+            select_fn = getattr(self, "on_timeline_layer_selected", None)
+            if callable(select_fn):
+                select_fn(selected_layer_id)
+        else:
+            default_fn = getattr(self, "_show_default_inspector", None)
+            if callable(default_fn):
+                default_fn()
+        persist_fn = getattr(self, "schedule_timeline_project_persist", None)
+        if callable(persist_fn):
+            try:
+                persist_fn(include_segments=False)
+            except Exception:
+                pass
+        ui_refresh_fn = getattr(self, "refresh_ui_state", None)
+        if callable(ui_refresh_fn):
+            try:
+                ui_refresh_fn()
+            except Exception:
+                pass
 
     def _push_timeline_undo_entry(self, entry: dict):
         if getattr(self, "_suspend_timeline_undo", False):
@@ -7741,6 +7968,126 @@ class VideoTranslatorGUI(QMainWindow):
         tabs = getattr(self, "subtitle_inspector_tabs", None)
         if isinstance(tabs, QTabWidget) and tabs.count() > 1:
             tabs.setCurrentIndex(1)
+
+    def on_subtitle_list_filter_changed(self, *_args):
+        query = ""
+        search_edit = getattr(self, "subtitle_list_search_edit", None)
+        if isinstance(search_edit, QLineEdit):
+            query = search_edit.text()
+        mode = "all"
+        filter_combo = getattr(self, "subtitle_list_filter_combo", None)
+        if isinstance(filter_combo, QComboBox):
+            mode = str(filter_combo.currentData() or "all")
+        list_view = getattr(self, "subtitle_list_view", None)
+        if isinstance(list_view, SubtitleListView):
+            list_view.set_filter(query, mode)
+
+    def replace_all_subtitle_text(self) -> int:
+        find_edit = getattr(self, "subtitle_find_edit", None)
+        find_text = ""
+        if isinstance(find_edit, QLineEdit):
+            raw_text = find_edit.text()
+            find_text = raw_text if isinstance(raw_text, str) else ""
+        else:
+            text_fn = getattr(find_edit, "text", None)
+            if callable(text_fn):
+                raw_text = text_fn()
+                if isinstance(raw_text, str):
+                    find_text = raw_text
+        replace_edit = getattr(self, "subtitle_replace_edit", None)
+        replace_text = ""
+        if isinstance(replace_edit, QLineEdit):
+            raw_text = replace_edit.text()
+            replace_text = raw_text if isinstance(raw_text, str) else ""
+        else:
+            text_fn = getattr(replace_edit, "text", None)
+            if callable(text_fn):
+                raw_text = text_fn()
+                if isinstance(raw_text, str):
+                    replace_text = raw_text
+        case_cb = getattr(self, "subtitle_replace_case_cb", None)
+        match_case = False
+        if isinstance(case_cb, QCheckBox):
+            raw_checked = case_cb.isChecked()
+            match_case = raw_checked if isinstance(raw_checked, bool) else False
+        else:
+            checked_fn = getattr(case_cb, "isChecked", None)
+            if callable(checked_fn):
+                raw_checked = checked_fn()
+                if isinstance(raw_checked, bool):
+                    match_case = raw_checked
+
+        status_label = getattr(self, "subtitle_replace_status_label", None)
+
+        def _set_replace_status(message: str):
+            if isinstance(status_label, QLabel):
+                status_label.setText(message)
+                status_label.setVisible(bool(message))
+            else:
+                set_text_fn = getattr(status_label, "setText", None)
+                if callable(set_text_fn):
+                    set_text_fn(message)
+                set_visible_fn = getattr(status_label, "setVisible", None)
+                if callable(set_visible_fn):
+                    set_visible_fn(bool(message))
+
+        if not find_text:
+            _set_replace_status(t("Enter text to find first."))
+            return 0
+
+        translated_segments = getattr(self, "current_translated_segments", None) or []
+        if translated_segments:
+            target_segments = self.current_translated_segments
+            is_translated = True
+        else:
+            target_segments = getattr(self, "current_segments", None) or []
+            is_translated = False
+        if not target_segments:
+            _set_replace_status(t("No matching subtitles found."))
+            return 0
+
+        pattern = re.compile(re.escape(find_text), 0 if match_case else re.IGNORECASE)
+        replaced_count = 0
+        for segment in target_segments:
+            if not isinstance(segment, dict):
+                continue
+            old_text = str(segment.get("text", "") or "")
+            new_text = pattern.sub(lambda _match: replace_text, old_text)
+            if new_text == old_text:
+                continue
+            segment["text"] = new_text
+            segment.pop("tts_text", None)
+            segment.pop("dubbing_vi", None)
+            segment.pop("_wav_path", None)
+            segment["voice_edited"] = False
+            segment["_tts_dirty"] = True
+            reconcile = getattr(self, "_reconcile_manual_highlights", None)
+            if callable(reconcile):
+                reconcile(segment)
+            replaced_count += 1
+
+        if replaced_count == 0:
+            _set_replace_status(t("No matching subtitles found."))
+            return 0
+
+        self._voiceover_force_refresh = True
+        if is_translated:
+            self.current_translated_segment_models = self._dict_segments_to_models(
+                self.current_translated_segments, translated=True,
+            )
+            self._sync_hidden_translated_text_from_segments()
+        else:
+            self.current_segment_models = self._dict_segments_to_models(
+                self.current_segments, translated=False,
+            )
+            self._sync_hidden_transcript_text_from_segments()
+        self.sync_segment_editor_rows()
+        self.apply_segments_to_timeline()
+        self.schedule_live_subtitle_preview_refresh()
+        self.persist_current_timeline_project_data()
+        self.refresh_ui_state()
+        _set_replace_status(t("Replaced in {count} cues", count=replaced_count))
+        return replaced_count
 
     def on_subtitle_inspector_tab_changed(self, tab_index: int):
         if int(tab_index) == 1:
@@ -7912,6 +8259,17 @@ class VideoTranslatorGUI(QMainWindow):
             rects.append((x, y, entry["width"], entry["height"]))
         update_fn(rects)
 
+    def _update_animated_text_preview(self, time_seconds=None) -> None:
+        if not getattr(self, "_has_animated_text_layers", False):
+            return
+        if not bool(getattr(self, "_text_track_preview_visible", True)):
+            return
+        video_view = getattr(self, "video_view", None)
+        fn = getattr(video_view, "update_text_motion_time", None)
+        if callable(fn):
+            t_sec = float(time_seconds) if time_seconds is not None else VideoTranslatorGUI._preview_layer_time(self)
+            fn(t_sec)
+
     def refresh_timed_layer_preview(self, position_ms=None) -> None:
         """Show only overlay layers whose timeline interval contains the playhead."""
         if not hasattr(self, "timeline") or not self.timeline._timeline:
@@ -7936,6 +8294,9 @@ class VideoTranslatorGUI(QMainWindow):
             and interval_cache["stable_start"] <= time_seconds < interval_cache["stable_end"]
         ):
             self._update_animated_logo_preview(time_seconds)
+            update_text_fn = getattr(self, "_update_animated_text_preview", None)
+            if callable(update_text_fn):
+                update_text_fn(time_seconds)
             return
         tracked = []
         stable_start = 0.0
@@ -7980,6 +8341,9 @@ class VideoTranslatorGUI(QMainWindow):
         }
         if signature == prev_sig:
             self._update_animated_logo_preview(time_seconds)
+            update_text_fn = getattr(self, "_update_animated_text_preview", None)
+            if callable(update_text_fn):
+                update_text_fn(time_seconds)
             self._timed_layer_preview_interval = interval_entry
             return
         self._timed_layer_preview_signature = signature
@@ -8399,6 +8763,13 @@ class VideoTranslatorGUI(QMainWindow):
         """Remove the logo layer from the L1 track and clean up."""
         if not hasattr(self, "timeline") or not self.timeline._timeline:
             return
+        before_snapshot = None
+        capture = getattr(self, "_capture_visual_layers_snapshot", None)
+        if callable(capture):
+            try:
+                before_snapshot = capture()
+            except Exception:
+                before_snapshot = None
         remaining_track = None
         remaining_layer = None
         for track in self.timeline._timeline.tracks:
@@ -8434,11 +8805,26 @@ class VideoTranslatorGUI(QMainWindow):
             pass
         if hasattr(self, "_show_default_inspector"):
             self._show_default_inspector()
+        if isinstance(before_snapshot, dict) and callable(capture):
+            try:
+                after_snapshot = capture()
+                if isinstance(after_snapshot, dict) and before_snapshot != after_snapshot:
+                    self._push_timeline_undo_entry({
+                        "type": "visual_layers",
+                        "before": before_snapshot,
+                        "after": after_snapshot,
+                    })
+            except Exception:
+                pass
 
     def _on_logo_moved(self, layer, x, y, w, h):
         """Update the ImageLayer's transform from the logo overlay drag."""
         if self._preview_is_playing():
             return
+        if not isinstance(getattr(self, "_visual_layer_drag_before", None), dict):
+            capture = getattr(self, "_capture_visual_layers_snapshot", None)
+            if callable(capture):
+                self._visual_layer_drag_before = capture()
         try:
             from app.layers.transform import Transform
             rotation = float(getattr(getattr(layer, "transform", None), "rotation", 0.0) or 0.0)
@@ -8647,6 +9033,9 @@ class VideoTranslatorGUI(QMainWindow):
         mode = str(getattr(layer, "mode", "solid") or "solid").lower()
         if mode in overlay_modes:
             return
+        capture = getattr(self, "_capture_visual_layers_snapshot", None)
+        if callable(capture):
+            self._visual_layer_drag_before = capture()
         if self._set_deferred_effect_edit_target(track, layer):
             self._apply_mask_to_preview()
 
@@ -8656,6 +9045,7 @@ class VideoTranslatorGUI(QMainWindow):
         if self.commit_deferred_effect_editing(refresh=False):
             self._apply_mask_to_preview()
         self.schedule_timeline_project_persist(mask_state=True)
+        self._on_visual_layer_edit_finished()
         if hasattr(self, "_complete_onboarding_step"):
             self._complete_onboarding_step("preview_edit")
 
@@ -8663,6 +9053,13 @@ class VideoTranslatorGUI(QMainWindow):
         """Remove the mask layer from the M1 track and clean up."""
         if not hasattr(self, "timeline") or not self.timeline._timeline:
             return
+        before_snapshot = None
+        capture = getattr(self, "_capture_visual_layers_snapshot", None)
+        if callable(capture):
+            try:
+                before_snapshot = capture()
+            except Exception:
+                before_snapshot = None
         for track in self.timeline._timeline.tracks:
             if layer in track.layers:
                 track.layers.remove(layer)
@@ -8698,6 +9095,17 @@ class VideoTranslatorGUI(QMainWindow):
         if hasattr(self, "_show_default_inspector"):
             self._show_default_inspector()
         self._clear_effect_selection_after_delete()
+        if isinstance(before_snapshot, dict) and callable(capture):
+            try:
+                after_snapshot = capture()
+                if isinstance(after_snapshot, dict) and before_snapshot != after_snapshot:
+                    self._push_timeline_undo_entry({
+                        "type": "visual_layers",
+                        "before": before_snapshot,
+                        "after": after_snapshot,
+                    })
+            except Exception:
+                pass
 
     def _clear_effect_selection_after_delete(self):
         """Leave deleted Blur/Mask layers in a neutral, non-editing state."""
@@ -9148,6 +9556,7 @@ class VideoTranslatorGUI(QMainWindow):
         preview_text_scale = preview_scale * TEXT_LAYER_EXPORT_SCALE
         items = []
         if not bool(getattr(self, "_text_track_preview_visible", True)):
+            self._has_animated_text_layers = False
             self.video_view.set_text_layers([], "")
             if getattr(self.video_view, "text_overlay", None) is not None:
                 self.video_view.text_overlay.set_editable(False)
@@ -9156,6 +9565,8 @@ class VideoTranslatorGUI(QMainWindow):
             if not self._layer_is_active_at_preview_time(layer, time_seconds):
                 continue
             transform = getattr(layer, "transform", None)
+            motion = get_layer_logo_motion(layer)
+            layer_start = max(0.0, float(getattr(layer, "start", 0.0) or 0.0))
             from ui.utils.video_geometry import source_to_canvas
             x, y = source_to_canvas(self.video_view, getattr(transform, "x", .5), getattr(transform, "y", .5))
             items.append({
@@ -9175,6 +9586,8 @@ class VideoTranslatorGUI(QMainWindow):
                 "padding_scale": preview_scale,
                 "x": x,
                 "y": y,
+                "motion": motion,
+                "start": layer_start,
             })
         active_text_ids = {str(item.get("id", "")) for item in items}
         is_editable = bool(
@@ -9184,6 +9597,13 @@ class VideoTranslatorGUI(QMainWindow):
         )
         effective_active_id = str(active_id or "") if is_editable else ""
         self.video_view.set_text_layers(items, effective_active_id)
+        self._has_animated_text_layers = any(
+            is_logo_motion_active(item.get("motion")) for item in items
+        )
+        if self._has_animated_text_layers:
+            update_fn = getattr(self, "_update_animated_text_preview", None)
+            if callable(update_fn):
+                update_fn(time_seconds)
         size_control = getattr(self, "text_inspector_size_spin", None)
         selected_text = next((layer for layer in self._text_layers()
                               if layer.id == getattr(self.timeline, "_selected_layer_id", "")), None)
@@ -9228,6 +9648,29 @@ class VideoTranslatorGUI(QMainWindow):
         self.text_inspector_background_opacity_slider.setValue(opacity)
         self.text_inspector_background_opacity_slider.blockSignals(False)
         self.text_inspector_background_opacity_value.setText(f"{opacity}%")
+        motion = get_layer_logo_motion(layer)
+        motion_mode = motion["mode"]
+        speed_pct = max(5, min(100, int(round(motion["speed"] * 100.0))))
+        motion_combo = getattr(self, "text_inspector_motion_combo", None)
+        if isinstance(motion_combo, QComboBox):
+            blocked = motion_combo.blockSignals(True)
+            try:
+                mode_index = motion_combo.findData(motion_mode)
+                if isinstance(mode_index, int) and mode_index >= 0:
+                    motion_combo.setCurrentIndex(mode_index)
+            finally:
+                motion_combo.blockSignals(blocked)
+        motion_slider = getattr(self, "text_inspector_motion_speed_slider", None)
+        if isinstance(motion_slider, QWidget):
+            blocked = motion_slider.blockSignals(True)
+            try:
+                motion_slider.setValue(speed_pct)
+                motion_slider.setEnabled(motion_mode != "none")
+            finally:
+                motion_slider.blockSignals(blocked)
+        motion_speed_label = getattr(self, "text_inspector_motion_speed_value_label", None)
+        if isinstance(motion_speed_label, QLabel):
+            motion_speed_label.setText(f"{speed_pct}%")
         self.text_inspector_summary_label.setText(
             t(
                 "Selected: {track_name} → {layer_name}. Drag it on the preview to move it.",
@@ -9303,6 +9746,31 @@ class VideoTranslatorGUI(QMainWindow):
                 layer.opacity = max(0., min(1., value / 100.))
                 self.text_inspector_opacity_value.setText(f"{value}%")
                 changed()
+        def motion_changed(_index=0):
+            layer = selected()
+            if layer is None:
+                return
+            combo = getattr(self, "text_inspector_motion_combo", None)
+            if not isinstance(combo, QComboBox):
+                return
+            mode = str(combo.currentData() or "none")
+            set_layer_logo_motion(layer, mode)
+            slider = getattr(self, "text_inspector_motion_speed_slider", None)
+            if isinstance(slider, QWidget):
+                slider.setEnabled(mode != "none")
+            changed()
+        def motion_speed_changed(value):
+            layer = selected()
+            if layer is None:
+                return
+            speed_pct = max(5, min(100, int(value)))
+            speed = max(0.02, min(2.0, float(speed_pct) / 100.0))
+            mode = get_layer_logo_motion(layer)["mode"]
+            set_layer_logo_motion(layer, mode, speed=speed)
+            speed_label = getattr(self, "text_inspector_motion_speed_value_label", None)
+            if isinstance(speed_label, QLabel):
+                speed_label.setText(f"{speed_pct}%")
+            changed()
         self.text_inspector_content.textChanged.connect(content_changed)
         self.text_inspector_size_spin.valueChanged.connect(size_changed)
         self.text_inspector_font_combo.currentTextChanged.connect(font_changed)
@@ -9310,6 +9778,12 @@ class VideoTranslatorGUI(QMainWindow):
         self.text_inspector_background_btn.clicked.connect(background_changed)
         self.text_inspector_background_opacity_slider.valueChanged.connect(background_opacity_changed)
         self.text_inspector_opacity_slider.valueChanged.connect(opacity_changed)
+        motion_combo = getattr(self, "text_inspector_motion_combo", None)
+        if isinstance(motion_combo, QComboBox):
+            motion_combo.currentIndexChanged.connect(motion_changed)
+        motion_slider = getattr(self, "text_inspector_motion_speed_slider", None)
+        if isinstance(motion_slider, QWidget):
+            motion_slider.valueChanged.connect(motion_speed_changed)
 
     def _show_logo_inspector_for_track(self, track, layer=None):
         """Show the Logo Track Inspector populated with the selected L1 layer."""
@@ -12025,6 +12499,13 @@ class VideoTranslatorGUI(QMainWindow):
                     if layer_type == "mask" or str(getattr(track, "name", "")) == "M1":
                         self._delete_mask_layer(layer)
                         return
+                    before_visual_snapshot = None
+                    capture_visual = getattr(self, "_capture_visual_layers_snapshot", None)
+                    if callable(capture_visual):
+                        try:
+                            before_visual_snapshot = capture_visual()
+                        except Exception:
+                            before_visual_snapshot = None
                     # Blur: pop the corresponding overlay region first
                     if layer_type == "blur":
                         try:
@@ -12143,6 +12624,23 @@ class VideoTranslatorGUI(QMainWindow):
                         self.persist_current_timeline_project_data()
                     except Exception:
                         pass
+                    if (
+                        isinstance(before_visual_snapshot, dict)
+                        and callable(capture_visual)
+                    ):
+                        try:
+                            after_visual_snapshot = capture_visual()
+                            if (
+                                isinstance(after_visual_snapshot, dict)
+                                and before_visual_snapshot.get("tracks") != after_visual_snapshot.get("tracks")
+                            ):
+                                self._push_timeline_undo_entry({
+                                    "type": "visual_layers",
+                                    "before": before_visual_snapshot,
+                                    "after": after_visual_snapshot,
+                                })
+                        except Exception:
+                            pass
                     return
         segments = list(self.get_active_segments() or [])
         if not segments:
@@ -12359,8 +12857,18 @@ class VideoTranslatorGUI(QMainWindow):
                 return False
             self._push_timeline_redo_entry(entry)
             return True
+        if entry.get("type") == "ai_subtitle_qa":
+            if not self.result_review_controller.ai_qa.apply_history(entry, use_after=False):
+                self._timeline_timing_undo_stack.append(entry)
+                return False
+            self._push_timeline_redo_entry(entry)
+            return True
         if entry.get("type") == "overlay_order":
             self._apply_overlay_track_order(*entry["before"])
+            self._push_timeline_redo_entry(entry)
+            return True
+        if entry.get("type") == "visual_layers":
+            self._apply_visual_layers_history(entry, use_after=False)
             self._push_timeline_redo_entry(entry)
             return True
         if entry.get('type') == 'video_frame':
@@ -12436,8 +12944,18 @@ class VideoTranslatorGUI(QMainWindow):
                 return False
             self._push_timeline_undo_repush(entry)
             return True
+        if entry.get("type") == "ai_subtitle_qa":
+            if not self.result_review_controller.ai_qa.apply_history(entry, use_after=True):
+                self._timeline_timing_redo_stack.append(entry)
+                return False
+            self._push_timeline_undo_repush(entry)
+            return True
         if entry.get("type") == "overlay_order":
             self._apply_overlay_track_order(*entry["after"])
+            self._push_timeline_undo_repush(entry)
+            return True
+        if entry.get("type") == "visual_layers":
+            self._apply_visual_layers_history(entry, use_after=True)
             self._push_timeline_undo_repush(entry)
             return True
         if entry.get('type') == 'video_frame':
@@ -14154,8 +14672,12 @@ class VideoTranslatorGUI(QMainWindow):
             active_idx = int(raw_idx) if raw_idx is not None else -1
             if 0 <= active_idx < len(active_layers):
                 layer = active_layers[active_idx]
-        if layer is not None and self._set_deferred_effect_edit_target(track, layer):
-            self.apply_preview_blur_region()
+        if layer is not None:
+            capture = getattr(self, "_capture_visual_layers_snapshot", None)
+            if callable(capture):
+                self._visual_layer_drag_before = capture()
+            if self._set_deferred_effect_edit_target(track, layer):
+                self.apply_preview_blur_region()
 
     def on_blur_edit_finished(self):
         if getattr(self, "_blur_edit_finish_syncing", False):
@@ -14166,6 +14688,7 @@ class VideoTranslatorGUI(QMainWindow):
         self.commit_deferred_effect_editing(refresh=False)
         self.apply_preview_blur_region()
         self.schedule_timeline_project_persist(blur_state=True)
+        self._on_visual_layer_edit_finished()
         if hasattr(self, "_complete_onboarding_step"):
             self._complete_onboarding_step("preview_edit")
 
@@ -16093,7 +16616,8 @@ class VideoTranslatorGUI(QMainWindow):
         # Otherwise it can briefly use the default size until the first drag.
         self.update_subtitle_preview_style()
         self._show_subtitle_drag_layer()
-        self.sync_live_subtitle_preview()
+        if getattr(self, "_defer_live_subtitle_preview_sync", False) is not True:
+            self.sync_live_subtitle_preview()
 
     def _segments_from_editor_text(self, srt_text: str, base_segments):
         srt_text = (srt_text or "").strip()
@@ -19134,8 +19658,29 @@ class VideoTranslatorGUI(QMainWindow):
             self._pending_mask_state_persist = False
             self._pending_blur_state_persist = False
 
-            self.transcript_text.clear()
-            self.translated_text.clear()
+            previous_hidden_sync = getattr(self, "_syncing_hidden_editor_text", False)
+            if not isinstance(previous_hidden_sync, bool):
+                previous_hidden_sync = False
+            self._syncing_hidden_editor_text = True
+            hidden_text_blockers = []
+            try:
+                for hidden_name in ("transcript_text", "translated_text"):
+                    hidden_editor = getattr(self, hidden_name, None)
+                    if hidden_editor is None:
+                        continue
+                    if isinstance(hidden_editor, QWidget):
+                        hidden_text_blockers.append(QSignalBlocker(hidden_editor))
+                    clear_fn = getattr(hidden_editor, "clear", None)
+                    if callable(clear_fn):
+                        clear_fn()
+            finally:
+                self._syncing_hidden_editor_text = previous_hidden_sync
+                for blocker in hidden_text_blockers:
+                    try:
+                        blocker.unblock()
+                    except Exception:
+                        pass
+                hidden_text_blockers.clear()
             self.current_segments = []
             self.current_translated_segments = []
             self.current_segment_models = []
@@ -19150,7 +19695,8 @@ class VideoTranslatorGUI(QMainWindow):
             if hasattr(self, "_clear_segment_editor_rows"):
                 self._clear_segment_editor_rows()
             self._segment_editor_rows = []
-            if hasattr(self, "sync_segment_editor_rows"):
+            has_load_project_context = callable(getattr(self, "load_project_context", None))
+            if not has_load_project_context and hasattr(self, "sync_segment_editor_rows"):
                 self.sync_segment_editor_rows()
             if hasattr(self, "timeline"):
                 if hasattr(self.timeline, "reset_timeline"):

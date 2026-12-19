@@ -83,6 +83,44 @@ class ResultReviewTests(unittest.TestCase):
             issue = next(issue for issue in evaluate(self.snapshot)["issues"] if issue["code"] == "read_speed")
             self.assertEqual(issue["severity"], level)
 
+    def test_readability_counts_spaces_tightens_thresholds_and_skips_short_cues(self):
+        short_text = "Đi thôi nào!"
+        self.assertEqual(len(" ".join(short_text.split())), 12)
+        self.snapshot["primary"] = [dict(start=0., end=0.4, text=short_text)]
+        issues = evaluate(self.snapshot)["issues"]
+        codes = [issue["code"] for issue in issues]
+        self.assertNotIn("read_speed", codes)
+        self.assertIn("short_cue", codes)
+
+        suggestion_text = "word " * 4 + "abcde"
+        self.assertEqual(len(" ".join(suggestion_text.split())), 25)
+        self.snapshot["primary"] = [dict(start=0., end=1.0, text=suggestion_text)]
+        issue = next(issue for issue in evaluate(self.snapshot)["issues"] if issue["code"] == "read_speed")
+        self.assertEqual(issue["severity"], "suggestion")
+        self.assertAlmostEqual(issue["params"]["speed"], 25.0)
+
+        attention_text = "word " * 5 + "abcde"
+        self.assertEqual(len(" ".join(attention_text.split())), 30)
+        self.snapshot["primary"] = [dict(start=0., end=1.0, text=attention_text)]
+        issue = next(issue for issue in evaluate(self.snapshot)["issues"] if issue["code"] == "read_speed")
+        self.assertEqual(issue["severity"], "attention")
+        self.assertAlmostEqual(issue["params"]["speed"], 30.0)
+
+        self.snapshot.update(language="zh-Hans", target_language="vi")
+        cjk_short = "你好世界啊们"
+        self.assertEqual(len(cjk_short), 6)
+        self.snapshot["primary"] = [dict(start=0., end=0.1, text=cjk_short)]
+        self.assertNotIn("read_speed", [issue["code"] for issue in evaluate(self.snapshot)["issues"]])
+
+        for chars, level in ((14, "suggestion"), (18, "attention")):
+            with self.subTest(cjk_chars=chars, expected=level):
+                text = "你好" * (chars // 2)
+                self.assertEqual(len(text), chars)
+                self.snapshot["primary"] = [dict(start=0., end=1.0, text=text)]
+                issue = next(issue for issue in evaluate(self.snapshot)["issues"] if issue["code"] == "read_speed")
+                self.assertEqual(issue["severity"], level)
+                self.assertAlmostEqual(issue["params"]["speed"], float(chars))
+
     def test_voice_overflow_matches_timeline_threshold_fitted_state_and_sync_mode(self):
         self.snapshot.update(tts_enabled=True, voice_file=str(self.root / "source.mp4"))
         row = self.snapshot["primary"][0]
@@ -358,7 +396,7 @@ class ResultReviewTests(unittest.TestCase):
         self.assertEqual(len(_find_missed_speech_gaps(many_vad, transcript, max_gaps=50)), 50)
 
     def test_evaluate_flags_uncovered_vad_speech_as_suggestion_and_ignores_short_or_covered(self):
-        self.assertEqual(VERSION, 4)
+        self.assertEqual(VERSION, 5)
         self.assertNotIn("missed_speech", ATTENTION_CODES)
         self.snapshot.update(
             duration=20.0,

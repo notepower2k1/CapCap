@@ -373,6 +373,7 @@ class ExportWorkflow:
                                     "y": float(transform.get("y", 0.5)),
                                     "start": max(0.0, float(layer.get("start", 0.0))),
                                     "end": max(0.0, float(layer.get("end", 0.0))),
+                                    "motion": normalize_logo_motion((layer.get("metadata") or {}).get("motion")),
                                 })
                             except (TypeError, ValueError):
                                 continue
@@ -512,8 +513,13 @@ class ExportWorkflow:
                     "path": path,
                     "x": int(round(rendered.rect.left())),
                     "y": int(round(rendered.rect.top())),
+                    "width": max(1, int(round(rendered.rect.width()))),
+                    "height": max(1, int(round(rendered.rect.height()))),
+                    "canvas_w": int(width),
+                    "canvas_h": int(height),
                     "start": float(layer.get("start", 0.0) or 0.0),
                     "end": float(layer.get("end", 0.0) or 0.0),
+                    "motion": normalize_logo_motion(layer.get("motion")),
                 })
                 print(
                     f"[Export Geometry] TextLayer {index}: center="

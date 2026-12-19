@@ -335,6 +335,62 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             keywords_vi=("khởi động", "màn hình chính", "dự án gần đây", "launcher"),
         ),
         _entry(
+            "launcher.onboarding_tour",
+            "launcher",
+            "window",
+            en=LocalizedCopy(
+                title="First-Run Onboarding & Startup Splash",
+                location="Startup splash screen, first-run role chooser, and guided Coachmark tour",
+                role=(
+                    "Shows an animated warm-up splash while FFmpeg, hardware detection, and Resource "
+                    "Manager preload, then offers a guided Coachmark tour for beginners on the bundled "
+                    "sample project (with built-in sample translation)."
+                ),
+                when_to_use="On first launch, or when learning the interface through a hands-on guided walkthrough.",
+                steps=(
+                    "Wait while the startup splash warms up the Editor engine and resources in the background.",
+                    "On first run, choose Beginner to start in CPU mode with a guided Coachmark tour on the bundled sample project, or Experienced to go straight to the normal workspace.",
+                    "Follow the Coachmark steps on the sample project (pre-translated sample cues) and advance or dismiss the tour when finished.",
+                ),
+                notes=(
+                    "The bundled sample project is only a practice workspace; your own projects and settings stay unchanged.",
+                    "Your role choice is remembered so the welcome prompt does not repeat every launch.",
+                    "You can reopen the guided tour anytime from More → Quick Start Guide.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Hướng dẫn lần đầu & màn hình khởi động",
+                location="Màn hình splash khởi động, lựa chọn vai trò lần đầu và tour Coachmark",
+                role=(
+                    "Hiển thị màn hình khởi động ấm máy trong lúc nạp sẵn FFmpeg, phát hiện phần cứng và "
+                    "Quản lý tài nguyên, sau đó gợi ý tour Coachmark cho người mới trên dự án mẫu đi kèm "
+                    "(đã có bản dịch mẫu sẵn)."
+                ),
+                when_to_use="Ở lần mở ứng dụng đầu tiên hoặc khi muốn làm quen giao diện qua hướng dẫn trực quan.",
+                steps=(
+                    "Chờ màn hình khởi động nạp sẵn trình biên tập và tài nguyên trong nền.",
+                    "Ở lần chạy đầu, chọn Người mới để bắt đầu chế độ CPU cùng tour Coachmark trên dự án mẫu, hoặc Đã có kinh nghiệm để vào thẳng không gian làm việc.",
+                    "Đi theo từng bước Coachmark trên dự án mẫu (câu phụ đề đã dịch sẵn) rồi bấm tiếp tục hoặc đóng tour khi xong.",
+                ),
+                notes=(
+                    "Dự án mẫu chỉ dùng để luyện tập; dự án và cài đặt của bạn không bị thay đổi.",
+                    "Lựa chọn vai trò được ghi nhớ để không hỏi lại ở mỗi lần mở ứng dụng.",
+                    "Có thể mở lại tour hướng dẫn bất cứ lúc nào từ Thêm → Hướng dẫn bắt đầu nhanh.",
+                ),
+            ),
+            parent_id="launcher.window",
+            locate_ids=("launcher.window",),
+            related_ids=(
+                "launcher.window",
+                "launcher.new_project",
+                "launcher.resources",
+                "editor.window",
+                "settings.dialog",
+            ),
+            keywords_en=("onboarding", "first run", "beginner", "experienced", "splash", "coachmark", "sample project", "guided tour", "warm up"),
+            keywords_vi=("hướng dẫn lần đầu", "người mới", "đã có kinh nghiệm", "splash", "khởi động", "coachmark", "dự án mẫu", "tour hướng dẫn"),
+        ),
+        _entry(
             "launcher.work_mode",
             "launcher",
             "control",
@@ -505,6 +561,52 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             related_ids=("resource_manager.dialog", "launcher.device_mode"),
             keywords_en=("resources", "download", "whisper", "sensevoice", "piper", "omnivoice", "cuda"),
             keywords_vi=("tài nguyên", "tải model", "whisper", "sensevoice", "piper", "omnivoice", "cuda"),
+        ),
+        _entry(
+            "launcher.resource_filters",
+            "launcher",
+            "panel",
+            en=LocalizedCopy(
+                title="Resource Status Filters & CUDA 12.8 Callout",
+                location="Manage Resources — summary counters, Installed / Not downloaded filters, and GPU callout",
+                role=(
+                    "Shows installed and missing resource counts, filters the resource cards by Installed or "
+                    "Not downloaded status, and highlights the GPU Acceleration Pack (CUDA 12.8) callout "
+                    "for one-click on-demand download on NVIDIA GPUs."
+                ),
+                when_to_use="During setup or when GPU mode reports missing CUDA/GPU runtime, or when checking which model packs still need downloading.",
+                steps=(
+                    "Open Launcher → Manage Resources and read the Installed / Not downloaded counters in the summary bar.",
+                    "Click Installed or Not downloaded to filter the resource cards and highlight matching packs by status.",
+                    "Follow the GPU CUDA 12.8 callout to download the GPU Acceleration Pack on demand when using an NVIDIA GPU.",
+                ),
+                notes=(
+                    "Counters refresh after downloads or verification; close the dialog so the Launcher re-validates CPU/GPU readiness.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Bộ lọc trạng thái tài nguyên & ghi chú CUDA 12.8",
+                location="Quản lý tài nguyên — bộ đếm tổng hợp, bộ lọc Đã cài / Chưa tải và ghi chú GPU",
+                role=(
+                    "Hiển thị số lượng tài nguyên đã cài và còn thiếu, lọc thẻ tài nguyên theo trạng thái "
+                    "Đã cài hoặc Chưa tải, và làm nổi bật ghi chú Gói tăng tốc GPU (CUDA 12.8) để tải "
+                    "nhanh chỉ với một cú nhấp trên máy có GPU NVIDIA."
+                ),
+                when_to_use="Khi thiết lập lần đầu, khi chế độ GPU báo thiếu runtime CUDA/GPU hoặc khi cần xem gói model nào chưa tải.",
+                steps=(
+                    "Mở Launcher → Quản lý tài nguyên và xem bộ đếm Đã cài / Chưa tải ở thanh tổng hợp.",
+                    "Bấm Đã cài hoặc Chưa tải để lọc các thẻ tài nguyên và làm nổi bật gói theo đúng trạng thái.",
+                    "Làm theo ghi chú GPU CUDA 12.8 để tải Gói tăng tốc GPU theo nhu cầu khi dùng card NVIDIA.",
+                ),
+                notes=(
+                    "Bộ đếm tự làm mới sau khi tải hoặc kiểm tra xong; đóng hộp thoại để Launcher kiểm tra lại điều kiện CPU/GPU.",
+                ),
+            ),
+            parent_id="launcher.resources",
+            locate_ids=("launcher.resources", "resource_manager.dialog"),
+            related_ids=("launcher.resources", "resource_manager.dialog", "launcher.device_mode", "launcher.onboarding_tour"),
+            keywords_en=("installed", "not downloaded", "filter", "resource status", "cuda 12.8", "gpu pack", "one click download"),
+            keywords_vi=("đã cài", "chưa tải", "bộ lọc", "trạng thái tài nguyên", "cuda 12.8", "gói gpu", "tải nhanh"),
         ),
         _entry(
             "launcher.media_tools",
@@ -1558,6 +1660,314 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             keywords_vi=("inspector", "thuộc tính", "tạo lại tts", "khôi phục thời gian", "sửa phụ đề"),
         ),
         _entry(
+            "editor.subtitle_inspector_tabs",
+            "editor",
+            "tab",
+            en=LocalizedCopy(
+                title="Subtitle Inspector — 3 Tabs (List / Edit / Tools)",
+                location="Editor — right-hand Subtitle Inspector after selecting a TS1/TS2 subtitle",
+                role=(
+                    "Splits subtitle editing into three focused tabs: List for a virtualized full-height cue "
+                    "list with quick search/filter, Edit for the active cue card and voice regeneration, "
+                    "and Tools for batch actions including Find & Replace All."
+                ),
+                when_to_use="When proofreading long projects, jumping between cues, or finding and batch-fixing subtitle text.",
+                steps=(
+                    "Open List to browse all cues and use the quick search box or All / Needs TTS / Extended filter.",
+                    "Open Edit to change the selected cue's text, timing, speaker, or speed and regenerate its voice in place.",
+                    "Open Tools for Find & Replace All, Import SRT, Auto-Fit All Voice, and Revert All Freezes.",
+                ),
+                notes=(
+                    "The active cue card in Edit stays persistent while scrubbing, reducing list rebuilds and playback stutter.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Bảng kiểm tra phụ đề — 3 tab (Danh sách / Chỉnh sửa / Công cụ)",
+                location="Trình biên tập — bảng phụ đề bên phải sau khi chọn câu TS1/TS2",
+                role=(
+                    "Chia việc sửa phụ đề thành ba tab riêng: Danh sách với danh sách câu ảo hóa toàn chiều "
+                    "cao kèm tìm kiếm/lọc nhanh, Chỉnh sửa cho câu đang chọn và tạo lại giọng, và Công cụ "
+                    "cho các thao tác hàng loạt gồm Tìm & thay thế tất cả."
+                ),
+                when_to_use="Khi rà soát dự án dài, chuyển nhanh giữa các câu hoặc tìm và sửa hàng loạt nội dung phụ đề.",
+                steps=(
+                    "Mở Danh sách để duyệt toàn bộ câu và dùng ô tìm kiếm nhanh hoặc bộ lọc Tất cả / Chờ tạo TTS / Kéo dài.",
+                    "Mở Chỉnh sửa để đổi nội dung, thời gian, người nói hoặc tốc độ của câu đang chọn và tạo lại giọng ngay tại chỗ.",
+                    "Mở Công cụ để dùng Tìm & thay thế tất cả, Nhập SRT, Khớp giọng đọc toàn bộ và Hoàn tác toàn bộ đóng băng.",
+                ),
+                notes=(
+                    "Thẻ câu đang chọn trong Chỉnh sửa được giữ ổn định khi tua video, giúp danh sách không dựng lại và phát mượt hơn.",
+                ),
+            ),
+            parent_id="editor.inspector",
+            locate_ids=("editor.inspector",),
+            related_ids=(
+                "editor.inspector",
+                "editor.timeline",
+                "editor.subtitle_list_tab",
+                "editor.subtitle_edit_tab",
+                "editor.subtitle_tools_tab",
+            ),
+            keywords_en=("subtitle inspector", "3 tabs", "list", "edit", "tools", "subtitle panel", "cue editor"),
+            keywords_vi=("bảng kiểm tra phụ đề", "3 tab", "danh sách", "chỉnh sửa", "công cụ", "bảng phụ đề"),
+        ),
+        _entry(
+            "editor.subtitle_list_tab",
+            "editor",
+            "tab",
+            en=LocalizedCopy(
+                title="List Tab (Search, Filter & Virtualized Cue List)",
+                location="Subtitle Inspector → List",
+                role=(
+                    "Displays a virtualized full-height cue list built for long projects, with a quick search "
+                    "box and filter modes: All, Needs TTS, and Extended (cues with extended/frozen video time)."
+                ),
+                when_to_use="When scanning many subtitle cues, locating specific text or speakers, or isolating cues that need TTS or have timeline extensions.",
+                steps=(
+                    "Type in the quick search box to match translated text, original text, speaker, or cue number (#1, #2, ...).",
+                    "Pick a filter: All, Needs TTS (dirty cues awaiting voice regeneration), or Extended (cues with extended duration).",
+                    "Single-click a cue to select and seek; double-click it to jump to its details in the Edit tab.",
+                ),
+                notes=(
+                    "With an empty search and All selected, the list mirrors every cue; filters combine with the search query.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Tab Danh sách (tìm kiếm, lọc & danh sách câu ảo hóa)",
+                location="Bảng kiểm tra phụ đề → Danh sách",
+                role=(
+                    "Hiển thị danh sách câu ảo hóa toàn chiều cao cho dự án dài, kèm ô tìm kiếm nhanh và "
+                    "các bộ lọc: Tất cả, Chờ tạo TTS và Kéo dài (câu có thời lượng video được kéo dài/đóng băng)."
+                ),
+                when_to_use="Khi duyệt nhiều câu phụ đề, tìm nội dung hoặc người nói cụ thể, hoặc lọc riêng câu cần tạo TTS hay đã kéo dài timeline.",
+                steps=(
+                    "Nhập vào ô tìm kiếm nhanh để khớp lời dịch, lời gốc, người nói hoặc số thứ tự câu (#1, #2, ...).",
+                    "Chọn bộ lọc: Tất cả, Chờ tạo TTS (câu đã sửa chưa tạo lại giọng) hoặc Kéo dài (câu có thời lượng mở rộng).",
+                    "Bấm một câu để chọn và tua tới; nhấp đúp để mở chi tiết câu đó ở tab Chỉnh sửa.",
+                ),
+                notes=(
+                    "Khi ô tìm kiếm trống và chọn Tất cả, danh sách hiển thị đầy đủ mọi câu; bộ lọc kết hợp cùng từ khóa tìm kiếm.",
+                ),
+            ),
+            parent_id="editor.subtitle_inspector_tabs",
+            locate_ids=("editor.inspector",),
+            related_ids=(
+                "editor.subtitle_inspector_tabs",
+                "editor.subtitle_edit_tab",
+                "editor.subtitle_tools_tab",
+                "editor.timeline",
+            ),
+            keywords_en=("list tab", "virtualized", "search", "filter", "needs tts", "extended", "seek"),
+            keywords_vi=("tab danh sách", "ảo hóa", "tìm kiếm", "bộ lọc", "chờ tạo tts", "kéo dài", "tua"),
+        ),
+        _entry(
+            "editor.subtitle_edit_tab",
+            "editor",
+            "tab",
+            en=LocalizedCopy(
+                title="Edit Tab (Per-Cue Editing & Voice Regeneration)",
+                location="Subtitle Inspector → Edit",
+                role=(
+                    "Shows the active cue card with text, timing, speaker, voice/speed, Restore timing, "
+                    "and Regenerate voice, plus ◀ / ▶ buttons to move between cues without rebuilding the list."
+                ),
+                when_to_use="When fixing a specific subtitle cue's wording, speaker, speed, or timing, or regenerating just that cue's TTS.",
+                steps=(
+                    "Click ◀ or ▶ in the header to step to the previous or next cue.",
+                    "Edit the cue text, timing, speaker, voice, or speed in the active card.",
+                    "Click Regenerate voice to re-synthesize only this cue in place, or Restore timing to revert timing to the last pipeline run.",
+                ),
+                notes=(
+                    "Double-clicking a row in the List tab jumps straight to that cue's Edit details.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Tab Chỉnh sửa (sửa từng câu & tạo lại giọng)",
+                location="Bảng kiểm tra phụ đề → Chỉnh sửa",
+                role=(
+                    "Hiển thị thẻ câu đang chọn với nội dung, thời gian, người nói, giọng/tốc độ, Khôi phục "
+                    "thời gian và Tạo lại giọng, cùng nút ◀ / ▶ để chuyển câu mà không dựng lại danh sách."
+                ),
+                when_to_use="Khi sửa lời, người nói, tốc độ hay mốc thời gian của một câu cụ thể, hoặc tạo lại TTS riêng cho câu đó.",
+                steps=(
+                    "Bấm ◀ hoặc ▶ ở đầu bảng để tới câu trước hoặc câu tiếp theo.",
+                    "Sửa nội dung, thời gian, người nói, giọng đọc hoặc tốc độ ngay trong thẻ câu đang chọn.",
+                    "Bấm Tạo lại giọng để tổng hợp lại riêng câu này, hoặc Khôi phục thời gian để trả mốc thời gian về lần chạy quy trình gần nhất.",
+                ),
+                notes=(
+                    "Nhấp đúp một dòng ở tab Danh sách sẽ chuyển thẳng tới chi tiết câu đó ở Chỉnh sửa.",
+                ),
+            ),
+            parent_id="editor.subtitle_inspector_tabs",
+            locate_ids=("editor.inspector",),
+            related_ids=(
+                "editor.subtitle_inspector_tabs",
+                "editor.subtitle_list_tab",
+                "editor.tab_voice",
+                "normalizer_dict.dialog",
+            ),
+            keywords_en=("edit tab", "per cue", "previous", "next", "regenerate voice", "restore timing", "tts"),
+            keywords_vi=("tab chỉnh sửa", "từng câu", "câu trước", "câu tiếp", "tạo lại giọng", "khôi phục thời gian", "tts"),
+        ),
+        _entry(
+            "editor.subtitle_tools_tab",
+            "editor",
+            "tab",
+            en=LocalizedCopy(
+                title="Tools Tab (Find & Replace All, Import SRT, Auto-Fit, Revert Freezes)",
+                location="Subtitle Inspector → Tools",
+                role=(
+                    "Collects batch subtitle actions: Find & Replace All with an optional Match case toggle, "
+                    "Import SRT, Auto-Fit All Voice for overflowed cues, Revert All Freezes, plus utility "
+                    "shortcuts such as Subtitle Editor and Normalizer Dictionary."
+                ),
+                when_to_use="When fixing recurring text across many cues, importing an external SRT, or fitting/reverting all voice-driven video extensions.",
+                steps=(
+                    "In Find & Replace, enter the search text and replacement, optionally check Match case, then click Replace All and review the status label.",
+                    "Click Import SRT to load an external translated SRT into the project.",
+                    "Click Auto-Fit All Voice to freeze video where dubbed voice overflows, or Revert All Freezes to restore original video and subtitle timing.",
+                ),
+                notes=(
+                    "Auto-Fit All Voice and Revert All Freezes are enabled only when segments/voice data exist; the Replace All status label reports how many cues changed.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Tab Công cụ (Tìm & thay thế tất cả, nhập SRT, tự khớp giọng, hoàn tác đóng băng)",
+                location="Bảng kiểm tra phụ đề → Công cụ",
+                role=(
+                    "Tập hợp thao tác phụ đề hàng loạt: Tìm & thay thế tất cả kèm tùy chọn Phân biệt hoa/thường, "
+                    "Nhập SRT, Khớp giọng đọc toàn bộ cho câu bị tràn và Hoàn tác toàn bộ đóng băng, cùng lối tắt "
+                    "tiện ích như Trình chỉnh sửa phụ đề và Từ điển chuẩn hóa."
+                ),
+                when_to_use="Khi cần sửa lặp từ khóa trên nhiều câu, nhập SRT ngoài hoặc tự khớp/hoàn tác toàn bộ phần kéo dài video do giọng đọc.",
+                steps=(
+                    "Trong Tìm & thay thế, nhập nội dung cần tìm và nội dung thay thế, có thể tích Phân biệt hoa/thường, rồi bấm Thay thế tất cả và xem dòng trạng thái.",
+                    "Bấm Nhập SRT để nạp phụ đề dịch từ file SRT bên ngoài vào dự án.",
+                    "Bấm Khớp giọng đọc toàn bộ để đóng băng khung hình tại câu giọng đọc bị tràn, hoặc Hoàn tác toàn bộ đóng băng để trả video và phụ đề về mốc gốc.",
+                ),
+                notes=(
+                    "Khớp giọng đọc toàn bộ và Hoàn tác toàn bộ đóng băng chỉ bật khi đã có câu/giọng đọc; dòng trạng thái Thay thế tất cả cho biết đã sửa bao nhiêu câu.",
+                ),
+            ),
+            parent_id="editor.subtitle_inspector_tabs",
+            locate_ids=("editor.inspector",),
+            related_ids=(
+                "editor.subtitle_inspector_tabs",
+                "editor.subtitle_list_tab",
+                "editor.subtitle_edit_tab",
+                "subtitle_editor.dialog",
+                "normalizer_dict.dialog",
+            ),
+            keywords_en=("tools tab", "find replace", "replace all", "match case", "import srt", "auto-fit all voice", "revert all freezes"),
+            keywords_vi=("tab công cụ", "tìm và thay thế", "thay thế tất cả", "phân biệt hoa thường", "nhập srt", "khớp giọng đọc toàn bộ", "hoàn tác đóng băng"),
+        ),
+        _entry(
+            "editor.layer_motion",
+            "editor",
+            "panel",
+            en=LocalizedCopy(
+                title="Watermark Motion for Logo & Text Layers",
+                location="Logo Inspector (L1) and Text Inspector (T1) — Motion and Motion speed",
+                role=(
+                    "Animates Logo and Text layers across the canvas using 7 motion modes: Static, "
+                    "Left → Right, Right → Left, Top → Bottom, Bottom → Top, Diagonal ↘, and Bounce (DVD), "
+                    "with a Motion speed slider."
+                ),
+                when_to_use="When turning a fixed logo watermark or text overlay into a moving watermark for longer visibility and branding.",
+                steps=(
+                    "Select a Logo or Text layer on the Timeline to open its Inspector.",
+                    "Pick a Motion mode (Static keeps the fixed position; the other six move the layer across the canvas).",
+                    "Adjust the Motion speed slider to tune movement speed, then press play in the live preview to verify.",
+                ),
+                notes=(
+                    "Motion is evaluated by the same logic for live Preview and FFmpeg Export, so exported position over time matches what you preview.",
+                    "Choosing Static disables Motion speed and preserves the layer's fixed coordinates.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Chuyển động watermark cho lớp Logo & Chữ",
+                location="Inspector Logo (L1) và Inspector Chữ (T1) — Chuyển động và Tốc độ chuyển động",
+                role=(
+                    "Di chuyển lớp Logo và Chữ trên khung hình bằng 7 chế độ chuyển động: Tĩnh, Trái → Phải, "
+                    "Phải → Trái, Trên → Dưới, Dưới → Trên, Chéo ↘ và Nảy khung (DVD), kèm thanh trượt Tốc độ chuyển động."
+                ),
+                when_to_use="Khi muốn biến logo watermark hoặc chữ phủ cố định thành watermark chuyển động để dễ thấy và tăng nhận diện thương hiệu.",
+                steps=(
+                    "Chọn một lớp Logo hoặc Chữ trên Timeline để mở Inspector tương ứng.",
+                    "Chọn chế độ Chuyển động (Tĩnh giữ vị trí cố định; sáu chế độ còn lại di chuyển lớp trên khung hình).",
+                    "Kéo thanh Tốc độ chuyển động để điều chỉnh tốc độ rồi phát thử trên preview để kiểm tra.",
+                ),
+                notes=(
+                    "Chuyển động được tính cùng một logic ở preview trực tiếp và khi xuất FFmpeg, nên vị trí theo thời gian khi xuất khớp đúng bản xem trước.",
+                    "Ở chế độ Tĩnh, thanh Tốc độ chuyển động bị khóa và lớp giữ nguyên tọa độ cố định.",
+                ),
+            ),
+            parent_id="editor.inspector",
+            locate_ids=("editor.inspector",),
+            related_ids=(
+                "editor.inspector",
+                "editor.preview_tools",
+                "editor.timeline",
+                "editor.export",
+                "editor.preview_5s",
+            ),
+            keywords_en=("motion", "watermark", "logo motion", "text motion", "bounce dvd", "diagonal", "motion speed", "preview", "ffmpeg export"),
+            keywords_vi=("chuyển động", "watermark", "logo", "chữ", "nảy khung dvd", "chéo", "tốc độ chuyển động", "xem trước", "xuất ffmpeg"),
+        ),
+        _entry(
+            "editor.layer_undo_redo",
+            "editor",
+            "control",
+            en=LocalizedCopy(
+                title="Visual Layer Undo / Redo (Ctrl+Z / Ctrl+Y)",
+                location="Editor — Timeline Undo/Redo buttons and keyboard shortcuts",
+                role=(
+                    "Reverts or reapplies visual-layer edits for Logo, Text, Mask, and Blur layers, including "
+                    "accidental deletion and finished drag/resize adjustments, restoring track layers and the "
+                    "selected layer."
+                ),
+                when_to_use="Right after deleting a visual layer by mistake or finishing an unwanted drag/resize move on the timeline or preview.",
+                steps=(
+                    "Press Ctrl+Z (or click the Timeline Undo button) to step back through visual layer changes.",
+                    "Press Ctrl+Y (or click Redo) to reapply an undone change.",
+                    "Keep pressing Ctrl+Z to continue restoring earlier layer states; starting a new edit clears the redo branch.",
+                ),
+                notes=(
+                    "Visual layer and timeline edits share the same Undo/Redo history, with snapshots covering L1 Logo, M1 Mask, B1 Blur, and T1 Text tracks.",
+                    "Delete actions and drag/resize moves are recorded as undo steps once the drag/resize finishes.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Hoàn tác / Làm lại lớp hình ảnh (Ctrl+Z / Ctrl+Y)",
+                location="Trình biên tập — nút Hoàn tác/Làm lại trên Timeline và phím tắt",
+                role=(
+                    "Hoàn tác hoặc làm lại các chỉnh sửa lớp hình ảnh gồm Logo, Chữ, Mask và Blur, kể cả "
+                    "xóa nhầm hoặc thao tác kéo/thu phóng vừa hoàn tất, đồng thời khôi phục các lớp trên "
+                    "track và lớp đang được chọn."
+                ),
+                when_to_use="Ngay sau khi lỡ xóa một lớp hình ảnh hoặc vừa kéo/thu phóng nhầm trên timeline hay preview.",
+                steps=(
+                    "Nhấn Ctrl+Z (hoặc bấm nút Hoàn tác trên Timeline) để lùi lại thay đổi lớp hình ảnh.",
+                    "Nhấn Ctrl+Y (hoặc bấm Làm lại) để áp dụng lại thay đổi vừa hoàn tác.",
+                    "Tiếp tục nhấn Ctrl+Z để khôi phục các trạng thái lớp trước đó; tạo chỉnh sửa mới sẽ xóa nhánh làm lại.",
+                ),
+                notes=(
+                    "Chỉnh sửa lớp hình ảnh và timeline dùng chung lịch sử Hoàn tác/Làm lại, với ảnh chụp trạng thái của các track L1 Logo, M1 Mask, B1 Blur và T1 Text.",
+                    "Thao tác xóa và kéo/thu phóng được ghi thành bước hoàn tác sau khi thao tác kéo/thu phóng kết thúc.",
+                ),
+            ),
+            parent_id="editor.timeline",
+            locate_ids=("editor.timeline", "editor.inspector"),
+            related_ids=(
+                "editor.timeline",
+                "editor.inspector",
+                "editor.preview_tools",
+                "editor.layer_motion",
+            ),
+            keywords_en=("undo", "redo", "ctrl+z", "ctrl+y", "visual layer", "delete layer", "drag", "resize", "logo", "mask", "blur", "text"),
+            keywords_vi=("hoàn tác", "làm lại", "ctrl+z", "ctrl+y", "lớp hình ảnh", "xóa lớp", "kéo", "thu phóng", "logo", "mask", "blur", "chữ"),
+        ),
+        _entry(
             "performance.table",
             "editor",
             "panel",
@@ -1945,8 +2355,8 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 role="Downloads, verifies, and opens folders for Whisper models, SenseVoice, CUDA/cuDNN GPU Acceleration Pack, Piper voices, VieNeu, OmniVoice, RapidOCR, Speaker Detection, and Series Voice Matching.",
                 when_to_use="During initial setup, when enabling GPU mode, or when adding offline TTS/ASR packs.",
                 steps=(
-                    "Check status badges in the Resources tab to see what is installed or missing.",
-                    "Download required or optional packs (and configure OmniVoice runtime settings in the OmniVoice tab if needed).",
+                    "Check status badges and the Installed / Not downloaded counters in the Resources tab; click Installed or Not downloaded to filter the cards.",
+                    "Download required or optional packs, follow the GPU CUDA 12.8 callout when using an NVIDIA GPU, and configure OmniVoice runtime settings in the OmniVoice tab if needed.",
                     "Close the dialog so the Launcher re-validates CPU/GPU readiness.",
                 ),
             ),
@@ -1956,15 +2366,15 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 role="Tải xuống, kiểm tra tính toàn vẹn và mở thư mục chứa Whisper, SenseVoice, Gói tăng tốc GPU (CUDA), giọng Piper, VieNeu, OmniVoice, RapidOCR, Nhận diện người nói và So giọng Series.",
                 when_to_use="Khi cài đặt lần đầu, bật chế độ GPU hoặc tải thêm các gói giọng/model offline.",
                 steps=(
-                    "Xem trạng thái từng gói trong tab Tài nguyên để biết mục nào đã có hoặc còn thiếu.",
-                    "Tải các gói cần thiết (hoặc cấu hình OmniVoice ở tab OmniVoice).",
+                    "Xem huy hiệu trạng thái và bộ đếm Đã cài / Chưa tải trong tab Tài nguyên; bấm Đã cài hoặc Chưa tải để lọc nhanh các thẻ.",
+                    "Tải các gói cần thiết, làm theo ghi chú GPU CUDA 12.8 khi dùng card NVIDIA và cấu hình OmniVoice ở tab OmniVoice nếu cần.",
                     "Đóng hộp thoại để Launcher tự kiểm tra lại điều kiện CPU/GPU.",
                 ),
             ),
             locate_ids=("resource_manager.dialog",),
             related_ids=("launcher.resources", "launcher.device_mode", "settings.dialog"),
-            keywords_en=("resource manager", "models", "download", "cuda", "whisper", "piper", "omnivoice", "sensevoice"),
-            keywords_vi=("quản lý tài nguyên", "tải model", "cuda", "whisper", "piper", "omnivoice", "sensevoice"),
+            keywords_en=("resource manager", "models", "download", "cuda", "cuda 12.8", "installed", "not downloaded", "filter", "whisper", "piper", "omnivoice", "sensevoice"),
+            keywords_vi=("quản lý tài nguyên", "tải model", "cuda", "cuda 12.8", "đã cài", "chưa tải", "bộ lọc", "whisper", "piper", "omnivoice", "sensevoice"),
         ),
         _entry(
             "recap_studio.dialog",
@@ -2407,6 +2817,7 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Select the cue on the Timeline, edit its text, speaker, or speed in the Inspector, and click Regenerate TTS for that cue only.",
+                "Use the 3-tab Subtitle Inspector: search and filter in List (All / Needs TTS / Extended), step between cues with ◀/▶ in Edit, and run Find & Replace All, Import SRT, Auto-Fit All Voice, or Revert All Freezes from Tools.",
                 "To proofread or find-and-replace across many lines at once without changing timing, speakers, or styles, click Subtitle Editor in the Inspector and regenerate TTS only for modified lines.",
                 "If timing was shifted accidentally while dragging, click Restore timing in the Inspector to revert that cue's original timing.",
             ),
@@ -2418,14 +2829,15 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Chọn câu đó trên Timeline, sửa nội dung, người nói hoặc tốc độ trong bảng Inspector rồi bấm Tạo lại TTS cho riêng câu đó.",
+                "Dùng Bảng kiểm tra phụ đề 3 tab: tìm và lọc ở Danh sách (Tất cả / Chờ tạo TTS / Kéo dài), chuyển câu bằng ◀/▶ ở Chỉnh sửa, rồi chạy Tìm & thay thế tất cả, Nhập SRT, Khớp giọng đọc toàn bộ hoặc Hoàn tác toàn bộ đóng băng ở Công cụ.",
                 "Nếu cần rà soát hoặc tìm-thay-thế nhiều dòng cùng lúc mà vẫn giữ nguyên timing, người nói và kiểu chữ, bấm Trình chỉnh sửa phụ đề (Subtitle Editor) trong Inspector rồi chỉ tạo lại TTS cho những câu đã sửa.",
                 "Nếu lỡ kéo lệch thời gian của câu, bấm Khôi phục timing trong Inspector để trả lại mốc thời gian gốc.",
             ),
         ),
         locate_ids=("editor.inspector", "editor.timeline", "subtitle_editor.dialog"),
         related_scenario_ids=("scenario.tts_fast_overlap", "scenario.timeline_layers"),
-        keywords_en=("edit cue", "regenerate tts", "single cue", "restore timing", "typo", "subtitle editor"),
-        keywords_vi=("sửa câu", "tạo lại tts", "chính tả", "khôi phục timing", "không chạy lại", "trình chỉnh sửa phụ đề"),
+        keywords_en=("edit cue", "regenerate tts", "single cue", "restore timing", "typo", "subtitle editor", "subtitle inspector", "3 tabs", "list edit tools", "find replace", "needs tts", "extended"),
+        keywords_vi=("sửa câu", "tạo lại tts", "chính tả", "khôi phục timing", "không chạy lại", "trình chỉnh sửa phụ đề", "bảng kiểm tra phụ đề", "3 tab", "tìm và thay thế", "chờ tạo tts", "kéo dài"),
     ),
     HelpScenario(
         id="scenario.voice_clone",
@@ -2677,6 +3089,7 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Open the Style tab to customize font, size %, border/shadow/background box, animations, or apply saved My Presets.",
                 "Use the Preview toolbar to add Blur (to cover original hardcoded text), Logo, Mask, Text, or Background layers.",
+                "Select a Logo or Text layer and choose one of 7 Motion modes in its Inspector (Static, Left → Right, Right → Left, Top → Bottom, Bottom → Top, Diagonal ↘, Bounce (DVD)), then tune Motion speed; live Preview matches FFmpeg Export.",
                 "Open the Video Layout tab to apply Hook + Subtitles, Title + Part, or Cinematic templates with rounded corners, drop shadow, or your saved custom layouts.",
             ),
             notes=(
@@ -2691,6 +3104,7 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Mở tab Kiểu chữ để chỉnh font, cỡ chữ %, viền/đổ bóng/khung nền, hiệu ứng động hoặc áp dụng Preset của tôi.",
                 "Dùng thanh công cụ Xem trước để thêm lớp Làm mờ (che chữ gốc), Logo, Mặt nạ (Mask), Chữ hoặc Hình nền.",
+                "Chọn lớp Logo hoặc Chữ rồi chọn một trong 7 chế độ Chuyển động trong Inspector (Tĩnh, Trái → Phải, Phải → Trái, Trên → Dưới, Dưới → Trên, Chéo ↘, Nảy khung (DVD)), sau đó chỉnh Tốc độ chuyển động; bản xem trước khớp với lúc xuất FFmpeg.",
                 "Mở tab Bố cục video để áp dụng mẫu Hook + Phụ đề, Tiêu đề + Phần hoặc Điện ảnh với bo góc, đổ bóng hoặc bố cục tùy chỉnh đã lưu.",
             ),
             notes=(
@@ -2704,8 +3118,8 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             "scenario.video_ratio",
             "scenario.timeline_layers",
         ),
-        keywords_en=("blur", "hardcoded", "style", "logo", "mask", "layout", "template", "decorate"),
-        keywords_vi=("che chữ", "làm mờ", "blur", "kiểu chữ", "logo", "trang trí", "bố cục"),
+        keywords_en=("blur", "hardcoded", "style", "logo", "mask", "layout", "template", "decorate", "motion", "watermark", "bounce dvd", "diagonal", "motion speed"),
+        keywords_vi=("che chữ", "làm mờ", "blur", "kiểu chữ", "logo", "trang trí", "bố cục", "chuyển động", "watermark", "nảy khung dvd", "chéo", "tốc độ chuyển động"),
     ),
     HelpScenario(
         id="scenario.blur_follow_subtitles",
@@ -2839,6 +3253,7 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "On the Timeline, drag layer clips horizontally to adjust start/end timing.",
                 "Drag overlay track headers vertically on the Timeline to change render stacking order.",
+                "If you accidentally delete a Logo, Text, Mask, or Blur layer or finish a bad drag/resize, press Ctrl+Z (or Timeline Undo) to restore it; Ctrl+Y redoes the step.",
                 "Click the eye, speaker, or lock icons on track headers to hide, mute, or lock tracks, and select any layer to fine-tune position, size, and opacity in the Inspector.",
             ),
         ),
@@ -2850,13 +3265,14 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Trên Timeline, kéo ngang các thanh layer để chỉnh thời điểm bắt đầu và kết thúc.",
                 "Kéo dọc phần đầu (header) của các track lớp phủ trên Timeline để sắp xếp lại thứ tự hiển thị trên/dưới.",
+                "Nếu lỡ xóa lớp Logo, Chữ, Mask hoặc Blur hay vừa kéo/thu phóng nhầm, nhấn Ctrl+Z (hoặc Hoàn tác trên Timeline) để khôi phục; Ctrl+Y làm lại bước vừa hoàn tác.",
                 "Bấm biểu tượng mắt, loa hoặc ổ khóa trên đầu track để ẩn, tắt tiếng hoặc khóa track, và chọn layer bất kỳ để tinh chỉnh vị trí, kích thước, độ mờ trong Inspector.",
             ),
         ),
         locate_ids=("editor.timeline", "editor.inspector"),
         related_scenario_ids=("scenario.video_style_decorate", "scenario.edit_single_cue"),
-        keywords_en=("layer", "timeline", "order", "overlap", "lock", "hide", "mute", "inspector"),
-        keywords_vi=("layer", "timeline", "thứ tự", "đè nhau", "khóa track", "ẩn", "tắt tiếng"),
+        keywords_en=("layer", "timeline", "order", "overlap", "lock", "hide", "mute", "inspector", "undo", "redo", "ctrl+z", "ctrl+y", "visual layer", "delete layer"),
+        keywords_vi=("layer", "timeline", "thứ tự", "đè nhau", "khóa track", "ẩn", "tắt tiếng", "hoàn tác", "làm lại", "ctrl+z", "ctrl+y", "lớp hình ảnh"),
     ),
     HelpScenario(
         id="scenario.recap_studio",
@@ -3014,8 +3430,9 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Open the Advanced tab → click Export Logs, then report bugs or request features via GitHub Issues, open the Community page directly from More → Feedback / GitHub Issues, or send logs via Priority Support if you have an active Supporter key.",
-                "Open Manage Resources from the Launcher or Settings to download missing Whisper/TTS/OCR models or the GPU CUDA Acceleration Pack.",
+                "Open Manage Resources from the Launcher or Settings to download missing Whisper/TTS/OCR models or the GPU CUDA Acceleration Pack; use the Installed / Not downloaded counters and filter buttons to isolate missing packs, and follow the CUDA 12.8 GPU callout for one-click download.",
                 "If MPV preview fails to start on Windows, install installer\\vc_redist.x64.exe (Microsoft Visual C++ Redistributable x64) and restart CapCap.",
+                "If you are unsure where to begin, reopen the guided Coachmark tour from More → Quick Start Guide or choose it on first-run Beginner onboarding.",
             ),
         ),
         vi=LocalizedScenario(
@@ -3026,14 +3443,15 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             ),
             solutions=(
                 "Mở tab Nâng cao → bấm Xuất Logs, sau đó báo lỗi hoặc góp ý tính năng qua GitHub Issues, mở trang Cộng đồng trực tiếp từ Thêm → Góp ý / GitHub Issues, hoặc gửi log qua Hỗ trợ ưu tiên nếu đang kích hoạt Supporter.",
-                "Mở Quản lý tài nguyên từ Launcher hoặc Cài đặt để tải các model Whisper/TTS/OCR còn thiếu hoặc Gói tăng tốc GPU CUDA.",
+                "Mở Quản lý tài nguyên từ Launcher hoặc Cài đặt để tải các model Whisper/TTS/OCR còn thiếu hoặc Gói tăng tốc GPU CUDA; dùng bộ đếm và nút lọc Đã cài / Chưa tải để lọc nhanh gói còn thiếu, rồi làm theo ghi chú GPU CUDA 12.8 để tải chỉ với một cú nhấp.",
                 "Nếu khung xem trước MPV không chạy trên Windows, hãy cài đặt file installer\\vc_redist.x64.exe (Microsoft Visual C++ Redistributable x64) rồi khởi động lại CapCap.",
+                "Nếu chưa biết bắt đầu từ đâu, mở lại tour Coachmark từ Thêm → Hướng dẫn bắt đầu nhanh hoặc chọn chế độ Người mới ở lần chạy đầu.",
             ),
         ),
         locate_ids=("editor.tab_advanced", "editor.more_menu", "launcher.resources"),
         related_scenario_ids=("scenario.supporter_updates", "scenario.batch_performance"),
-        keywords_en=("error", "logs", "export logs", "missing model", "gpu", "cuda", "mpv", "vc_redist", "github", "issues", "community"),
-        keywords_vi=("lỗi", "logs", "xuất logs", "thiếu model", "gpu", "cuda", "mpv", "vc_redist", "github", "cộng đồng", "báo lỗi", "góp ý"),
+        keywords_en=("error", "logs", "export logs", "missing model", "gpu", "cuda", "cuda 12.8", "installed", "not downloaded", "filter", "mpv", "vc_redist", "github", "issues", "community", "coachmark", "onboarding"),
+        keywords_vi=("lỗi", "logs", "xuất logs", "thiếu model", "gpu", "cuda", "cuda 12.8", "đã cài", "chưa tải", "bộ lọc", "mpv", "vc_redist", "github", "cộng đồng", "báo lỗi", "góp ý", "coachmark", "hướng dẫn lần đầu"),
     ),
     HelpScenario(
         id="scenario.export_resources_package",

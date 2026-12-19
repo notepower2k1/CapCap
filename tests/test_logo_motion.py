@@ -420,6 +420,169 @@ class LogoMotionExportAndUiTests(unittest.TestCase):
         self.assertEqual(slider.value(), 35)
         self.assertEqual(value_label.text(), "35%")
 
+    def test_text_layer_motion_export_and_ffmpeg_filter(self):
+        state = SimpleNamespace(
+            settings={},
+            project_root=".",
+            artifacts={
+                "timeline": {
+                    "tracks": [{
+                        "type": "text",
+                        "name": "T1 Text",
+                        "layers": [{
+                            "visible": True,
+                            "text": "Moving caption",
+                            "transform": {"x": 0.5, "y": 0.5, "scale_x": 1.0, "scale_y": 1.0},
+                            "start": 0.0,
+                            "end": 2.0,
+                            "metadata": {"motion": {"mode": "scroll_right", "speed": 0.25}},
+                        }],
+                    }],
+                }
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = ExportWorkflow(tmp)
+            extract = getattr(workflow, "_extract_overlay_regions", None) or workflow._extract_overlay_layers
+            _masks, _logos, text_layers, _blurs = extract(state)
+        self.assertEqual(len(text_layers), 1)
+        self.assertEqual(text_layers[0]["motion"], {"mode": "scroll_right", "speed": 0.25})
+
+        vp = __import__("app.video_processor", fromlist=["_append_text_image_filter_parts"])
+        base_layer = {
+            "x": 100, "y": 200, "width": 40, "height": 20,
+            "canvas_w": 320, "canvas_h": 180,
+            "start": 0.0, "end": 0.0,
+        }
+        filter_parts = []
+        vp._append_text_image_filter_parts(
+            filter_parts, "0:v",
+            [dict(base_layer, motion={"mode": "none", "speed": 0.5})],
+            1, 320, 180,
+        )
+        overlay_part = next(part for part in filter_parts if "overlay=" in part)
+        self.assertEqual(overlay_part, "[0:v][text_image_0]overlay=100:200[with_text_image_0]")
+
+        for mode in ("scroll_right", "bounce"):
+            filter_parts = []
+            vp._append_text_image_filter_parts(
+                filter_parts, "0:v",
+                [dict(base_layer, width=40, height=20,
+                      motion={"mode": mode, "speed": 0.25})],
+                1, 320, 180,
+            )
+            overlay_part = next(part for part in filter_parts if "overlay=" in part)
+            self.assertIn("overlay=x='", overlay_part)
+            self.assertIn("':y='", overlay_part)
+
+        ffmpeg = _ffmpeg_executable()
+        if not ffmpeg:
+            self.skipTest("FFmpeg not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            png = _make_png(Path(tmp) / "caption.png", size=(40, 20))
+            moving_layer = {
+                "x": 32, "y": 18, "width": 40, "height": 20,
+                "canvas_w": 320, "canvas_h": 180,
+                "start": 0.0, "end": 0.2,
+                "motion": {"mode": "scroll_right", "speed": 0.25},
+            }
+            filter_parts = []
+            final_label = vp._append_text_image_filter_parts(
+                filter_parts, "0:v", [moving_layer], 1, 320, 180,
+            )
+            command = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=320x180:d=0.2:r=25",
+                "-loop", "1", "-i", png,
+                "-filter_complex", ";".join(filter_parts),
+                "-map", f"[{final_label}]",
+                "-t", "0.2", "-f", "null", "-",
+            ]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.assertEqual(
+                result.returncode, 0,
+                msg=f"FFmpeg text overlay failed: {result.stderr}\n{command}",
+            )
+
+    def test_text_overlay_motion_preview_and_inspector_wiring(self):
+        from widgets.mpv_video_view import _TextLayerOverlayWindow
+        from app.layers.sync_bridge import find_or_create_track
+        from app.layers.text import TextLayer
+        from ui.main_window import VideoTranslatorGUI
+
+        overlay = _TextLayerOverlayWindow()
+        try:
+            static_item = {
+                "text": "Caption", "font_name": "Arial", "font_size": 36,
+                "x": 0.5, "y": 0.5, "start": 0.0,
+                "motion": {"mode": "none", "speed": 0.5},
+            }
+            moving_item = dict(
+                static_item,
+                motion={"mode": "scroll_right", "speed": 0.25},
+            )
+            overlay._items = [static_item]
+            self.assertFalse(overlay.set_playback_time(0.5))
+
+            overlay._items = [moving_item]
+            overlay._playback_time_seconds = -1.0
+            self.assertTrue(overlay.set_playback_time(0.0))
+            base_rect = overlay._evaluated_layout(moving_item, 320, 180).rect
+            self.assertTrue(overlay.set_playback_time(2.0))
+            shifted_rect = overlay._evaluated_layout(moving_item, 320, 180).rect
+            self.assertNotEqual(
+                (base_rect.x(), base_rect.y()),
+                (shifted_rect.x(), shifted_rect.y()),
+            )
+            self.assertFalse(overlay.set_playback_time(2.0))
+        finally:
+            overlay.deleteLater()
+
+        host = self.harness.PerformanceQueueTests()
+        host.setUp()
+        self.addCleanup(host.tearDown)
+        editor = host.editor(host.source())
+        track = find_or_create_track(editor.timeline._timeline, "T1 Text", LayerType.TEXT, 80)
+        layer = TextLayer(
+            name="Caption", text="Hello", start=0.0, end=2.0,
+            transform=Transform(x=50.0, y=50.0),
+        )
+        track.layers.append(layer)
+        editor.timeline._selected_layer_id = layer.id
+        editor._show_text_inspector_for_track(track, layer)
+
+        combo = editor.text_inspector_motion_combo
+        slider = editor.text_inspector_motion_speed_slider
+        value_label = editor.text_inspector_motion_speed_value_label
+        self.assertEqual(combo.currentData(), "none")
+        self.assertFalse(slider.isEnabled())
+
+        with patch.object(editor, "_refresh_text_layer_preview") as refresh, \
+                patch.object(editor, "schedule_timeline_project_persist") as persist:
+            diagonal_index = combo.findData("diagonal")
+            self.assertGreaterEqual(diagonal_index, 0)
+            combo.setCurrentIndex(diagonal_index)
+            self.assertEqual(layer.metadata["motion"]["mode"], "diagonal")
+            self.assertTrue(slider.isEnabled())
+            refresh.assert_called_once()
+            persist.assert_called_once()
+
+            refresh.reset_mock()
+            persist.reset_mock()
+            slider.setValue(40)
+            self.assertEqual(layer.metadata["motion"], {"mode": "diagonal", "speed": 0.4})
+            self.assertEqual(value_label.text(), "40%")
+            refresh.assert_called_once()
+            persist.assert_called_once()
+
+            refresh.reset_mock()
+            persist.reset_mock()
+            combo.setCurrentIndex(combo.findData("none"))
+            self.assertEqual(layer.metadata["motion"]["mode"], "none")
+            self.assertFalse(slider.isEnabled())
+            refresh.assert_called_once()
+            persist.assert_called_once()
+
     def test_logo_motion_i18n_vietnamese(self):
         from ui.i18n import VI_TRANSLATIONS
 

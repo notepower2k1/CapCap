@@ -1,9 +1,10 @@
 from copy import deepcopy
+from html import escape
 import os
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal, Qt
-from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from i18n import t, qt_label
 from services.character_workspace import analyze_characters, cue_key, load_workspace, save_workspace, speaker_of, with_speakers
@@ -15,12 +16,19 @@ class CharacterAnalysisWorker(QThread):
     progress = Signal(str, int, int)
     completed = Signal(object, object, str)
 
-    def __init__(self, cues, video, audio, speakers, context, source_lang, target_lang, provider, parent):
+    def __init__(self, cues, video, audio, speakers, context, source_lang, target_lang, provider, parent,
+                 *, diarization_mode="", multi_speaker=False, project_root=""):
         super().__init__(parent)
         self.cues = deepcopy(cues)
         self.video, self.audio = video, audio
         self.speakers, self.context = speakers, context
         self.source_lang, self.target_lang, self.provider = source_lang, target_lang, provider
+        from services.speaker_diarization_service import SpeakerDiarizationService
+        self.diarization_mode = SpeakerDiarizationService.normalize_mode(
+            diarization_mode, multi_speaker=multi_speaker
+        )
+        self.multi_speaker = self.diarization_mode == "multi"
+        self.project_root = str(project_root or "")
 
     def run(self):
         data = None
@@ -46,8 +54,17 @@ class CharacterAnalysisWorker(QThread):
                     ok = FFmpegAdapter().extract_audio(self.video, audio)
                     if not ok or not (audio_path.is_file() and audio_path.stat().st_size > 0):
                         raise RuntimeError(t("Audio extraction failed."))
-                turns = SpeakerDiarizationService().diarize(audio)
-                self.cues = PrepareWorkflow._apply_speaker_labels(self.cues, turns)
+                if self.diarization_mode == "standard":
+                    turns = SpeakerDiarizationService().diarize(audio)
+                else:
+                    turns = SpeakerDiarizationService().diarize(
+                        audio,
+                        progress_callback=lambda done, total: self.progress.emit(t("Detecting speakers"), done, total),
+                        mode=self.diarization_mode,
+                        project_root=self.project_root,
+                        is_canceled=self.isInterruptionRequested,
+                    )
+                self.cues = PrepareWorkflow._apply_speaker_labels(self.cues, turns, clear_unmatched=True)
                 self.progress.emit(t("Detecting speakers"), 1, 1)
             if self.isInterruptionRequested():
                 raise InterruptedError(t("Canceled"))
@@ -74,11 +91,23 @@ class CharacterController(QObject):
         layout = QVBoxLayout(panel)
         self.gui.speaker_diarization_cb = QCheckBox(t("Speaker detection"))
         self.gui.speaker_diarization_cb.setChecked(False)
+        self.gui.speaker_diarization_cb.toggled.connect(self.options_changed)
+        layout.addWidget(self.gui.speaker_diarization_cb)
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(18, 0, 0, 0)
+        self.diarization_mode_label = QLabel(t("Mode:"))
+        self.gui.speaker_diarization_mode_combo = QComboBox()
+        self.gui.speaker_diarization_mode_combo.addItem(t("Standard (≤4 speakers, fast)"), "standard")
+        self.gui.speaker_diarization_mode_combo.addItem(t("Many speakers (>4 speakers)"), "multi")
+        self.gui.speaker_diarization_mode_combo.addItem(t("2 voices: Male / Female"), "gender_2")
+        self.gui.speaker_diarization_mode_combo.currentIndexChanged.connect(self.options_changed)
+        mode_row.addWidget(self.diarization_mode_label)
+        mode_row.addWidget(self.gui.speaker_diarization_mode_combo, 1)
+        layout.addLayout(mode_row)
         self.gui.character_context_cb = QCheckBox(qt_label("Context & addressing analysis"))
         self.gui.character_context_cb.setChecked(False)
-        for control in (self.gui.speaker_diarization_cb, self.gui.character_context_cb):
-            control.toggled.connect(self.options_changed)
-            layout.addWidget(control)
+        self.gui.character_context_cb.toggled.connect(self.options_changed)
+        layout.addWidget(self.gui.character_context_cb)
         analysis_hint = QLabel(t("These options run only when you click Analyze. The main workflow reuses saved results without running a new analysis."))
         analysis_hint.setWordWrap(True)
         analysis_hint.setObjectName("helperLabel")
@@ -91,7 +120,7 @@ class CharacterController(QObject):
         self.run_button.clicked.connect(self.run)
         layout.addWidget(self.run_button)
         self.summary = QLabel()
-        self.summary.setTextFormat(Qt.PlainText)
+        self.summary.setTextFormat(Qt.RichText)
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         self.open_button = QPushButton(qt_label("Review & edit"))
@@ -300,31 +329,61 @@ class CharacterController(QObject):
                 control.blockSignals(True)
                 control.setChecked(bool(options.get(key, default)))
                 control.blockSignals(False)
+            saved_mode = options.get("diarization_mode") or ("multi" if options.get("multi_speaker") else "standard")
+            combo = self.gui.speaker_diarization_mode_combo
+            idx = combo.findData(saved_mode)
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
         data = with_speakers(self.workspace(), cues)
         profiles = data["profiles"]
-        text = t("{count} characters", count=len(profiles))
-        if profiles:
-            text += "\n" + "\n".join(
-                f"● {p.get('name') or s}" + (f" — {p['role']}" if p.get("role") else "")
-                for s, p in profiles.items()
+
+        def _color_hex(speaker_id):
+            fn = getattr(self.gui, "_speaker_timeline_color_hex", None)
+            if callable(fn) and speaker_id:
+                return str(fn(speaker_id))
+            from ui.views.editor.timeline_palette import speaker_timeline_color_hex
+            return speaker_timeline_color_hex(speaker_id)
+
+        counts = {s: sum(1 for cue in cues if speaker_of(cue) == s) for s in profiles}
+        unassigned = sum(1 for cue in cues if not speaker_of(cue))
+        lines = [escape(t("{count} characters", count=len(profiles)))]
+        for s, p in profiles.items():
+            name_str = escape(str(p.get("name") or s))
+            role_str = f" — {escape(str(p['role']))}" if p.get("role") else ""
+            color_hex = escape(_color_hex(s))
+            lines.append(f'<span style="color:{color_hex};">●</span> {name_str} ({counts[s]}){role_str}')
+        if unassigned > 0:
+            from ui.views.editor.timeline_palette import UNASSIGNED_SUBTITLE_FILL
+            lines.append(
+                f'<span style="color:{UNASSIGNED_SUBTITLE_FILL};">●</span> '
+                f'{escape(t("Unassigned"))} ({unassigned})'
             )
         context = data.get("context", "")
         memory = data.get("series_memory", {})
         if isinstance(memory, dict) and memory:
-            text += "\n" + t("Series: {name} · revision {revision}", name=memory.get("name", ""),
-                              revision=memory.get("revision", 0))
+            lines.append(escape(t(
+                "Series: {name} · revision {revision}",
+                name=memory.get("name", ""),
+                revision=memory.get("revision", 0),
+            )))
         from services.character_workspace import load_context_revisions
         revisions = load_context_revisions(root, cues) if root else {}
         if revisions:
-            text += '\n' + t('Context version: {version}; updates to review: {count}; dialogue to check: {affected}',
-                             version=revisions.get('version', 0), count=len(revisions.get('review', [])),
-                             affected=len(revisions.get('affected_cues', [])))
-        text += "\n\n" + (context[:500] if context else t("Context has not been analyzed."))
+            lines.append(escape(t(
+                'Context version: {version}; updates to review: {count}; dialogue to check: {affected}',
+                version=revisions.get('version', 0),
+                count=len(revisions.get('review', [])),
+                affected=len(revisions.get('affected_cues', [])),
+            )))
+        lines.append("")
+        lines.append(escape(context[:500] if context else t("Context has not been analyzed.")).replace("\n", "<br>"))
         if data.get("stale"):
-            text += "\n" + t("Context & addressing rules need review after speaker changes.")
+            lines.append(escape(t("Context & addressing rules need review after speaker changes.")))
         state = getattr(self.gui, "current_project_state", None)
         if state and (state.settings.get("character_translation_dirty_cues") or state.settings.get("character_voice_dirty_cues")):
-            text += "\n" + t("Some dialogue needs translation or voice regeneration.")
+            lines.append(escape(t("Some dialogue needs translation or voice regeneration.")))
+        text = "<br>".join(lines)
         if self.summary.text() != text:
             self.summary.setText(text)
         ready = not self.busy and not self.processing_running()
@@ -351,14 +410,28 @@ class CharacterController(QObject):
                 t("Detects speakers offline with Nemotron-3 from the source video's audio track.")
             )
         self.gui.character_context_cb.setEnabled(not self.busy)
+        mode_enabled = not self.busy and self.gui.speaker_diarization_cb.isChecked()
+        self.gui.speaker_diarization_mode_combo.setEnabled(mode_enabled)
+        self.diarization_mode_label.setEnabled(mode_enabled)
+        self.gui.speaker_diarization_mode_combo.setToolTip(t(
+            "Standard: fast offline detection up to 4 speakers. Many speakers: chunks long audio and clusters 5+ voices with 3D-Speaker. 2 voices: groups all speakers into 1 Male and 1 Female voice using voice embeddings + pitch."
+        ))
+
+    def _selected_diarization_mode(self) -> str:
+        combo = getattr(self.gui, "speaker_diarization_mode_combo", None)
+        return str(combo.currentData() or "standard") if combo is not None else "standard"
 
     def options_changed(self, *_):
         state = getattr(self.gui, "current_project_state", None)
         if state is not None:
-            state.set_setting("character_analysis_options", {
+            opts = {
                 "speakers": self.gui.speaker_diarization_cb.isChecked(),
                 "context": self.gui.character_context_cb.isChecked(),
-            })
+            }
+            mode = self._selected_diarization_mode()
+            if mode != "standard":
+                opts["diarization_mode"] = mode
+            state.set_setting("character_analysis_options", opts)
             self.gui.project_service.save_project(state)
         self.refresh()
 
@@ -379,6 +452,20 @@ class CharacterController(QObject):
         self.gui.project_service.save_project(state)
         self.refresh()
 
+    def _speakers_up_to_date(self, state, audio: str, diarization_mode: str) -> bool:
+        if not self.gui._detected_speaker_ids():
+            return False
+        saved_sig = str(state.settings.get("speaker_diarization_signature") or "").strip()
+        if not saved_sig or not audio or not Path(audio).is_file():
+            return False
+        from services.speaker_diarization_service import SpeakerDiarizationService
+        from workflows.prepare_workflow import PrepareWorkflow
+        current_sig = PrepareWorkflow._speaker_diarization_signature(
+            audio,
+            SpeakerDiarizationService.cache_key(mode=diarization_mode),
+        )
+        return saved_sig == current_sig
+
     def run(self, _checked=False, *, speakers=None, context=None):
         if self.busy:
             return
@@ -386,6 +473,7 @@ class CharacterController(QObject):
         if state is None:
             return
         cues = self.gui.current_segments or []
+        explicit_speakers = speakers is not None
         speakers = self.gui.speaker_diarization_cb.isChecked() if speakers is None else speakers
         speakers = bool(speakers)
         context = self.gui.character_context_cb.isChecked() if context is None else context
@@ -394,13 +482,21 @@ class CharacterController(QObject):
         if not self.transcript_ready():
             QMessageBox.information(self.gui, t("Characters & context"), t("Create or import a transcript first."))
             return
+        root = self.root()
+        diarization_mode = self._selected_diarization_mode()
+        audio = str(state.artifacts.get("extracted_audio") or state.artifacts.get("audio_extracted")
+                    or Path(root) / "source" / "extracted_audio.wav")
+        if speakers and context and not explicit_speakers and self._speakers_up_to_date(state, audio, diarization_mode):
+            speakers = False
+            log = getattr(self.gui, "log", None)
+            if callable(log):
+                log(f"[Characters] Reusing up-to-date speaker labels (mode={diarization_mode}); running context analysis only.")
         if (speakers and self.gui._detected_speaker_ids()) or (context and self.workspace().get("context")):
             if QMessageBox.question(self.gui, t("Analyze again"), t("Replace existing analysis and manual corrections for the selected tasks?")) != QMessageBox.Yes:
                 return
         if self.processing_running():
             QMessageBox.information(self.gui, t("Characters & context"), t("Wait for the current workflow to finish."))
             return
-        root = self.root()
         self.busy = True
         self.refresh()
         progress = TranslationProgressDialog(self.gui, video_task="characters")
@@ -410,11 +506,11 @@ class CharacterController(QObject):
         provider = str(getattr(self.gui, "_last_translation_provider", "") or "")
         if provider in ("google", "bing"):
             provider = ""
-        audio = str(state.artifacts.get("extracted_audio") or state.artifacts.get("audio_extracted")
-                    or Path(root) / "source" / "extracted_audio.wav")
         worker = CharacterAnalysisWorker(
             cues, self.gui.video_path_edit.text().strip(), audio, speakers, context,
             self.gui.get_source_language_code(), self.gui.get_target_language_code(), provider, self.gui,
+            diarization_mode=diarization_mode,
+            project_root=root,
         )
         self.gui.character_analysis_thread = worker
         worker.progress.connect(self.progress)
@@ -454,12 +550,24 @@ class CharacterController(QObject):
                 state, "speaker_diarization", "analysis/speaker_diarization.json", result["turns"],
             )
             state.set_setting("speaker_diarization_signature", PrepareWorkflow._speaker_diarization_signature(
-                worker.audio, SpeakerDiarizationService.cache_key(),
+                worker.audio,
+                SpeakerDiarizationService.cache_key(
+                    mode=getattr(worker, "diarization_mode", "standard")
+                ),
             ))
             data.pop("speaker_overrides", None)
             data = with_speakers(data, cues)
             for turn in result["turns"]:
-                data["profiles"].setdefault(turn["speaker"], {"name": turn["speaker"], "relations": {}})
+                profile = data["profiles"].setdefault(
+                    turn["speaker"], {"name": turn["speaker"], "relations": {}}
+                )
+                gender = turn.get("gender")
+                if gender in ("male", "female"):
+                    default_name = t("Male voice") if gender == "male" else t("Female voice")
+                    if not profile.get("name") or profile.get("name") == turn["speaker"]:
+                        profile["name"] = default_name
+                    if not profile.get("gender"):
+                        profile["gender"] = gender
             if not result["workspace"]:
                 data["stale"] = bool(data.get("context"))
         self.busy = False
@@ -545,18 +653,27 @@ class CharacterController(QObject):
             self.gui.current_segments[i]["speaker"] = speaker
             self.gui.current_segments[i].setdefault("metadata", {})["speaker"] = speaker
         translated = self.gui.current_translated_segments or []
+        translated_changed = []
         if len(translated) == len(cues):
-            for i in changed:
-                translated[i]["speaker"] = speaker_of(cues[i])
-                translated[i].setdefault("metadata", {})["speaker"] = speaker_of(cues[i])
+            translated_changed = [
+                i for i, cue in enumerate(cues)
+                if speaker_of(cue) != speaker_of(translated[i])
+            ]
+            for i in translated_changed:
+                speaker = speaker_of(cues[i])
+                translated[i]["speaker"] = speaker
+                translated[i].setdefault("metadata", {})["speaker"] = speaker
         elif changed:
             from workflows.prepare_workflow import PrepareWorkflow
             turns = [{"start": cue["start"], "end": cue["end"], "speaker": speaker_of(cue)} for cue in cues]
-            self.gui.current_translated_segments = PrepareWorkflow._apply_speaker_labels(translated, turns)
+            self.gui.current_translated_segments = PrepareWorkflow._apply_speaker_labels(
+                translated, turns, clear_unmatched=True
+            )
+            translated_changed = list(changed)
         for speaker, profile in workspace["profiles"].items():
             assignments.setdefault(speaker, {})["name"] = profile.get("name") or speaker
         state.set_setting("speaker_voice_assignments", deepcopy(assignments))
-        if changed:
+        if changed or translated_changed:
             self.gui._sync_segment_models_from_current_segments()
             self.gui.timeline.set_segments(self.gui.get_active_segments())
             self.gui._refresh_speaker_subtitle_colors_if_needed()

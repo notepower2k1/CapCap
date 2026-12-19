@@ -55,7 +55,9 @@ class ResultReviewController(QObject):
         super().__init__(gui)
         self.gui = gui
         from ui.controllers.subtitle_shortening_controller import SubtitleShorteningController
+        from ui.controllers.ai_subtitle_qa_controller import AiSubtitleQaController
         self.shortening = SubtitleShorteningController(self)
+        self.ai_qa = AiSubtitleQaController(self)
         self.root = None
         self.report = None
         self.stale = False
@@ -92,6 +94,9 @@ class ResultReviewController(QObject):
         self.details_button = QPushButton(t("View details"))
         self.details_button.clicked.connect(self.open_details)
         layout.addWidget(self.details_button)
+        self.ai_qa_button = QPushButton(t("AI content check"))
+        self.ai_qa_button.clicked.connect(self.ai_qa.open)
+        layout.addWidget(self.ai_qa_button)
         self.render_state()
 
     def bind(self):
@@ -352,6 +357,7 @@ class ResultReviewController(QObject):
 
     def shutdown(self):
         self.shortening.clear()
+        self.ai_qa.clear()
         self.cancel()
         self.job = None
         self.timer.stop()
@@ -365,6 +371,7 @@ class ResultReviewController(QObject):
         self.cancel_button.setVisible(busy)
         self.progress.setVisible(busy)
         self.details_button.setEnabled(self.report is not None)
+        self.ai_qa_button.setEnabled(bool(self.root) and not busy)
         if not busy:
             self.status.setText(self.message or t("Needs reassessment" if self.stale else "Assessed" if self.report else "Not assessed yet"))
         if self.report is None:
@@ -381,6 +388,7 @@ class ResultReviewController(QObject):
             compact_summary = self.summary.text().replace("\n\n", " · ").replace("\n", " · ")
             self.dialog.status.setText(self.status.text()+"\n"+compact_summary)
             self.dialog.run_button.setEnabled(not busy)
+            self.dialog.ai_qa_button.setEnabled(bool(self.root) and not busy)
             self.dialog.cancel_button.setVisible(busy)
             self.dialog.progress.setVisible(busy)
 

@@ -2,7 +2,7 @@ from collections import defaultdict, deque
 from copy import deepcopy
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, QUrl
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -15,14 +15,37 @@ from PySide6.QtWidgets import (
 from i18n import t, qt_label
 from services.character_workspace import speaker_of, with_speakers, source_signature
 from ui.help import bind_help, create_help_button
+from ui.views.editor.timeline_palette import UNASSIGNED_SUBTITLE_FILL, speaker_timeline_color_hex
 from utils.capcut_notice import watch_capcut_selection
 
 
+_SPEAKER_DOT_ICONS: dict[str, QIcon] = {}
+
+
+def _speaker_dot_icon(hex_color: str) -> QIcon:
+    key = str(hex_color or "").strip() or UNASSIGNED_SUBTITLE_FILL
+    cached = _SPEAKER_DOT_ICONS.get(key)
+    if cached is not None:
+        return cached
+    pixmap = QPixmap(12, 12)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(QColor("#dcecff"))
+    painter.setBrush(QColor(key))
+    painter.drawEllipse(1, 1, 10, 10)
+    painter.end()
+    icon = QIcon(pixmap)
+    _SPEAKER_DOT_ICONS[key] = icon
+    return icon
+
+
 class CueModel(QAbstractTableModel):
-    def __init__(self, cues, profiles, parent=None, *, translated=None):
+    def __init__(self, cues, profiles, parent=None, *, translated=None, color_for_speaker=None):
         super().__init__(parent)
         self.cues, self.profiles = cues, profiles
         self.pending = set()
+        self.color_for_speaker = color_for_speaker
         translated = translated or []
         # Follow the same correspondence as SegmentService: positional while
         # the lists have the same shape, exact timing after adding/removing cues.
@@ -56,6 +79,17 @@ class CueModel(QAbstractTableModel):
         if not index.isValid() or not (0 <= index.row() < len(self.cues)):
             return None
         cue = self.cues[index.row()]
+        if index.column() == 1:
+            speaker = speaker_of(cue)
+            hex_color = ""
+            if speaker and callable(self.color_for_speaker):
+                hex_color = self.color_for_speaker(speaker)
+            elif not speaker:
+                hex_color = UNASSIGNED_SUBTITLE_FILL
+            if role == Qt.DecorationRole and hex_color:
+                return _speaker_dot_icon(hex_color)
+            if role == Qt.ForegroundRole and hex_color:
+                return QColor(hex_color)
         text = (self.translations[index.row()] if index.column() == 4
                 else cue.get("original_text") or cue.get("text") or "")
         if role == Qt.ToolTipRole:
@@ -160,7 +194,8 @@ class CharacterEditor(QDialog):
         self.search.textChanged.connect(self.filter_text)
         middle_layout.addWidget(self.search)
         self.model = CueModel(self.cues, self.workspace["profiles"], self,
-                              translated=self.gui.current_translated_segments)
+                              translated=self.gui.current_translated_segments,
+                              color_for_speaker=self._speaker_color_hex)
         self.search.setPlaceholderText(t("Search translated or original dialogue")
                                        if any(self.model.translations) else t("Search original dialogue"))
         settings = self.gui.current_project_state.settings
@@ -331,6 +366,14 @@ class CharacterEditor(QDialog):
         outer.addLayout(buttons)
         self.rebuild_people()
 
+    def _speaker_color_hex(self, speaker: str) -> str:
+        if not speaker:
+            return UNASSIGNED_SUBTITLE_FILL
+        fn = getattr(self.gui, "_speaker_timeline_color_hex", None)
+        if callable(fn):
+            return str(fn(speaker))
+        return speaker_timeline_color_hex(speaker)
+
     def dirty(self):
         return (self.workspace, self.cues, self.assignments) != self.initial
 
@@ -349,16 +392,22 @@ class CharacterEditor(QDialog):
         self.people.clear()
         self.people.addItem(f"{t('All characters')} ({len(self.cues)})")
         unassigned = sum(not speaker_of(cue) for cue in self.cues)
-        self.people.addItem(f"{t('Unassigned')} ({unassigned})")
+        unassigned_item = QListWidgetItem(f"{t('Unassigned')} ({unassigned})")
+        unassigned_item.setIcon(_speaker_dot_icon(UNASSIGNED_SUBTITLE_FILL))
+        unassigned_item.setForeground(QColor(UNASSIGNED_SUBTITLE_FILL))
+        self.people.addItem(unassigned_item)
         for speaker, profile in self.workspace["profiles"].items():
             count = sum(speaker_of(cue) == speaker for cue in self.cues)
+            color_hex = self._speaker_color_hex(speaker)
             item = QListWidgetItem(f"{profile.get('name') or speaker} ({count})")
             item.setData(Qt.UserRole, speaker)
-            item.setForeground(QColor(self.gui._speaker_timeline_color_hex(speaker)))
+            item.setIcon(_speaker_dot_icon(color_hex))
+            item.setForeground(QColor(color_hex))
             self.people.addItem(item)
         self.target.clear()
         for speaker, profile in self.workspace["profiles"].items():
-            self.target.addItem(profile.get("name") or speaker, speaker)
+            color_hex = self._speaker_color_hex(speaker)
+            self.target.addItem(_speaker_dot_icon(color_hex), profile.get("name") or speaker, speaker)
         self.loading = False
         self.people.setCurrentRow(0)
         self.model.profiles = self.workspace["profiles"]
@@ -388,9 +437,12 @@ class CharacterEditor(QDialog):
         others = [s for s in self.workspace["profiles"] if self.selected and s != self.selected]
         self.relations.setRowCount(len(others))
         for row, other in enumerate(others):
+            color_hex = self._speaker_color_hex(other)
             item = QTableWidgetItem(self.workspace["profiles"][other].get("name") or other)
             item.setData(Qt.UserRole, other)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            item.setIcon(_speaker_dot_icon(color_hex))
+            item.setForeground(QColor(color_hex))
             self.relations.setItem(row, 0, item)
             rule = profile.get("relations", {}).get(other, {})
             for col, key in enumerate(("self", "address", "relationship"), 1):

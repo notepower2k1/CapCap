@@ -153,6 +153,11 @@ def sync_segments_to_dub_subtitle_layers(
                 k: v for k, v in d.items() if k != "text"
             }
             d_meta = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
+            seg_speaker = str(d.get("speaker") or d_meta.get("speaker") or "").strip()
+            if seg_speaker:
+                existing.metadata["speaker"] = seg_speaker
+            else:
+                existing.metadata.pop("speaker", None)
             raw_row = d.get("row_index") if d.get("row_index") is not None else d_meta.get("row_index")
             if raw_row is not None:
                 try:
@@ -206,6 +211,11 @@ def sync_segments_to_dub_subtitle_layers(
                 k: v for k, v in d.items() if k != "text"
             }
             d_meta = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
+            seg_speaker = str(d.get("speaker") or d_meta.get("speaker") or "").strip()
+            if seg_speaker:
+                layer.metadata["speaker"] = seg_speaker
+            else:
+                layer.metadata.pop("speaker", None)
             raw_row = d.get("row_index") if d.get("row_index") is not None else d_meta.get("row_index")
             if raw_row is not None:
                 try:

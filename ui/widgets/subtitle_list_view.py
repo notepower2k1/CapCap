@@ -4,6 +4,8 @@ from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QRectF, QSize
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QAbstractItemView, QListView, QSizePolicy, QStyle, QStyledItemDelegate
 
+from ui.views.editor.timeline_palette import speaker_timeline_hue
+
 ROLE_ROW = Qt.UserRole + 1
 ROLE_IS_ACTIVE = Qt.UserRole + 2
 ROLE_IS_SELECTED = Qt.UserRole + 3
@@ -34,10 +36,13 @@ class SubtitleListModel(QAbstractListModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows: list[dict] = []
+        self._all_rows: list[dict] = []
         self._index_to_row: dict[int, int] = {}
         self._active_index: int = -1
         self._selected_index: int = -1
         self._rows_signature = None
+        self._filter_query: str = ""
+        self._filter_mode: str = "all"
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._rows)
@@ -74,27 +79,90 @@ class SubtitleListModel(QAbstractListModel):
             bool(row.get("_tts_dirty", False)),
         )
 
+    def _matches_filter(self, row: dict) -> bool:
+        mode = self._filter_mode
+        if mode == "needs_tts":
+            if not bool(row.get("_tts_dirty", False)):
+                return False
+        elif mode == "extended":
+            if not (float(row.get("extended_duration", 0.0) or 0.0) > 0.0):
+                return False
+        query = self._filter_query
+        if query:
+            try:
+                seg_label = f"#{int(row.get('segment_index', 0)) + 1}"
+            except (TypeError, ValueError):
+                seg_label = "#1"
+            haystacks = (
+                str(row.get("translated", "") or ""),
+                str(row.get("original", "") or ""),
+                str(row.get("speaker", "") or ""),
+                seg_label,
+            )
+            if not any(query in text.casefold() for text in haystacks):
+                return False
+        return True
+
+    def _rebuild_visible_rows(self) -> None:
+        if not self._filter_query and self._filter_mode == "all":
+            self._rows = self._all_rows
+        else:
+            self._rows = [row for row in self._all_rows if self._matches_filter(row)]
+        self._index_to_row = {
+            int(r.get("segment_index", i)): i for i, r in enumerate(self._rows)
+        }
+
     def set_rows(self, rows: list[dict]) -> bool:
         clean_rows = [dict(r) for r in (rows or [])]
         sig = tuple(self._row_sig(r) for r in clean_rows)
         if sig == self._rows_signature:
             return False
         self.beginResetModel()
-        self._rows = clean_rows
-        self._index_to_row = {int(r.get("segment_index", i)): i for i, r in enumerate(clean_rows)}
+        self._all_rows = clean_rows
+        self._rebuild_visible_rows()
         self._rows_signature = sig
         self.endResetModel()
         return True
 
+    def set_filter(self, query: str = "", mode: str = "all") -> bool:
+        q = str(query or "").strip().casefold()
+        m = str(mode or "all").strip().lower()
+        if (q, m) == (self._filter_query, self._filter_mode):
+            return False
+        self._filter_query = q
+        self._filter_mode = m
+        self.beginResetModel()
+        self._rebuild_visible_rows()
+        self.endResetModel()
+        return True
+
     def update_row(self, segment_index: int, row: dict) -> bool:
-        r_idx = self._index_to_row.get(int(segment_index))
-        if r_idx is None:
+        seg = int(segment_index)
+        all_idx = None
+        for i, existing in enumerate(self._all_rows):
+            if int(existing.get("segment_index", i)) == seg:
+                all_idx = i
+                break
+        if all_idx is None:
             return False
         updated = dict(row)
         if "segment_index" not in updated:
-            updated["segment_index"] = int(segment_index)
+            updated["segment_index"] = seg
+        prev_visible_idx = self._index_to_row.get(seg)
+        self._all_rows[all_idx] = updated
+        self._rows_signature = tuple(self._row_sig(r) for r in self._all_rows)
+        now_matches = self._matches_filter(updated)
+        if (prev_visible_idx is not None) != now_matches:
+            self.beginResetModel()
+            self._rebuild_visible_rows()
+            self.endResetModel()
+            return True
+        if not now_matches:
+            return True
+        r_idx = self._index_to_row.get(seg)
+        if r_idx is None:
+            return True
         self._rows[r_idx] = updated
-        self._rows_signature = tuple(self._row_sig(r) for r in self._rows)
         idx = self.index(r_idx, 0)
         self.dataChanged.emit(idx, idx, [Qt.DisplayRole, ROLE_ROW])
         return True
@@ -141,12 +209,16 @@ class SubtitleListModel(QAbstractListModel):
             return int(self._rows[row].get("segment_index", row))
         return -1
 
+    def total_count(self) -> int:
+        return len(self._all_rows)
+
     def clear(self) -> None:
         had_rows = bool(self._rows)
         if had_rows:
             self.beginResetModel()
         self._active_index = -1
         self._selected_index = -1
+        self._all_rows = []
         self._rows = []
         self._index_to_row = {}
         self._rows_signature = ()
@@ -239,7 +311,10 @@ class SubtitleListDelegate(QStyledItemDelegate):
 
         speaker = str(row.get("speaker", "") or "").strip()
         if speaker:
-            badges.append((speaker, QColor("#19293e"), QColor("#9fb8d4")))
+            sp_color = QColor.fromHsv(speaker_timeline_hue(speaker), 155, 205)
+            sp_bg = QColor(sp_color.red(), sp_color.green(), sp_color.blue(), 48)
+            sp_fg = sp_color.lighter(115)
+            badges.append((speaker, sp_bg, sp_fg))
 
         badge_font = QFont(option.font)
         badge_font.setPointSizeF(8.0)
@@ -429,6 +504,15 @@ class SubtitleListView(QListView):
 
     def set_rows(self, rows: list[dict]) -> bool:
         return self._model.set_rows(rows)
+
+    def set_filter(self, query: str = "", mode: str = "all") -> bool:
+        return self._model.set_filter(query, mode)
+
+    def visible_count(self) -> int:
+        return self._model.rowCount()
+
+    def total_count(self) -> int:
+        return self._model.total_count()
 
     def update_row(self, segment_index: int, row: dict) -> bool:
         return self._model.update_row(segment_index, row)

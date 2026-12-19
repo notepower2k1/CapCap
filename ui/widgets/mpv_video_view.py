@@ -2101,6 +2101,7 @@ class _TextLayerOverlayWindow(QWidget):
         self._last_emit_ts = 0.0
         self._main_window = None
         self._canvas_width, self._canvas_height = 0.0, 0.0
+        self._playback_time_seconds = 0.0
         self.hide()
 
     def set_review_mode(self, in_review: bool):
@@ -2275,11 +2276,54 @@ class _TextLayerOverlayWindow(QWidget):
             region |= QRegion(rect.translated(ox, oy).adjusted(-4, -4, 4, 4).toAlignedRect())
         self.setMask(region)
 
+    def _has_animated_items(self) -> bool:
+        from app.layers.logo_motion import is_logo_motion_active
+        return any(is_logo_motion_active(item.get("motion")) for item in (self._items or []))
+
+    def set_playback_time(self, time_seconds: float) -> bool:
+        t = max(0.0, float(time_seconds or 0.0))
+        if not self._has_animated_items():
+            self._playback_time_seconds = t
+            return False
+        if abs(t - getattr(self, "_playback_time_seconds", 0.0)) < 1e-4:
+            return False
+        self._playback_time_seconds = t
+        self.update()
+        return True
+
+    def _evaluated_layout(self, item, canvas_w: float, canvas_h: float):
+        from app.layers.logo_motion import evaluate_logo_motion, is_logo_motion_active
+        from app.layers.text_renderer import TextLayerLayout, layout_text_layer
+        layout = layout_text_layer(item, int(round(canvas_w)), int(round(canvas_h)))
+        motion = item.get("motion")
+        if is_logo_motion_active(motion) and canvas_w > 0 and canvas_h > 0:
+            rect = layout.rect
+            start = max(0.0, float(item.get("start", 0.0) or 0.0))
+            ex, ey = evaluate_logo_motion(
+                rect.left() / canvas_w,
+                rect.top() / canvas_h,
+                rect.width() / canvas_w,
+                rect.height() / canvas_h,
+                getattr(self, "_playback_time_seconds", 0.0),
+                start,
+                motion,
+            )
+            dx = int(round(ex * canvas_w)) - rect.left()
+            dy = int(round(ey * canvas_h)) - rect.top()
+            return TextLayerLayout(
+                rect=rect.translated(dx, dy),
+                font=layout.font,
+                metrics=layout.metrics,
+                lines=layout.lines,
+                padding_x=layout.padding_x,
+                padding_y=layout.padding_y,
+            )
+        return layout
+
     def _rect_for(self, item):
-        from app.layers.text_renderer import layout_text_layer
         w = getattr(self, "_canvas_width", 0.0) or float(self.width())
         h = getattr(self, "_canvas_height", 0.0) or float(self.height())
-        layout = layout_text_layer(item, int(round(w)), int(round(h)))
+        layout = self._evaluated_layout(item, w, h)
         return layout.rect, layout.font, layout.metrics, layout.lines
 
     def paintEvent(self, event):
@@ -2289,9 +2333,10 @@ class _TextLayerOverlayWindow(QWidget):
             painter.translate(self._offset_x, self._offset_y)
         w = getattr(self, "_canvas_width", 0.0) or float(self.width())
         h = getattr(self, "_canvas_height", 0.0) or float(self.height())
+        painter.setClipRect(QRectF(0.0, 0.0, w, h))
         for item in self._items:
-            from app.layers.text_renderer import layout_text_layer, paint_text_layer
-            layout = layout_text_layer(item, int(round(w)), int(round(h)))
+            from app.layers.text_renderer import paint_text_layer
+            layout = self._evaluated_layout(item, w, h)
             rect = layout.rect
             if self._editable:
                 painter.fillRect(rect, QColor(255, 255, 255, 2))
@@ -3389,6 +3434,11 @@ class MpvVideoView(QWidget):
     def update_logo_positions(self, rects) -> bool:
         if getattr(self, "logo_overlay", None) is not None and hasattr(self.logo_overlay, "set_logo_positions"):
             return bool(self.logo_overlay.set_logo_positions(rects))
+        return False
+
+    def update_text_motion_time(self, time_seconds: float) -> bool:
+        if getattr(self, "text_overlay", None) is not None and hasattr(self.text_overlay, "set_playback_time"):
+            return bool(self.text_overlay.set_playback_time(time_seconds))
         return False
 
     def set_logo_opacity(self, opacity: float):
