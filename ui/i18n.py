@@ -153,6 +153,8 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Saved layouts": "Bố cục đã lưu",
     "Save current layout": "Lưu bố cục hiện tại",
     "Saved layouts use sample logo/background images. Apply replaces visual layers; Undo restores them.": "Mẫu dùng logo và nền ảnh mẫu. Áp dụng sẽ thay các layer hình ảnh/chữ; có thể Hoàn tác.",
+    "Keep original logo & background images": "Giữ ảnh logo & ảnh nền gốc",
+    "Saves visual layers, subtitle style, watermark motion, and original logo/background images (falls back to sample images if unchecked or missing). Apply replaces visual layers; Undo restores them.": "Lưu các layer hình ảnh, kiểu phụ đề, hiệu ứng watermark chạy và ảnh logo/nền gốc (dùng ảnh mẫu nếu bỏ tích hoặc thiếu file). Áp dụng sẽ thay các layer hình ảnh; Hoàn tác sẽ khôi phục lại.",
     "Saved layout selected. Click Apply layout to use it.": "Đã chọn bố cục lưu. Nhấn Áp dụng bố cục để sử dụng.",
     "Unlock visual layers before applying a saved layout.": "Hãy mở khóa các layer hình ảnh/chữ trước khi áp dụng bố cục đã lưu.",
     "Unsupported layout preset version": "Phiên bản bố cục lưu không được hỗ trợ.",

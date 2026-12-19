@@ -1,15 +1,82 @@
 """Portable layout recipes; never include a project's media or subtitle content."""
 import copy
+import hashlib
 import math
+import shutil
+from pathlib import Path
 from uuid import uuid4
 
 from app.video_layout import config, geometry
 from app.layers.timeline import Track
-from app.runtime_paths import asset_path
+from app.runtime_paths import asset_path, join_root
 
 VISUAL_TYPES = frozenset(('background', 'text', 'image', 'blur', 'mask'))
 LOGO_ASSET = '@layout/logo'
 BACKGROUND_ASSET = '@layout/background'
+SAVED_ASSET_PREFIX = '@layout_asset/'
+_ALLOWED_IMAGE_EXTS = frozenset(('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'))
+
+
+def preset_assets_dir() -> Path:
+    return Path(join_root('presets', 'layout_assets'))
+
+
+def _safe_asset_name(token: str) -> str:
+    if isinstance(token, str) and token.startswith(SAVED_ASSET_PREFIX):
+        name = token[len(SAVED_ASSET_PREFIX):]
+        if name and '/' not in name and '\\' not in name and '..' not in name and Path(name).name == name:
+            return name
+    return ''
+
+
+def store_asset(source_path: str, *, fallback_token: str) -> str:
+    raw = str(source_path or '').strip()
+    if not raw or raw in (LOGO_ASSET, BACKGROUND_ASSET):
+        return fallback_token
+    if raw.startswith(SAVED_ASSET_PREFIX):
+        name = _safe_asset_name(raw)
+        return raw if name and (preset_assets_dir() / name).is_file() else fallback_token
+    src = Path(raw)
+    if not src.is_file():
+        return fallback_token
+    try:
+        data = src.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()[:24]
+        ext = src.suffix.lower()
+        if ext not in _ALLOWED_IMAGE_EXTS:
+            ext = '.png'
+        filename = f'{digest}{ext}'
+        target_dir = preset_assets_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest = target_dir / filename
+        if not dest.is_file():
+            temp = dest.with_suffix(dest.suffix + '.tmp')
+            temp.write_bytes(data)
+            temp.replace(dest)
+        return f'{SAVED_ASSET_PREFIX}{filename}'
+    except OSError:
+        return fallback_token
+
+
+def resolve_asset(token: str, *, fallback_token: str = LOGO_ASSET) -> str:
+    name = _safe_asset_name(str(token or ''))
+    if name:
+        candidate = preset_assets_dir() / name
+        if candidate.is_file():
+            return str(candidate)
+        return sample_asset(fallback_token)
+    if token in (LOGO_ASSET, BACKGROUND_ASSET):
+        return sample_asset(token)
+    return sample_asset(fallback_token)
+
+
+def _extract_portable_metadata(raw_meta):
+    if isinstance(raw_meta, dict) and isinstance(raw_meta.get('motion'), dict):
+        from app.layers.logo_motion import normalize_logo_motion
+        motion = normalize_logo_motion(raw_meta.get('motion'))
+        if motion.get('mode') != 'none':
+            return {'motion': motion}
+    return {}
 
 
 def validate(recipe):
@@ -77,11 +144,14 @@ def replace_visual_tracks(model, saved):
             model.tracks.insert(min(row['index'], len(model.tracks)), restored)
 
 
-def capture(model, *, layout, controls, styles, canvas, source):
-    """Replace all image paths with bundled asset tokens before persistence."""
+def capture(model, *, layout, controls, styles, canvas, source, keep_original_assets: bool = True):
+    """Replace all image paths with portable asset tokens before persistence."""
+    def _save_img(src, fallback):
+        return store_asset(src, fallback_token=fallback) if keep_original_assets else fallback
+
     cfg = config(layout) if layout else None
     if cfg:
-        cfg['image'] = BACKGROUND_ASSET if cfg['background'] == 'image' else ''
+        cfg['image'] = _save_img(cfg.get('image', ''), BACKGROUND_ASSET) if cfg['background'] == 'image' else ''
     tracks = visual_tracks(model)
     for row in tracks:
         tr = row['track']
@@ -89,14 +159,14 @@ def capture(model, *, layout, controls, styles, canvas, source):
         # Visual layers carry their own intervals; clips are project-specific.
         tr['clips'] = []
         for layer in tr['layers']:
-            layer['metadata'] = {}
+            layer['metadata'] = _extract_portable_metadata(layer.get('metadata'))
             if layer['type'] == 'image':
-                layer['source'] = LOGO_ASSET
+                layer['source'] = _save_img(layer.get('source', ''), LOGO_ASSET)
                 layer['filters'] = {}
             elif layer['type'] == 'background':
-                layer['source'] = BACKGROUND_ASSET if layer['mode'] == 'image' else ''
+                layer['source'] = _save_img(layer.get('source', ''), BACKGROUND_ASSET) if layer['mode'] == 'image' else ''
             elif layer['type'] == 'mask' and layer['mode'] == 'image':
-                layer['source'] = LOGO_ASSET
+                layer['source'] = _save_img(layer.get('source', ''), LOGO_ASSET)
     return dict(version=1, layout=cfg, controls=copy.deepcopy(controls), styles=copy.deepcopy(styles),
                 **({'overlay_order': list(model.overlay_order)} if model.overlay_order else {}),
                 canvas=list(canvas), source=list(source), duration=max(.001, float(model.duration)), tracks=tracks)
@@ -133,17 +203,18 @@ def materialize(recipe, *, layout, source, canvas, controls, duration):
             if kind not in VISUAL_TYPES:
                 raise ValueError('Unsupported layer in layout preset')
             layer['id'] = uuid4().hex[:12]
-            layer['metadata'] = {'layout_role': 'saved-' + layer['id']}
+            portable_meta = _extract_portable_metadata(layer.get('metadata'))
+            layer['metadata'] = {'layout_role': 'saved-' + layer['id'], **portable_meta}
             layer['start'] = max(0., min(duration, float(layer['start']) * factor))
             layer['end'] = max(layer['start'], min(duration, float(layer['end']) * factor))
             if kind == 'background':
                 layer.update(start=0., end=duration)
                 if layer['mode'] == 'image':
-                    layer['source'] = sample_asset(BACKGROUND_ASSET)
+                    layer['source'] = resolve_asset(layer.get('source', ''), fallback_token=BACKGROUND_ASSET)
             elif kind == 'image':
-                layer['source'] = sample_asset(LOGO_ASSET)
+                layer['source'] = resolve_asset(layer.get('source', ''), fallback_token=LOGO_ASSET)
             elif kind == 'mask' and layer['mode'] == 'image':
-                layer['source'] = sample_asset(LOGO_ASSET)
+                layer['source'] = resolve_asset(layer.get('source', ''), fallback_token=LOGO_ASSET)
             if kind in ('image', 'text'):
                 transform = layer['transform']
                 divisor = 100. if kind == 'image' else 1.

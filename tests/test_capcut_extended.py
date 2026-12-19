@@ -41,6 +41,62 @@ class ClipAndKeyframeTests(unittest.TestCase):
         self.assertEqual(sliced[0]["keyframe_list"][-1]["time_offset"], 500000)
         self.assertEqual(before, layer)
 
+    def test_logo_watermark_motion_generates_capcut_position_keyframes(self):
+        bounce_layer = {
+            "type": "image",
+            "transform": {"x": 10, "y": 10, "scale_x": 1.0, "scale_y": 1.0},
+            "metadata": {"motion": {"mode": "bounce", "speed": 0.4}},
+        }
+        before = copy.deepcopy(bounce_layer)
+        groups = visual_keyframes(bounce_layer, (1080, 1920), {"width": 200, "height": 200}, 10.0,
+                                  lambda: "id")
+        self.assertEqual(bounce_layer, before)
+        by_type = {g["property_type"]: g["keyframe_list"] for g in groups}
+        self.assertIn("KFTypePositionX", by_type)
+        self.assertIn("KFTypePositionY", by_type)
+        self.assertGreater(len(by_type["KFTypePositionX"]), 2)
+        self.assertGreater(len(by_type["KFTypePositionY"]), 2)
+        for keys in by_type.values():
+            for key in keys:
+                self.assertGreaterEqual(key["values"][0], -1.0)
+                self.assertLessEqual(key["values"][0], 1.0)
+
+        scroll_layer = {
+            "type": "image",
+            "transform": {"x": 10, "y": 10, "scale_x": 1.0, "scale_y": 1.0},
+            "metadata": {"motion": {"mode": "scroll_right", "speed": 0.5}},
+        }
+        groups = visual_keyframes(scroll_layer, (1080, 1920), {"width": 200, "height": 200}, 10.0,
+                                  lambda: "id")
+        by_type = {g["property_type"]: g["keyframe_list"] for g in groups}
+        self.assertIn("KFTypePositionX", by_type)
+        self.assertNotIn("KFTypePositionY", by_type)
+        x_keys = by_type["KFTypePositionX"]
+        wrap_pairs = [
+            (a, b) for a, b in zip(x_keys, x_keys[1:])
+            if 0 < b["time_offset"] - a["time_offset"] <= 2500
+            and a["values"][0] > 0.5 and b["values"][0] < -0.5
+        ]
+        self.assertTrue(wrap_pairs, "expected a wrap-around keyframe pair")
+
+    def test_text_watermark_motion_generates_capcut_position_keyframes(self):
+        layer = {
+            "type": "text",
+            "text": "CapCap",
+            "font_size": 48,
+            "transform": {"x": 0.5, "y": 0.5},
+            "metadata": {"motion": {"mode": "diagonal", "speed": 0.3}},
+        }
+        groups = visual_keyframes(layer, (1080, 1920), {}, 6.0, lambda: "id")
+        by_type = {g["property_type"]: g["keyframe_list"] for g in groups}
+        self.assertIn("KFTypePositionX", by_type)
+        self.assertIn("KFTypePositionY", by_type)
+        self.assertGreater(len({k["values"][0] for k in by_type["KFTypePositionX"]}), 1)
+        self.assertGreater(len({k["values"][0] for k in by_type["KFTypePositionY"]}), 1)
+
+        layer["metadata"]["motion"] = {"mode": "none", "speed": 0.3}
+        self.assertEqual(visual_keyframes(layer, (1080, 1920), {}, 6.0, lambda: "id"), [])
+
 
 @unittest.skipUnless(fixtures.FFMPEG.is_file() and fixtures.FFPROBE.is_file(), "Bundled FFmpeg required")
 class ExtendedExportTests(unittest.TestCase):

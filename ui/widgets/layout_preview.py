@@ -6,7 +6,7 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QBrush, QColor, QImageReader, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-from app.layout_presets import BACKGROUND_ASSET, LOGO_ASSET, sample_asset
+from app.layout_presets import BACKGROUND_ASSET, LOGO_ASSET, resolve_asset, sample_asset
 from app.layers.stack import DEFAULT_ORDER, overlay_order
 from app.video_layout import config, geometry
 from i18n import t
@@ -131,14 +131,30 @@ class _LayoutCanvas(QWidget):
         self.scene = None
         self.samples = {}
 
-    def _sample(self, token):
-        if token not in self.samples:
-            reader = QImageReader(sample_asset(token))
+    def _sample(self, token, fallback=LOGO_ASSET):
+        path = resolve_asset(token, fallback_token=fallback)
+        if path not in self.samples:
+            reader = QImageReader(path)
+            if not reader.canRead():
+                path = sample_asset(fallback)
+                if path in self.samples:
+                    return self.samples[path]
+                reader = QImageReader(path)
             size = reader.size().scaled(QSize(360, 224), Qt.KeepAspectRatio)
             if size.isValid():
                 reader.setScaledSize(size)
-            self.samples[token] = QPixmap.fromImage(reader.read())
-        return self.samples[token]
+            pixmap = QPixmap.fromImage(reader.read())
+            if pixmap.isNull():
+                fallback_path = sample_asset(fallback)
+                if fallback_path != path:
+                    reader = QImageReader(fallback_path)
+                    size = reader.size().scaled(QSize(360, 224), Qt.KeepAspectRatio)
+                    if size.isValid():
+                        reader.setScaledSize(size)
+                    pixmap = QPixmap.fromImage(reader.read())
+                    self.samples.setdefault(fallback_path, pixmap)
+            self.samples[path] = pixmap
+        return self.samples[path]
 
     def paintEvent(self, event):
         if self.scene is None or self.width() <= 16:
@@ -165,7 +181,7 @@ class _LayoutCanvas(QWidget):
         w, h = canvas.width(), canvas.height()
         if group == 'background':
             if kind == 'background_image':
-                pixmap = self._sample(BACKGROUND_ASSET)
+                pixmap = self._sample(layer.get('source') or cfg.get('image') or BACKGROUND_ASSET, BACKGROUND_ASSET)
                 p.drawPixmap(canvas, pixmap, QRectF(pixmap.rect()))
             else:
                 fill = QColor(layer.get('color', '#101826'))
@@ -192,7 +208,7 @@ class _LayoutCanvas(QWidget):
             rect = QRectF(x0 + sw * float(layer.get('position_x', .3)), y0 + sh * float(layer.get('position_y', .4)),
                           sw * float(layer.get('width', .4)), sh * float(layer.get('height', .2))).intersected(slot)
             if kind == 'overlay':
-                sample = self._sample(LOGO_ASSET)
+                sample = self._sample(layer.get('source') or LOGO_ASSET, LOGO_ASSET)
                 p.fillRect(rect, color.darker(315))
                 p.drawPixmap(rect, sample, QRectF(sample.rect()))
             else:
@@ -202,7 +218,7 @@ class _LayoutCanvas(QWidget):
             p.drawRect(rect)
             return
         if group == 'logo':
-            pixmap = self._sample(LOGO_ASSET)
+            pixmap = self._sample(layer.get('source') or LOGO_ASSET, LOGO_ASSET)
             x, y = x0 + sw * float(transform.get('x', 0)) / 100, y0 + sh * float(transform.get('y', 0)) / 100
             width = max(8., sw * .2 * abs(float(transform.get('scale_x', 1))))
             height = max(8., sh * .2 * abs(float(transform.get('scale_y', 1))))

@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from PySide6.QtCore import QSignalBlocker
-from PySide6.QtWidgets import QLabel, QMessageBox
+from PySide6.QtWidgets import QCheckBox, QLabel, QMessageBox
 
 from app import layout_presets as recipes
 from app.video_layout import config
@@ -21,7 +21,10 @@ class LayoutPresetsController:
                                    capture=self.capture, apply=self.select, compact=True)
         self.library.save_button.setText(t('Save current layout'))
         layout.addWidget(self.library)
-        note = QLabel(t('Saved layouts use sample logo/background images. Apply replaces visual layers; Undo restores them.'))
+        self.keep_assets_cb = QCheckBox(t('Keep original logo & background images'))
+        self.keep_assets_cb.setChecked(True)
+        layout.addWidget(self.keep_assets_cb)
+        note = QLabel(t('Saves visual layers, subtitle style, watermark motion, and original logo/background images (falls back to sample images if unchecked or missing). Apply replaces visual layers; Undo restores them.'))
         note.setWordWrap(True)
         layout.addWidget(note)
 
@@ -51,21 +54,23 @@ class LayoutPresetsController:
         p = self.gui.subtitle_presentation_controller
         p.capture_style()
         return recipes.capture(self.gui.timeline._timeline, layout=self.owner.current(), controls=self.controls(portable=True),
-                               styles=p.cfg['styles'], canvas=self.owner.canvas_size(), source=self.source_size())
+                               styles=p.cfg['styles'], canvas=self.owner.canvas_size(), source=self.source_size(),
+                               keep_original_assets=self.keep_assets_cb.isChecked())
 
     def select(self, value):
         recipes.validate(value)
         self.pending = copy.deepcopy(value)
         self.owner.sync_selection()
         message = t('Saved layout selected. Click Apply layout to use it.')
-        if (value.get('layout') or {}).get('background') == 'image':
+        if ((value.get('layout') or {}).get('background') == 'image'
+                and (value.get('layout') or {}).get('image') == recipes.BACKGROUND_ASSET):
             message += ' ' + t('The saved layout uses a sample background image.')
         self.owner.status.setText(message)
 
     def draft_layout(self, canvas=None):
         cfg = config(self.pending.get('layout'))
         if cfg['background'] == 'image':
-            cfg['image'] = recipes.sample_asset(recipes.BACKGROUND_ASSET)
+            cfg['image'] = recipes.resolve_asset(cfg.get('image', ''), fallback_token=recipes.BACKGROUND_ASSET)
         _, height = canvas or self.target_canvas(self.pending['controls'])
         for key in ('corner', 'shadow'):
             cfg[key] *= height / self.pending['canvas'][1]
@@ -130,7 +135,14 @@ class LayoutPresetsController:
         try:
             tracks, styles = recipes.materialize(self.pending, layout=cfg, source=self.source_size(),
                                                  canvas=canvas, controls=controls, duration=model.duration or 1.)
-            for path in (recipes.sample_asset(recipes.LOGO_ASSET), recipes.sample_asset(recipes.BACKGROUND_ASSET)):
+            image_paths = []
+            if cfg['background'] == 'image' and cfg.get('image'):
+                image_paths.append(cfg['image'])
+            for row in tracks:
+                for layer in row['track']['layers']:
+                    if layer['type'] == 'image' or (layer['type'] in ('background', 'mask') and layer.get('mode') == 'image'):
+                        image_paths.append(layer.get('source', ''))
+            for path in image_paths:
                 if not Path(path).is_file():
                     raise ValueError(t('A sample layout image is missing.'))
         except (ValueError, TypeError, KeyError, ZeroDivisionError) as exc:

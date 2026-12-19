@@ -51,11 +51,17 @@ class VideoLayoutController:
         from ui.controllers.layout_presets_controller import LayoutPresetsController
         self.saved = LayoutPresetsController(self, layout)
         self.diagram = LayoutPreview(self); layout.addWidget(self.diagram)
-        actions = QHBoxLayout()
-        for name, label, callback in (('apply_btn', 'Apply layout', self.apply), ('reset_btn', 'Reset layout', self.reset),
-                                      ('undo_btn', 'Undo', self.undo), ('redo_btn', 'Redo', self.redo)):
-            button = QPushButton(t(label)); setattr(self, name, button); actions.addWidget(button); button.clicked.connect(callback)
-        layout.addLayout(actions)
+        primary_actions = QHBoxLayout()
+        secondary_actions = QHBoxLayout()
+        for row, name, label, callback in (
+            (primary_actions, 'apply_btn', 'Apply layout', self.apply),
+            (primary_actions, 'reset_btn', 'Reset layout', self.reset),
+            (secondary_actions, 'undo_btn', 'Undo', self.undo),
+            (secondary_actions, 'redo_btn', 'Redo', self.redo),
+        ):
+            button = QPushButton(t(label)); setattr(self, name, button); row.addWidget(button); button.clicked.connect(callback)
+        layout.addLayout(primary_actions)
+        layout.addLayout(secondary_actions)
         self.status = QLabel(); self.status.setWordWrap(True); layout.addWidget(self.status)
         self.templates.currentRowChanged.connect(self.template_changed)
         self.sync_selection()

@@ -7,6 +7,92 @@ import copy
 import math
 
 from app.capcut.draft_geometry import visual_clip
+from app.layers.logo_motion import (
+    BOUNCE_Y_RATIO,
+    evaluate_logo_motion,
+    get_layer_logo_motion,
+    is_logo_motion_active,
+)
+
+
+def _motion_box(layer, canvas):
+    kind = layer.get("type", "")
+    if kind in ("image", "sticker"):
+        transform = layer.get("transform", {})
+        x0 = float(transform.get("x", 10)) / 100.0
+        y0 = float(transform.get("y", 10)) / 100.0
+        w = max(0.01, 0.2 * abs(float(transform.get("scale_x", 1.0))))
+        h = max(0.01, 0.2 * abs(float(transform.get("scale_y", 1.0))))
+        return x0, y0, w, h, False
+    if kind == "text":
+        transform = layer.get("transform", {})
+        cx = float(transform.get("x", 0.5))
+        cy = float(transform.get("y", 0.5))
+        cw, ch = max(1.0, float(canvas[0])), max(1.0, float(canvas[1]))
+        font_size = max(1.0, float(layer.get("font_size", 48) or 48))
+        text = str(layer.get("text", "") or "")
+        lines = text.splitlines() or [text or "Text"]
+        max_chars = max((len(line) for line in lines), default=4)
+        w = max(0.05, min(0.95, (max_chars * font_size * 0.58) / cw))
+        h = max(0.04, min(0.95, (len(lines) * font_size * 1.35) / ch))
+        return cx - w / 2.0, cy - h / 2.0, w, h, True
+    return 0.0, 0.0, 0.0, 0.0, False
+
+
+def _motion_sample_times(duration, offset, rate, x0, y0, w, h, motion):
+    times = {0.0, float(duration)}
+    if rate <= 0 or duration <= 0:
+        return times
+    mode = motion["mode"]
+    speed = float(motion["speed"])
+    if speed <= 1e-9:
+        return times
+    dt_start = max(0.0, offset)
+    dt_end = max(dt_start, offset + duration * rate)
+    MAX_EVENTS = 2000
+    if mode == "bounce":
+        def _add_bounce_axis(pos0, size, axis_speed):
+            span = max(0.0, 1.0 - size)
+            if span <= 1e-6 or axis_speed <= 1e-9:
+                return
+            b0 = min(max(0.0, pos0), span)
+            k_min = int(math.floor((b0 + axis_speed * dt_start) / span)) + 1
+            k_max = int(math.ceil((b0 + axis_speed * dt_end) / span)) - 1
+            for k in range(k_min, min(k_max + 1, k_min + MAX_EVENTS)):
+                dt = (k * span - b0) / axis_speed
+                local = (dt - offset) / rate
+                if 0.0 < local < duration:
+                    times.add(local)
+        _add_bounce_axis(x0, w, speed)
+        _add_bounce_axis(y0, h, speed * BOUNCE_Y_RATIO)
+    else:
+        eps = min(0.001, duration * 0.01)
+        def _add_scroll_axis(pos0, size, vel):
+            period = 1.0 + size
+            if period <= 1e-6 or abs(vel) <= 1e-9:
+                return
+            u0 = pos0 + size + vel * dt_start
+            u1 = pos0 + size + vel * dt_end
+            lo, hi = (u0, u1) if u0 <= u1 else (u1, u0)
+            k_min = int(math.floor(lo / period)) + 1
+            k_max = int(math.ceil(hi / period)) - 1
+            for k in range(k_min, min(k_max + 1, k_min + MAX_EVENTS)):
+                dt = (k * period - (pos0 + size)) / vel
+                local = (dt - offset) / rate
+                if 0.0 < local < duration:
+                    if local - eps > 0.0:
+                        times.add(local - eps)
+                    if local + eps < duration:
+                        times.add(local + eps)
+        if mode in ("scroll_right", "diagonal"):
+            _add_scroll_axis(x0, w, speed)
+        if mode == "scroll_left":
+            _add_scroll_axis(x0, w, -speed)
+        if mode in ("scroll_down", "diagonal"):
+            _add_scroll_axis(y0, h, speed)
+        if mode == "scroll_up":
+            _add_scroll_axis(y0, h, -speed)
+    return times
 
 
 def native_points(property_type, points, make_id):
@@ -46,8 +132,11 @@ def value_at(points, time):
 
 
 def visual_keyframes(layer, canvas, material, duration, make_id):
+    kind = layer.get("type", "")
+    motion = get_layer_logo_motion(layer) if kind in ("image", "sticker", "text") else {"mode": "none", "speed": 0.15}
+    motion_active = is_logo_motion_active(motion)
     tracks = layer.get("transform", {}).get("keyframes", [])
-    if not tracks:
+    if not tracks and not motion_active:
         return []
     supported = {"x", "y", "scale_x", "scale_y", "rotation", "opacity", "alpha", "volume"}
     parsed = {}
@@ -55,6 +144,9 @@ def visual_keyframes(layer, canvas, material, duration, make_id):
     if not all(math.isfinite(v) for v in (offset, rate)) or rate < 0:
         raise ValueError("Invalid keyframe clock")
     times = {0., duration}
+    if motion_active:
+        x0, y0, w, h, is_text = _motion_box(layer, canvas)
+        times.update(_motion_sample_times(duration, offset, rate, x0, y0, w, h, motion))
     for track in tracks:
         prop = track.get("property")
         if prop not in supported:
@@ -83,7 +175,7 @@ def visual_keyframes(layer, canvas, material, duration, make_id):
                 local = (point[0] - offset) / rate
                 if 0 < local < duration:
                     times.add(local)
-    if not parsed:
+    if not parsed and not motion_active:
         return []
     # A logo's scale also moves its centre because CapCap anchors it at the
     # top-left. Recompute all clip fields at the shared sample times.
@@ -99,6 +191,15 @@ def visual_keyframes(layer, canvas, material, duration, make_id):
                 current["opacity" if prop == "alpha" else prop] = v
             else:
                 transform[prop] = v
+        if motion_active:
+            sx0, sy0, sw, sh, text_layer = _motion_box(current, canvas)
+            mx, my = evaluate_logo_motion(sx0, sy0, sw, sh, max(0.0, offset + t * rate), 0.0, motion)
+            if text_layer:
+                transform["x"] = mx + sw / 2.0
+                transform["y"] = my + sh / 2.0
+            else:
+                transform["x"] = mx * 100.0
+                transform["y"] = my * 100.0
         clip = visual_clip(current, canvas, material, framing=current.get("_framing"))
         values = (clip["transform"]["x"], clip["transform"]["y"], clip["scale"]["x"], clip["scale"]["y"],
                   clip["rotation"], clip["alpha"])

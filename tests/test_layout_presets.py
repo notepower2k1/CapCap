@@ -3,6 +3,7 @@ import copy
 import json
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_performance_queue as harness
@@ -73,9 +74,19 @@ class LayoutPresetEditorTests(unittest.TestCase):
         self.layout = self.gui.video_layout_controller
         self.saved = self.layout.saved
         self.saved.library.settings = self.gui.settings
+        assets_patch = patch('app.layout_presets.preset_assets_dir',
+                             return_value=self.host.root / 'layout_assets')
+        assets_patch.start()
+        self.addCleanup(assets_patch.stop)
 
     def tearDown(self):
         self.host.tearDown()
+
+    def assert_stored_capcap(self, path):
+        asset = Path(path)
+        self.assertTrue(asset.is_file(), path)
+        self.assertEqual(asset.parent, recipes.preset_assets_dir())
+        self.assertEqual(asset.read_bytes(), (harness.ROOT / 'assets/capcap.png').read_bytes())
 
     def test_video_inspector_frame_and_manual_background_round_trip(self):
         from app.video_layout import geometry
@@ -105,12 +116,13 @@ class LayoutPresetEditorTests(unittest.TestCase):
 
         recipe = self.saved.capture()
         self.assertNotIn(image, json.dumps(recipe))
+        self.assertIn(recipes.SAVED_ASSET_PREFIX, json.dumps(recipe))
         target = self.host.editor(self.host.source('new-project.mp4'))
         layout = target.video_layout_controller
         layout.saved.select(recipe)
         layout.apply()
         cfg = target.get_video_filter_state()['video_layout']
-        self.assertEqual(cfg['image'], recipes.sample_asset(recipes.BACKGROUND_ASSET))
+        self.assert_stored_capcap(cfg['image'])
         self.assertEqual(cfg['video_height'], 70)
         self.assertAlmostEqual(geometry(cfg, 320, 180, 320, 180)[0][3], 126)
         target.load_project_context(target.current_project_state)
@@ -146,8 +158,10 @@ class LayoutPresetEditorTests(unittest.TestCase):
         self.assertNotEqual(before, after)
         self.assertEqual(self.gui.get_active_segments(), captions)
         self.assertEqual([tr.to_dict() for tr in model.tracks if tr.type.value not in recipes.VISUAL_TYPES], nonvisual)
-        self.assertTrue(all(l.source == recipes.sample_asset(recipes.LOGO_ASSET)
-                            for tr in model.tracks for l in tr.layers if l.type.value == 'image'))
+        for tr in model.tracks:
+            for l in tr.layers:
+                if l.type.value == 'image':
+                    self.assert_stored_capcap(l.source)
         self.assertEqual(self.gui.get_output_ratio_key(), '16:9')
         self.assertEqual(self.gui.current_project_state.settings['package_output_controls']['ratio'], '16:9')
         self.gui.undo_last_timeline_timing_edit()
@@ -220,8 +234,9 @@ class LayoutPresetEditorTests(unittest.TestCase):
                           (180, 320), (180, 100))
         for a, b in zip(before, after):
             self.assertAlmostEqual(a, b)
+        self.assert_stored_capcap(logo.source)
         bg = next(l for l in layers if l.type.value == 'background')
-        self.assertEqual(bg.source, recipes.sample_asset(recipes.BACKGROUND_ASSET))
+        self.assert_stored_capcap(bg.source)
         out = self.host.root/'saved-layout.mp4'
         srt = self.host.root/'new-video.srt'
         srt.write_text('1\n00:00:00,000 --> 00:00:01,800\nNew video\n', encoding='utf-8')
@@ -309,6 +324,72 @@ class LayoutPresetEditorTests(unittest.TestCase):
         self.layout.templates.setCurrentRow(0)
         self.layout.apply()
         self.assertFalse(any(l.type == LayerType.BLUR for l in model.all_layers()))
+
+    def test_keep_original_assets_preserves_images_and_motion_and_falls_back_if_deleted(self):
+        from app.layers.logo_motion import set_layer_logo_motion
+
+        source = self.host.root / 'custom-logo.png'
+        original_bytes = (harness.ROOT / 'assets/capcap.png').read_bytes()
+        source.write_bytes(original_bytes)
+        self.layout.templates.setCurrentRow(3)
+        self.layout.apply()
+        background = self.select_background_inspector('image')
+        background.image.setText(str(source))
+        background.apply_btn.click()
+        model = self.gui.timeline._timeline
+        logo = ImageLayer(source=str(source), end=1,
+                          transform=Transform(x=11, y=12, scale_x=.4, scale_y=.4))
+        set_layer_logo_motion(logo, 'bounce', 0.35)
+        text = TextLayer(text='Saved title', font_size=32, end=1)
+        set_layer_logo_motion(text, 'scroll_left', 0.25)
+        model.tracks.append(Track(name='L1 Logo', type=LayerType.IMAGE, layers=[logo]))
+        model.tracks.append(Track(name='T1 Text', type=LayerType.TEXT, layers=[text]))
+        recipe = self.saved.capture()
+        self.assertNotIn(str(source), json.dumps(recipe))
+        self.assertIn(recipes.SAVED_ASSET_PREFIX, json.dumps(recipe))
+
+        source.unlink()
+        target = self.host.editor(self.host.source('new-project.mp4'))
+        saved = target.video_layout_controller.saved
+        saved.select(recipe)
+        target.video_layout_controller.apply()
+        layers = target.timeline._timeline.all_layers()
+        applied_logo = next(l for l in layers if l.type.value == 'image')
+        self.assertTrue(Path(applied_logo.source).is_file())
+        self.assertEqual(Path(applied_logo.source).read_bytes(), original_bytes)
+        applied_text = next(l for l in layers if l.type.value == 'text' and l.text == 'Saved title')
+        self.assertEqual(applied_logo.metadata.get('motion'), {'mode': 'bounce', 'speed': 0.35})
+        self.assertEqual(applied_text.metadata.get('motion'), {'mode': 'scroll_left', 'speed': 0.25})
+
+        stored_name = next(l['source'][len(recipes.SAVED_ASSET_PREFIX):]
+                           for row in recipe['tracks'] for l in row['track']['layers']
+                           if l['type'] == 'image')
+        (recipes.preset_assets_dir() / stored_name).unlink()
+        saved.select(recipe)
+        target.video_layout_controller.apply()
+        layers = target.timeline._timeline.all_layers()
+        fallback_logo = next(l for l in layers if l.type.value == 'image')
+        self.assertEqual(fallback_logo.source, recipes.sample_asset(recipes.LOGO_ASSET))
+
+    def test_unchecking_keep_original_assets_uses_sample_images(self):
+        self.layout.templates.setCurrentRow(3)
+        self.layout.apply()
+        background = self.select_background_inspector('image')
+        background.image.setText(str(harness.ROOT / 'assets/capcap.png'))
+        background.apply_btn.click()
+        self.gui.timeline._timeline.tracks.append(Track(name='L1 Logo', type=LayerType.IMAGE,
+            layers=[ImageLayer(source=str(harness.ROOT / 'assets/capcap.png'), end=1,
+                               transform=Transform(x=11, y=12, scale_x=.4, scale_y=.4))]))
+        self.saved.keep_assets_cb.setChecked(False)
+        recipe = self.saved.capture()
+        self.assertNotIn(recipes.SAVED_ASSET_PREFIX, json.dumps(recipe))
+        target = self.host.editor(self.host.source('new-project.mp4'))
+        target.video_layout_controller.saved.select(recipe)
+        target.video_layout_controller.apply()
+        cfg = target.get_video_filter_state()['video_layout']
+        self.assertEqual(cfg['image'], recipes.sample_asset(recipes.BACKGROUND_ASSET))
+        logo = next(l for l in target.timeline._timeline.all_layers() if l.type.value == 'image')
+        self.assertEqual(logo.source, recipes.sample_asset(recipes.LOGO_ASSET))
 
     def select_background_inspector(self, mode):
         self.gui.timeline.select_layer('layout-background')
