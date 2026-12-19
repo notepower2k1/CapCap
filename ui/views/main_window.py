@@ -284,6 +284,12 @@ def _connect_ui_signals(gui):
         gui.audio_music_volume_slider.valueChanged.connect(
             gui.on_audio_music_volume_changed
         )
+    if hasattr(gui, "audio_ducking_cb"):
+        gui.audio_ducking_cb.toggled.connect(gui.on_audio_ducking_changed)
+    if hasattr(gui, "audio_ducking_db_slider"):
+        gui.audio_ducking_db_slider.valueChanged.connect(
+            gui.on_audio_ducking_changed
+        )
     if hasattr(gui, "audio_inspector_gain_spin"):
         gui.audio_inspector_gain_spin.valueChanged.connect(
             gui.on_audio_inspector_gain_changed

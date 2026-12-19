@@ -896,6 +896,7 @@ class PreviewController:
                 "volume": original_volume,
                 "muted": original_muted,
                 "time_warps": warps,
+                "duck": True,
             })
 
         tts_state = self.gui._tts_audio_track_state()
@@ -908,7 +909,15 @@ class PreviewController:
                 "muted": bool(tts_state.get("muted", False)),
             })
 
-        tracks.extend(self.gui._music_audio_tracks())
+        tracks.extend([dict(m, duck=True) for m in self.gui._music_audio_tracks()])
+        duck_enabled = bool(self.gui._audio_ducking_enabled()) if callable(getattr(self.gui, "_audio_ducking_enabled", None)) else False
+        duck_db = float(self.gui._audio_ducking_db()) if callable(getattr(self.gui, "_audio_ducking_db", None)) else -10.0
+        voice_active = bool(voice_path) and not bool(tts_state.get("muted", False)) and float(tts_state.get("volume", 100.0)) > 0.0
+        duck_segs = (
+            list(self.gui._audio_ducking_segments())
+            if (duck_enabled and voice_active and duck_db < -0.1 and callable(getattr(self.gui, "_audio_ducking_segments", None)))
+            else []
+        )
         active_tracks = [item for item in tracks if not item.get("muted") and float(item.get("volume", 0.0)) > 0.0]
         if not active_tracks:
             print("[Export] No active audio tracks selected.")
@@ -942,6 +951,13 @@ class PreviewController:
                             "time_warps": item.get("time_warps", []),
                         }
                         for item in tracks
+                    ], bool(duck_enabled and voice_active), round(duck_db, 2), [
+                        (
+                            round(float(s.get("start", 0) or 0), 3),
+                            round(float(s.get("end", 0) or 0), 3),
+                            round(float(s.get("_audio_end", 0) or 0), 3),
+                        )
+                        for s in duck_segs
                     ]],
                     ensure_ascii=True,
                     sort_keys=True,
@@ -957,6 +973,8 @@ class PreviewController:
                 sample_rate=rate,
                 channels=channels,
                 prevent_clipping=bool(audio_quality),
+                ducking_segments=duck_segs or None,
+                ducking_amount_db=duck_db if duck_segs else 0.0,
             )
             print(f"[Export] Mixed timeline audio created: {output_path}")
             return output_path

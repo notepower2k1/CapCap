@@ -24,6 +24,7 @@ Enabled checks:
 
 Rules:
 - Use each cue's exact id, flag it at most once, and never flag context_before cues.
+- issue_type: MUST be one of the exact allowed keys listed above (never return generic "translation" or "transcript").
 - severity: "high" when meaning or address rules are wrong, otherwise "medium".
 - reason: concise, {reason_language}.
 - suggested_text: a clean, ready-to-use replacement subtitle in the target language,
@@ -32,11 +33,17 @@ Return only JSON:
 {{"findings":[{{"id":"cue:5","issue_type":"pronoun","severity":"high","reason":"...","suggested_text":"..."}}]}}
 """
 
-TRANSLATION_CHECK = ("- translation: mistranslation or omission against the original; pronoun/addressing "
-                     "rule violation against approved character context; inconsistent character names or "
-                     "terminology; unnatural phrasing.")
-TRANSCRIPT_CHECK = ("- transcript: suspected ASR/OCR misrecognition or homophone that makes the original "
-                    "line nonsensical in context.")
+TRANSLATION_CHECK = (
+    "- pronoun: pronoun/addressing rule violation against approved character context.\n"
+    "- mistranslation: wrong meaning, shifted/misaligned line, or major omission against the original.\n"
+    "- terminology: inconsistent character name or domain term.\n"
+    "- unnatural: awkward/unnatural target phrasing that hurts comprehension."
+)
+TRANSCRIPT_CHECK = (
+    "- transcript_suspect: ASR/OCR garbage (e.g. random symbols/letters) or misrecognition/homophone "
+    "that breaks meaning in context. Skip minor harmless OCR typos or stray characters if the current "
+    "translated subtitle already conveys the right meaning cleanly."
+)
 
 
 def build_qa_system_prompt(source: dict) -> str:
@@ -71,7 +78,12 @@ def _parse_qa_reply(reply: str, batch_cues: list[dict], allowed_types: set[str])
             continue
         issue_type = str(row.get("issue_type") or "").strip().lower()
         if issue_type not in allowed:
-            issue_type = "mistranslation" if issue_type == "translation" and "mistranslation" in allowed else fallback
+            if issue_type == "transcript" and "transcript_suspect" in allowed:
+                issue_type = "transcript_suspect"
+            elif issue_type == "translation" and "mistranslation" in allowed:
+                issue_type = "mistranslation"
+            else:
+                issue_type = fallback
         reason = row.get("reason")
         reason = reason.strip() if isinstance(reason, str) else ""
         if not reason:
@@ -127,7 +139,8 @@ def run_ai_subtitle_qa(source, generate_text, *, progress, is_canceled, batch_ca
             "task": "Audit only the cues under review; context_before is read-only context and must never be flagged.",
             "target_language": source.get("target_language", ""),
             "response_schema": {"findings": [
-                {"id": "<ID from cues>", "issue_type": "<one of the enabled checks>",
+                {"id": "<ID from cues>",
+                 "issue_type": "|".join(key for key, _ in QA_ISSUE_TYPES if key in allowed),
                  "severity": "high|medium", "reason": "<concise reason>", "suggested_text": "<replacement or empty>"}
             ]},
             "cues": batch,

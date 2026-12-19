@@ -1,3 +1,4 @@
+import math
 import os
 import subprocess
 import uuid
@@ -952,6 +953,108 @@ def mix_original_with_dub(
     return output_wav_path
 
 
+def build_ducking_windows(
+    segments,
+    *,
+    attack_s: float = 0.15,
+    release_s: float = 0.30,
+) -> list[tuple[float, float]]:
+    """Return sorted, merged ducking windows in seconds from subtitle segments."""
+    intervals: list[tuple[float, float]] = []
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        try:
+            start = float(seg.get("start", 0.0) or 0.0)
+            end = float(seg.get("end", start) or start)
+        except (TypeError, ValueError):
+            continue
+        audio_end = seg.get("_audio_end")
+        if not audio_end:
+            metadata = seg.get("metadata")
+            if isinstance(metadata, dict):
+                audio_end = metadata.get("_audio_end")
+        if audio_end:
+            try:
+                audio_end_value = float(audio_end)
+            except (TypeError, ValueError):
+                audio_end_value = float("nan")
+            if math.isfinite(audio_end_value):
+                end = max(end, audio_end_value)
+        if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+            continue
+        intervals.append((start, end))
+    intervals.sort(key=lambda item: (item[0], item[1]))
+    merge_gap = max(0.0, float(attack_s) + float(release_s))
+    merged: list[tuple[float, float]] = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1] + merge_gap:
+            prev_start, prev_end = merged[-1]
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def apply_ducking_envelope_np(
+    audio,
+    sample_rate: int,
+    *,
+    track_start_s: float = 0.0,
+    duck_windows: list[tuple[float, float]],
+    duck_db: float = -10.0,
+    attack_s: float = 0.15,
+    release_s: float = 0.30,
+):
+    """Apply a smooth piecewise-linear ducking envelope to mono/stereo audio."""
+    if audio is None or len(audio) == 0 or not duck_windows or float(duck_db) >= -0.1 or sample_rate <= 0:
+        return audio
+    duck_db = max(-30.0, min(0.0, float(duck_db)))
+    duck_gain = float(10.0 ** (duck_db / 20.0))
+    env = np.ones(len(audio), dtype=np.float32)
+    n_samples = len(audio)
+    duration = n_samples / float(sample_rate)
+    attack = max(0.0, float(attack_s))
+    release = max(0.0, float(release_s))
+
+    def _index(seconds: float) -> int:
+        return max(0, min(n_samples, int(round(seconds * sample_rate))))
+
+    for w_start, w_end in duck_windows:
+        r_start = float(w_start) - float(track_start_s)
+        r_end = float(w_end) - float(track_start_s)
+        a_start = r_start - attack
+        d_end = r_end + release
+        if d_end <= 0.0 or a_start >= duration:
+            continue
+        # Attack ramp: 1.0 -> duck_gain over [a_start, r_start].
+        if r_start > a_start:
+            i0, i1 = _index(a_start), _index(r_start)
+            if i1 > i0:
+                t = np.arange(i0, i1, dtype=np.float64) / float(sample_rate)
+                frac = np.clip((t - a_start) / (r_start - a_start), 0.0, 1.0)
+                ramp = 1.0 + (duck_gain - 1.0) * frac
+                env[i0:i1] = np.minimum(env[i0:i1], ramp.astype(np.float32))
+        # Hold region: duck_gain over [r_start, r_end].
+        i0, i1 = _index(r_start), _index(max(r_start, r_end))
+        if i1 > i0:
+            env[i0:i1] = np.minimum(env[i0:i1], duck_gain)
+        # Release ramp: duck_gain -> 1.0 over [r_end, d_end].
+        if d_end > r_end:
+            i0, i1 = _index(r_end), _index(d_end)
+            if i1 > i0:
+                t = np.arange(i0, i1, dtype=np.float64) / float(sample_rate)
+                frac = np.clip((t - r_end) / (d_end - r_end), 0.0, 1.0)
+                ramp = duck_gain + (1.0 - duck_gain) * frac
+                env[i0:i1] = np.minimum(env[i0:i1], ramp.astype(np.float32))
+
+    if audio.ndim == 2:
+        result = audio * env[:, None]
+    else:
+        result = audio * env
+    return result.astype(np.float32)
+
+
 def mix_audio_tracks(
     *,
     tracks: list[dict],
@@ -960,6 +1063,10 @@ def mix_audio_tracks(
     sample_rate: int = 16000,
     channels: int = 1,
     prevent_clipping: bool = False,
+    ducking_segments=None,
+    ducking_amount_db: float = 0.0,
+    ducking_attack_s: float = 0.15,
+    ducking_release_s: float = 0.30,
 ) -> str:
     """Mix timeline audio tracks into one PCM WAV.
 
@@ -1008,6 +1115,11 @@ def mix_audio_tracks(
 
     shape = () if channels == 1 else (2,)
     base_buffer = np.zeros((int(max_end_ms * sample_rate / 1000), *shape), dtype=np.float32)
+    duck_windows = (
+        build_ducking_windows(ducking_segments, attack_s=ducking_attack_s, release_s=ducking_release_s)
+        if (ducking_segments and float(ducking_amount_db) < -0.1)
+        else []
+    )
     has_audio = False
     for raw, path, volume, start_ms, end_ms, source_start_ms in normalized_tracks:
         audio = (_read_audio_to_mono_float32(path, target_sr=sample_rate)[0] if channels == 1
@@ -1074,6 +1186,16 @@ def mix_audio_tracks(
         linear_gain = float(volume / 100.0)
         if abs(linear_gain - 1.0) > 0.001:
             audio = audio * linear_gain
+        if duck_windows and bool(raw.get("duck", False)):
+            audio = apply_ducking_envelope_np(
+                audio,
+                sample_rate,
+                track_start_s=start_ms / 1000.0,
+                duck_windows=duck_windows,
+                duck_db=float(ducking_amount_db),
+                attack_s=ducking_attack_s,
+                release_s=ducking_release_s,
+            )
 
         render_end_ms = start_ms + int(len(audio) * 1000 / sample_rate)
         max_end_ms = max(max_end_ms, render_end_ms, end_ms)

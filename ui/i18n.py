@@ -2655,6 +2655,13 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Saved dialogue context & addressing rules will be used.": "Đã có ngữ cảnh & quy tắc xưng hô (sẽ gửi kèm cho AI).",
     "No saved dialogue context yet — analyzing first improves pronoun & character checks.": "Chưa có ngữ cảnh & xưng hô — phân tích trước giúp AI bắt sai xưng hô và nhân vật chính xác hơn.",
     "Analyzing dialogue context & addressing rules...": "Đang phân tích ngữ cảnh & quy tắc xưng hô...",
+    "Auto-duck background & music during voiceover": "Tự hạ nhạc nền & âm gốc khi có giọng lồng tiếng",
+    "Automatically lower A1 Original and A2 Music while dubbed speech is playing.": "Tự động giảm nhẹ âm lượng A1 Original và A2 Music đúng lúc giọng lồng tiếng đang nói.",
+    "Ducking": "Mức giảm",
+    "Merge": "Gộp",
+    "Merge with next": "Gộp với câu kế",
+    "Merge selected subtitle with the next cue": "Gộp câu phụ đề đang chọn với câu kế tiếp",
+    "Merge this subtitle with the next cue": "Gộp câu phụ đề này với câu kế tiếp",
 }
 
 

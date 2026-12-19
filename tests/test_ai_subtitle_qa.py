@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 
 from app.services.project_service import ProjectService
-from translation.ai_subtitle_qa import QA_ISSUE_TYPES, run_ai_subtitle_qa
+from translation.ai_subtitle_qa import QA_ISSUE_TYPES, _parse_qa_reply, run_ai_subtitle_qa
 from translation.errors import TranslationConfigError, TranslationValidationError
 from translation.orchestrator import TranslationOrchestrator
 from ui.controllers.ai_subtitle_qa_controller import AiSubtitleQaController
@@ -105,6 +105,12 @@ class AiSubtitleQaTests(unittest.TestCase):
             )
         self.assertIn(source["context"], first_kwargs["system_msg"])
         self.assertIn("approved_context", first_kwargs["system_msg"])
+        for issue_key in ("pronoun", "mistranslation", "terminology", "transcript_suspect", "unnatural"):
+            self.assertIn(issue_key, first_kwargs["system_msg"])
+        self.assertEqual(
+            first_payload["response_schema"]["findings"][0]["issue_type"],
+            "pronoun|mistranslation|terminology|transcript_suspect|unnatural",
+        )
         self.assertEqual(second_kwargs["system_msg"], first_kwargs["system_msg"])
         self.assertNotIn("approved_context", first_payload)
         self.assertEqual(second_payload["cues"][0]["id"], "cue:30")
@@ -135,6 +141,34 @@ class AiSubtitleQaTests(unittest.TestCase):
         self.assertEqual(clean_callbacks[1][0], [])
         self.assertEqual(clean_callbacks[0][1], [f"cue:{i}" for i in range(30)])
         self.assertEqual(clean_callbacks[1][1], [f"cue:{i}" for i in range(35)])
+
+    def test_ai_qa_parser_normalizes_issue_type_aliases(self):
+        cues = self.source(2)["cues"]
+        allowed = {"pronoun", "mistranslation", "terminology", "unnatural", "transcript_suspect"}
+        reply = json.dumps(
+            {
+                "findings": [
+                    dict(
+                        id="cue:0",
+                        issue_type="transcript",
+                        severity="medium",
+                        reason="ASR garbage",
+                        suggested_text="",
+                    ),
+                    dict(
+                        id="cue:1",
+                        issue_type="translation",
+                        severity="medium",
+                        reason="Wrong meaning",
+                        suggested_text="Fixed",
+                    ),
+                ]
+            }
+        )
+        parsed = _parse_qa_reply(reply, cues, allowed)
+        by_id = {finding["id"]: finding for finding in parsed}
+        self.assertEqual(by_id["cue:0"]["issue_type"], "transcript_suspect")
+        self.assertEqual(by_id["cue:1"]["issue_type"], "mistranslation")
 
     def test_ai_qa_parser_validates_dedupes_and_retries_once(self):
         source = self.source(2)

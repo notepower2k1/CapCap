@@ -130,6 +130,9 @@ def _capture_snapshot(gui):
                         layer=copy.deepcopy(layer), track_metadata=copy.deepcopy(meta))
             music.append(item)
     original_muted = gui._is_audio_track_muted("A1 Audio")
+    duck_enabled = bool(gui._audio_ducking_enabled()) if callable(getattr(gui, "_audio_ducking_enabled", None)) else False
+    duck_db = float(gui._audio_ducking_db()) if callable(getattr(gui, "_audio_ducking_db", None)) else -10.0
+    duck_segs = list(gui._audio_ducking_segments()) if (duck_enabled and callable(getattr(gui, "_audio_ducking_segments", None))) else []
     return {
         "timeline": timeline, "source_video": resolve(video),
         "source_canvas": not (width and height), "source_fps": fps_key == "source",
@@ -138,6 +141,7 @@ def _capture_snapshot(gui):
         "voice_audio": resolve(voice), "voice_full_track": existing,
         "voice_volume": 0. if voice_state.get("muted") else float(voice_state.get("volume", 100)) / 100. * 10 ** (gui._get_audio_track_gain_db(voice_state.get("track_name", "TS1")) / 20.),
         "music": music,
+        "audio_ducking": {"enabled": duck_enabled, "amount_db": duck_db, "segments": copy.deepcopy(duck_segs)},
         "warps": copy.deepcopy(getattr(gui, "video_time_warps", []) or []),
         "mirror_horizontal": bool(getattr(gui, "_video_mirror_horizontal", False)),
         "framing": {"mode": gui.get_output_scale_mode_key(), "focus": gui.get_output_fill_focus()},

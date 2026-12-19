@@ -21,7 +21,8 @@ from app.capcut.draft_geometry import visual_clip
 from app.capcut.draft_text import text_style, decorations
 from app.capcut.draft_effects import native_blur, rectangle_mask
 from app.capcut.draft_keyframes import visual_keyframes, slice_keyframes
-from app.capcut.draft_audio import apply_envelope
+from app.capcut.draft_audio import apply_envelope, apply_ducking_keyframes
+from app.audio_mixer import build_ducking_windows
 from app.capcut.draft_fonts import apply_font
 from app.capcut.draft_clips import source_clip_parts
 
@@ -108,6 +109,7 @@ class DraftExporter:
         self.staging, self.destination = staging, destination
         self.assets, self.material_cache = {}, {}
         self._pan_cache, self._audio_envelopes = {}, []
+        self._duckable_segments = []
         self.warnings = ["Experimental Windows CapCut draft; verify playback after opening and saving in CapCut.",
                          "Text appearance and keyframe easing are approximate; verify them in CapCut. Fonts require the same installed family on the destination. Text animation and colour filters are not transferred."]
         self.materials = {key: [] for key in (
@@ -593,6 +595,7 @@ class DraftExporter:
                                  _keyframe_offset=source, _keyframe_rate=speed)
                     original_segments.extend(self._audio(original, start, duration, source, speed,
                         float(snapshot.get("original_volume", 1))*float(layer.get("volume", 1)), layer=layer, metadata=a1.get("metadata", {})))
+            self._duckable_segments.extend(original_segments)
             self._track("A1 Original", "audio", original_segments)
         voice = snapshot.get("voice_audio", "")
         voice_volume = float(snapshot.get("voice_volume", 1))
@@ -688,16 +691,26 @@ class DraftExporter:
             self._track(f"{name} Audio", "audio", voices)
         for music in snapshot.get("music", []):
             if not music.get("muted"):
-                self._track(music.get("track_name", "Music"), "audio", self._audio(
+                music_segments = self._audio(
                     music["path"], float(music.get("start", 0)), float(music["end"]) - float(music.get("start", 0)),
                     float(music.get("source_start", 0)), speed=float(music.get("speed", 1)),
                     volume=float(music.get("volume", 100)) / 100., loop=bool(music.get("loop")),
-                    layer=music.get("layer", music), metadata=music.get("track_metadata", {})))
+                    layer=music.get("layer", music), metadata=music.get("track_metadata", {}))
+                self._duckable_segments.extend(music_segments)
+                self._track(music.get("track_name", "Music"), "audio", music_segments)
         total = max((s["target_timerange"]["start"]+s["target_timerange"]["duration"] for t in self.tracks for s in t["segments"]), default=0)/1e6
         for segment, layer, start, end, metadata in self._audio_envelopes:
             fade = apply_envelope(segment, layer, start, end, metadata, total, _id)
             if fade:
                 self.materials["audio_fades"].append(fade)
+        duck_cfg = snapshot.get("audio_ducking") or {}
+        if (bool(duck_cfg.get("enabled", False))
+                and float(duck_cfg.get("amount_db", 0.0) or 0.0) < -0.1
+                and bool(voice) and float(snapshot.get("voice_volume", 1.0)) > 0.0):
+            duck_windows = build_ducking_windows(duck_cfg.get("segments") or [])
+            if duck_windows:
+                for segment in self._duckable_segments:
+                    apply_ducking_keyframes(segment, duck_windows, float(duck_cfg["amount_db"]), _id)
         if timeline.get("overlay_order"):
             self._apply_overlay_stack(timeline["overlay_order"])
         self._write(snapshot, width, height, fps)

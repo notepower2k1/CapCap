@@ -12,6 +12,66 @@ def fade_value(time, start, end, fade_in, fade_out):
     return value
 
 
+def duck_gain_at(time, duck_windows, duck_gain, *, attack_s=0.15, release_s=0.30):
+    """Exact linear ducking multiplier at ``time`` (min over overlapping windows)."""
+    gain = 1.0
+    attack = max(0.0, float(attack_s))
+    release = max(0.0, float(release_s))
+    for start, end in duck_windows or []:
+        start, end = float(start), float(end)
+        if start <= time <= end:
+            current = duck_gain
+        elif attack > 0.0 and start - attack <= time < start:
+            current = 1.0 + (duck_gain - 1.0) * ((time - (start - attack)) / attack)
+        elif release > 0.0 and end < time <= end + release:
+            current = 1.0 + (duck_gain - 1.0) * (((end + release) - time) / release)
+        else:
+            continue
+        gain = min(gain, current)
+    return gain
+
+
+def apply_ducking_keyframes(segment, duck_windows, duck_db, make_id, *, attack_s=0.15, release_s=0.30):
+    """Multiply a segment's volume envelope by the ducking curve as native keys."""
+    if not duck_windows or float(duck_db) >= -0.1:
+        return
+    target = segment["target_timerange"]
+    left = target["start"] / 1e6
+    duration = target["duration"] / 1e6
+    right = left + duration
+    attack = max(0.0, float(attack_s))
+    release = max(0.0, float(release_s))
+    relevant = [
+        (float(start), float(end))
+        for start, end in duck_windows
+        if float(end) > left - release and float(start) < right + attack
+    ]
+    if not relevant:
+        return
+    duck_gain = 10.0 ** (max(-30.0, min(0.0, float(duck_db))) / 20.0)
+    times = {left, right}
+    for start, end in relevant:
+        for t in (start - attack, start, end, end + release):
+            if left <= t <= right:
+                times.add(t)
+    keyframes = segment.get("common_keyframes")
+    if keyframes is None:
+        keyframes = []
+        segment["common_keyframes"] = keyframes
+    existing = next((k for k in keyframes if k["property_type"] == "KFTypeVolume"), None)
+    keys = [(p["time_offset"] / 1e6, p["values"][0], "linear") for p in existing["keyframe_list"]] if existing else []
+    if existing is not None:
+        keyframes.remove(existing)
+    times.update(left + p[0] for p in keys if 0 <= p[0] <= duration)
+    base = segment.get("volume", 1.0)
+    points = {}
+    for t in sorted(times):
+        gain = value_at(keys, t - left) if keys else base
+        gain *= duck_gain_at(t, relevant, duck_gain, attack_s=attack, release_s=release)
+        points[round((t - left) * 1e6)] = max(0.0, gain)
+    keyframes.append(native_points("KFTypeVolume", sorted(points.items()), make_id))
+
+
 def apply_envelope(segment, layer, start, end, metadata, total, make_id):
     """Combine per-layer fades, project-wide track fades and volume keys.
 

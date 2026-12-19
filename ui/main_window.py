@@ -2869,6 +2869,9 @@ class VideoTranslatorGUI(QMainWindow):
                 voice_stat = os.stat(voice_only)
             except OSError:
                 voice_only = ""
+        ducking_enabled = bool(self._audio_ducking_enabled() and voice_only)
+        ducking_amount_db = float(self._audio_ducking_db()) if ducking_enabled else 0.0
+        ducking_segments = self._audio_ducking_segments() if ducking_enabled else []
         signature_payload = {
             "kind": "tts-plus-music-v1",
             "voice": os.path.abspath(voice_only) if voice_only else "",
@@ -2876,6 +2879,18 @@ class VideoTranslatorGUI(QMainWindow):
             "voice_mtime_ns": int(getattr(voice_stat, "st_mtime_ns", int(voice_stat.st_mtime * 1_000_000_000))) if voice_stat is not None else 0,
             "tts_volume": round(float(tts_state.get("volume", 100.0)), 3),
             "tts_muted": bool(tts_state.get("muted", False)),
+            "ducking": {
+                "enabled": bool(ducking_enabled),
+                "amount_db": round(float(ducking_amount_db), 3),
+                "segments": [
+                    {
+                        "start": round(float(seg.get("start", 0.0) or 0.0), 3),
+                        "end": round(float(seg.get("end", 0.0) or 0.0), 3),
+                        "_audio_end": round(float(seg.get("_audio_end", 0.0) or 0.0), 3),
+                    }
+                    for seg in ducking_segments
+                ],
+            },
             "music": [
                 {
                     "path": os.path.abspath(str(item.get("path", ""))),
@@ -2886,6 +2901,7 @@ class VideoTranslatorGUI(QMainWindow):
                     "source_start": round(float(item.get("source_start", 0.0)), 3),
                     "volume": round(float(item.get("volume", 30.0)), 3),
                     "muted": bool(item.get("muted", False)),
+                    "duck": True,
                 }
                 for item in music_tracks
             ],
@@ -2906,12 +2922,16 @@ class VideoTranslatorGUI(QMainWindow):
                     "volume": float(tts_state.get("volume", 100.0)),
                     "muted": bool(tts_state.get("muted", False)),
                 })
-            tracks.extend(music_tracks)
-            mix_audio_tracks(
-                tracks=tracks,
-                output_wav_path=output_path,
-                total_duration_ms=self._audio_total_duration_ms(),
-            )
+            tracks.extend([{**item, "duck": True} for item in music_tracks])
+            mix_kwargs = {
+                "tracks": tracks,
+                "output_wav_path": output_path,
+                "total_duration_ms": self._audio_total_duration_ms(),
+            }
+            if ducking_enabled and ducking_segments and ducking_amount_db < -0.1:
+                mix_kwargs["ducking_segments"] = ducking_segments
+                mix_kwargs["ducking_amount_db"] = ducking_amount_db
+            mix_audio_tracks(**mix_kwargs)
         except Exception as exc:
             # A project may legitimately have no active dubbed/music track
             # yet (for example before TTS generation, or when both tracks
@@ -5322,6 +5342,13 @@ class VideoTranslatorGUI(QMainWindow):
         # Sync timeline track mute -> GUI per-track mute state
         self._sync_timeline_mute_to_gui()
         self._sync_audio_mix_controls_from_tracks()
+        restore_ducking = getattr(self, "_restore_audio_ducking_state", None)
+        if callable(restore_ducking):
+            restore_ducking(
+                getattr(state, "settings", {}).get("audio_ducking")
+                if isinstance(getattr(state, "settings", None), dict)
+                else None
+            )
         self.last_music_path = ""
         self.last_voice_vi_path = ""
         self.last_mixed_vi_path = ""
@@ -7737,6 +7764,12 @@ class VideoTranslatorGUI(QMainWindow):
                 self._refresh_audio_inspector_dub_voice_buttons()
             except Exception:
                 pass
+        refresh_merge = getattr(self, "_refresh_merge_button_state", None)
+        if callable(refresh_merge):
+            try:
+                refresh_merge()
+            except Exception:
+                pass
 
     MAX_TIMELINE_HISTORY_DEPTH = 30
     _VISUAL_UNDO_TRACK_NAMES = ("L1 Logo", "M1", "B1", "T1 Text")
@@ -8576,6 +8609,12 @@ class VideoTranslatorGUI(QMainWindow):
             # rendered layer content remain visible in the preview.
             self._timed_layer_preview_signature = None
             self.refresh_timed_layer_preview()
+            refresh_merge = getattr(self, "_refresh_merge_button_state", None)
+            if callable(refresh_merge):
+                try:
+                    refresh_merge()
+                except Exception:
+                    pass
             if presentation is not None and presentation.cfg["mode"] == "bilingual":
                 self.sync_live_subtitle_preview()
             return
@@ -8588,6 +8627,12 @@ class VideoTranslatorGUI(QMainWindow):
             from ui.controllers.background_controller import controller
             if hasattr(self,'timeline_split_btn'):self.timeline_split_btn.setEnabled(False)
             if hasattr(self,'timeline_delete_btn'):self.timeline_delete_btn.setEnabled(not is_review_mode and not track.locked and not layer.locked)
+            refresh_merge = getattr(self, "_refresh_merge_button_state", None)
+            if callable(refresh_merge):
+                try:
+                    refresh_merge()
+                except Exception:
+                    pass
             controller(self).show(layer)
             return
         can_modify_layer = not bool(getattr(track, "locked", False)) and not bool(getattr(layer, "locked", False))
@@ -8599,6 +8644,12 @@ class VideoTranslatorGUI(QMainWindow):
             )
         if hasattr(self, "timeline_delete_btn"):
             self.timeline_delete_btn.setEnabled(not is_review_mode and can_modify_layer)
+        refresh_merge = getattr(self, "_refresh_merge_button_state", None)
+        if callable(refresh_merge):
+            try:
+                refresh_merge()
+            except Exception:
+                pass
         if is_secondary and presentation is not None:
             presentation.select_layer(layer)
         elif layer_type == "subtitle":
@@ -10501,6 +10552,99 @@ class VideoTranslatorGUI(QMainWindow):
         if not getattr(getattr(self, "media_player", None), "_native_audio_active", False):
             self._schedule_preview_audio_refresh(force=False)
 
+    def _audio_ducking_enabled(self) -> bool:
+        cb = getattr(self, "audio_ducking_cb", None)
+        return bool(cb and cb.isChecked())
+
+    def _audio_ducking_db(self) -> float:
+        slider = getattr(self, "audio_ducking_db_slider", None)
+        val = float(slider.value()) if slider is not None else -10.0
+        return max(-24.0, min(-3.0, val))
+
+    def _audio_ducking_segments(self) -> list[dict]:
+        segments = []
+        for s in (self.get_active_segments() or []):
+            if not isinstance(s, dict):
+                continue
+            item = {
+                "start": float(s.get("start", 0.0) or 0.0),
+                "end": float(s.get("end", 0.0) or 0.0),
+            }
+            metadata = s.get("metadata")
+            audio_end = s.get("_audio_end") or (
+                metadata.get("_audio_end") if isinstance(metadata, dict) else None
+            )
+            if audio_end:
+                try:
+                    item["_audio_end"] = float(audio_end)
+                except (TypeError, ValueError):
+                    pass
+            segments.append(item)
+        return segments
+
+    def _restore_audio_ducking_state(self, saved):
+        cb = getattr(self, "audio_ducking_cb", None)
+        slider = getattr(self, "audio_ducking_db_slider", None)
+        label = getattr(self, "audio_ducking_db_label", None)
+        enabled = False
+        amount_db = -10.0
+        if isinstance(saved, dict):
+            enabled = bool(saved.get("enabled", False))
+            try:
+                amount_db = float(saved.get("amount_db", -10.0))
+            except (TypeError, ValueError):
+                amount_db = -10.0
+        amount_db = max(-24.0, min(-3.0, amount_db))
+        if cb is not None:
+            blocked = cb.blockSignals(True)
+            cb.setChecked(enabled)
+            cb.blockSignals(blocked)
+        if slider is not None:
+            blocked = slider.blockSignals(True)
+            slider.setValue(int(round(amount_db)))
+            slider.blockSignals(blocked)
+            slider.setEnabled(enabled)
+        if label is not None:
+            label.setText(f"{int(round(amount_db))} dB")
+
+    def on_audio_ducking_changed(self, *_args):
+        enabled = self._audio_ducking_enabled()
+        db = self._audio_ducking_db()
+        slider = getattr(self, "audio_ducking_db_slider", None)
+        if slider is not None:
+            slider.setEnabled(enabled)
+        label = getattr(self, "audio_ducking_db_label", None)
+        if label is not None:
+            label.setText(f"{int(round(db))} dB")
+        state = getattr(self, "current_project_state", None)
+        if state is not None:
+            settings = getattr(state, "settings", None)
+            if not isinstance(settings, dict):
+                settings = {}
+                state.settings = settings
+            settings["audio_ducking"] = {
+                "enabled": bool(enabled),
+                "amount_db": int(round(db)),
+            }
+            project_service = getattr(self, "project_service", None)
+            if project_service is not None and callable(getattr(project_service, "save_project", None)):
+                try:
+                    project_service.save_project(state)
+                except Exception as exc:
+                    log = getattr(self, "log", None)
+                    if callable(log):
+                        try:
+                            log(f"[Audio] Could not save ducking settings: {exc}")
+                        except Exception:
+                            pass
+        if not getattr(getattr(self, "media_player", None), "_native_audio_active", False):
+            refresh = getattr(self, "_schedule_preview_audio_refresh", None)
+            if callable(refresh):
+                try:
+                    refresh(force=False)
+                except Exception:
+                    pass
+
     def _apply_audio_mix_to_tracks(self, a1_val: int, a2_val: int):
         self._sync_audio_track_volume("A1 Audio", a1_val)
         self._sync_audio_track_volume("TS1", a2_val)
@@ -11668,6 +11812,199 @@ class VideoTranslatorGUI(QMainWindow):
         self.set_selected_segment_index(target_index, sync_ui=True)
         if hasattr(self, "timeline"):
             self.timeline.set_active_segment_index(target_index)
+        self.apply_segments_to_timeline()
+        self.persist_current_timeline_project_data()
+        self.schedule_live_subtitle_preview_refresh()
+        self.refresh_ui_state()
+
+    @staticmethod
+    def _join_merged_text(first_text: str, second_text: str) -> str:
+        a = str(first_text or "").strip()
+        b = str(second_text or "").strip()
+        if not a:
+            return b
+        if not b:
+            return a
+
+        def _is_cjk(ch: str) -> bool:
+            code = ord(ch)
+            return (
+                0x4E00 <= code <= 0x9FFF
+                or 0x3040 <= code <= 0x30FF
+                or 0x3000 <= code <= 0x303F
+                or 0xFF00 <= code <= 0xFFEF
+            )
+
+        if _is_cjk(a[-1]) and _is_cjk(b[0]):
+            return a + b
+        return a + " " + b
+
+    @classmethod
+    def _build_merged_segment(cls, first: dict, second: dict) -> dict:
+        first = first or {}
+        second = second or {}
+        merged = copy.deepcopy(first)
+        s1 = float(first.get("start", 0.0) or 0.0)
+        e1 = float(first.get("end", s1) or s1)
+        s2 = float(second.get("start", e1) or e1)
+        e2 = float(second.get("end", s2) or s2)
+        merged["start"] = min(s1, s2)
+        merged["end"] = max(e1, e2)
+        text = cls._join_merged_text(first.get("text", ""), second.get("text", ""))
+        merged["text"] = text
+        for alias in ("subtitle_vi", "final_text"):
+            if alias in first or alias in second:
+                merged[alias] = text
+        if "original_text" in first or "original_text" in second:
+            merged["original_text"] = cls._join_merged_text(
+                first.get("original_text", first.get("text", "")),
+                second.get("original_text", second.get("text", "")),
+            )
+        speaker = str(first.get("speaker") or second.get("speaker") or "").strip()
+        if speaker:
+            merged["speaker"] = speaker
+            if not isinstance(merged.get("metadata"), dict):
+                merged["metadata"] = {}
+            merged["metadata"]["speaker"] = speaker
+        words = []
+        has_words = False
+        for seg in (first, second):
+            raw_words = seg.get("words")
+            if isinstance(raw_words, list):
+                has_words = True
+                words.extend(copy.deepcopy(raw_words))
+        if has_words or words:
+            merged["words"] = words
+        highlights = []
+        seen_highlights = set()
+        has_highlights = False
+        for seg in (first, second):
+            raw = seg.get("manual_highlights")
+            if not isinstance(raw, list):
+                continue
+            has_highlights = True
+            for item in raw:
+                try:
+                    key = (
+                        json.dumps(item, sort_keys=True, ensure_ascii=True)
+                        if isinstance(item, (dict, list))
+                        else str(item)
+                    )
+                except Exception:
+                    key = repr(item)
+                if key in seen_highlights:
+                    continue
+                seen_highlights.add(key)
+                highlights.append(copy.deepcopy(item))
+        if has_highlights or highlights:
+            merged["manual_highlights"] = highlights
+        merged["tts_text"] = text
+        merged["_tts_dirty"] = True
+        merged["voice_edited"] = False
+        for key in (
+            "dubbing_vi",
+            "_wav_path",
+            "_audio_end",
+            "pre_speed_ratio",
+            "tts_group_id",
+            "extended_duration",
+            "time_warp_id",
+        ):
+            merged.pop(key, None)
+        metadata = merged.get("metadata")
+        if isinstance(metadata, dict):
+            for key in ("_wav_path", "_audio_end", "extended_duration", "time_warp_id"):
+                metadata.pop(key, None)
+        return merged
+
+    def _refresh_merge_button_state(self):
+        can_merge = self._can_merge_selected_subtitle()
+        for name in ("timeline_merge_btn", "subtitle_merge_next_btn"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.setEnabled(bool(can_merge))
+
+    def _can_merge_selected_subtitle(self) -> bool:
+        if self._preview_is_playing():
+            return False
+        segments = list(self.get_active_segments() or [])
+        if len(segments) < 2:
+            return False
+        index = int(getattr(self, "_selected_segment_index", -1))
+        if not (0 <= index < len(segments) - 1):
+            return False
+        timeline = getattr(self, "timeline", None)
+        selected_layer_id = str(getattr(timeline, "_selected_layer_id", "") or "")
+        if timeline is not None and selected_layer_id:
+            model = getattr(timeline, "_timeline", None)
+            for track in getattr(model, "tracks", []) or []:
+                for layer in getattr(track, "layers", []) or []:
+                    if getattr(layer, "id", None) != selected_layer_id:
+                        continue
+                    if bool(getattr(track, "locked", False)) or bool(getattr(layer, "locked", False)):
+                        return False
+                    layer_type = str(
+                        getattr(getattr(layer, "type", ""), "value", getattr(layer, "type", ""))
+                    ).lower()
+                    if layer_type not in {"subtitle", "dub_subtitle"}:
+                        return False
+                    return True
+        return True
+
+    def merge_selected_timeline_segment(self):
+        if self._preview_is_playing():
+            return
+        segments = list(self.get_active_segments() or [])
+        if len(segments) < 2:
+            return
+        index = int(getattr(self, "_selected_segment_index", -1))
+        if not (0 <= index < len(segments) - 1):
+            index = self._find_active_segment_index(self.media_player.position(), segments)
+        if not (0 <= index < len(segments) - 1):
+            return
+        merge_history_entry = {
+            "type": "merge",
+            "index": int(index),
+            "selected_before": int(index),
+            "selected_after": int(index),
+            "current_before": [],
+            "current_after": [],
+            "translated_before": [],
+            "translated_after": [],
+        }
+        if 0 <= index < len(self.current_segments or []) - 1:
+            first = self.current_segments[index]
+            second = self.current_segments[index + 1]
+            merge_history_entry["current_before"] = [
+                copy.deepcopy(first),
+                copy.deepcopy(second),
+            ]
+            merged = self._build_merged_segment(first, second)
+            merge_history_entry["current_after"] = [copy.deepcopy(merged)]
+            self.current_segments[index:index + 2] = [merged]
+            self.current_segment_models = self._dict_segments_to_models(
+                self.current_segments, translated=False
+            )
+            self._sync_hidden_transcript_text_from_segments()
+        if 0 <= index < len(self.current_translated_segments or []) - 1:
+            first = self.current_translated_segments[index]
+            second = self.current_translated_segments[index + 1]
+            merge_history_entry["translated_before"] = [
+                copy.deepcopy(first),
+                copy.deepcopy(second),
+            ]
+            merged = self._build_merged_segment(first, second)
+            merge_history_entry["translated_after"] = [copy.deepcopy(merged)]
+            self.current_translated_segments[index:index + 2] = [merged]
+            self.current_translated_segment_models = self._dict_segments_to_models(
+                self.current_translated_segments, translated=True
+            )
+            self._sync_hidden_translated_text_from_segments()
+        self._single_line_split_cache = None
+        self._push_timeline_undo_entry(merge_history_entry)
+        self.set_selected_segment_index(index, sync_ui=True)
+        if hasattr(self, "timeline"):
+            self.timeline.set_active_segment_index(index)
         self.apply_segments_to_timeline()
         self.persist_current_timeline_project_data()
         self.schedule_live_subtitle_preview_refresh()
@@ -12904,7 +13241,7 @@ class VideoTranslatorGUI(QMainWindow):
             self._apply_overlay_split_history(entry, use_after=False)
             self._push_timeline_redo_entry(entry)
             return True
-        if str(entry.get("type", "timing")) in {"insert", "split", "delete", "batch_timing"}:
+        if str(entry.get("type", "timing")) in {"insert", "split", "merge", "delete", "batch_timing"}:
             self._apply_timeline_structure_history_entry(entry, use_after=False)
             self._push_timeline_redo_entry(entry)
             return True
@@ -12991,7 +13328,7 @@ class VideoTranslatorGUI(QMainWindow):
             self._apply_overlay_split_history(entry, use_after=True)
             self._push_timeline_undo_repush(entry)
             return True
-        if str(entry.get("type", "timing")) in {"insert", "split", "delete", "batch_timing"}:
+        if str(entry.get("type", "timing")) in {"insert", "split", "merge", "delete", "batch_timing"}:
             self._apply_timeline_structure_history_entry(entry, use_after=True)
             self._push_timeline_undo_repush(entry)
             return True
@@ -13162,6 +13499,10 @@ class VideoTranslatorGUI(QMainWindow):
                 self.subtitle_prev_cue_btn.setEnabled(False)
             if hasattr(self, "subtitle_next_cue_btn") and self.subtitle_next_cue_btn is not None:
                 self.subtitle_next_cue_btn.setEnabled(False)
+            if hasattr(self, "subtitle_merge_next_btn"):
+                self.subtitle_merge_next_btn.setEnabled(False)
+            if hasattr(self, "timeline_merge_btn"):
+                self.timeline_merge_btn.setEnabled(False)
             return
 
         selected_index = self._get_effective_selected_segment_index(rows)
@@ -13211,6 +13552,12 @@ class VideoTranslatorGUI(QMainWindow):
             if regen_btn is not None:
                 regen_btn.setText(t("Regenerate voice"))
                 regen_btn.setEnabled(bool(getattr(self, "last_voice_vi_path", "") or translation_ready))
+        refresh_merge = getattr(self, "_refresh_merge_button_state", None)
+        if callable(refresh_merge):
+            try:
+                refresh_merge()
+            except Exception:
+                pass
 
     def _translation_phase_complete(self) -> bool:
         """Return whether translated subtitle data is a completed artifact."""
@@ -17543,6 +17890,12 @@ class VideoTranslatorGUI(QMainWindow):
                 has_timeline_segments and (not has_selected_timeline_layer or not selected_layer_locked)
                 and not review_mode
             )
+        refresh_merge = getattr(self, "_refresh_merge_button_state", None)
+        if callable(refresh_merge):
+            try:
+                refresh_merge()
+            except Exception:
+                pass
 
         # Keep the timeline readable and fully seekable during playback, but
         # make every state-changing control unavailable in Review Mode.
