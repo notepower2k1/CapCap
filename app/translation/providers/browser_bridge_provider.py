@@ -1002,6 +1002,12 @@ class BrowserBridgePolisherProvider:
             self._bridge_server = ensure_bridge_server_running()
         return self._bridge_server
 
+    def _browser_worker_count(self) -> int:
+        value = os.getenv("CAPCAP_BROWSER_AI_WORKERS", "1").strip()
+        if value.isdigit():
+            return max(1, min(4, int(value)))
+        return 1
+
     def is_configured(self) -> bool:
         self._get_server()
         return True
@@ -1160,8 +1166,10 @@ class BrowserBridgePolisherProvider:
         json_reply_key="",
         context_updates=None,
         reuse_conversation=False,
+        pooled_worker: bool = False,
     ) -> str:
         server = self._get_server()
+        pooled = (self.parallel_batches and operation == "batch") or bool(pooled_worker)
         reuse_prompt = operation == "batch" or reuse_conversation
         s_clean = (system_msg or "").strip()
         u_clean = (user_msg or "").strip()
@@ -1178,8 +1186,10 @@ class BrowserBridgePolisherProvider:
         # Check if extension is connected; wait up to CONNECT_WAIT_SECONDS
         wait_start = time.monotonic()
         while not server.extension_connected:
-            if self.parallel_batches and self._parallel_stopping:
-                raise TranslationProviderError("Parallel browser translation was stopped.")
+            if (self.parallel_batches or pooled_worker) and self._parallel_stopping:
+                if is_canceled and is_canceled():
+                    raise InterruptedError("Translation canceled by user.")
+                raise TranslationProviderError("Parallel browser task was stopped.")
             if is_canceled and is_canceled():
                 raise InterruptedError("Translation canceled by user.")
             if time.monotonic() - wait_start >= self.CONNECT_WAIT_SECONDS:
@@ -1199,9 +1209,10 @@ class BrowserBridgePolisherProvider:
             time.sleep(0.2)
 
         with self._pending_lock:
-            if self.parallel_batches and operation == "batch" and self._parallel_stopping:
-                raise TranslationProviderError("Parallel browser translation was stopped.")
-            pooled = self.parallel_batches and operation == "batch"
+            if (self.parallel_batches or pooled_worker) and self._parallel_stopping:
+                if is_canceled and is_canceled():
+                    raise InterruptedError("Translation canceled by user.")
+                raise TranslationProviderError("Parallel browser task was stopped.")
             isolated = pooled or operation == "summary"
             session_id = self._session_id
             if pooled:
@@ -1297,27 +1308,59 @@ class BrowserBridgePolisherProvider:
 
     def run_video_analysis(self, generate, source, *, progress, is_canceled, json_reply_key, reuse_conversation=False):
         server = self._get_server()
+        worker_count = self._browser_worker_count()
+        use_pool = worker_count > 1
+        with self._pending_lock:
+            self._parallel_stopping = False
         requests_sent = 0
+        thread_requests = {}
 
         def request(*, system_msg, user_msg, timeout, **_):
             nonlocal requests_sent
+            with self._pending_lock:
+                if use_pool:
+                    tid = threading.get_ident()
+                    sent = thread_requests.get(tid, 0)
+                    fresh_chat = (not reuse_conversation) or (sent == 0)
+                else:
+                    tid = None
+                    fresh_chat = (not reuse_conversation) or (requests_sent == 0)
             text = self._execute_prompt_on_browser(
                 system_msg=system_msg, user_msg=user_msg, operation="summary",
                 timeout=max(timeout, self.MIN_GENERATE_TIMEOUT_SECONDS),
-                is_canceled=is_canceled, fresh_chat=not reuse_conversation or requests_sent == 0,
+                is_canceled=is_canceled, fresh_chat=fresh_chat,
                 json_reply_key=json_reply_key, reuse_conversation=reuse_conversation,
+                pooled_worker=use_pool,
             )
-            requests_sent += 1
+            with self._pending_lock:
+                if use_pool:
+                    thread_requests[tid] = thread_requests.get(tid, 0) + 1
+                else:
+                    requests_sent += 1
             return text
+
+        request.max_workers = worker_count
+        request.cancel_pending = self.cancel_pending
 
         try:
             return generate(source, request, progress=progress, is_canceled=is_canceled)
         finally:
-            server.enqueue_fire_and_forget_task({
-                "type": "cleanup_session", "platform": self.platform,
-                "session_id": self._session_id, "close_owned": True,
-                "account_index": self.account_index, "model": self.browser_model,
-            })
+            self.cancel_pending()
+            with self._pending_lock:
+                worker_sessions = list(self._worker_sessions.values())
+                self._worker_sessions.clear()
+            for session_id in worker_sessions:
+                server.enqueue_fire_and_forget_task({
+                    "type": "cleanup_session", "platform": self.platform,
+                    "session_id": session_id, "close_owned": True,
+                    "account_index": self.account_index, "model": self.browser_model,
+                })
+            if not use_pool or self._session_id in worker_sessions:
+                server.enqueue_fire_and_forget_task({
+                    "type": "cleanup_session", "platform": self.platform,
+                    "session_id": self._session_id, "close_owned": True,
+                    "account_index": self.account_index, "model": self.browser_model,
+                })
 
     def generate_text(
         self,

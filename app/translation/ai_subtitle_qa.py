@@ -2,6 +2,7 @@
 import json
 
 from .errors import TranslationValidationError
+from .parallel_runner import run_indexed_batches
 from .video_summary import _read_json_reply
 
 QA_ISSUE_TYPES: tuple[tuple[str, str], ...] = (
@@ -128,9 +129,9 @@ def run_ai_subtitle_qa(source, generate_text, *, progress, is_canceled, batch_ca
     system_msg = build_qa_system_prompt(source)
     findings, processed = {}, []
     progress("ai_qa", 0, len(cues))
-    for start, stop, batch in _batches(cues):
-        if is_canceled():
-            raise InterruptedError()
+
+    def _run_one_batch(_idx, item, stop_check):
+        start, stop, batch = item
         context_before = [
             {key: cue[key] for key in ("id", "speaker", "original", "translated") if cue.get(key)}
             for cue in cues[max(0, start - 2):start]
@@ -150,11 +151,11 @@ def run_ai_subtitle_qa(source, generate_text, *, progress, is_canceled, batch_ca
         message = json.dumps(payload, ensure_ascii=False)
         rows = None
         for attempt in range(2):
-            if is_canceled():
+            if stop_check():
                 raise InterruptedError()
             reply = generate_text(system_msg=system_msg, user_msg=message,
                                   max_tokens=4000, timeout=120, max_retries=1)
-            if is_canceled():
+            if stop_check():
                 raise InterruptedError()
             try:
                 rows = _parse_qa_reply(reply, batch, allowed)
@@ -165,6 +166,10 @@ def run_ai_subtitle_qa(source, generate_text, *, progress, is_canceled, batch_ca
                 if attempt:
                     raise
                 message += "\nReturn only the JSON object with a findings list; use [] when the batch is clean."
+        return batch, rows
+
+    def _merge_batch(_idx, batch_res):
+        batch, rows = batch_res
         for row in rows:
             previous = findings.get(row["id"])
             if previous is None or (previous["severity"] != "high" and row["severity"] == "high"):
@@ -173,4 +178,19 @@ def run_ai_subtitle_qa(source, generate_text, *, progress, is_canceled, batch_ca
         progress("ai_qa", len(processed), len(cues))
         if batch_callback:
             batch_callback(sorted(findings.values(), key=lambda finding: finding["index"]), list(processed))
+
+    raw_workers = getattr(generate_text, "max_workers", 1)
+    try:
+        max_workers = max(1, int(raw_workers or 1))
+    except (TypeError, ValueError):
+        max_workers = 1
+    on_error = getattr(generate_text, "cancel_pending", None)
+    run_indexed_batches(
+        list(_batches(cues)),
+        _run_one_batch,
+        max_workers=max_workers,
+        is_canceled=is_canceled,
+        on_item_done=_merge_batch,
+        on_error=on_error,
+    )
     return sorted(findings.values(), key=lambda finding: finding["index"])

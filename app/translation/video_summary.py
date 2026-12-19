@@ -6,6 +6,7 @@ import math
 import re
 
 from .errors import TranslationValidationError
+from .parallel_runner import run_indexed_batches
 
 
 _TRANSCRIPT_LIMIT = 12000
@@ -134,10 +135,10 @@ def _parse_reply(reply, allowed_ids):
 
 
 def generate_video_summary(rows, generate_text, *, progress, is_canceled):
-    def request(instruction, data, allowed_ids):
+    def request(instruction, data, allowed_ids, stop_check):
         user_msg = instruction + "\n" + _json(data)
         for attempt in range(2):
-            if is_canceled():
+            if stop_check():
                 raise InterruptedError()
             reply = generate_text(
                 system_msg=_SYSTEM, user_msg=user_msg, max_tokens=2600, timeout=60, max_retries=1,
@@ -159,29 +160,65 @@ def generate_video_summary(rows, generate_text, *, progress, is_canceled):
         total += full_groups + (leftover > 1)
         remaining = full_groups + bool(leftover)
 
+    raw_workers = getattr(generate_text, "max_workers", 1)
+    try:
+        max_workers = max(1, int(raw_workers or 1))
+    except (TypeError, ValueError):
+        max_workers = 1
+    on_error = getattr(generate_text, "cancel_pending", None)
+
     completed = 0
     progress("transcript", completed, total)
-    partials = []
-    for chunk in chunks:
-        partials.append(request("Tóm tắt phần lời thoại sau.", chunk, {row["id"] for row in chunk}))
+
+    def _summarize_chunk(_idx, chunk, stop_check):
+        return request("Tóm tắt phần lời thoại sau.", chunk, {row["id"] for row in chunk}, stop_check)
+
+    def _on_chunk_done(_idx, _partial):
+        nonlocal completed
         completed += 1
         progress("transcript", completed, total)
+
+    partials = run_indexed_batches(
+        chunks,
+        _summarize_chunk,
+        max_workers=max_workers,
+        is_canceled=is_canceled,
+        on_item_done=_on_chunk_done,
+        on_error=on_error,
+    )
 
     if len(partials) > 1:
         progress("merge", completed, total)
     while len(partials) > 1:
         groups = [partials[i:i + _MERGE_FAN_IN] for i in range(0, len(partials), _MERGE_FAN_IN)]
+        multi_groups = [group for group in groups if len(group) > 1]
+
+        def _merge_group(_idx, group, stop_check):
+            allowed_ids = {cue for part in group for item in part["points"] + part["people"]
+                           for cue in item["cues"]}
+            return request("Tổng hợp tất cả phần sau theo trình tự, giữ ID làm căn cứ.",
+                           group, allowed_ids, stop_check)
+
+        def _on_merge_done(_idx, _merged):
+            nonlocal completed
+            completed += 1
+            progress("merge", completed, total)
+
+        merged_multi = run_indexed_batches(
+            multi_groups,
+            _merge_group,
+            max_workers=max_workers,
+            is_canceled=is_canceled,
+            on_item_done=_on_merge_done,
+            on_error=on_error,
+        )
+        merged_iter = iter(merged_multi)
         merged = []
         for group in groups:
             if len(group) == 1:
                 merged.extend(group)
-                continue
-            allowed_ids = {cue for part in group for item in part["points"] + part["people"]
-                           for cue in item["cues"]}
-            merged.append(request("Tổng hợp tất cả phần sau theo trình tự, giữ ID làm căn cứ.",
-                                  group, allowed_ids))
-            completed += 1
-            progress("merge", completed, total)
+            else:
+                merged.append(next(merged_iter))
         partials = merged
 
     by_id = {row["id"]: row for row in rows}
