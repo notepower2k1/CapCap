@@ -37,6 +37,15 @@ class SequenceEditorTests(unittest.TestCase):
         self.assertIsNone(controller.player.job)
         self.assertFalse(controller.status.text(), controller.status.text())
 
+    def wait_durations(self, controller=None):
+        controller = controller or self.controller
+        deadline = time.monotonic() + 15
+        while (controller._duration_jobs or controller._duration_pending) and time.monotonic() < deadline:
+            self.host.app.processEvents()
+            time.sleep(.01)
+        self.host.app.processEvents()
+        self.assertFalse(controller._duration_jobs, "duration probes did not finish")
+
     def test_sources_order_transitions_enabled_and_reopened(self):
         c = self.controller
         self.assertFalse(c.enabled())
@@ -341,6 +350,252 @@ class SequenceEditorTests(unittest.TestCase):
         self.assertIsNone(gui.export_thread)
         self.assertEqual(gui.current_project_state.steps["export"], "done")
         self.assertIsNone(gui.export_progress_dialog)
+
+    def test_external_trailer_choose_validate_preview_boundary_and_roundtrip(self):
+        from copy import deepcopy
+        from i18n import t
+        from video_processor import get_video_duration
+        c = self.controller
+        external = self.host.source("external-trailer.mp4")
+        c.checks["trailer"].click()
+        self.gui._audio_total_duration_ms = lambda: 1000
+        c.trailer.start.setValue(.1)
+        c.trailer.end.setValue(.4)
+        c.trailer._save(False)
+        scenes = deepcopy(c.cfg["trailer"]["scenes"])
+        c.trailer.source_combo.setCurrentIndex(c.trailer.source_combo.findData("external"))
+        self.assertEqual(c.cfg["trailer"]["source"], "external")
+        self.assertEqual(c.cfg["trailer"]["scenes"], scenes)
+        self.assertTrue(c.trailer.main_panel.isHidden())
+        self.assertFalse(c.trailer.external_source.isHidden())
+        c._set_path("trailer", str(self.host.root / "missing.mp4"))
+        self.assertFalse(c.validate())
+        self.assertIn(t("Missing file"), c.status.text())
+        with patch("ui.controllers.video_sequence_controller.QFileDialog.getOpenFileName",
+                   return_value=(str(external), "Video")) as dialog:
+            c.trailer.external_source.pick.click()
+        dialog.assert_called_once()
+        self.assertNotIn("*.png", dialog.call_args.args[3])
+        self.assertEqual(c.cfg["trailer"]["path"], str(external))
+        self.assertEqual(c.cfg["trailer"]["source"], "external")
+        self.assertEqual(c.cfg["trailer"]["scenes"], scenes)
+        c.trailer.external_source.fields["start"].setValue(.2)
+        c.trailer.external_source.fields["end"].setValue(.8)
+        c.trailer.external_source.fields["volume"].setValue(50)
+        c.trailer.external_source.scale.setCurrentIndex(1)
+        self.assertEqual((c.cfg["trailer"]["start"], c.cfg["trailer"]["end"],
+                          c.cfg["trailer"]["volume"], c.cfg["trailer"]["scale"]),
+                         (.2, .8, .5, "fill"))
+        self.assertEqual(c.cfg["trailer"]["scenes"], scenes)
+        self.gui.current_segments = []
+        c.cfg["trailer"].update(scenes=[], audio="dub", subtitles=True)
+        c._save()
+        self.assertTrue(c.validate())
+        c.cfg["trailer"].update(scenes=scenes, audio="dub", subtitles=True)
+        c._save()
+        self.assertTrue(c.validate())
+        with patch.object(c.player, "show") as show:
+            c.trailer.external_source.play.click()
+            self.wait_job()
+            self.assertTrue(show.called)
+            output = Path(show.call_args.args[0])
+            self.assertAlmostEqual(get_video_duration(str(output)), .6, delta=.15)
+
+        with patch.object(c.player, "show") as show:
+            c.preview_added_clips()
+            self.wait_job()
+            self.assertTrue(show.called)
+            output = Path(show.call_args.args[0])
+            self.assertAlmostEqual(get_video_duration(str(output)), .6, delta=.15)
+        c.select("trailer", True)
+        with patch.object(c.player, "show") as show:
+            c.preview_boundary()
+            self.wait_job()
+            self.assertTrue(show.called)
+            output = Path(show.call_args.args[0])
+            self.assertAlmostEqual(get_video_duration(str(output)), 1.6, delta=.2)
+
+        reopened = self.host.editor(self.source).sequence_controller
+        reopened.select("trailer")
+        trailer = reopened.cfg["trailer"]
+        self.assertEqual((trailer["source"], trailer["path"], trailer["start"], trailer["end"],
+                          trailer["volume"], trailer["scale"]),
+                         ("external", str(external), .2, .8, .5, "fill"))
+        self.assertEqual(trailer["scenes"], scenes)
+        self.assertEqual((trailer["audio"], trailer["subtitles"]), ("dub", True))
+        self.assertEqual(reopened.trailer.source_combo.currentData(), "external")
+        self.assertTrue(reopened.trailer.main_panel.isHidden())
+        self.assertEqual(reopened.trailer.external_source.filename.text(), external.name)
+        self.assertEqual(reopened.trailer.external_source.fields["volume"].value(), 50)
+        self.assertEqual(reopened.trailer.external_source.scale.currentIndex(), 1)
+        self.assertEqual([p["role"] for p in reopened.parts()], ["trailer", "main"])
+        self.assertTrue(reopened.validate())
+
+    def test_duration_labels_total_match_ffmpeg_and_update_sources(self):
+        import os
+        from i18n import t
+        from video_processor import get_video_duration
+        c = self.controller
+        c.select("cover")
+        c.source.capture_button.click()
+        self.wait_job()
+        c.source.fields["duration"].setValue(.4)
+        for role in ("intro", "outro"):
+            c._set_path(role, str(self.source))
+        c.select("intro")
+        c.source.fields["start"].setValue(.2)
+        c.source.fields["end"].setValue(.6)
+        c.select("outro")
+        c.source.fields["start"].setValue(0)
+        c.source.fields["end"].setValue(.2)
+        external = self.host.source("ext-trailer.mp4")
+        c.select("trailer")
+        c.trailer.source_combo.setCurrentIndex(c.trailer.source_combo.findData("external"))
+        c._set_path("trailer", str(external))
+        c.trailer.external_source.fields["start"].setValue(.1)
+        c.trailer.external_source.fields["end"].setValue(.5)
+        self.wait_durations()
+        self.assertEqual([c.duration_labels[role].text() for role in ("cover", "trailer", "intro", "outro")],
+                         ["0.40s", "0.40s", "0.40s", "0.20s"])
+        total_prefix = t("Total added duration") + ": "
+        self.assertEqual(c.total_duration_label.text(), total_prefix + "0.00s")
+        c.cfg["cover"].update(enabled=True, transition=dict(effect="fade", duration=.2))
+        c.cfg["trailer"].update(enabled=True, transition=dict(effect="dissolve", duration=.1))
+        c.cfg["intro"].update(enabled=True, transition=dict(effect="fade", duration=.2))
+        c.cfg["outro"]["enabled"] = True
+        c.cfg["main"] = dict(transition=dict(effect="fade", duration=.4))
+        c._save()
+        self.wait_durations()
+        self.assertEqual(c.total_duration_label.text(), total_prefix + "1.12s")
+        c.checks["cover"].click()
+        self.wait_durations()
+        self.assertEqual(c.duration_labels["cover"].text(), "0.40s")
+        self.assertEqual(c.total_duration_label.text(), total_prefix + "0.92s")
+        with patch.object(c.player, "show") as show:
+            c.preview_added_clips()
+            self.wait_job()
+            output = Path(show.call_args.args[0])
+            label_total = float(c.total_duration_label.text().rsplit(":", 1)[1].strip().rstrip("s"))
+            self.assertAlmostEqual(get_video_duration(str(output)), label_total, delta=.07)
+        generation = c._duration_generation
+        c._sync()
+        self.assertEqual(c._duration_generation, generation)
+        before = [c.duration_labels[role].text() for role in ("cover", "trailer", "intro", "outro")]
+        c._duration_probed(generation - 1, {})
+        self.assertEqual(before, [c.duration_labels[role].text() for role in ("cover", "trailer", "intro", "outro")])
+        stat = os.stat(self.source)
+        os.utime(self.source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        c._sync()
+        self.assertGreater(c._duration_generation, generation)
+        self.wait_durations()
+        self.assertEqual(c.duration_labels["intro"].text(), "0.40s")
+        c.cfg["intro"]["path"] = str(self.host.root / "missing.mp4")
+        c.cfg["intro"]["enabled"] = True
+        c._save()
+        self.wait_durations()
+        self.assertEqual(c.duration_labels["intro"].text(), "-")
+        self.assertEqual(c.total_duration_label.text(), total_prefix + "-")
+        c.cfg["cover"]["duration"] = 0
+        c._save()
+        self.wait_durations()
+        self.assertEqual(c.duration_labels["cover"].text(), "-")
+        c.cfg["intro"]["path"] = str(self.source)
+        c.cfg["cover"].update(duration=.4, enabled=True)
+        c._save()
+        self.wait_durations()
+        self.assertEqual(c.total_duration_label.text(), total_prefix + "1.12s")
+        preset = c.capture_preset()
+        preset["cover"] = dict(preset.get("cover", {}), enabled=True, duration=.6)
+        c.apply_preset(preset)
+        self.wait_durations()
+        self.assertEqual(c.duration_labels["cover"].text(), "0.60s")
+        self.assertEqual(c.total_duration_label.text(), total_prefix + "1.32s")
+        c.move_opening("intro", -1)
+        self.wait_durations()
+        self.assertEqual(c.total_duration_label.text(), total_prefix + "1.24s")
+        reopened = self.host.editor(self.source).sequence_controller
+        self.wait_durations(reopened)
+        self.assertEqual([reopened.duration_labels[role].text() for role in ("cover", "trailer", "intro", "outro")],
+                         ["0.60s", "0.40s", "0.40s", "0.20s"])
+        self.assertEqual(reopened.total_duration_label.text(), total_prefix + "1.24s")
+        other = self.host.editor(self.host.source("other.mp4")).sequence_controller
+        self.wait_durations(other)
+        self.assertEqual([other.duration_labels[role].text() for role in ("cover", "trailer", "intro", "outro")],
+                         ["-", "-", "-", "-"])
+        self.assertEqual(other.total_duration_label.text(), total_prefix + "0.00s")
+
+    def test_duration_total_follows_fit_voice_and_inner_trailer_transitions(self):
+        from i18n import t
+        c = self.controller
+        self.gui._audio_total_duration_ms = lambda: 1000
+        c.cfg["trailer"] = dict(
+            enabled=True, source="main", audio="original", subtitles=True, transition={},
+            scenes=[dict(start=0, end=.5, transition=dict(effect="fade", duration=.25)),
+                    dict(start=.5, end=1)],
+        )
+        c._save()
+        self.wait_durations()
+        prefix = t("Total added duration") + ": "
+        self.assertEqual(c.duration_labels["trailer"].text(), "0.72s")
+        self.assertEqual(c.total_duration_label.text(), prefix + "0.72s")
+        self.gui.video_time_warps = [dict(type="slow", media_start=0, media_end=.5, duration=.5)]
+        c._save()
+        self.wait_durations()
+        self.assertEqual(c.duration_labels["trailer"].text(), "1.24s")
+        self.assertEqual(c.total_duration_label.text(), prefix + "1.24s")
+
+    def test_duration_rows_fit_compact_sidebar_in_english_and_vietnamese(self):
+        from i18n import current_language, set_language
+        original = current_language()
+        self.addCleanup(lambda: set_language(original))
+        for language in ("en", "vi"):
+            with self.subTest(language=language):
+                set_language(language)
+                gui = self.gui if language == "en" else self.host.editor(
+                    self.host.source("fit-vi.mp4"), cls=harness.main_window.VideoTranslatorGUI)
+                c = gui.sequence_controller
+                gui.resize(1280, 800)
+                gui.show()
+                gui.left_panel_scroll_area.setFixedWidth(320)
+                gui.workflow_tab_buttons["sequence"].click()
+                for _ in range(3):
+                    self.host.app.processEvents()
+                    time.sleep(.01)
+                content = gui.workflow_page_containers["sequence"]
+                self.assertLessEqual(content.geometry().width(), gui.left_panel_scroll_area.viewport().width())
+                self.assertLessEqual(c.rows_host.geometry().bottom(), c.total_duration_label.geometry().top())
+                self.assertLessEqual(c.total_duration_label.geometry().bottom(), c.preview_added.geometry().top())
+                last_bottom = -1
+                for role, row in c.rows.items():
+                    self.assertGreater(row.geometry().top(), last_bottom)
+                    last_bottom = row.geometry().bottom()
+                    self.assertGreaterEqual(row.height(), 48)
+                    self.assertLessEqual(row.geometry().bottom(), c.rows_host.height())
+                    controls = [c.checks[role], c.duration_labels[role], c.buttons[role]]
+                    if role in c.up_buttons:
+                        controls += [c.up_buttons[role], c.down_buttons[role]]
+                    for control in controls:
+                        self.assertFalse(control.isHidden())
+                        self.assertNotIn("9px", control.styleSheet())
+                        pixel_size = control.font().pixelSize()
+                        if pixel_size > 0:
+                            self.assertGreaterEqual(pixel_size, 11)
+                        left = control.mapTo(row, control.rect().topLeft()).x()
+                        right = control.mapTo(row, control.rect().bottomRight()).x()
+                        self.assertGreaterEqual(left, 0)
+                        self.assertLessEqual(right, row.width())
+                        self.assertLessEqual(control.geometry().bottom(), row.height())
+                    self.assertLessEqual(c.duration_labels[role].geometry().top(),
+                                         c.buttons[role].geometry().top())
+                    edit = c.buttons[role]
+                    self.assertGreaterEqual(edit.width(), 84)
+                    self.assertGreaterEqual(edit.height(), 32)
+                    if role in c.up_buttons:
+                        up, down = c.up_buttons[role], c.down_buttons[role]
+                        self.assertEqual((up.width(), up.height()), (40, 32))
+                        self.assertEqual((down.width(), down.height()), (40, 32))
+                        self.assertGreaterEqual(down.geometry().left() - up.geometry().right(), 4)
+                        self.assertGreaterEqual(edit.geometry().left() - down.geometry().right(), 4)
 
     def test_three_scene_trailer_and_project_isolation(self):
         c = self.controller

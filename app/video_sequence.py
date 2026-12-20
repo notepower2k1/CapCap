@@ -16,6 +16,20 @@ def transition(value):
     return dict(effect=effect, duration=duration, crossfade=bool(value.get("crossfade", True)))
 
 
+def normalize_part(name, item):
+    """Return one renderable part, normalizing an external trailer to a plain video clip."""
+    item = item or {}
+    part = dict(item, role=name)
+    if name == "trailer" and item.get("source") == "external":
+        part = dict(role="trailer", source="external", path=item.get("path", ""), kind="video",
+                    start=item.get("start", 0), end=item.get("end", 0),
+                    volume=item.get("volume", 1), scale=item.get("scale", "fit"))
+        for key in ("transition", "enabled"):
+            if key in item:
+                part[key] = item[key]
+    return part
+
+
 def active_parts(settings):
     """The main clip is implicit. A transition belongs to the outgoing part."""
     config = settings.get(KEY) or {}
@@ -25,7 +39,7 @@ def active_parts(settings):
     for name in (*opening, "main", "outro"):
         item = config.get(name) or {}
         if name == "main" or item.get("enabled"):
-            parts.append(dict(item, role=name))
+            parts.append(normalize_part(name, item))
     return parts
 
 

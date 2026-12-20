@@ -121,6 +121,47 @@ class Editor(unittest.TestCase):
         self.assertEqual(suggest.call_args.args[0][1], "")
         self.editor.cancel()
 
+    def test_external_source_switches_preserve_scenes_and_edit_video_fields(self):
+        from i18n import current_language
+        e = self.editor
+        self.assertEqual(e.source_combo.currentData(), "main")
+        self.assertEqual([e.source_combo.itemData(i) for i in range(e.source_combo.count())],
+                         ["main", "external"])
+        self.assertEqual(e.source_label.text(), "Nguồn trailer" if current_language() == "vi" else "Trailer source")
+        self.assertEqual(e.source_combo.itemText(1), "Video bên ngoài" if current_language() == "vi" else "External video")
+        self.assertFalse(e.main_panel.isHidden())
+        self.assertTrue(e.external_source.isHidden())
+        e.source_combo.setCurrentIndex(e.source_combo.findData("external"))
+        self.assertTrue(e.main_panel.isHidden())
+        self.assertFalse(e.external_source.isHidden())
+        published = self.changes[-1]
+        self.assertEqual(published["source"], "external")
+        self.assertEqual(published["scenes"], self.initial["scenes"])
+        self.assertEqual(published["transition"], self.initial["transition"])
+        e.external_source.fields["start"].setValue(.2)
+        e.external_source.fields["end"].setValue(.7)
+        e.external_source.fields["volume"].setValue(50)
+        e.external_source.scale.setCurrentIndex(1)
+        last = self.changes[-1]
+        self.assertEqual((last["source"], last["start"], last["end"], last["volume"], last["scale"]),
+                         ("external", .2, .7, .5, "fill"))
+        self.assertEqual(last["scenes"], self.initial["scenes"])
+        e.source_combo.setCurrentIndex(e.source_combo.findData("main"))
+        self.assertFalse(e.main_panel.isHidden())
+        self.assertTrue(e.external_source.isHidden())
+        self.assertEqual(e.preview_value()["scenes"], self.initial["scenes"])
+        self.assertEqual(e.preview_value()["start"], .2)
+        self.assertEqual((e.preview_value()["volume"], e.preview_value()["scale"]), (.5, "fill"))
+        e.source_combo.setCurrentIndex(e.source_combo.findData("external"))
+        self.assertEqual(e.external_source.fields["start"].value(), .2)
+        self.assertEqual(e.external_source.fields["volume"].value(), 50)
+        self.assertEqual(e.external_source.scale.currentIndex(), 1)
+        e.source_combo.setCurrentIndex(e.source_combo.findData("main"))
+        chosen = []
+        e.choose_external.connect(lambda: chosen.append(True))
+        e.external_source.pick.click()
+        self.assertEqual(chosen, [True])
+
     def test_manual(self):
         e = self.editor
         for start in (3, 8):
@@ -146,6 +187,40 @@ class Editor(unittest.TestCase):
         self.assertTrue(snapshot["subtitles"])
         self.assertEqual(snapshot["audio"], "dub")
         self.assertEqual(len(self.initial["scenes"]), 1)
+
+    @patch("ui.widgets.sequence_trailer.QThreadPool")
+    @patch.object(QMessageBox, "question", return_value=QMessageBox.Yes)
+    def test_source_selector_locked_during_ai_job_and_unreviewed_draft(self, question, pool):
+        e = self.editor
+        self.assertTrue(e.source_combo.isEnabled())
+        e._suggest()
+        job = e._job
+        self.assertFalse(e.source_combo.isEnabled())
+        e.source_combo.setCurrentIndex(e.source_combo.findData("external"))
+        self.assertEqual(e.source_combo.currentData(), "main")
+        self.assertEqual(e.preview_value()["source"], "main")
+        e.cancel()
+        self.assertTrue(e.source_combo.isEnabled())
+        e._suggest()
+        e._completed(e._job, None, "offline")
+        self.assertTrue(e.source_combo.isEnabled())
+        self.assertEqual(e.preview_value()["source"], "main")
+        e._suggest()
+        e._completed(e._job, [dict(start=1, end=2)], "")
+        self.assertFalse(e.source_combo.isEnabled())
+        e.source_combo.setCurrentIndex(e.source_combo.findData("external"))
+        self.assertEqual(e.source_combo.currentData(), "main")
+        self.assertEqual(e.preview_value()["source"], "main")
+        self.assertEqual(e.preview_value()["scenes"], [dict(start=1, end=2)])
+        e.reject.click()
+        self.assertTrue(e.source_combo.isEnabled())
+        e._suggest()
+        e._completed(e._job, [dict(start=3, end=4)], "")
+        self.assertFalse(e.source_combo.isEnabled())
+        e.accept.click()
+        self.assertTrue(e.source_combo.isEnabled())
+        self.assertEqual(e.preview_value()["source"], "main")
+        self.assertIsNotNone(job)
 
     @patch("ui.widgets.sequence_trailer.QThreadPool")
     @patch.object(QMessageBox, "question", return_value=QMessageBox.Yes)

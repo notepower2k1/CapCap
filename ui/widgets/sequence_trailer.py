@@ -14,6 +14,7 @@ from i18n import current_language
 from translation import TranslationOrchestrator
 from translation.video_summary import transcript_snapshot
 from translation.video_trailer import generate_video_trailer
+from ui.widgets.sequence_controls import SourceEditor
 from ui.widgets.sequence_transition import TransitionEditor
 
 
@@ -117,6 +118,8 @@ class _Suggest(QRunnable):
 class TrailerEditor(QWidget):
     changed = Signal(dict)
     preview = Signal(int, int)
+    choose_external = Signal()
+    preview_external = Signal()
 
     def __init__(self, gui, parent=None):
         super().__init__(parent)
@@ -126,11 +129,31 @@ class TrailerEditor(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
+        source_row = QHBoxLayout()
+        self.source_label = QLabel(_label("Trailer source", "Nguồn trailer"))
+        source_row.addWidget(self.source_label)
+        self.source_combo = QComboBox()
+        self.source_combo.addItem(_label("Main video", "Video chính"), "main")
+        self.source_combo.addItem(_label("External video", "Video bên ngoài"), "external")
+        source_row.addWidget(self.source_combo, 1)
+        layout.addLayout(source_row)
+        self.external_source = SourceEditor()
+        self.external_source.edited.connect(self._edit_external)
+        self.external_source.choose.connect(self.choose_external.emit)
+        self.external_source.preview.connect(self.preview_external.emit)
+        self.external_source.hide()
+        layout.addWidget(self.external_source)
+        self.main_panel = QWidget()
+        self.main_body = QVBoxLayout(self.main_panel)
+        self.main_body.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.main_panel)
+        self.source_combo.currentIndexChanged.connect(self._source_changed)
+
         def row(*widgets):
             line = QHBoxLayout()
             for widget in widgets:
                 line.addWidget(widget)
-            layout.addLayout(line)
+            self.main_body.addLayout(line)
 
         def button(en, vi, callback):
             control = QPushButton(_label(en, vi))
@@ -155,14 +178,14 @@ class TrailerEditor(QWidget):
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
-        layout.addWidget(self.status)
+        self.main_body.addWidget(self.status)
         self.accept = button("Replace trailer", "Thay trailer", self._accept)
         self.reject = button("Discard", "Bỏ nháp", self._discard)
         row(self.accept, self.reject)
         self.list = QListWidget()
         self.list.setFixedHeight(105)
         self.list.currentRowChanged.connect(self._select)
-        layout.addWidget(self.list)
+        self.main_body.addWidget(self.list)
         self.up = button("↑", "↑", lambda: self._move(-1))
         self.down = button("↓", "↓", lambda: self._move(1))
         self.remove = button("Remove", "Xóa", self._remove)
@@ -178,14 +201,14 @@ class TrailerEditor(QWidget):
         self.update_scene = button("Update scene", "Sửa cảnh", lambda: self._save(True))
         row(button("Add scene", "Thêm cảnh", lambda: self._save(False)), self.update_scene)
         self.whole = button("Preview trailer", "Xem trailer", lambda: self.preview.emit(-1, -1))
-        layout.addWidget(self.whole)
+        self.main_body.addWidget(self.whole)
         self.join = QLabel(_label("Transition to next scene", "Chuyển sang cảnh tiếp theo"))
-        layout.addWidget(self.join)
+        self.main_body.addWidget(self.join)
         self.transition = TransitionEditor()
         self.transition.changed.connect(self._transition)
         self.transition.apply_all.connect(lambda spec: self._transition(spec, True))
         self.transition.preview.connect(lambda: self.preview.emit(-1, self.list.currentRow()))
-        layout.addWidget(self.transition)
+        self.main_body.addWidget(self.transition)
         self.set_value({})
 
     def _identity(self):
@@ -194,7 +217,7 @@ class TrailerEditor(QWidget):
     def set_value(self, value):
         project = self._identity()
         self.audio.model().item(1).setEnabled(bool(project[1] and trailer_dub_path(self.gui)))
-        data = dict(enabled=False, transition={}, scenes=[], audio="original", subtitles=False)
+        data = dict(enabled=False, transition={}, scenes=[], audio="original", subtitles=False, source="main")
         data.update(deepcopy(value))
         if self._project == project and data == self._value:
             return
@@ -205,6 +228,40 @@ class TrailerEditor(QWidget):
 
     def preview_value(self):
         return deepcopy(self._draft or self._value)
+
+    def _sync_source_visibility(self):
+        data = self._draft or self._value
+        external = data.get("source") == "external"
+        self.main_panel.setVisible(not external)
+        self.external_source.setVisible(external)
+        if external:
+            self.external_source.set_value("trailer", data)
+
+    def _sync_source_enabled(self):
+        self.source_combo.setEnabled(self._job is None and self._draft is None)
+
+    def _source_changed(self):
+        data = self._draft or self._value
+        if self._job is not None or self._draft is not None:
+            self.source_combo.blockSignals(True)
+            self.source_combo.setCurrentIndex(max(0, self.source_combo.findData(data.get("source", "main"))))
+            self.source_combo.blockSignals(False)
+            return
+        source = self.source_combo.currentData() or "main"
+        data["source"] = source
+        if source == "external":
+            data.setdefault("path", "")
+            data.setdefault("kind", "video")
+            data.setdefault("start", 0.0)
+            data.setdefault("end", 0.0)
+            data.setdefault("volume", 1.0)
+            data.setdefault("scale", "fit")
+        self._sync_source_visibility()
+        self._publish()
+
+    def _edit_external(self, data):
+        (self._draft or self._value).update(data)
+        self._publish()
 
     @property
     def _scenes(self):
@@ -220,6 +277,9 @@ class TrailerEditor(QWidget):
 
     def _refresh(self, index):
         data = self._draft or self._value
+        self.source_combo.blockSignals(True)
+        self.source_combo.setCurrentIndex(max(0, self.source_combo.findData(data.get("source", "main"))))
+        self.source_combo.blockSignals(False)
         self.audio.blockSignals(True)
         self.subtitles.blockSignals(True)
         self.audio.setCurrentIndex(self.audio.findData(data["audio"]))
@@ -242,6 +302,8 @@ class TrailerEditor(QWidget):
         prefix = _label("AI draft · ", "Bản nháp AI · ") if self._draft else ""
         length = sum(s["end"] - s["start"] for s in self._scenes)
         self.status.setText(prefix + _label("Before transitions", "Trước chuyển cảnh") + f" · {length:.2f} s")
+        self._sync_source_visibility()
+        self._sync_source_enabled()
 
     def _select(self, i):
         valid = 0 <= i < len(self._scenes)
@@ -312,6 +374,7 @@ class TrailerEditor(QWidget):
         self.stop.show()
         self.suggest.hide()
         self.status.setText(_label("Finding scenes…", "Đang chọn cảnh…"))
+        self._sync_source_enabled()
         QThreadPool.globalInstance().start(self._job)
 
     @Slot(object, object, str)
@@ -331,6 +394,7 @@ class TrailerEditor(QWidget):
         else:
             self._draft = dict(deepcopy(self._value), scenes=scenes)
             self._refresh(0)
+        self._sync_source_enabled()
 
     def cancel(self):
         if self._job is not None:
@@ -339,6 +403,7 @@ class TrailerEditor(QWidget):
             self.suggest.show()
             self.stop.hide()
             self.status.setText(_label("Canceled.", "Đã hủy."))
+            self._sync_source_enabled()
 
     def shutdown(self):
         job, self._job = self._job, None
@@ -350,6 +415,7 @@ class TrailerEditor(QWidget):
                 pass
         self.suggest.show()
         self.stop.hide()
+        self._sync_source_enabled()
 
     def _discard(self):
         self._draft = None

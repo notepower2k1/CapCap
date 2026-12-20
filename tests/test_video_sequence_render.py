@@ -334,6 +334,104 @@ class TestVideoSequenceRender(unittest.TestCase):
         red = (frames[..., 0] > 180) & (frames[..., 1] < 80) & (frames[..., 2] < 80)
         self.assertFalse(red.any())
 
+    def test_external_trailer_renders_as_plain_video_preview_and_boundary(self):
+        from app.video_sequence import KEY, active_parts
+
+        def color_clip(name, color, frequency, seconds):
+            path = self.folder / name
+            subprocess.run([
+                str(FFMPEG), "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", f"color=c={color}:s=320x180:r={FPS}:d={seconds}",
+                "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=44100:d={seconds}",
+                "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k", "-ac", "2", str(path),
+            ], check=True, capture_output=True, timeout=30, **subprocess_text_kwargs())
+            return path
+
+        def frames_of(path):
+            data = subprocess.check_output([str(FFMPEG), "-v", "error", "-i", str(path),
+                                            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            return np.frombuffer(data, dtype=np.uint8).reshape(-1, 180, 320, 3)
+
+        def assert_color(pixel, dominant):
+            others = [pixel[i] for i in range(3) if i != dominant]
+            self.assertGreater(int(pixel[dominant]), max(others) + 50)
+
+        main = color_clip("ext-main-red.mp4", "red", 440, 2)
+        external = color_clip("ext-trailer-green.mp4", "green", 330, 1)
+        parts = active_parts({KEY: {"trailer": {
+            "enabled": True, "source": "external", "path": str(external),
+            "start": .25, "end": .75, "volume": .5, "scale": "fill",
+            "scenes": [{"start": 0, "end": 1}], "audio": "dub", "subtitles": True,
+            "transition": {"effect": "fade", "duration": .25},
+        }}})
+        output = self.folder / "external-trailer.mp4"
+        timing = render_sequence(str(main), str(output), parts)
+        self.assertEqual(timing.overlaps, (6,))
+        self.assertEqual(timing.total_frames, 54)
+        self.assert_render(output, 54 / FPS)
+        frames = frames_of(output)
+        assert_color(frames[2, 10, 10], 1)
+        assert_color(frames[20, 10, 10], 0)
+        white = (frames[..., 0] > 200) & (frames[..., 1] > 200) & (frames[..., 2] > 200)
+        self.assertFalse(white.any())
+        audio = self.samples(output)
+        for center, tone in ((.1, 330), (1.5, 440)):
+            sample = audio[round(center * 48000) - 2400:round(center * 48000) + 2400]
+            self.assertAlmostEqual(int(np.abs(np.fft.rfft(sample)).argmax()) * 10, tone, delta=15)
+
+        boundary = self.folder / "external-boundary.mp4"
+        boundary_timing = render_sequence(str(main), str(boundary), parts, boundary=0)
+        self.assertEqual(boundary_timing.overlaps, (6,))
+        self.assert_render(boundary, boundary_timing.total_frames / FPS)
+        frames = frames_of(boundary)
+        assert_color(frames[0, 10, 10], 1)
+        assert_color(frames[-1, 10, 10], 0)
+
+    def test_main_trailer_ignores_external_volume_and_scale_settings(self):
+        from app.services.video_sequence_render import _compile_parts, _probe
+        from app.video_sequence import KEY, active_parts
+        main_info = _probe(str(self.main))
+        trailer = dict(role="trailer", source="main", path=str(self.outro), start=.5, end=1.5,
+                       volume=0, scale="fill", scenes=[dict(start=.5, end=1.5)], audio="original")
+        clips, _, _, _ = _compile_parts([trailer, dict(role="main")], str(self.main), main_info,
+                                        FPS, None, None, None, None, None, None)
+        self.assertEqual(clips[0].volume, 1)
+        self.assertFalse(clips[0].fill)
+        parts = active_parts({KEY: {"trailer": dict(trailer, enabled=True)}})
+        output = self.folder / "main-trailer-defaults.mp4"
+        timing = render_sequence(str(self.main), str(output), parts)
+        self.assertEqual(timing.total_frames, 3 * FPS)
+        self.assert_render(output, 3.0)
+        audio = self.samples(output)
+        self.assertGreater(abs(audio[20000:30000]).max(), .02)
+
+    def test_full_export_external_trailer_without_scenes_or_dub(self):
+        from app.workflows.export_workflow import ExportWorkflow
+        external = self.make_clip("external-export.mp4", 240, 180, 25, 1.0)
+        workflow = ExportWorkflow(str(self.folder))
+        service = workflow.project_service
+        state = service.ensure_project(str(self.main))
+        state.set_setting("video_sequence", dict(trailer=dict(
+            enabled=True, source="external", path=str(external), start=.2, end=.7,
+            volume=.5, scale="fill", scenes=[], audio="dub", subtitles=True,
+            transition=dict(effect="fade", duration=.25))))
+        path = Path(service.save_project(state))
+        output = self.folder / "external-export.mp4"
+        with patch("app.workflows.export_workflow._release_gpu_models_for_export"), \
+                patch("services.usage_telemetry.record_usage"):
+            result = workflow.run(video_path=str(self.main), output_path=str(output), mode="subtitle",
+                                  project_state_path=str(path), project_temp_dir=str(self.folder))
+        self.assertEqual(result, str(output))
+        self.assert_render(output, 54 / FPS)
+        restored = service.load_project(str(path))
+        self.assertEqual(restored.steps["export"], "done")
+        trailer = restored.settings["video_sequence"]["trailer"]
+        self.assertEqual((trailer["source"], trailer["path"], trailer["start"], trailer["end"]),
+                         ("external", str(external), .2, .7))
+        self.assertEqual((trailer["volume"], trailer["scale"]), (.5, "fill"))
+        self.assertFalse(list(self.folder.glob("capcap-main-*")))
+
     def test_boundary_previews_one_join_within_three_seconds(self):
         parts = [
             dict(role="intro", path=str(self.intro), transition=dict(effect="fade", duration=0.4)),

@@ -50,6 +50,18 @@ def _probe(path):
             any(s["codec_type"] == "audio" for s in info["streams"]))
 
 
+def probe_media(path):
+    return _probe(path)
+
+
+def video_frame_rate(video):
+    fps = Fraction(video["avg_frame_rate"] if video.get("avg_frame_rate") not in (None, "0/0")
+                   else video["r_frame_rate"]).limit_denominator(100000)
+    if fps <= 0:
+        raise ValueError("Invalid main video frame rate")
+    return fps
+
+
 def _clip(part, main_path, main_info, fps, source_info=None):
     main = part["role"] == "main"
     path = str(main_path if main else part.get("path", ""))
@@ -70,37 +82,58 @@ def _clip(part, main_path, main_info, fps, source_info=None):
 
 
 def _compile_parts(parts, main_path, main_info, fps, source_path, dub_path, subtitle_path,
-                   boundary, scene_boundary, video_time_warps):
+                   boundary, scene_boundary, video_time_warps, *, probes=None, check_assets=True):
     clips, specs, ends = [], [], []
     main_index = -1
     if scene_boundary is not None and (boundary is not None or len(parts) != 1
-                                       or parts[0]["role"] != "trailer"):
+                                       or parts[0]["role"] != "trailer"
+                                       or parts[0].get("source") == "external"):
         raise ValueError("Select only the trailer for a scene preview")
     for part in parts:
         if part["role"] == "main":
             main_index = len(clips)
-        if part["role"] != "trailer":
-            clips.append(_clip(part, main_path, main_info, fps))
+        if part["role"] != "trailer" or part.get("source") == "external":
+            source_info = None
+            if probes is not None:
+                path = str(main_path if part["role"] == "main" else part.get("path", ""))
+                if part["role"] == "main":
+                    source_info = main_info
+                elif part.get("kind") == "image":
+                    source_info = (None, 0.0, False)
+                else:
+                    source_info = probes.get(path)
+                    if source_info is None:
+                        raise FileNotFoundError(path)
+            clips.append(_clip(part, main_path, main_info, fps, source_info))
         else:
             scenes = part.get("scenes") or []
             if not scenes:
                 raise ValueError("Select at least one trailer scene")
             dub = part.get("audio") == "dub"
             subs = part.get("subtitles")
-            if dub and not Path(dub_path or "").is_file():
-                raise FileNotFoundError("Missing dubbed audio for trailer")
-            if subs and not Path(subtitle_path or "").is_file():
-                raise FileNotFoundError("Missing subtitles for trailer")
+            if check_assets:
+                if dub and not Path(dub_path or "").is_file():
+                    raise FileNotFoundError("Missing dubbed audio for trailer")
+                if subs and not Path(subtitle_path or "").is_file():
+                    raise FileNotFoundError("Missing subtitles for trailer")
             source = str(source_path or main_path)
-            info = main_info if source == str(main_path) else _probe(source)
+            if probes is not None:
+                if source == str(main_path):
+                    info = main_info
+                else:
+                    info = probes.get(source)
+                    if info is None:
+                        raise FileNotFoundError(source)
+            else:
+                info = main_info if source == str(main_path) else _probe(source)
             warps = tuple(video_time_warps or ()) if dub or subs else ()
             plan = TimeWarpService.compile_plan(warps)
             for i, scene in enumerate(scenes):
                 start, end = float(scene.get("start", -1)), float(scene.get("end", -1))
                 if not 0 <= start < end <= info[1] + 1 / fps:
                     raise ValueError(f"Invalid time range for trailer scene {i + 1}")
-                item = dict(role="scene", path=source, start=start, end=end,
-                            volume=part.get("volume", 1), scale=part.get("scale"))
+                # Main-derived scenes never inherit volume/scale saved for an external trailer.
+                item = dict(role="scene", path=source, start=start, end=end, volume=1, scale="fit")
                 clip = _clip(item, main_path, main_info, fps, info)
                 if plan:
                     start = TimeWarpService.media_to_timeline_time(start, plan)
@@ -118,6 +151,14 @@ def _compile_parts(parts, main_path, main_info, fps, source_path, dub_path, subt
             raise IndexError("Invalid sequence boundary")
         boundary = ends[boundary]
     return clips, specs, main_index, scene_boundary if scene_boundary is not None else boundary
+
+
+def timing_for_parts(parts, main_path, main_info, fps, probes, video_time_warps=None):
+    """Frame timing for already-probed parts without rendering or asset-file checks."""
+    clips, specs, _, _ = _compile_parts(
+        parts, main_path, main_info, fps, None, None, None, None, None, video_time_warps,
+        probes=probes, check_assets=False)
+    return plan_timing([clip.frames for clip in clips], specs, fps)
 
 
 def _preview_pair(clips, specs, timing, boundary, fps):
@@ -206,10 +247,7 @@ def render_sequence(main_path, output_path, parts, *, boundary=None, video_quali
     _check_cancel(is_canceled)
     main_info = _probe(main_path)
     video = main_info[0]
-    fps = Fraction(video["avg_frame_rate"] if video.get("avg_frame_rate") not in (None, "0/0")
-                   else video["r_frame_rate"]).limit_denominator(100000)
-    if fps <= 0:
-        raise ValueError("Invalid main video frame rate")
+    fps = video_frame_rate(video)
     clips, specs, main_index, boundary = _compile_parts(
         parts, main_path, main_info, fps, source_path, dub_path, subtitle_path, boundary, scene_boundary,
         video_time_warps)

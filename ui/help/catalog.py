@@ -1489,8 +1489,9 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                     "Use the shared preview to watch one part with Preview clip, click Preview added clips to play only the enabled extra clips (skipping the main video and cutting straight between the opening and outro), or use the ◇ diamonds to preview the actual joins with the main video separately. Click Export to render the main video with all enabled extra clips and transitions.",
                 ),
                 notes=(
-                    "Trailer scenes can be marked manually on the timeline, trimmed, reordered, or removed, with original/dub audio and trailer subtitles toggled. AI scene suggestions run only on request, stay in a draft, and must be reviewed and accepted or discarded before replacing an existing trailer.",
+                    "In the Trailer Inspector, the Trailer source dropdown selects Main video for manually marked or AI-suggested scenes, or External video for a ready-made trailer file that can be trimmed, volume-adjusted, set to Fit/Fill, and previewed. For Main video, scenes can be marked manually on the timeline, trimmed, reordered, or removed, with original/dub audio and trailer subtitles toggled. AI scene suggestions run only on request, stay in a draft, and must be reviewed and accepted or discarded before replacing an existing trailer.",
                     "The timeline stays on the original video time; assembled timing applies to sequence previews and export. Export still includes the main video; with every part off, export follows the existing main-video flow.",
+                    "Each extra row shows its duration. Total added duration counts only enabled extra clips, matching Preview added clips: overlaps are subtracted and main joins are excluded.",
                 ),
             ),
             vi=LocalizedCopy(
@@ -1511,8 +1512,9 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                     "Dùng vùng xem trước chung để xem riêng từng phần bằng Xem trước đoạn, bấm Xem trước phần ghép để chỉ phát các phần thêm đang bật (bỏ qua video chính và cắt thẳng giữa phần mở đầu và outro), hoặc dùng ký hiệu ◇ để xem trước riêng các điểm nối thực với video chính. Bấm Xuất để render video chính cùng mọi phần thêm và chuyển cảnh đang bật.",
                 ),
                 notes=(
-                    "Có thể đánh dấu cảnh trailer thủ công trên timeline, cắt, sắp xếp lại hoặc xóa, chọn tiếng gốc/lồng tiếng và bật/tắt phụ đề trailer. AI chỉ gợi ý cảnh khi được yêu cầu; kết quả ở dạng bản nháp và phải được duyệt, chấp nhận hoặc bỏ trước khi thay trailer hiện có.",
+                    "Trong Inspector của Trailer, danh sách Nguồn trailer chọn Video chính để dùng cảnh đánh dấu thủ công hoặc AI gợi ý, hoặc Video bên ngoài cho tệp trailer có sẵn; tệp này có thể cắt, chỉnh âm lượng, chọn Fit/Fill và xem trước. Với Video chính, có thể đánh dấu cảnh thủ công trên timeline, cắt, sắp xếp lại hoặc xóa, chọn tiếng gốc/lồng tiếng và bật/tắt phụ đề trailer. AI chỉ gợi ý cảnh khi được yêu cầu; kết quả ở dạng bản nháp và phải được duyệt, chấp nhận hoặc bỏ trước khi thay trailer hiện có.",
                     "Timeline chính vẫn theo thời gian video gốc; thời gian bản ghép chỉ dùng khi xem trước chuỗi và xuất video. Xuất video vẫn luôn gồm video chính; khi tắt hết các phần, xuất video theo luồng video chính hiện tại.",
+                    "Mỗi hàng phần thêm hiển thị thời lượng của phần đó. Tổng thời lượng phần ghép chỉ tính các phần thêm đang bật, giống Xem trước phần ghép: trừ phần chồng lấn và không tính các điểm nối với video chính.",
                 ),
             ),
             parent_id="editor.window",
@@ -1526,13 +1528,13 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             ),
             keywords_en=(
                 "opening and ending", "sequence", "cover", "thumbnail", "capture", "export cover",
-                "trailer", "manual", "ai", "review", "intro", "outro", "transition", "diamond",
-                "inspector", "preview added clips", "main video", "export",
+                "trailer", "trailer source", "external video", "manual", "ai", "review", "intro", "outro", "transition", "diamond",
+                "inspector", "preview added clips", "main video", "total added duration", "duration", "export",
             ),
             keywords_vi=(
                 "mở đầu và kết thúc", "chuỗi", "ảnh bìa", "thumbnail", "chụp khung hình", "xuất ảnh bìa",
-                "trailer", "thủ công", "ai", "duyệt", "intro", "outro", "chuyển cảnh", "hình thoi",
-                "inspector", "xem trước phần ghép", "phần thêm", "video chính", "xuất video",
+                "trailer", "nguồn trailer", "video bên ngoài", "thủ công", "ai", "duyệt", "intro", "outro", "chuyển cảnh", "hình thoi",
+                "inspector", "xem trước phần ghép", "phần thêm", "video chính", "tổng thời lượng phần ghép", "thời lượng", "xuất video",
             ),
         ),
         _entry(
