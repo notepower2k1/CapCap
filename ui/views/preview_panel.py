@@ -60,6 +60,11 @@ try:
 except ImportError:
     from ui.i18n import current_source_text, t
 
+try:
+    from ui.utils.timeline_toolbar import apply_timeline_toolbar_icons
+except ImportError:
+    from utils.timeline_toolbar import apply_timeline_toolbar_icons
+
 
 def _import_editor_timeline():
     import importlib.util, os, sys
@@ -943,6 +948,14 @@ class FramePreviewWidget(QWidget):
         painter.drawPixmap(target_rect, self._pixmap, QRectF(self._pixmap.rect()))
 
 
+class _TimelineRangeHint(QLabel):
+    """Use spare header space without squeezing the toolbar or clipping the hint."""
+
+    def paintEvent(self, event):
+        if self.width() >= self.sizeHint().width():
+            super().paintEvent(event)
+
+
 class TimelineTrackLabels(QFrame):
     def __init__(self, timeline, parent=None):
         super().__init__(parent)
@@ -1288,6 +1301,14 @@ def build_preview_panel(gui):
         except Exception:
             pass
     gui.timeline.layerSelected.connect(gui.on_timeline_layer_selected)
+    gui.timeline.retranscribeRangeRequested.connect(
+        lambda: gui.transcribe_selected_range_alternate()
+        if hasattr(gui, "transcribe_selected_range_alternate") else None
+    )
+    gui.timeline.extendRangeRequested.connect(
+        lambda: gui.prompt_extend_range()
+        if hasattr(gui, "prompt_extend_range") else None
+    )
     gui.timeline.layoutChanged.connect(lambda: getattr(gui, '_sync_track_labels', lambda: None)())
     gui.time_label = QLabel("00:00 / 00:00")
     gui.time_label.setStyleSheet("font-weight: bold; min-width: 100px; color: #6ee7d6;")
@@ -1577,92 +1598,35 @@ def build_preview_panel(gui):
     timeline_copy_layout.setSpacing(1)
     timeline_title = QLabel("Timeline")
     timeline_title.setObjectName("statusHeadline")
+    range_selection_hint = _TimelineRangeHint(t("Shift + drag on the ruler to select a range"))
+    range_selection_hint.setObjectName("helperLabel")
+    range_selection_hint.setToolTip(gui.timeline.range_tooltip())
+    range_selection_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    range_selection_hint.setStyleSheet("color: #a0aec0; font-size: 11px;")
+    timeline_title.setToolTip(gui.timeline.range_tooltip())
     timeline_copy_layout.addWidget(timeline_title)
     timeline_header_layout.addLayout(timeline_copy_layout, 0)
+    timeline_header_layout.addWidget(range_selection_hint, 1)
     gui.timeline_undo_btn = QPushButton("Undo")
-    gui.timeline_undo_btn.setFixedWidth(58)
     gui.timeline_undo_btn.setEnabled(False)
     gui.timeline_redo_btn = QPushButton("Redo")
-    gui.timeline_redo_btn.setFixedWidth(58)
     gui.timeline_redo_btn.setEnabled(False)
     gui.timeline_split_btn = QPushButton("Split")
-    gui.timeline_split_btn.setFixedWidth(58)
     gui.timeline_split_btn.setEnabled(False)
     gui.timeline_merge_btn = QPushButton(t("Merge"))
-    gui.timeline_merge_btn.setFixedWidth(62)
     gui.timeline_merge_btn.setEnabled(False)
     gui.timeline_merge_btn.setToolTip(t("Merge selected subtitle with the next cue"))
     gui.timeline_delete_btn = QPushButton("Delete")
-    gui.timeline_delete_btn.setFixedWidth(62)
     gui.timeline_delete_btn.setEnabled(False)
     gui.timeline_undo_btn.clicked.connect(gui.undo_last_timeline_timing_edit)
     gui.timeline_redo_btn.clicked.connect(gui.redo_last_timeline_timing_edit)
     gui.timeline_split_btn.clicked.connect(gui.split_selected_timeline_segment)
+    gui.timeline.splitRequested.connect(gui.timeline_split_btn.click)
+    gui.timeline.split_action_enabled = gui.timeline_split_btn.isEnabled
     gui.timeline_merge_btn.clicked.connect(gui.merge_selected_timeline_segment)
     gui.timeline_delete_btn.clicked.connect(gui.delete_selected_timeline_segment)
-    gui.timeline_selection_mode_btn = QPushButton("Select Range")
-    gui.timeline_selection_mode_btn.setCheckable(True)
-    gui.timeline_selection_mode_btn.setFixedWidth(96)
-    gui.timeline_selection_mode_btn.setToolTip(t("Enable Selection Range Mode"))
-    gui.timeline_selection_mode_btn.setStyleSheet(
-        "QPushButton:checked { background:#244b6d; border-color:#71adff; color:#ffffff; }"
-    )
-    gui.timeline_selection_mode_btn.toggled.connect(gui.timeline.set_selection_mode)
-    gui.timeline_clear_selection_btn = QPushButton("Clear Range")
-    gui.timeline_clear_selection_btn.setFixedWidth(96)
-    gui.timeline_clear_selection_btn.setToolTip("Clear the timeline selection range (Esc)")
-    gui.timeline_clear_selection_btn.setEnabled(False)
-    gui.timeline_clear_selection_btn.hide()
-    gui.timeline_clear_selection_btn.clicked.connect(gui.timeline.clear_selection_range)
-    gui.timeline_alt_transcribe_btn = QPushButton("Alt Transcribe")
-    gui.timeline_alt_transcribe_btn.setFixedWidth(118)
-    gui.timeline_alt_transcribe_btn.setToolTip("Retranscribe the Selection Range with custom Whisper or OCR settings")
-    gui.timeline_alt_transcribe_btn.hide()
-    gui.timeline_alt_transcribe_btn.clicked.connect(gui.transcribe_selected_range_alternate)
-    gui.timeline_extend_range_btn = QPushButton("Extend Video")
-    gui.timeline_extend_range_btn.setFixedWidth(118)
-    gui.timeline_extend_range_btn.setToolTip("Extend video (freeze frame) at selection end and ripple shift subsequent segments")
-    gui.timeline_extend_range_btn.hide()
-    gui.timeline_extend_range_btn.clicked.connect(lambda: gui.prompt_extend_range() if hasattr(gui, "prompt_extend_range") else None)
-    def _on_range_changed(_start, _end):
-        gui.timeline_clear_selection_btn.setEnabled(True)
-        gui.timeline_clear_selection_btn.show()
-        if hasattr(gui, "_update_alt_transcribe_button_label"):
-            gui._update_alt_transcribe_button_label()
-        gui.timeline_alt_transcribe_btn.show()
-        gui.timeline_extend_range_btn.show()
-        # Range signals can arrive in the middle of the media-state update.
-        # Refresh once on the next event-loop turn so the action is enabled
-        # after the timeline has entered paused/edit mode.
-        if hasattr(gui, "refresh_ui_state"):
-            QtCore.QTimer.singleShot(0, gui.refresh_ui_state)
-    def _on_range_cleared():
-        gui.timeline_clear_selection_btn.setEnabled(False)
-        gui.timeline_clear_selection_btn.hide()
-        gui.timeline_alt_transcribe_btn.hide()
-        gui.timeline_extend_range_btn.hide()
-    gui.timeline.selectionRangeChanged.connect(_on_range_changed)
-    gui.timeline.selectionRangeCleared.connect(_on_range_cleared)
-    def _on_selection_mode_changed(enabled):
-        gui.timeline_selection_mode_btn.blockSignals(True)
-        gui.timeline_selection_mode_btn.setChecked(bool(enabled))
-        gui.timeline_selection_mode_btn.blockSignals(False)
-        gui.timeline_selection_mode_btn.setText(t("Selecting") if enabled else t("Select Range"))
-        gui.timeline_selection_mode_btn.setToolTip(
-            t("Selection Range Mode active: drag the ruler to create or adjust a range")
-            if enabled else t("Enable Selection Range Mode")
-        )
-    gui.timeline.selectionModeChanged.connect(_on_selection_mode_changed)
     gui.timeline_layers_btn = QPushButton("Layers")
-    gui.timeline_layers_btn.setFixedWidth(98)
     gui.timeline_layers_btn.setToolTip("Show or hide layers on the timeline only")
-    gui.timeline_layers_btn.setStyleSheet(
-        "QPushButton { background: #213248; color: #ffffff; border: 1px solid #304b69; "
-        "border-radius: 10px; padding: 8px 10px; font-weight: bold; font-size: 11px; }"
-        "QPushButton:hover { background: #2d4665; border-color: #4575a8; }"
-        "QPushButton:pressed { background: #182a3d; border-color: #6ee7d6; }"
-        "QPushButton:disabled { background: #182636; color: #8ea3bb; border-color: #29405d; }"
-    )
     gui.timeline_layers_menu = QMenu(gui.timeline_layers_btn)
     gui.timeline_layers_menu.setStyleSheet(
         "QMenu { background: #142030; color: #dbe5f3; border: 1px solid #2f4868; padding: 5px; }"
@@ -1677,17 +1641,8 @@ def build_preview_panel(gui):
         lambda: gui.populate_timeline_layers_menu() if hasattr(gui, "populate_timeline_layers_menu") else None
     )
     gui.timeline_layers_btn.setMenu(gui.timeline_layers_menu)
-    zoom_btn_style = (
-        "QPushButton { background: #213248; color: #ffffff; border: 1px solid #304b69; "
-        "border-radius: 8px; padding: 5px 6px; font-weight: bold; font-size: 11px; }"
-        "QPushButton:hover { background: #2d4665; border-color: #4575a8; }"
-        "QPushButton:pressed { background: #182a3d; border-color: #6ee7d6; }"
-        "QPushButton:disabled { background: #182636; color: #8ea3bb; border-color: #29405d; }"
-    )
     gui.timeline_zoom_out_btn = QPushButton("-")
-    gui.timeline_zoom_out_btn.setFixedWidth(30)
     gui.timeline_zoom_out_btn.setToolTip("Zoom Out Timeline")
-    gui.timeline_zoom_out_btn.setStyleSheet(zoom_btn_style)
 
     gui.timeline_zoom_label = QLabel(f"{gui.timeline.zoom_percent()}%")
     gui.timeline_zoom_label.setObjectName("helperLabel")
@@ -1697,14 +1652,10 @@ def build_preview_panel(gui):
     gui.timeline_zoom_label.setStyleSheet("color: #a0aec0; font-size: 11px; font-weight: 600;")
 
     gui.timeline_zoom_in_btn = QPushButton("+")
-    gui.timeline_zoom_in_btn.setFixedWidth(30)
     gui.timeline_zoom_in_btn.setToolTip("Zoom In Timeline")
-    gui.timeline_zoom_in_btn.setStyleSheet(zoom_btn_style)
 
     gui.timeline_zoom_reset_btn = QPushButton("Fit")
-    gui.timeline_zoom_reset_btn.setFixedWidth(46)
     gui.timeline_zoom_reset_btn.setToolTip("Fit Timeline to Window / Toggle 100%")
-    gui.timeline_zoom_reset_btn.setStyleSheet(zoom_btn_style)
 
     gui.timeline_zoom_out_btn.clicked.connect(gui.timeline.zoom_out)
     gui.timeline_zoom_in_btn.clicked.connect(gui.timeline.zoom_in)
@@ -1719,25 +1670,10 @@ def build_preview_panel(gui):
     edit_group.addWidget(gui.timeline_merge_btn)
     edit_group.addWidget(gui.timeline_delete_btn)
     edit_group.addWidget(_make_sep())
-    edit_group.addWidget(gui.timeline_selection_mode_btn)
-    edit_group.addWidget(gui.timeline_clear_selection_btn)
-    edit_group.addWidget(gui.timeline_alt_transcribe_btn)
-    edit_group.addWidget(gui.timeline_extend_range_btn)
-    edit_group.addWidget(_make_sep())
     edit_group.addWidget(gui.timeline_layers_btn)
 
     gui.add_layer_btn = QPushButton("+ Layer")
-    gui.add_layer_btn.setFixedWidth(98)
     gui.add_layer_btn.setToolTip("Add a new layer")
-    # Keep this menu button visually consistent with the dark timeline toolbar.
-    # QMenu buttons can otherwise fall back to the platform's light palette.
-    gui.add_layer_btn.setStyleSheet(
-        "QPushButton { background: #213248; color: #ffffff; border: 1px solid #304b69; "
-        "border-radius: 10px; padding: 8px 10px; font-weight: bold; font-size: 11px; }"
-        "QPushButton:hover { background: #2d4665; border-color: #4575a8; }"
-        "QPushButton:pressed { background: #182a3d; border-color: #6ee7d6; }"
-        "QPushButton:disabled { background: #182636; color: #8ea3bb; border-color: #29405d; }"
-    )
     gui.add_layer_btn.setEnabled(False)
     gui._layer_menu = QMenu(gui.add_layer_btn)
     gui._layer_menu.setStyleSheet(
@@ -1762,8 +1698,8 @@ def build_preview_panel(gui):
     edit_group.addWidget(gui.timeline_zoom_label)
     edit_group.addWidget(gui.timeline_zoom_in_btn)
     edit_group.addWidget(gui.timeline_zoom_reset_btn)
+    apply_timeline_toolbar_icons(gui, t)
 
-    timeline_header_layout.addStretch(1)
     timeline_header_layout.addLayout(edit_group)
     timeline_layout.addLayout(timeline_header_layout)
 

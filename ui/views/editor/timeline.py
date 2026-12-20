@@ -3,9 +3,9 @@ import os
 from collections import OrderedDict
 from contextlib import contextmanager
 from bisect import bisect_right
-from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView, QPushButton
+from PySide6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView, QMenu, QPushButton, QToolTip
 
 
 from app.layers.base import BaseLayer, LayerType
@@ -42,7 +42,9 @@ class EditorTimeline(QGraphicsView):
     addLayerRequested = Signal()
     selectionRangeChanged = Signal(float, float)
     selectionRangeCleared = Signal()
-    selectionModeChanged = Signal(bool)
+    splitRequested = Signal()
+    retranscribeRangeRequested = Signal()
+    extendRangeRequested = Signal()
 
     RULER_HEIGHT = 30
     TRACK_HEADER_W = 0
@@ -90,7 +92,7 @@ class EditorTimeline(QGraphicsView):
         self._last_active_request = None
         self._selection_range: tuple[float, float] | None = None
         self._selection_drag = None
-        self._selection_mode = False
+        self._range_action_busy = False
         self._playing = False
         self._timeline: Timeline | None = None
         self._track_heights: dict[str, int] = {}
@@ -175,6 +177,20 @@ class EditorTimeline(QGraphicsView):
             "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0}"
         )
 
+    @staticmethod
+    def range_tooltip() -> str:
+        return t("Shift+drag the ruler to select a range. Drag either end to adjust; Esc clears. Right-click the ruler or selection for more actions.")
+
+    def viewportEvent(self, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip:
+            ruler = self.viewport().rect()
+            ruler.setHeight(self.RULER_HEIGHT)
+            if ruler.contains(event.pos()):
+                QToolTip.showText(event.globalPos(), self.range_tooltip(), self.viewport(), ruler)
+                event.accept()
+                return True
+        return super().viewportEvent(event)
+
     def _init_default_tracks(self) -> None:
         self._timeline = Timeline(duration=self._duration)
         self._timeline.tracks = [
@@ -216,7 +232,8 @@ class EditorTimeline(QGraphicsView):
         self._playhead = 0.0
         self._playing = False
         self._selection_range = None
-        self._selection_mode = False
+        self._selection_drag = None
+        self._range_action_busy = False
         self._track_heights.clear()
         if hasattr(self, "_return_to_playhead_button"):
             self._return_to_playhead_button.hide()
@@ -815,17 +832,63 @@ class EditorTimeline(QGraphicsView):
     def selection_range(self):
         return self._selection_range
 
-    def selection_mode(self) -> bool:
-        return bool(self._selection_mode)
+    def set_range_action_busy(self, busy: bool) -> None:
+        self._range_action_busy = bool(busy)
 
-    def set_selection_mode(self, enabled: bool) -> None:
-        enabled = bool(enabled)
-        if self._selection_mode == enabled:
+    def _selection_edge_at(self, x: float, scroll_x: int) -> str | None:
+        if not self._selection_range:
+            return None
+        start, end = self._selection_range
+        start_x = self.CONTENT_LEFT_PAD + start * self.pixels_per_second - scroll_x
+        end_x = self.CONTENT_LEFT_PAD + end * self.pixels_per_second - scroll_x
+        if abs(x - start_x) <= 8:
+            return "start"
+        if abs(x - end_x) <= 8:
+            return "end"
+        return None
+
+    def _in_range_context_region(self, pos, scroll_x: int) -> bool:
+        if not self._selection_range:
+            return False
+        if pos.y() < self.RULER_HEIGHT:
+            return True
+        start, end = self._selection_range
+        start_x = self.CONTENT_LEFT_PAD + start * self.pixels_per_second - scroll_x
+        end_x = self.CONTENT_LEFT_PAD + end * self.pixels_per_second - scroll_x
+        return start_x - 2 <= pos.x() <= end_x + 2
+
+    def _build_range_context_menu(self) -> QMenu:
+        menu = QMenu(self)
+        can_edit = not self._playing
+        has_range = self._selection_range is not None
+        if not has_range:
+            return menu
+        split_action = menu.addAction(t("Split"))
+        split_action.setEnabled(can_edit and getattr(self, "split_action_enabled", lambda: False)())
+        split_action.triggered.connect(lambda _checked=False: self.splitRequested.emit())
+        retranscribe_action = menu.addAction(t("Retranscribe Range"))
+        retranscribe_action.setEnabled(can_edit and has_range and not self._range_action_busy)
+        retranscribe_action.triggered.connect(lambda _checked=False: self.retranscribeRangeRequested.emit())
+        extend_action = menu.addAction(t("Extend Video"))
+        extend_action.setEnabled(can_edit and has_range)
+        extend_action.triggered.connect(lambda _checked=False: self.extendRangeRequested.emit())
+        menu.addSeparator()
+        clear_action = menu.addAction(t("Clear Range"))
+        clear_action.setShortcut("Esc")
+        clear_action.setEnabled(can_edit)
+        clear_action.triggered.connect(lambda _checked=False: self.clear_selection_range())
+        return menu
+
+    def contextMenuEvent(self, event) -> None:
+        pos = event.pos()
+        scroll_x = self.horizontalScrollBar().value()
+        if not self._in_range_context_region(pos, scroll_x):
+            super().contextMenuEvent(event)
             return
-        self._selection_mode = enabled
-        self.selectionModeChanged.emit(enabled)
-        self.viewport().setCursor(Qt.CrossCursor if enabled else Qt.ArrowCursor)
-        self.viewport().update()
+        menu = self._build_range_context_menu()
+        menu.exec(event.globalPos())
+        menu.deleteLater()
+        event.accept()
 
     def set_selection_range(self, start: float, end: float) -> None:
         start, end = sorted((max(0.0, float(start)), min(self._duration, float(end))))
@@ -838,10 +901,8 @@ class EditorTimeline(QGraphicsView):
 
     def clear_selection_range(self) -> None:
         if self._selection_range is None:
-            self.set_selection_mode(False)
             return
         self._selection_range = None
-        self.set_selection_mode(False)
         self.selectionRangeCleared.emit()
         self.viewport().update()
 
@@ -3102,34 +3163,33 @@ class EditorTimeline(QGraphicsView):
             if in_ruler:
                 t = self._pos_to_time(pos.x(), scroll_x)
                 if t >= 0:
-                    if not self._selection_mode:
-                        # A ruler scrub is explicit playback navigation, so
-                        # return control of the subtitle highlight to the
-                        # playhead after a previous manual segment edit.
-                        self._manual_subtitle_selection = False
-                        self.set_playhead(t)
-                        self.seekRequested.emit(t)
-                        self.seekRequestedMs.emit(int(t * 1000))
-                        self._selection_drag = {"mode": "scrub"}
-                        self.scrubStarted.emit()
+                    shift_held = bool(event.modifiers() & Qt.ShiftModifier)
+                    drag_mode = None
+                    if shift_held:
+                        drag_mode = "new"
+                    else:
+                        edge_mode = self._selection_edge_at(pos.x(), scroll_x)
+                        if edge_mode is not None:
+                            drag_mode = edge_mode
+                    if drag_mode is not None:
+                        # Do not seek yet. A plain click is navigation, but a
+                        # drag is range editing; defer the click seek until
+                        # release so a selection never moves the playhead.
+                        self._selection_drag = {
+                            "anchor": t, "initial": self._selection_range,
+                            "mode": drag_mode, "changed": False,
+                        }
                         event.accept()
                         return
-                    drag_mode = "new"
-                    if self._selection_range:
-                        start, end = self._selection_range
-                        start_x = self.CONTENT_LEFT_PAD + start * self.pixels_per_second - scroll_x
-                        end_x = self.CONTENT_LEFT_PAD + end * self.pixels_per_second - scroll_x
-                        if abs(pos.x() - start_x) <= 8:
-                            drag_mode = "start"
-                        elif abs(pos.x() - end_x) <= 8:
-                            drag_mode = "end"
-                    # Do not seek yet. A plain click is navigation, but a
-                    # drag is range editing; defer the click seek until
-                    # release so a selection never moves the playhead.
-                    self._selection_drag = {
-                        "anchor": t, "initial": self._selection_range,
-                        "mode": drag_mode, "changed": False,
-                    }
+                    # A plain ruler click is explicit playback navigation, so
+                    # return control of the subtitle highlight to the playhead
+                    # after a previous manual segment edit.
+                    self._manual_subtitle_selection = False
+                    self.set_playhead(t)
+                    self.seekRequested.emit(t)
+                    self.seekRequestedMs.emit(int(t * 1000))
+                    self._selection_drag = {"mode": "scrub"}
+                    self.scrubStarted.emit()
                     event.accept()
                     return
 
@@ -3220,7 +3280,7 @@ class EditorTimeline(QGraphicsView):
                 event.accept()
                 return
 
-            if not self._selection_mode and pos.x() >= self.CONTENT_LEFT_PAD:
+            if pos.x() >= self.CONTENT_LEFT_PAD:
                 t = self._pos_to_time(pos.x(), scroll_x)
                 if t >= 0:
                     self._manual_subtitle_selection = False

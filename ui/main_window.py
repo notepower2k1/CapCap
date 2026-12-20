@@ -1113,9 +1113,6 @@ class VideoTranslatorGUI(QMainWindow):
             if overlay is not None:
                 overlay.set_editable(False)
                 overlay.hide()
-            button = getattr(self, "timeline_alt_transcribe_btn", None)
-            if button is not None:
-                self._update_alt_transcribe_button_label()
             self.log(f"[Subtitle Source] Changed to {engine}; cleared Selection Range.")
         self.update_speaker_diarization_availability()
         self._update_ocr_overlay()
@@ -1125,15 +1122,21 @@ class VideoTranslatorGUI(QMainWindow):
     def _alternate_transcription_engine(self) -> str:
         return "whisper" if self.get_transcription_engine() == "ocr" else "ocr"
 
-    def _update_alt_transcribe_button_label(self) -> None:
-        button = getattr(self, "timeline_alt_transcribe_btn", None)
-        if button is None or getattr(self, "_alternate_range_transcription_worker", None) is not None:
+    def _set_range_transcription_status(self, message: str) -> None:
+        status_bar = getattr(self, "status_bar", None)
+        if status_bar is None:
+            try:
+                status_bar = self.statusBar()
+            except Exception:
+                status_bar = None
+            if status_bar is not None:
+                self.status_bar = status_bar
+        if status_bar is None:
             return
-        if bool(getattr(self, "_alternate_ocr_range_pending", None)):
-            button.setText(t("Run OCR"))
-            return
-        button.setText(t("Alt Transcribe"))
-        button.setToolTip(t("Transcribe the Selection Range with custom Whisper or OCR settings"))
+        if message:
+            status_bar.showMessage(message, 0)
+        else:
+            status_bar.clearMessage()
 
     def _resolve_active_voice_name(self, *, persist_new_clone: bool = False) -> str:
         target_language = self.get_target_language_code()
@@ -12145,7 +12148,6 @@ class VideoTranslatorGUI(QMainWindow):
             self.log("[Range OCR] Cleared a stale pending OCR region request.")
             self._alternate_ocr_range_pending = None
             pending = None
-            self._update_alt_transcribe_button_label()
         if pending:
             config = dict(pending)
             self._alternate_ocr_range_pending = None
@@ -12153,7 +12155,6 @@ class VideoTranslatorGUI(QMainWindow):
             if overlay is not None:
                 overlay.set_editable(False)
                 overlay.hide()
-            self._update_alt_transcribe_button_label()
         else:
             config = self._show_range_transcription_dialog(selection)
             if config is None:
@@ -12213,10 +12214,9 @@ class VideoTranslatorGUI(QMainWindow):
 
             _show_range_ocr_editor()
             QTimer.singleShot(0, _show_range_ocr_editor)
-            self._update_alt_transcribe_button_label()
             self.log(
                 f"[Range OCR] Region editor opened for {start:.3f}s–{end:.3f}s; "
-                f"backend={config.get('ocr_backend', 'rapidocr')}, fps={config['ocr_fps'] or 'Settings default'}. Adjust it, then click Run OCR."
+                f"backend={config.get('ocr_backend', 'rapidocr')}, fps={config['ocr_fps'] or 'Settings default'}. Adjust it, then choose Retranscribe Range again."
             )
             return
 
@@ -12254,17 +12254,15 @@ class VideoTranslatorGUI(QMainWindow):
         # result signal could destroy the QThread while run() was unwinding.
         worker.setParent(self)
         self._alternate_range_transcription_worker = worker
-        action_button = getattr(self, "timeline_alt_transcribe_btn", None)
-        if action_button is not None:
-            action_button.setEnabled(False)
-            action_button.setText(t("Running…"))
+        timeline = getattr(self, "timeline", None)
+        if timeline is not None and hasattr(timeline, "set_range_action_busy"):
+            timeline.set_range_action_busy(True)
+        self._set_range_transcription_status(t("Running…"))
         def _on_progress(pct, _msg=""):
-            if action_button is not None:
-                action_button.setText(t("Running… {pct}%", pct=max(0, min(100, int(pct)))))
+            self._set_range_transcription_status(
+                t("Running… {pct}%", pct=max(0, min(100, int(pct))))
+            )
         def finished(segments, error):
-            if action_button is not None:
-                action_button.setEnabled(True)
-                self._update_alt_transcribe_button_label()
             if error == "canceled":
                 return
             if error:
@@ -12283,10 +12281,10 @@ class VideoTranslatorGUI(QMainWindow):
         def cleanup_worker():
             if getattr(self, "_alternate_range_transcription_worker", None) is worker:
                 self._alternate_range_transcription_worker = None
-            # finished() runs while the worker reference is still retained,
-            # so its label refresh intentionally does nothing. Refresh once
-            # the native QThread has actually finished and been released.
-            self._update_alt_transcribe_button_label()
+            timeline = getattr(self, "timeline", None)
+            if timeline is not None and hasattr(timeline, "set_range_action_busy"):
+                timeline.set_range_action_busy(False)
+            self._set_range_transcription_status("")
             worker.deleteLater()
         worker.progress.connect(_on_progress)
         worker.completed.connect(finished)
@@ -13194,6 +13192,8 @@ class VideoTranslatorGUI(QMainWindow):
         if not self._timeline_timing_undo_stack:
             return False
         entry = self._timeline_timing_undo_stack.pop()
+        if entry.get("type") == "range_freeze":
+            return self._replay_range_freeze(entry, undo=True)
         if entry.get("type") == "review_shorten":
             if not self.result_review_controller.shortening.apply_history(entry, use_after=False):
                 self._timeline_timing_undo_stack.append(entry)
@@ -13281,6 +13281,8 @@ class VideoTranslatorGUI(QMainWindow):
         if not self._timeline_timing_redo_stack:
             return False
         entry = self._timeline_timing_redo_stack.pop()
+        if entry.get("type") == "range_freeze":
+            return self._replay_range_freeze(entry, undo=False)
         if entry.get("type") == "review_shorten":
             if not self.result_review_controller.shortening.apply_history(entry, use_after=True):
                 self._timeline_timing_redo_stack.append(entry)
@@ -14695,6 +14697,18 @@ class VideoTranslatorGUI(QMainWindow):
             return
 
         try:
+            # Manual freezes can fall in gaps and have no segment index. Undo
+            # them in reverse insertion order before removing voice extensions.
+            for warp in reversed(warps):
+                if warp.get("manual_range") or (
+                    warp.get("segment_index") is None and warp.get("type") == "freeze"
+                    and str(warp.get("note", "")).startswith("Range ")
+                ):
+                    self._shift_range_freeze(warp, undo=True)
+            extended_indices = [
+                i for i, seg in enumerate(target_list or [])
+                if float(seg.get("extended_duration") or 0) > 0
+            ]
             # Revert backwards from highest index to lowest index so subsequent ripple shifts don't affect lower indices
             for idx in sorted(extended_indices, reverse=True):
                 target_curr = self.current_translated_segments or self.current_segments
@@ -14719,6 +14733,10 @@ class VideoTranslatorGUI(QMainWindow):
 
             # Ensure all warps are cleared
             self.video_time_warps = []
+            for stack in (self._timeline_timing_undo_stack, self._timeline_timing_redo_stack):
+                stack[:] = [item for item in stack if item.get("type") != "range_freeze"]
+            self._refresh_timeline_history_buttons()
+            self.timeline.set_video_time_warps([])
             if hasattr(self, "media_player") and hasattr(self.media_player, "set_time_warps"):
                 self.media_player.set_time_warps(self.video_time_warps)
 
@@ -14772,35 +14790,72 @@ class VideoTranslatorGUI(QMainWindow):
         if dur <= 0:
             return
         warp = TimeWarpService.create_time_warp(split_s, dur, warp_type="freeze", note=note)
+        warp["manual_range"] = True
         if not hasattr(self, "video_time_warps") or self.video_time_warps is None:
             self.video_time_warps = []
+        entry = dict(type="range_freeze", warp=warp, previous_ids=[w.get("id") for w in self.video_time_warps])
         self.video_time_warps.append(warp)
-        if hasattr(self, "media_player") and hasattr(self.media_player, "set_time_warps"):
-            self.media_player.set_time_warps(self.video_time_warps)
+        self._shift_range_freeze(warp, undo=False)
+        self._refresh_range_freeze()
+        self._push_timeline_undo_entry(entry)
+        self.log(f"[Time Warp] Extended video by +{dur:.2f}s at {split_s:.2f}s")
 
-        # Ripple shift all subsequent segments
+    def _replay_range_freeze(self, entry, *, undo):
+        warp = entry["warp"]
+        expected = entry["previous_ids"] + ([warp["id"]] if undo else [])
+        if [w.get("id") for w in self.video_time_warps] != expected:
+            # A new fit or a project reload replaced this edit's time base.
+            self._refresh_timeline_history_buttons()
+            return False
+        if undo:
+            self.video_time_warps.pop()
+        else:
+            self.video_time_warps.append(warp)
+        self._shift_range_freeze(warp, undo=undo)
+        self._refresh_range_freeze()
+        if undo:
+            self._push_timeline_redo_entry(entry)
+        else:
+            self._push_timeline_undo_repush(entry)
+        return True
+
+    def _shift_range_freeze(self, warp, *, undo):
+        from app.services.time_warp_service import TimeWarpService
+        split_s = float(warp["time"])
+        dur = float(warp["duration"]) * (-1 if undo else 1)
+        seen = set()
         for segs in (self.current_segments, self.current_translated_segments):
             if segs:
                 for seg in segs:
+                    if id(seg) in seen:
+                        continue
+                    seen.add(id(seg))
                     s = float(seg.get("start", 0.0))
                     e = float(seg.get("end", 0.0))
                     if s >= split_s - 0.005:
-                        seg["start"] = round(s + dur, 3)
-                        seg["end"] = round(e + dur, 3)
+                        seg["start"] = max(0, round(s + dur, 3))
+                        seg["end"] = max(seg["start"] + 0.001, round(e + dur, 3))
                     elif s < split_s < e:
-                        seg["end"] = round(e + dur, 3)
+                        seg["end"] = max(split_s, round(e + dur, 3))
                         prev_ext = float(seg.get("extended_duration", 0.0) or 0.0)
-                        seg["extended_duration"] = round(prev_ext + dur, 3)
+                        extension = round(prev_ext + dur, 3)
+                        if extension > 0:
+                            seg["extended_duration"] = extension
+                        else:
+                            seg.pop("extended_duration", None)
 
         # Shift other timeline layers
         if hasattr(self, "timeline") and self.timeline._timeline:
             TimeWarpService.ripple_shift_timeline_layers(self.timeline._timeline, split_s, dur)
-            self.timeline.clear_selection_range()
 
+    def _refresh_range_freeze(self):
+        if hasattr(self, "media_player") and hasattr(self.media_player, "set_time_warps"):
+            self.media_player.set_time_warps(self.video_time_warps)
+        self.timeline.set_video_time_warps(self.video_time_warps)
+        self.timeline.clear_selection_range()
         self.apply_segments_to_timeline()
         self.persist_current_timeline_project_data()
         self.sync_segment_editor_rows()
-        self.log(f"[Time Warp] Extended video by +{dur:.2f}s at {split_s:.2f}s")
 
     def _set_segment_editor_highlight(self, active_index: int):
         rows = getattr(self, "_segment_editor_rows", [])
@@ -17907,23 +17962,12 @@ class VideoTranslatorGUI(QMainWindow):
         # Keep the timeline readable and fully seekable during playback, but
         # make every state-changing control unavailable in Review Mode.
         if review_mode:
-            for button_name in (
-                "timeline_undo_btn", "timeline_redo_btn", "timeline_selection_mode_btn",
-                "timeline_clear_selection_btn", "timeline_alt_transcribe_btn",
-            ):
+            for button_name in ("timeline_undo_btn", "timeline_redo_btn"):
                 button = getattr(self, button_name, None)
                 if button is not None:
                     button.setEnabled(False)
         else:
             self._refresh_timeline_history_buttons()
-            selection_exists = bool(getattr(self.timeline, "selection_range", lambda: None)()) if hasattr(self, "timeline") else False
-            if hasattr(self, "timeline_selection_mode_btn"):
-                self.timeline_selection_mode_btn.setEnabled(bool(v_ok))
-            if hasattr(self, "timeline_clear_selection_btn"):
-                self.timeline_clear_selection_btn.setEnabled(selection_exists)
-            if hasattr(self, "timeline_alt_transcribe_btn"):
-                self.timeline_alt_transcribe_btn.setVisible(selection_exists)
-                self.timeline_alt_transcribe_btn.setEnabled(selection_exists and not bool(getattr(self, "_alternate_range_transcription_worker", None)))
         if hasattr(self, "inspector_stack"):
             self.inspector_stack.setEnabled(not review_mode)
         # Lock only the layout handle while playing.  The splitter's child
