@@ -38,6 +38,7 @@ _EDITOR_TAB_ORDER: tuple[str, ...] = (
     "voice",
     "style",
     "layout",
+    "sequence",
     "summary",
     "review",
     "advanced",

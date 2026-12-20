@@ -5498,6 +5498,8 @@ class VideoTranslatorGUI(QMainWindow):
         layout_controller = getattr(self, "video_layout_controller", None)
         if layout_controller is not None:
             layout_controller.restore(state)
+        if hasattr(self, "sequence_controller"):
+            self.sequence_controller.restore(state)
         # OCR geometry is project-scoped.  For a reopened OCR project that has
         # not produced a transcript yet, keep the crop editor visible so the
         # user can configure the region before running Transcript.  Completed
@@ -6523,6 +6525,9 @@ class VideoTranslatorGUI(QMainWindow):
         tab = self.workflow_tab_buttons.get('layout')
         if tab is not None and tab.isChecked():
             self.video_layout_controller.diagram.refresh()
+        sequence = getattr(self, "sequence_controller", None)
+        if sequence:
+            sequence.tab_changed()
 
     def _workflow_dependency_state(self) -> dict:
         video_path = self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else ""
@@ -6536,6 +6541,7 @@ class VideoTranslatorGUI(QMainWindow):
             "filter": {"enabled": has_video, "reason": "Select a video first to preview and apply filters."},
             "advanced": {"enabled": True, "reason": ""},
             "layout": {"enabled": has_video, "reason": "Select a video first to style subtitle output."},
+            "sequence": {"enabled": has_video, "reason": "Please choose a video first."},
             "summary": {"enabled": has_video, "reason": ""},
             "review": {"enabled": True, "reason": ""},
         }
@@ -6543,7 +6549,7 @@ class VideoTranslatorGUI(QMainWindow):
     def update_workflow_availability(self):
         states = self._workflow_dependency_state()
         current_index = int(self.left_panel_stack.currentIndex()) if hasattr(self, "left_panel_stack") else 0
-        page_order = ["media", "audio", "language", "characters", "voice", "style", "layout", "summary", "review", "advanced"]
+        page_order = list(self.workflow_tab_buttons)
 
         for page_key, state in states.items():
             container = getattr(self, "workflow_page_containers", {}).get(page_key) if hasattr(self, "workflow_page_containers") else None
@@ -17713,6 +17719,7 @@ class VideoTranslatorGUI(QMainWindow):
             has_subtitle_track
             or (mode == "voice" and has_voice_audio)
             or has_overlays
+            or (hasattr(self, "sequence_controller") and self.sequence_controller.enabled())
             or (uses_original_subtitles(self.current_project_state) and bool(self.current_segments))
             or bool(self.current_project_state and self.current_project_state.settings.get("recap_project"))
         )
@@ -18194,6 +18201,26 @@ class VideoTranslatorGUI(QMainWindow):
                 dlg.deleteLater()
         finally:
             self.export_progress_dialog = None
+            self._export_cancel_button = None
+
+    def cancel_final_export(self):
+        controller = getattr(self, "preview_controller", None)
+        requested = controller.cancel_export() if controller is not None else False
+        if requested:
+            button = getattr(self, "_export_cancel_button", None)
+            if button is not None:
+                button.setEnabled(False)
+                button.setText(t("Canceling..."))
+            dlg = getattr(self, "export_progress_dialog", None)
+            if dlg is not None:
+                message = t("Canceling export...")
+                history = list(getattr(self, "_export_progress_messages", []) or [])
+                if not history or history[-1] != message:
+                    history.append(message)
+                self._export_progress_messages = history[-4:]
+                dlg.setLabelText(t("Exporting final video...") + "\n\n" + "\n".join(self._export_progress_messages))
+                dlg.show()
+        return requested
 
     def _ensure_export_progress_dialog(self):
         dlg = getattr(self, "export_progress_dialog", None)
@@ -18223,6 +18250,11 @@ class VideoTranslatorGUI(QMainWindow):
             dlg.canceled.connect(dlg.hide)
         except Exception:
             pass
+        self._export_cancel_button = QPushButton(t("Cancel export"), dlg)
+        self._export_cancel_button.clicked.connect(self.cancel_final_export)
+        layout = dlg.layout()
+        if layout is not None:
+            layout.addWidget(self._export_cancel_button)
         self.export_progress_dialog = dlg
         self._register_progress_dialog(dlg)
         dlg.show()
@@ -19175,6 +19207,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._pending_segment_persist = False
         self._pending_mask_state_persist = False
         self._pending_blur_state_persist = False
+        if hasattr(self, "sequence_controller"):
+            self.sequence_controller.restore(None)
         self.current_project_state = None
         self.current_segment_models = []
         self.current_translated_segment_models = []
@@ -19796,6 +19830,8 @@ class VideoTranslatorGUI(QMainWindow):
         QTimer.singleShot(50, lambda: _check_finished(worker))
 
     def closeEvent(self, event):
+        if hasattr(self, "sequence_controller"):
+            self.sequence_controller.restore(None)
         if hasattr(self, "onboarding_tour") and self.onboarding_tour is not None:
             self.onboarding_tour.cleanup()
         if hasattr(self, "subtitle_region_controller"):
@@ -19846,9 +19882,13 @@ class VideoTranslatorGUI(QMainWindow):
                 app_instance.quit()
 
     def toggle_play(self):
+        if hasattr(self, "sequence_controller") and self.sequence_controller.toggle_play():
+            return
         toggle_play_impl(self)
 
     def stop_video(self):
+        if hasattr(self, "sequence_controller") and self.sequence_controller.stop_preview():
+            return
         stop_video_impl(self)
 
     def position_changed(self, position):
@@ -19964,6 +20004,8 @@ class VideoTranslatorGUI(QMainWindow):
                 refresh_timer.stop()
             if hasattr(self, "_run_deferred_startup_stage1"):
                 self._run_deferred_startup_stage1()
+            if hasattr(self, "sequence_controller"):
+                self.sequence_controller.restore(None)
             self.current_project_state = None
             self.processed_artifacts = {}
             self.last_extracted_audio = ""

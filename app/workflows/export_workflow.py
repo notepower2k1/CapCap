@@ -1,6 +1,8 @@
 import os
 import re
 import sys
+from functools import wraps
+from tempfile import TemporaryDirectory
 import time
 
 from app.layers.logo_motion import normalize_logo_motion
@@ -25,6 +27,19 @@ def _release_gpu_models_for_export() -> None:
             torch_mod.cuda.empty_cache()
     except Exception:
         pass
+
+
+def _cancelable_export(run):
+    """Propagate the worker's cancel flag through nested FFmpeg operations."""
+    @wraps(run)
+    def wrapped(self, **kwargs):
+        is_canceled = kwargs.get("is_canceled")
+        if not is_canceled:
+            return run(self, **kwargs)
+        from video_processor import cancelable_encoding
+        with cancelable_encoding(is_canceled):
+            return run(self, **kwargs)
+    return wrapped
 
 
 class ExportWorkflow:
@@ -587,6 +602,7 @@ class ExportWorkflow:
         print(f"[Export] Generated missing subtitle ASS: {generated}")
         return generated
 
+    @_cancelable_export
     def run(
         self,
         *,
@@ -611,7 +627,12 @@ class ExportWorkflow:
         video_quality: str = "medium",
         audio_quality=None,
         strip_source_metadata: bool | None = None,
+        preview_only: bool = False,
+        is_canceled=None,
+        trailer_dub_path: str = "",
     ) -> str:
+        if is_canceled and is_canceled():
+            raise InterruptedError("Export canceled")
         subtitle_style = subtitle_style or {}
         from app.subtitle_presentation import KEY, config
         state = self._load_state(project_state_path)
@@ -650,6 +671,7 @@ class ExportWorkflow:
                 output_scale_mode, (output_fill_focus_x, output_fill_focus_y))
         ass_style = subtitle_to_canvas(ass_style, (source_w, source_h), canvas_size,
             output_scale_mode, (output_fill_focus_x, output_fill_focus_y))
+        supplied_ass = ass_path
         ass_path = self._ensure_subtitle_ass(
             "", srt_path, ass_style, video_path, *canvas_size
         )
@@ -661,9 +683,12 @@ class ExportWorkflow:
             else bool(strip_source_metadata)
         )
         print(f"[Export] strip_source_metadata={effective_strip_metadata}")
-        self._mark_started(state)
+        if not preview_only:
+            previous_step = getattr(state, "steps", {}).get("export")
+            self._mark_started(state)
         self._emit_progress(on_progress, 5, "Preparing final export...")
-        _release_gpu_models_for_export()
+        if not preview_only:
+            _release_gpu_models_for_export()
         
         print(f"[Export] Project state loaded: {state is not None}")
         if state:
@@ -691,7 +716,50 @@ class ExportWorkflow:
 
         tmp_mux_path = ""
         tmp_warped_video = ""
+        sequence_dir = None
         try:
+            from app.video_sequence import active_parts
+            parts = active_parts(state.settings if state else {})
+            if len(parts) > 1:
+                final_path = output_path
+                if project_temp_dir:
+                    os.makedirs(project_temp_dir, exist_ok=True)
+                sequence_dir = TemporaryDirectory(prefix="capcap-main-", dir=project_temp_dir or None)
+                output_path = os.path.join(sequence_dir.name, "main.mp4")
+                trailer_subs = (ass_path if presentation["mode"] != "none" else "") or srt_path or supplied_ass
+                if not trailer_subs:
+                    trailer_subs = state.artifacts.get("subtitle_translated_srt") or state.artifacts.get("subtitle_original_srt")
+                    if trailer_subs and not os.path.isabs(trailer_subs):
+                        trailer_subs = os.path.join(state.project_root, trailer_subs)
+                trailer = next((p for p in parts if p["role"] == "trailer"), {})
+                def existing_asset(candidate):
+                    candidate = str(candidate or "").strip()
+                    if not candidate:
+                        return ""
+                    if not os.path.isabs(candidate) and state:
+                        candidate = os.path.join(state.project_root, candidate)
+                    return candidate if os.path.isfile(candidate) else ""
+                # Trailer dub is narration only, matching the preview resolver;
+                # never use the mixed A1+TS1+A2 export sidecar when voice exists.
+                artifacts = state.artifacts if state else {}
+                trailer_dub = ""
+                for candidate in (
+                    trailer_dub_path, trailer.get("dub_path"), artifacts.get("voice_vi", ""),
+                    os.path.join(state.project_root, "tts", "voice_vi.wav") if state else "",
+                    audio_path, artifacts.get("mixed_vi", ""),
+                ):
+                    trailer_dub = existing_asset(candidate)
+                    if trailer_dub:
+                        break
+                if not ass_path and not srt_path:
+                    from app.subtitle_presentation import presentation_ass
+                    ass_path = presentation_ass({"mode": "none"}, [], [], ass_style, *canvas_size, sequence_dir.name)
+                final_progress = on_progress
+
+                def on_progress(pct, msg):
+                    self._emit_progress(final_progress, max(5, int(pct * .75)), msg)
+            if is_canceled and is_canceled():
+                raise InterruptedError("Export canceled")
             warps = (subtitle_style or {}).get("video_time_warps")
             if mode == "subtitle":
                 video_for_sub = video_path
@@ -877,6 +945,25 @@ class ExportWorkflow:
             else:
                 raise ValueError(f"Unsupported export mode: {mode}")
 
+            if is_canceled and is_canceled():
+                raise InterruptedError("Export canceled")
+            if sequence_dir:
+                from app.services.video_sequence_render import render_sequence
+                on_progress = final_progress
+                self._emit_progress(on_progress, 72, "Joining video clips...")
+                render_sequence(
+                    output_path, final_path, parts, video_quality=video_quality,
+                    source_path=video_path, dub_path=trailer_dub, subtitle_path=trailer_subs,
+                    is_canceled=is_canceled, preview=preview_only, video_time_warps=warps,
+                    audio_quality=audio_quality, strip_source_metadata=effective_strip_metadata,
+                    on_progress=lambda pct, msg: self._emit_progress(on_progress, 72 + int(pct * .23), msg),
+                )
+                output_path = final_path
+            if is_canceled and is_canceled():
+                raise InterruptedError("Export canceled")
+            if preview_only:
+                self._emit_progress(on_progress, 100, "Preview ready.")
+                return output_path
             self._emit_progress(on_progress, 95, "Finalizing exported video...")
             self._mark_completed(state, output_path)
             from services.usage_telemetry import record_usage
@@ -885,10 +972,23 @@ class ExportWorkflow:
                 record_usage("export", video_path)
             self._emit_progress(on_progress, 100, "Export completed.")
             return output_path
-        except Exception:
-            self._mark_failed(state)
+        except Exception as exc:
+            if isinstance(exc, InterruptedError) or (is_canceled and is_canceled()):
+                if state and not preview_only:
+                    latest = self._load_state(project_state_path)
+                    if latest and latest.steps.get("export") == "running":
+                        if previous_step is None:
+                            latest.steps.pop("export", None)
+                        else:
+                            latest.set_step_status("export", previous_step)
+                        self.project_service.save_project(latest)
+                raise InterruptedError("Export canceled") from exc
+            if not preview_only:
+                self._mark_failed(state)
             raise
         finally:
+            if sequence_dir:
+                sequence_dir.cleanup()
             if tmp_warped_video and os.path.exists(tmp_warped_video):
                 try:
                     os.remove(tmp_warped_video)

@@ -15,11 +15,13 @@ from i18n import t
 from services.processing_queue import acquire, editor_busy, release
 from services.recap_render import (
     range_duration, recap_frame_rate, recap_preview_path, recap_subtitles, recover_scene_range,
-    render_plan, render_recap_video, save_recap_preview, scene_duration, scene_range, suggest_scene_ranges,
+    render_plan, render_recap_video, save_recap_preview, scene_duration, scene_range, scene_transition,
+    suggest_scene_ranges, recap_timing,
 )
 from services.recap_voice import current_clip_path
 from widgets.translation_progress_dialog import TranslationProgressDialog
 from ui.help import bind_help, create_help_button
+from ui.widgets.sequence_transition import TransitionEditor
 from ui.widgets.recap_timeline import SYNC_TOLERANCE_MS, RecapSourceTimeline, RecapSpan, RecapTimeline, timecode
 
 
@@ -29,12 +31,15 @@ class _RenderSignals(QObject):
 
 
 class _RenderJob(QRunnable):
-    def __init__(self, source, clips, output_dir, *, preview, preview_key, cached_path, narrations=()):
+    def __init__(self, source, clips, output_dir, *, preview, preview_key, cached_path, narrations=(),
+                 boundary=None):
         super().__init__()
         self.source, self.clips, self.output_dir = source, clips, output_dir
         self.preview, self.cached_path = preview, cached_path
         self.preview_key = preview_key
         self.narrations = narrations
+        self.boundary = boundary
+        self.frame_times = []
         self.rendered_preview = None
         self.subtitle_rows = []
         self.canceled = Event()
@@ -43,14 +48,16 @@ class _RenderJob(QRunnable):
     def run(self):
         path, error = "", ""
         try:
-            fps = None
+            fps = recap_frame_rate(self.source, self.canceled.is_set)
+            timing = recap_timing(self.clips, fps)[2]
+            self.frame_times = [round(frame * 1000 / fps) for frame in (*timing.starts, timing.total_frames)]
             if self.narrations:
-                fps = recap_frame_rate(self.source, self.canceled.is_set)
                 self.subtitle_rows = recap_subtitles(self.clips, self.narrations, fps)
             video = self.cached_path
             if video is None:
                 directory = self.preview_key.parent if self.preview_key is not None else self.output_dir
                 video = render_recap_video(self.source, self.clips, directory, fps=fps,
+                                           boundary=self.boundary,
                                            progress=self.signals.progress.emit, is_canceled=self.canceled.is_set)
                 self.rendered_preview = Path(video).resolve()
             path = str(video) if self.preview else save_recap_preview(
@@ -108,6 +115,10 @@ class RecapStudioController(QObject):
         self._preview_active = False
         self._preview_path = None
         self._preview_key = None
+        self._boundary_path = None
+        self._playing_key = None
+        self._frame_times = []
+        self._transition_undo = None
         self._restore_preview_on_open = False
         self._restore_preview_timer = QTimer(self)
         self._restore_preview_timer.setSingleShot(True)
@@ -177,6 +188,23 @@ class RecapStudioController(QObject):
         preview = QWidget()
         split.addWidget(preview)
         split.addWidget(self.panel.inspector)
+        self.transition_label = QLabel()
+        self.transition = TransitionEditor()
+        self.transition.crossfade.hide()
+        self.transition.changed.connect(self._edit_transition)
+        self.transition.apply_all.connect(lambda value: self._edit_transition(value, True))
+        self.transition.preview.connect(lambda: self._start_render(
+            preview=True, boundary=self.panel.segment_list.currentRow()))
+        self.undo_transition = QPushButton(t("Undo transition"))
+        self.undo_transition.clicked.connect(self._undo_transition)
+        note = QLabel(t("Narration stays at its original timing."))
+        note.setWordWrap(True)
+        narration_page = self.panel.inspector.widget(0)
+        controls = narration_page.layout()
+        controls.addWidget(self.transition_label)
+        controls.addWidget(self.transition)
+        controls.addWidget(self.undo_transition)
+        controls.addWidget(note)
         split.setSizes([270, 660, 350])
         split.setStretchFactor(1, 1)
         right = QVBoxLayout(preview)
@@ -313,10 +341,12 @@ class RecapStudioController(QObject):
         self.refresh()
         self._schedule_preview_restore()
 
-    def _switch_video(self, path, *, preview, position=None):
+    def _switch_video(self, path, *, preview, position=None, boundary=False):
         if self.player is None:
             return
         self.pause()
+        old_boundary = self._boundary_path
+        self._boundary_path = Path(path) if boundary else None
         self.owner.recap_voice._stop_preview()
         self._preview_active = preview
         self._pending_seek = position
@@ -327,6 +357,8 @@ class RecapStudioController(QObject):
             self.slider.setValue(0)
             self.position_input.setValue(0)
         self.player.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
+        if old_boundary != self._boundary_path:
+            self._remove_preview(old_boundary)
 
     @Slot()
     def show_source(self):
@@ -357,7 +389,7 @@ class RecapStudioController(QObject):
 
     def _update_preview_selection(self):
         self.source_btn.setChecked(not self._preview_active)
-        self.preview_btn.setChecked(self._preview_active)
+        self.preview_btn.setChecked(self._preview_active and self._boundary_path is None)
 
     def show_voice_progress(self, message="", *, completed=0, total=0, canceling=False):
         self.voice_progress_label.setText(message)
@@ -433,7 +465,7 @@ class RecapStudioController(QObject):
             end = self._play_end
             self.pause()
             self.seek(end)
-        if self._preview_active:
+        if self._preview_active and self._boundary_path is None:
             self.timeline.set_playhead(position)
             scene = next((index for index, span in enumerate(self.timeline.spans)
                           if span.start_ms <= position < span.end_ms), None)
@@ -469,6 +501,8 @@ class RecapStudioController(QObject):
 
     @Slot()
     def _scene_selected(self):
+        if self._boundary_path:
+            self.show_source()
         self.refresh()
         if self._following_playhead:
             return
@@ -487,6 +521,8 @@ class RecapStudioController(QObject):
     def _timeline_picked(self, scene, position):
         if self.busy:
             return
+        if self._boundary_path:
+            self.show_source()
         self._following_playhead = True
         try:
             self.panel.segment_list.setCurrentRow(scene)
@@ -503,6 +539,31 @@ class RecapStudioController(QObject):
                 duration = range_duration(selected, self._source_duration_ms) or 1
                 offset = min(offset, duration - 1)
                 self.seek_source(selected["start_ms"] + offset)
+
+    def _edit_transition(self, value, apply_all=False):
+        draft = self.panel.draft
+        index = self.panel.segment_list.currentRow()
+        if self.busy or not draft or not 0 <= index < len(draft["segments"]) - 1:
+            return
+        segments = draft["segments"][:-1] if apply_all else [draft["segments"][index]]
+        spec = scene_transition({"transition": value})
+        changes = [(s, s.get("transition")) for s in segments if scene_transition(s) != spec]
+        if changes:
+            self._transition_undo = (draft, changes)
+            for segment, _ in changes:
+                segment["transition"] = dict(spec)
+            self.panel.edited.emit()
+
+    def _undo_transition(self):
+        if self.busy or not self._transition_undo or self._transition_undo[0] is not self.panel.draft:
+            return
+        for segment, previous in self._transition_undo[1]:
+            if previous is None:
+                segment.pop("transition", None)
+            else:
+                segment["transition"] = previous
+        self._transition_undo = None
+        self.panel.edited.emit()
 
     def _write_clip(self, clip):
         segment = self._selected_segment()
@@ -612,7 +673,9 @@ class RecapStudioController(QObject):
         clips = render_plan(draft, root, self._source_duration_ms) if draft and root else []
         ready = len(clips)
         cached = self._cached_preview(clips) if self._preview_active or self._preview_path is not None else None
-        if self._preview_active and not self.busy and cached is None:
+        if self._preview_active and not self.busy and (
+                self._playing_key != self._cache_key(clips) or
+                (self._boundary_path is None and cached is None)):
             self.message = t("The draft changed. Preview the recap again to see the updates.")
             self.show_source()
         total = len(draft["segments"]) if draft else 0
@@ -651,6 +714,15 @@ class RecapStudioController(QObject):
             if restorable and not saved_cut else "Restore the automatic cut saved before your first edit."
         ))
         can_render = free and total > 0 and ready == total
+        index = self.panel.segment_list.currentRow()
+        has_next = 0 <= index < total - 1
+        self.transition_label.setText(t("Scene {left} → {right}", left=index + 1, right=index + 2)
+                                      if has_next else t("Select a scene with a following scene."))
+        self.transition.setEnabled(free and has_next)
+        self.transition.set_value(scene_transition(segment if has_next else {}))
+        self.transition.preview_button.setEnabled(can_render and self.player is not None)
+        self.undo_transition.setEnabled(bool(free and self._transition_undo
+                                             and self._transition_undo[0] is draft))
         self.use_btn.setEnabled(can_render)
         self.include_subtitles_cb.setEnabled(free)
         self.preview_btn.setEnabled(can_render and self.player is not None)
@@ -722,7 +794,10 @@ class RecapStudioController(QObject):
             duration = scene_duration(segment, self._source_duration_ms) or 0
             current = current_clip_path(root, segment, draft.get("voice_id"))
             audio = segment["audio"]["duration_ms"] if current else 0
-            end = position + max(duration, audio)
+            if self._preview_active and len(self._frame_times) == len(draft["segments"]) + 1:
+                end = self._frame_times[len(spans) + 1]
+            else:
+                end = position + max(duration, audio)
             spans.append(RecapSpan(position, end, duration, audio))
             position = end
         self.timeline.set_spans(spans, self.panel.segment_list.currentRow())
@@ -737,7 +812,7 @@ class RecapStudioController(QObject):
     @Slot()
     def preview_recap(self):
         self._update_preview_selection()
-        if not self._preview_active:
+        if not self._preview_active or self._boundary_path:
             self._start_render(preview=True)
 
     def _cache_key(self, clips):
@@ -772,18 +847,19 @@ class RecapStudioController(QObject):
             cached = self._cached_preview(clips)
             if cached is not None:
                 self.message = ""
-                self._show_recap_preview(cached)
+                self._start_render(preview=True)
 
     def _show_recap_preview(self, path):
         if path != self._preview_path:
             self._preview_path = self._preview_key = path
+        self._playing_key = self._preview_key
         if self._preview_active and self.player.source() == QUrl.fromLocalFile(str(path)):
             self.pause()
             self.seek(0)
         else:
             self._switch_video(path, preview=True)
 
-    def _start_render(self, *, preview):
+    def _start_render(self, *, preview, boundary=None):
         draft = self.panel.draft
         root = self.owner.project_root
         button = self.preview_btn if preview else self.use_btn
@@ -793,14 +869,16 @@ class RecapStudioController(QObject):
         if len(clips) != len(draft["segments"]):
             self.refresh()
             return
-        cached = self._cached_preview(clips)
-        if preview and cached is not None:
+        cached = self._cached_preview(clips) if boundary is None else None
+        if preview and cached and not any(scene_transition(s)["effect"] != "none"
+                                          for s in draft["segments"][:-1]):
             self.message = ""
+            self._frame_times = []
             self._show_recap_preview(cached)
             return
         mismatched = sum(abs(clip.end_ms - clip.start_ms - clip.audio_ms)
                          > SYNC_TOLERANCE_MS for clip in clips)
-        if mismatched and QMessageBox.question(
+        if not (preview and cached) and mismatched and QMessageBox.question(
             self.dialog, t("Duration mismatch"),
             t("{count} scenes have different video and narration durations. Continue with the last frame held when "
               "video is shorter, or silence when narration is shorter?", count=mismatched),
@@ -822,7 +900,7 @@ class RecapStudioController(QObject):
             not preview and self.include_subtitles_cb.isChecked()
         ) else ()
         self.job = _RenderJob(source, clips, output_dir, preview=preview, preview_key=self._cache_key(clips),
-                              cached_path=cached, narrations=narrations)
+                              cached_path=cached, narrations=narrations, boundary=boundary)
         self.job.signals.progress.connect(self._render_progress)
         self.job.signals.completed.connect(self._render_completed)
         self.message = t("Rendering recap video…")
@@ -863,15 +941,21 @@ class RecapStudioController(QObject):
             if error:
                 self.gui.log(f"[Recap Render] {error}")
             if path and job is not None:
-                if job.rendered_preview is not None and (job.preview or job.preview_key is not None):
+                self._frame_times = job.frame_times
+                if job.boundary is not None:
+                    self._playing_key = job.preview_key
+                    self._switch_video(path, preview=True, boundary=True)
+                    self._needs_first_frame = False
+                    self.player.play()
+                elif job.rendered_preview is not None and (job.preview or job.preview_key is not None):
                     old_path = self._preview_path
                     self._preview_path = self._store_preview(job.rendered_preview, job.preview_key)
                     self._preview_key = job.preview_key
                     if old_path != self._preview_path:
                         self._remove_preview(old_path)
-                if job.preview:
-                    self._show_recap_preview(self._preview_path)
-                else:
+                if job.preview and job.boundary is None:
+                    self._show_recap_preview(job.cached_path or self._preview_path)
+                elif not job.preview:
                     if job.preview_key is None:
                         self._remove_preview(job.rendered_preview)
                     self._open_rendered_project(path, job.subtitle_rows)
@@ -938,6 +1022,8 @@ class RecapStudioController(QObject):
         self._preview_active = False
         if self.player is not None:
             self.player.setSource(QUrl())
+        self._remove_preview(self._boundary_path)
+        self._boundary_path = None
         self._seek_timer.stop()
         self._pending_seek = None
         self._needs_first_frame = False
@@ -953,4 +1039,5 @@ class RecapStudioController(QObject):
         else:
             self.cancel()
         self._preview_path = self._preview_key = None
+        self._transition_undo = None
         self.message = ""

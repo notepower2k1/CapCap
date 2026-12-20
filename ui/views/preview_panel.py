@@ -1305,6 +1305,7 @@ def build_preview_panel(gui):
     preview_card_layout.addWidget(gui.video_view, 1)
     preview_card_layout.setStretchFactor(gui.frame_preview_image_label, 1)
     preview_card_layout.setStretchFactor(gui.video_view, 1)
+    gui.sequence_controller.attach_preview(preview_card_layout)
 
     icons_dir = asset_path("icons")
 
@@ -2832,6 +2833,7 @@ def build_preview_panel(gui):
     gui.inspector_stack.addWidget(_wrap_in_scroll(logo_inspector_card))   # 5: logo (L1)
     gui.inspector_stack.addWidget(_wrap_in_scroll(mask_inspector_card))   # 6: mask (M1)
     gui.inspector_stack.addWidget(_wrap_in_scroll(text_inspector_card))   # 7: text (T1)
+    gui.sequence_controller.attach_inspector(_wrap_in_scroll)
     gui.subtitle_inspector_card = inspector_card
     gui.inspector_stack.setCurrentIndex(4)
 

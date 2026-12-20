@@ -47,14 +47,16 @@ def _run_ffmpeg_with_h264_fallback(
     total_duration: float = None,
     on_progress=None,
 ) -> None:
-    from video_processor import _run_ffmpeg_command_with_progress
+    from video_processor import _run_ffmpeg_command_with_progress, raise_if_encoding_canceled
 
     levels = _resolve_quality_levels(video_quality)
     encoder_args = _preferred_h264_encoder_args(ffmpeg, fast=fast, video_quality=video_quality)
     cmd = [*base_cmd, *encoder_args, output_path]
+    raise_if_encoding_canceled()
     try:
         _run_ffmpeg_command_with_progress(cmd, total_duration=total_duration, on_progress=on_progress)
     except subprocess.CalledProcessError as exc:
+        raise_if_encoding_canceled()
         encoder_name = encoder_args[1] if len(encoder_args) > 1 else ""
         has_hwaccel = "-hwaccel" in base_cmd
         if encoder_name == "libx264" and not has_hwaccel:
@@ -76,8 +78,10 @@ def _run_ffmpeg_with_h264_fallback(
             output_path,
         ]
         try:
+            raise_if_encoding_canceled()
             _run_ffmpeg_command_with_progress(fallback_cmd, total_duration=total_duration, on_progress=on_progress)
         except subprocess.CalledProcessError as fallback_exc:
+            raise_if_encoding_canceled()
             raise RuntimeError(fallback_exc.stderr or fallback_exc.output or error_message) from fallback_exc
 
 

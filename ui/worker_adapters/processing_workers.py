@@ -1516,7 +1516,7 @@ class FinalExportWorker(QThread):
     finished = Signal(str, str)
     progress = Signal(int, str)
 
-    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None, strip_source_metadata: bool = False):
+    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None, strip_source_metadata: bool = False, trailer_dub_path: str = ""):
         super().__init__(parent)
         self.workspace_root = workspace_root
         self.video_path = video_path
@@ -1539,6 +1539,8 @@ class FinalExportWorker(QThread):
         self.video_quality = video_quality
         self.audio_quality = audio_quality
         self.strip_source_metadata = bool(strip_source_metadata)
+        self.trailer_dub_path = str(trailer_dub_path or "")
+        self.was_canceled = False
 
     def run(self):
         try:
@@ -1600,8 +1602,13 @@ class FinalExportWorker(QThread):
                     video_quality=self.video_quality,
                     audio_quality=self.audio_quality,
                     strip_source_metadata=self.strip_source_metadata,
+                    is_canceled=self.isInterruptionRequested,
+                    trailer_dub_path=self.trailer_dub_path,
                 )
                 self.finished.emit(output_path, "")
+        except InterruptedError:
+            self.was_canceled = True
+            self.finished.emit("", "Export canceled")
         except Exception as exc:
             self.finished.emit("", str(exc))
 

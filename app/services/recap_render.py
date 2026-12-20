@@ -1,5 +1,5 @@
 """Build a self-contained recap from ordered source scenes and narration WAVs."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
 import json
@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from runtime_paths import bin_path, subprocess_hidden_kwargs
+from app.video_sequence import plan_timing, transition
+from .video_sequence_render import Clip, _graph, _preview_pair, _probe
 from translation.video_recap import estimate_seconds
 from .recap_voice import current_clip_path
 
@@ -20,6 +22,15 @@ class RecapClip:
     end_ms: int
     audio: Path
     audio_ms: int
+    transition: dict | None = None
+
+
+def scene_transition(segment):
+    # Recap voices are sequential. Never fade or overlap spoken words.
+    try:
+        return dict(transition(segment.get("transition")), crossfade=False)
+    except (AttributeError, ValueError, TypeError, OverflowError):
+        return transition({"crossfade": False})
 
 def scene_range(segment):
     scene = segment.get("scene")
@@ -122,7 +133,9 @@ def render_plan(draft, project_root, source_duration_ms):
         if audio is None or scene_duration(segment, source_duration_ms) is None:
             continue
         scene = scene_range(segment)
-        ready.append(RecapClip(scene["start_ms"], scene["end_ms"], audio, segment["audio"]["duration_ms"]))
+        ready.append(RecapClip(scene["start_ms"], scene["end_ms"], audio,
+                               segment["audio"]["duration_ms"],
+                               scene_transition(segment) if segment.get("transition") else None))
     return ready
 
 
@@ -137,6 +150,9 @@ def recap_preview_path(project_root, source, clips):
         signature = [1, media_signature(source), [
             (clip.start_ms, clip.end_ms, clip.audio_ms, media_signature(clip.audio)) for clip in clips
         ]]
+        effects = [transition(clip.transition) for clip in clips[:-1]]
+        if any(spec["effect"] != "none" for spec in effects):
+            signature.append(effects)
     except (OSError, ValueError):
         return None
     digest = sha256(json.dumps(signature, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -207,6 +223,17 @@ def _clip_duration(clip, fps):
     return frames / fps
 
 
+def recap_timing(clips, fps):
+    lengths = [round(_clip_duration(clip, fps) * fps) for clip in clips]
+    specs = [dict(transition(clip.transition), crossfade=False) for clip in clips[:-1]]
+    overlaps = plan_timing(lengths, specs, fps).overlaps
+    # Extend the final still of each outgoing scene by the effective overlap.
+    # The audio cut then lands exactly at the original narration boundary.
+    frames = [n + extra for n, extra in zip(lengths, (*overlaps, 0))]
+    specs = [dict(spec, duration=float(n / fps)) for spec, n in zip(specs, overlaps)]
+    return frames, specs, plan_timing(frames, specs, fps)
+
+
 def recap_subtitles(clips, narrations, fps):
     rows = []
     start = Fraction(0)
@@ -220,7 +247,7 @@ def recap_subtitles(clips, narrations, fps):
     return rows
 
 
-def render_recap_video(source, clips, output_dir, *, progress, is_canceled, fps=None):
+def render_recap_video(source, clips, output_dir, *, progress, is_canceled, fps=None, boundary=None):
     if not clips:
         raise ValueError("No recap scenes are ready.")
     source = Path(source).resolve()
@@ -228,6 +255,16 @@ def render_recap_video(source, clips, output_dir, *, progress, is_canceled, fps=
         raise FileNotFoundError(source)
     ffmpeg = bin_path("ffmpeg", "ffmpeg.exe")
     fps = fps or recap_frame_rate(source, is_canceled)
+    frames, specs, timing = recap_timing(clips, fps)
+    prepared = [Clip(f"scene-{i:03d}.mkv", n, 0, False, True, 1, False)
+                for i, n in enumerate(frames, 1)]
+    if boundary is not None:
+        prepared, specs = _preview_pair(prepared, specs, timing, boundary, fps)
+        # The following transition is outside this preview. Drop its still-frame tail.
+        right_frames = round(_clip_duration(clips[boundary + 1], fps) * fps)
+        prepared[1] = replace(prepared[1], frames=min(prepared[1].frames, right_frames))
+        timing = plan_timing([part.frames for part in prepared], specs, fps)
+        clips = clips[boundary:boundary + 2]
 
     destination = _output_path(source, output_dir)
     base_command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
@@ -239,7 +276,7 @@ def render_recap_video(source, clips, output_dir, *, progress, is_canceled, fps=
         for index, clip in enumerate(clips, 1):
             length = clip.end_ms - clip.start_ms
             duration = float(_clip_duration(clip, fps))
-            name = f"scene-{index:03d}.mkv"
+            name = prepared[index - 1].path
             _run(base_command + [
                 "-ss", f"{clip.start_ms / 1000:.3f}", "-t", f"{length / 1000:.3f}", "-threads", "2",
                 "-i", str(source), "-i", str(clip.audio), "-map", "0:v:0", "-map", "1:a:0",
@@ -252,9 +289,19 @@ def render_recap_video(source, clips, output_dir, *, progress, is_canceled, fps=
             progress(index, total)
         (workspace / "list.ffconcat").write_text("\n".join(entries) + "\n", encoding="ascii")
         staged = workspace / "recap.mp4"
-        _run(base_command + ["-f", "concat", "-safe", "1", "-i", "list.ffconcat",
-                              "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
-                              "-movflags", "+faststart", str(staged)], is_canceled, cwd=workspace)
+        if any(timing.overlaps) or boundary is not None:
+            stream, _, _ = _probe(workspace / prepared[0].path)
+            graph, video, audio = _graph(prepared, specs, timing, fps, stream["width"], stream["height"])
+            inputs = []
+            for part in prepared:
+                inputs.extend(["-ss", f"{part.start:.9f}", "-threads", "2", "-i", part.path])
+            join = [*inputs, "-filter_complex", graph, "-map", video, "-map", audio,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                    "-ac", "1"]
+        else:
+            join = ["-f", "concat", "-safe", "1", "-i", "list.ffconcat", "-c:v", "copy"]
+        _run(base_command + join + ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+                                     str(staged)], is_canceled, cwd=workspace)
         if is_canceled():
             raise InterruptedError()
         staged.replace(destination)

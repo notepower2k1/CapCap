@@ -296,7 +296,7 @@ def build_start_group(gui, left_layout):
         lock_hint.setVisible(False)
         layout.addWidget(lock_hint)
 
-        bordered = page_key in {"layout", "summary", "characters", "review"}
+        bordered = page_key in {"layout", "sequence", "summary", "characters", "review"}
         content = QFrame() if bordered else QWidget()
         if bordered:
             content.setObjectName("statusCard")
@@ -323,13 +323,15 @@ def build_start_group(gui, left_layout):
     advanced_page, advanced_layout = _make_page("advanced")
     gui.workflow_advanced_layout = advanced_layout
     layout_page, video_layout = _make_page("layout")
+    sequence_page, sequence_layout = _make_page("sequence")
     summary_page, summary_layout = _make_page("summary")
     review_page, review_layout = _make_page("review")
     pages.extend([media_page, audio_page, language_page, characters_page, voice_page, style_page, layout_page,
-                  summary_page, review_page, advanced_page])
+                  sequence_page, summary_page, review_page, advanced_page])
 
     def _add_tab(label: str, page_index: int, page_key: str, checked: bool = False):
         btn = QPushButton(label)
+        btn.setProperty("page_index", page_index)
         btn.setCheckable(True)
         btn.setChecked(checked)
         btn.setMinimumHeight(34)
@@ -352,9 +354,10 @@ def build_start_group(gui, left_layout):
     _add_tab("Voice", 4, "voice")
     _add_tab("Style", 5, "style")
     _add_tab(t("Video Layout"), 6, "layout")
-    _add_tab(t("Summary"), 7, "summary")
-    _add_tab(t("Result assessment"), 8, "review")
-    _add_tab("Advanced", 9, "advanced")
+    _add_tab(t("Opening and ending"), 7, "sequence")
+    _add_tab(t("Summary"), 8, "summary")
+    _add_tab(t("Result assessment"), 9, "review")
+    _add_tab("Advanced", 10, "advanced")
     for page_key, tab_btn in gui.workflow_tab_buttons.items():
         bind_help(tab_btn, f"editor.tab_{page_key}")
     for page_key, container in gui.workflow_page_containers.items():
@@ -367,7 +370,7 @@ def build_start_group(gui, left_layout):
     gui.show_progress_btn.setMinimumHeight(34)
     gui.show_progress_btn.setMinimumWidth(0)
     gui.show_progress_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-    tab_bar_layout.addWidget(gui.show_progress_btn, 5, 0, 1, 2)
+    tab_bar_layout.addWidget(gui.show_progress_btn, 5, 1)
     workflow_shell_layout.addWidget(tab_bar)
 
     upload_card, upload_layout = _build_collapsible_section("Video")
@@ -1102,6 +1105,8 @@ def build_start_group(gui, left_layout):
     gui.subtitle_presentation_controller = SubtitlePresentationController(gui, presentation_layout, subtitle_layout)
     from ui.controllers.video_layout_controller import VideoLayoutController
     gui.video_layout_controller = VideoLayoutController(gui, video_layout)
+    from ui.controllers.video_sequence_controller import VideoSequenceController
+    gui.sequence_controller = VideoSequenceController(gui, sequence_layout)
     from ui.controllers.video_summary_controller import VideoSummaryController
     gui.video_summary_controller = VideoSummaryController(gui, summary_page, summary_layout)
     from ui.controllers.result_review_controller import ResultReviewController

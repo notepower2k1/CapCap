@@ -106,6 +106,40 @@ class H264EncodingTests(unittest.TestCase):
                     pp._run_ffmpeg_with_h264_fallback(binary, [binary, "-i", video], output)
                     self.assertEqual(runner.call_count, 2)
 
+    def test_cancel_prevents_cpu_fallback_in_export_and_preview(self):
+        from threading import Event
+        import preview_processor as pp
+        import video_processor as vp
+
+        with tempfile.TemporaryDirectory() as folder:
+            video, ass, binary, output = [str(Path(folder) / name) for name in
+                                          ("input.mp4", "sub.ass", "ffmpeg.exe", "out.mp4")]
+            for name in (video, ass, binary):
+                Path(name).touch()
+            for run_export in (True, False):
+                with self.subTest(run_export=run_export):
+                    canceled = Event()
+
+                    def fail_after_cancel(command, **kwargs):
+                        canceled.set()
+                        raise subprocess.CalledProcessError(1, command, stderr="Device lost")
+
+                    with patch.object(vp, "_preferred_h264_encoder_args",
+                                      return_value=enc.encoder_args("h264_nvenc")), \
+                            patch.object(pp, "_preferred_h264_encoder_args",
+                                         return_value=enc.encoder_args("h264_nvenc")), \
+                            patch.object(vp, "get_video_duration", return_value=1), \
+                            patch.object(vp, "get_video_dimensions", return_value=(320, 180)), \
+                            patch.object(vp, "_run_ffmpeg_command_with_progress",
+                                         side_effect=fail_after_cancel) as runner, \
+                            vp.cancelable_encoding(canceled.is_set), \
+                            self.assertRaises(InterruptedError):
+                        if run_export:
+                            vp.embed_ass_subtitles(video, ass, output, ffmpeg_path=binary)
+                        else:
+                            pp._run_ffmpeg_with_h264_fallback(binary, [binary, "-i", video], output)
+                    self.assertEqual(runner.call_count, 1)
+
     def test_strip_hwaccel_args_and_cpu_fallback_strip_hwaccel_preserve_rest(self):
         base = ["ffmpeg", "-y", "-hwaccel", "auto", "-hwaccel_device", "0", "-i", "video.mp4", "-vf", "scale=640:360,ass=sub.ass"]
         tail = ["-c:a", "aac", "-movflags", "+faststart", "out.mp4"]

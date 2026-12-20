@@ -7,6 +7,8 @@ import threading
 import time
 import tempfile
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 
 from app.layers.logo_motion import build_ffmpeg_logo_overlay_xy
@@ -50,6 +52,29 @@ def _text_subprocess_run_kwargs() -> dict:
     return {"text": True, "encoding": "utf-8", "errors": "replace", **_subprocess_run_kwargs()}
 
 
+_cancel_encoding = ContextVar("cancel_encoding", default=None)
+
+
+@contextmanager
+def cancelable_encoding(is_canceled):
+    """Scope cancellation to one worker, including nested encoding calls."""
+    token = _cancel_encoding.set(is_canceled or _cancel_encoding.get())
+    try:
+        yield
+    finally:
+        _cancel_encoding.reset(token)
+
+
+def encoding_canceled() -> bool:
+    canceled = _cancel_encoding.get()
+    return bool(canceled and canceled())
+
+
+def raise_if_encoding_canceled():
+    if encoding_canceled():
+        raise InterruptedError("Export canceled")
+
+
 class _CompletedProcess:
     def __init__(self, returncode: int, stdout: str, stderr: str):
         self.returncode = returncode
@@ -78,7 +103,11 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
     If on_progress is callable and total_duration is known (>0), parses
     out_time_us and speed to report real-time percentage and formatted progress.
     """
-    if not on_progress or not total_duration or total_duration <= 0:
+    canceled = _cancel_encoding.get()
+    if canceled and canceled():
+        raise InterruptedError()
+    report = bool(on_progress and total_duration and total_duration > 0)
+    if not report and not canceled:
         return subprocess.run(command, capture_output=True, check=True, **_text_subprocess_run_kwargs())
 
     cmd = list(command)
@@ -108,6 +137,17 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
     t_err = threading.Thread(target=_drain_stderr, daemon=True)
     t_err.start()
 
+    # A blocked progress pipe may not yield another line during a long encode.
+    def _watch_cancel():
+        while proc.poll() is None:
+            if canceled():
+                proc.kill()
+                return
+            time.sleep(.15)
+
+    if canceled:
+        threading.Thread(target=_watch_cancel, daemon=True).start()
+
     last_pct = -1
     last_report_t = 0.0
     current_speed = ""
@@ -117,7 +157,7 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
             line = line.strip()
             if line.startswith("speed="):
                 current_speed = line.split("=", 1)[1].strip()
-            elif line.startswith("out_time_us="):
+            elif report and line.startswith("out_time_us="):
                 try:
                     us = int(line.split("=", 1)[1].strip())
                     cur_sec = us / 1_000_000.0
@@ -145,10 +185,12 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
     extra_fonts = [line for line in fontselect_lines if line not in tail_set]
     stderr_text = "".join(extra_fonts + tail_lines)
 
+    if canceled and canceled():
+        raise InterruptedError()
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd, output="", stderr=stderr_text)
 
-    if on_progress and last_pct < 100:
+    if report and last_pct < 100:
         on_progress(100, "Encoding video: 100% (Complete)")
 
     return _CompletedProcess(proc.returncode, "", stderr_text)
@@ -2110,6 +2152,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
     print(f"Executing ({encoder_name}): {' '.join(command)}")
 
     try:
+        raise_if_encoding_canceled()
         result = _run_ffmpeg_command_with_progress(command, total_duration=video_duration, on_progress=on_progress)
         font_selects = re.findall(r".*fontselect:.*", result.stderr or "", flags=re.IGNORECASE)
         if font_selects:
@@ -2119,6 +2162,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
         print(f"ASS subtitles embedded successfully using {encoder_name}.")
         return True
     except subprocess.CalledProcessError as e:
+        raise_if_encoding_canceled()
         if encoder_name != 'libx264' or '-hwaccel' in command:
             if encoder_name != 'libx264':
                 command = cpu_fallback_command(command, fast=fast, video_quality=video_quality)
@@ -2126,6 +2170,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
                 command = strip_hwaccel_args(command)
             print(f"[Encoder] {encoder_name} failed, retrying with software CPU fallback. Error:\n{e.stderr}")
             try:
+                raise_if_encoding_canceled()
                 result = _run_ffmpeg_command_with_progress(command, total_duration=video_duration, on_progress=on_progress)
                 font_selects = re.findall(r".*fontselect:.*", result.stderr or "", flags=re.IGNORECASE)
                 if font_selects:
@@ -2133,6 +2178,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
                 print("ASS subtitles embedded successfully using libx264 fallback.")
                 return True
             except subprocess.CalledProcessError as fallback_error:
+                raise_if_encoding_canceled()
                 _LAST_EMBED_ERROR.detail = _summarize_ffmpeg_stderr(
                     getattr(fallback_error, "stderr", "") or e.stderr or ""
                 )

@@ -1468,6 +1468,74 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             keywords_vi=("bố cục video", "mẫu khung", "hook", "tiêu đề", "khung điện ảnh", "lưu bố cục"),
         ),
         _entry(
+            "editor.tab_sequence",
+            "editor",
+            "tab",
+            en=LocalizedCopy(
+                title="Opening and ending",
+                location="Left Sidebar — Opening and ending",
+                role=(
+                    "Builds an optional opening and ending around the main video: cover image, trailer, "
+                    "intro, and outro, with transitions between adjacent parts."
+                ),
+                when_to_use=(
+                    "When adding a cover, trailer, intro, or outro, arranging their order, or previewing "
+                    "added clips and transitions before export."
+                ),
+                steps=(
+                    "Enable only the parts you need — cover, trailer, intro, or outro — choose each source and preset. Use the ↑ ↓ buttons on the rows in the left Opening and ending panel to reorder Cover image, Trailer, and Intro even while a part is off, or drag to reorder; Outro stays fixed at the end. All parts are off by default.",
+                    "Capture or export an optional cover image (JPG/PNG) without enabling the cover part; when enabled, the cover can also be inserted at the start of the video.",
+                    "Select a part to edit it in the Inspector, or click the ◇ diamond between adjacent parts to set the transition (Straight cut, Fade, Fade through black/white, or Dissolve), duration, Audio crossfade, or Apply to all.",
+                    "Use the shared preview to watch one part with Preview clip, click Preview added clips to play only the enabled extra clips (skipping the main video and cutting straight between the opening and outro), or use the ◇ diamonds to preview the actual joins with the main video separately. Click Export to render the main video with all enabled extra clips and transitions.",
+                ),
+                notes=(
+                    "Trailer scenes can be marked manually on the timeline, trimmed, reordered, or removed, with original/dub audio and trailer subtitles toggled. AI scene suggestions run only on request, stay in a draft, and must be reviewed and accepted or discarded before replacing an existing trailer.",
+                    "The timeline stays on the original video time; assembled timing applies to sequence previews and export. Export still includes the main video; with every part off, export follows the existing main-video flow.",
+                ),
+            ),
+            vi=LocalizedCopy(
+                title="Mở đầu và kết thúc",
+                location="Thanh bên trái — tab Mở đầu và kết thúc",
+                role=(
+                    "Dựng phần mở đầu và kết thúc tùy chọn quanh video chính: ảnh bìa, trailer, intro và "
+                    "outro, kèm chuyển cảnh giữa các phần liền kề."
+                ),
+                when_to_use=(
+                    "Khi muốn thêm ảnh bìa, trailer, intro hoặc outro, sắp xếp thứ tự hoặc xem trước các "
+                    "phần ghép và chuyển cảnh trước khi xuất video."
+                ),
+                steps=(
+                    "Chỉ bật những phần cần dùng — Ảnh bìa, Trailer, Intro hoặc Outro — chọn nguồn và preset cho từng phần. Dùng nút ↑ ↓ trên các hàng ở bảng Mở đầu và kết thúc bên trái để đổi thứ tự Ảnh bìa, Trailer và Intro ngay cả khi phần đó đang tắt, hoặc kéo thả để đổi thứ tự; Outro luôn cố định ở cuối. Mặc định tất cả đều tắt.",
+                    "Có thể lấy khung hình hoặc xuất ảnh bìa tùy chọn (JPG/PNG) mà không cần bật phần Ảnh bìa; khi bật, ảnh bìa cũng có thể được chèn vào đầu video.",
+                    "Chọn một phần để chỉnh trong Inspector, hoặc bấm ký hiệu ◇ (hình thoi) giữa hai phần liền kề để đặt chuyển cảnh (Cắt thẳng, Mờ dần, chuyển qua đen/trắng hoặc Hòa tan), thời lượng, Hòa âm giữa hai đoạn hoặc Áp dụng tất cả.",
+                    "Dùng vùng xem trước chung để xem riêng từng phần bằng Xem trước đoạn, bấm Xem trước phần ghép để chỉ phát các phần thêm đang bật (bỏ qua video chính và cắt thẳng giữa phần mở đầu và outro), hoặc dùng ký hiệu ◇ để xem trước riêng các điểm nối thực với video chính. Bấm Xuất để render video chính cùng mọi phần thêm và chuyển cảnh đang bật.",
+                ),
+                notes=(
+                    "Có thể đánh dấu cảnh trailer thủ công trên timeline, cắt, sắp xếp lại hoặc xóa, chọn tiếng gốc/lồng tiếng và bật/tắt phụ đề trailer. AI chỉ gợi ý cảnh khi được yêu cầu; kết quả ở dạng bản nháp và phải được duyệt, chấp nhận hoặc bỏ trước khi thay trailer hiện có.",
+                    "Timeline chính vẫn theo thời gian video gốc; thời gian bản ghép chỉ dùng khi xem trước chuỗi và xuất video. Xuất video vẫn luôn gồm video chính; khi tắt hết các phần, xuất video theo luồng video chính hiện tại.",
+                ),
+            ),
+            parent_id="editor.window",
+            locate_ids=("editor.tab_sequence",),
+            related_ids=(
+                "editor.tab_layout",
+                "editor.inspector",
+                "editor.preview_tools",
+                "editor.timeline",
+                "editor.export",
+            ),
+            keywords_en=(
+                "opening and ending", "sequence", "cover", "thumbnail", "capture", "export cover",
+                "trailer", "manual", "ai", "review", "intro", "outro", "transition", "diamond",
+                "inspector", "preview added clips", "main video", "export",
+            ),
+            keywords_vi=(
+                "mở đầu và kết thúc", "chuỗi", "ảnh bìa", "thumbnail", "chụp khung hình", "xuất ảnh bìa",
+                "trailer", "thủ công", "ai", "duyệt", "intro", "outro", "chuyển cảnh", "hình thoi",
+                "inspector", "xem trước phần ghép", "phần thêm", "video chính", "xuất video",
+            ),
+        ),
+        _entry(
             "editor.tab_summary",
             "editor",
             "tab",

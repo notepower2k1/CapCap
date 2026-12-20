@@ -39,6 +39,56 @@ class TestExportWorkflowProgress(unittest.TestCase):
         self.workflow._build_text_layer_images = MagicMock(return_value=[])
         self.workflow._export_subtitle_video = MagicMock(return_value=True)
 
+    def test_project_sequence_joins_finished_main_before_publishing(self):
+        from app.video_sequence import KEY, active_parts, apply_to_all
+        service = self.workflow.project_service
+        state = service.ensure_project("source.mp4")
+        self.assertEqual(active_parts(state.settings), [{"role": "main"}])
+        state.set_setting(KEY, dict(
+            order=["intro", "cover"], intro=dict(enabled=True, path="a.mp4", start=.1, end=.5),
+            cover=dict(enabled=True, path="b.png", kind="image"), outro=dict(enabled=False)))
+        apply_to_all(state.settings, dict(effect="fade", duration=.25))
+        path = service.save_project(state)
+        parts = active_parts(service.load_project(path).settings)
+        self.assertEqual([p["role"] for p in parts], ["intro", "cover", "main"])
+        self.assertEqual(parts[0]["start"], .1)
+        self.assertEqual(parts[0]["transition"], parts[1]["transition"])
+        output = str(Path(self.work.name) / "final.mp4")
+        with patch("app.services.video_sequence_render.render_sequence") as join, \
+                patch("workflows.export_workflow._release_gpu_models_for_export"):
+            result = self.workflow.run(video_path="source.mp4", output_path=output,
+                                       mode="subtitle", project_state_path=path)
+        main = self.workflow._export_subtitle_video.call_args.kwargs["output_path"]
+        self.assertNotEqual(main, output)
+        self.assertEqual(join.call_args.args, (main, output, parts))
+        self.assertEqual(result, output)
+        self.assertFalse(Path(main).parent.exists())
+        self.assertEqual(service.load_project(path).steps["export"], "done")
+
+    def test_trailer_dub_prefers_voice_only_and_explicit_preview_path(self):
+        from app.video_sequence import KEY
+        service = self.workflow.project_service
+        state = service.ensure_project("source.mp4")
+        folder = Path(self.work.name)
+        voice, mixed, explicit = folder / "voice.wav", folder / "mixed.wav", folder / "explicit.wav"
+        for path in (voice, mixed, explicit):
+            path.write_bytes(b"audio")
+        state.set_setting(KEY, dict(trailer=dict(enabled=True, scenes=[dict(start=0, end=.5)], audio="dub")))
+        state.set_artifact("voice_vi", str(voice))
+        state.set_artifact("mixed_vi", str(mixed))
+        path = service.save_project(state)
+        output = str(folder / "final.mp4")
+        with patch("app.services.video_sequence_render.render_sequence") as join, \
+                patch("workflows.export_workflow._release_gpu_models_for_export"):
+            self.workflow.run(video_path="source.mp4", output_path=output, mode="both",
+                              audio_path=str(mixed), project_state_path=path)
+            self.assertEqual(join.call_args.kwargs["dub_path"], str(voice))
+            join.reset_mock()
+            self.workflow.run(video_path="source.mp4", output_path=output, mode="both",
+                              audio_path=str(mixed), project_state_path=path,
+                              trailer_dub_path=str(explicit))
+            self.assertEqual(join.call_args.kwargs["dub_path"], str(explicit))
+
     def run_export(self, mode, progress):
         def mux(*args, **kwargs):
             kwargs["on_progress"](50, "Mux halfway")
@@ -158,6 +208,26 @@ class TestNativeMuxProgress(unittest.TestCase):
                     total_duration=4.0, on_progress=lambda pct, msg: events.append(pct),
                 )
         self.assertNotIn(100, events)
+
+    def test_cancel_kills_running_ffmpeg(self):
+        import time
+        from threading import Event, Timer
+        from video_processor import _run_ffmpeg_command_with_progress, cancelable_encoding
+
+        canceled = Event()
+        timer = Timer(0.25, canceled.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            with cancelable_encoding(canceled.is_set), self.assertRaises(InterruptedError):
+                _run_ffmpeg_command_with_progress(
+                    [str(FFMPEG), "-hide_banner", "-loglevel", "error", "-re", "-i", str(self.video),
+                     "-f", "null", "-"],
+                    total_duration=4.0, on_progress=lambda *_: None,
+                )
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - started, 3.0)
 
     def test_audio_profiles_apply_to_export_and_fast_preview(self):
         from worker_adapters.preview_workers import QuickPreviewWorker

@@ -834,6 +834,10 @@ class PreviewController:
         ])
 
         state = getattr(self.gui, "current_project_state", None)
+        sequence = getattr(self.gui, "sequence_controller", None)
+        if sequence and sequence.enabled():
+            summary_lines[3] = f"{t('Main video')} ? {summary_lines[3]}"
+            summary_lines.append(sequence.summary())
         initial_strip = bool((getattr(state, "settings", None) or {}).get("strip_source_metadata", False))
         dialog = ExportSummaryDialog(self.gui, "\n".join(summary_lines), strip_source_metadata=initial_strip)
         if dialog.exec() == QDialog.Accepted:
@@ -1123,7 +1127,15 @@ class PreviewController:
             QMessageBox.warning(self.gui, t("Error"), t("Please choose a video first."))
             return
 
+        if getattr(self.gui, "export_thread", None) is not None and self.gui.export_thread.isRunning():
+            return
+        sequence = getattr(self.gui, "sequence_controller", None)
+        joining = sequence is not None and sequence.enabled()
+        if joining and not sequence.validate():
+            return
         mode = self._effective_render_mode_without_tts(self.gui.get_output_mode_key())
+        if joining and not self.gui.resolve_selected_audio_path():
+            mode = "subtitle"
         audio_quality = self._export_audio_quality()
         presentation = getattr(self.gui, "subtitle_presentation_controller", None)
         if presentation is not None:
@@ -1168,7 +1180,9 @@ class PreviewController:
 
         if mode in ("subtitle", "both") and (not translated_srt_path or not os.path.exists(translated_srt_path)):
             has_overlays = bool(hasattr(self.gui, "has_active_overlay_layers") and self.gui.has_active_overlay_layers())
-            if has_overlays:
+            if joining:
+                translated_srt_path = translated_ass_path = ""
+            elif has_overlays:
                 empty_srt = self.gui.get_project_temp_path("subtitles", "empty_export.srt", create_parent=True)
                 with open(empty_srt, "w", encoding="utf-8") as f:
                     f.write("")
@@ -1225,25 +1239,15 @@ class PreviewController:
         if hasattr(self.gui, "persist_current_timeline_project_data"):
             self.gui.persist_current_timeline_project_data()
 
-        self.gui.export_btn.setEnabled(False)
-        self.gui.export_btn.setText(t("Exporting..."))
-        self.gui.progress_bar.setValue(96)
-        self.gui.update_project_step("export", "running")
-        self.gui._export_progress_messages = [t("Preparing final export...")]
-        self.gui.on_export_progress(5, t("Preparing final export..."))
-
         project_state_path = self.gui.project_service.project_file(self.gui.current_project_state.project_root) if self.gui.current_project_state else ""
         fill_focus_x, fill_focus_y = self.gui.get_output_fill_focus()
-        
-        # Check if an export is already running
-        if getattr(self.gui, 'export_thread', None) is not None and self.gui.export_thread.isRunning():
-            self.gui.log("[Export] Export already running, ignoring request")
-            return
-        
-        self.gui.export_thread = FinalExportWorker(
+        trailer_dub = ""
+        if joining:
+            from ui.widgets.sequence_trailer import trailer_dub_path
+            trailer_dub = trailer_dub_path(self.gui)
+        options = dict(
             workspace_root=self.gui.workspace_root,
             video_path=video_path,
-            output_path=output_path,
             mode=mode,
             srt_path=translated_srt_path,
             ass_path=translated_ass_path,
@@ -1262,8 +1266,21 @@ class PreviewController:
             video_quality=chosen_quality,
             audio_quality=audio_quality,
             strip_source_metadata=strip_source_metadata,
-            parent=self.gui,
+            trailer_dub_path=trailer_dub,
         )
+        self.gui.export_btn.setEnabled(False)
+        self.gui.export_btn.setText(t("Exporting..."))
+        self.gui.progress_bar.setValue(96)
+        self.gui.update_project_step("export", "running")
+        self.gui._export_progress_messages = [t("Preparing final export...")]
+        self.gui._export_cancel_requested = False
+        self.gui.on_export_progress(5, t("Preparing final export..."))
+        button = getattr(self.gui, "_export_cancel_button", None)
+        if button is not None:
+            button.setEnabled(True)
+            button.setText(t("Cancel export"))
+
+        self.gui.export_thread = FinalExportWorker(output_path=output_path, parent=self.gui, **options)
         self.gui.export_thread.progress.connect(self.gui.on_export_progress)
         self.gui.export_thread.finished.connect(self.gui.on_export_finished)
         self.gui.export_thread.start()
@@ -1562,18 +1579,53 @@ class PreviewController:
         generate_srt(segments, preview_srt_path)
         return preview_srt_path, segments
 
+    def cancel_export(self):
+        worker = getattr(self.gui, "export_thread", None)
+        if worker is None or not worker.isRunning():
+            return False
+        self.gui._export_cancel_requested = True
+        worker.requestInterruption()
+        self.gui.log("[Export] Cancellation requested.")
+        return True
+
     def on_export_finished(self, output_path, error):
         self.gui._close_export_progress_dialog()
         self.gui.export_btn.setEnabled(True)
         self.gui.on_output_mode_changed(current_source_text(self.gui.output_mode_combo))
         self.gui.progress_bar.setValue(100)
+        worker = getattr(self.gui, "export_thread", None)
+        canceled = bool(
+            (worker is not None and getattr(worker, "was_canceled", False))
+            or error in ("Export canceled", t("Export canceled"))
+            or (getattr(self.gui, "_export_cancel_requested", False) and bool(error))
+        )
+        self.gui._export_cancel_requested = False
+        if worker is not None:
+            self.gui.export_thread = None
+            if hasattr(self.gui, "safely_retire_worker"):
+                self.gui.safely_retire_worker(worker)
+
+        if canceled:
+            state = getattr(self.gui, "current_project_state", None)
+            if state is not None and hasattr(self.gui, "project_service"):
+                try:
+                    restored = self.gui.project_service.load_project(
+                        self.gui.project_service.project_file(state.project_root))
+                    self.gui.current_project_state = restored
+                    if hasattr(self.gui, "processed_artifacts"):
+                        self.gui.processed_artifacts.update(restored.artifacts)
+                except Exception as exc:
+                    self.gui.log(f"[Export] Could not reload project after cancel: {exc}")
+            self.gui.log("[Export] Final export canceled; previous project state kept.")
+            try:
+                self.gui.statusBar().showMessage(t("Export canceled"), 5000)
+            except Exception:
+                pass
+            if hasattr(self.gui, "refresh_ui_state"):
+                self.gui.refresh_ui_state()
+            return
 
         if error:
-            worker = getattr(self.gui, "export_thread", None)
-            if worker is not None:
-                self.gui.export_thread = None
-                if hasattr(self.gui, "safely_retire_worker"):
-                    self.gui.safely_retire_worker(worker)
             self.gui.update_project_step("export", "failed")
             self.gui.show_error(t("Error"), t("Final export failed."), error)
             return
@@ -1587,12 +1639,6 @@ class PreviewController:
             self.gui.update_workflow_stage_badges()
             self.gui.log(f"[Export] Final video exported successfully: {output_path}")
             self.gui.log("[Export] Kept current preview/subtitle state so you can continue editing after export.")
-
-        worker = getattr(self.gui, "export_thread", None)
-        if worker is not None:
-            self.gui.export_thread = None
-            if hasattr(self.gui, "safely_retire_worker"):
-                self.gui.safely_retire_worker(worker)
 
     def on_quick_preview_ready(self, output_path, error):
         if hasattr(self.gui, "ensure_media_backend_ready"):
