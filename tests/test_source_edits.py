@@ -316,6 +316,150 @@ class SourceEditTests(unittest.TestCase):
         self.ed.restore(state, True)
         self.assertEqual(self.tl._base_video_duration, 4.5)
 
+    def test_ripple_move_toggle_pushes_downstream_linked_clips_and_undoes(self):
+        self.cut()  # splits into [0, .25], [.25, .75], [.75, dur]
+        first_id = self.v.layers[0].id
+        # Default Ripple OFF rejects moving into the next clip.
+        self.assertFalse(self.ed.ripple)
+        with patch.object(QMessageBox, "information"):
+            self.ed.move(first_id, 0.4)
+        self.assertEqual(round(self.v.layers[0].start, 3), 0.0)
+        # Turn Ripple ON via toggle and retry -> downstream clips shift cleanly.
+        self.ed.set_ripple(True)
+        self.ed.move(first_id, 0.4)  # delta = +0.4, collides with [.25, .75] (overlap = 0.4)
+        self.assertEqual(
+            [(round(c.start, 3), round(c.end, 3)) for c in self.v.layers],
+            [(0.4, 0.65), (0.65, 1.15), (1.15, round(self.dur + 0.4, 3))],
+        )
+        self.assertEqual(
+            [(round(c.start, 3), round(c.end, 3)) for c in self.a.layers],
+            [(0.4, 0.65), (0.65, 1.15), (1.15, round(self.dur + 0.4, 3))],
+        )
+        self.assertAlmostEqual(self.tl._duration, self.dur + 0.4, places=3)
+        # Undo restores original positions and duration cleanly.
+        self.assertTrue(self.gui.undo_last_timeline_timing_edit())
+        self.assertEqual(
+            [(round(c.start, 3), round(c.end, 3)) for c in self.v.layers],
+            [(0.0, 0.25), (0.25, 0.75), (0.75, round(self.dur, 3))],
+        )
+        self.assertAlmostEqual(self.tl._duration, self.dur, places=3)
+
+    def test_ripple_move_respects_gap_and_locked_downstream_clip(self):
+        self.cut()
+        self.ed.set_ripple(True)
+        self.tl._selected_layer_id = self.v.layers[1].id
+        with patch.object(QMessageBox, "warning", return_value=QMessageBox.Yes):
+            self.gui.delete_selected_timeline_segment()
+        # Gap [.25, .75]: moving [0, .25] -> [.15, .4] does NOT touch [.75, dur].
+        self.ed.move(self.v.layers[0].id, 0.15)
+        self.assertEqual((round(self.v.layers[0].start, 3), round(self.v.layers[1].start, 3)), (0.15, 0.75))
+        # Moving past the gap into a locked downstream clip is rejected.
+        self.v.layers[1].locked = True
+        with patch.object(QMessageBox, "information"):
+            self.assertFalse(self.ed.edit("move", {self.v.layers[0].id}, new_start=0.6, ripple=True))
+        self.assertEqual(round(self.v.layers[0].start, 3), 0.15)
+
+    def test_merge_split_source_clips_linked_and_multi_select_and_rejects_gap(self):
+        self.cut()  # [0, .25], [.25, .75], [.75, dur]; Split selects the last piece [.75, dur].
+        self.assertTrue(self.ed.can_merge_selected())
+        self.gui.refresh_ui_state()
+        self.assertTrue(self.gui.timeline_merge_btn.isEnabled())
+        # Single-selection merge heals the contiguous boundary (fallback to previous for the last piece).
+        self.gui.merge_selected_timeline_segment()
+        self.assertEqual([len(tr.layers) for tr in self.ed.tracks()], [2, 2])
+        self.assertEqual((round(self.v.layers[1].start, 3), round(self.v.layers[1].end, 3)), (0.25, round(self.dur, 3)))
+        # Undo restores 3 pieces, then multi-select all 3 and merge into 1.
+        self.assertTrue(self.gui.undo_last_timeline_timing_edit())
+        self.assertEqual(len(self.v.layers), 3)
+        self.tl._selected_layer_id = self.v.layers[0].id
+        self.tl._selected_layer_ids = {c.id for c in self.v.layers}
+        self.gui.merge_selected_timeline_segment()
+        self.assertEqual([len(tr.layers) for tr in self.ed.tracks()], [1, 1])
+        self.assertEqual(self.ed.plan(), {})
+        # A small gap between source-contiguous clips (e.g. from nudge/ripple) can still merge.
+        self.assertTrue(self.gui.undo_last_timeline_timing_edit())
+        self.ed.set_ripple(True)
+        self.ed.move(self.v.layers[1].id, 0.30)  # leaves 0.05s gap after [0, 0.25], source stays contiguous
+        self.tl._selected_layer_id = self.v.layers[0].id
+        self.assertTrue(self.ed.can_merge_selected())
+        self.gui.merge_selected_timeline_segment()
+        self.assertEqual(len(self.v.layers), 2)
+        self.assertEqual((round(self.v.layers[0].start, 3), round(self.v.layers[0].end, 3)), (0.0, 0.75))
+        # After deleting the middle piece, missing source frames prevent merging.
+        self.cut()
+        self.tl._selected_layer_id = self.v.layers[1].id
+        with patch.object(QMessageBox, "warning", return_value=QMessageBox.Yes):
+            self.gui.delete_selected_timeline_segment()
+        self.tl._selected_layer_id = self.v.layers[0].id
+        self.assertFalse(self.ed.can_merge_selected())
+
+    def test_move_with_ripple_off_clamps_flush_against_neighbor_without_popup(self):
+        self.cut()  # [0, .25], [.25, .75], [.75, dur]
+        self.ed.set_ripple(False)
+        # Create a gap by deleting middle clip [.25, .75]
+        self.tl._selected_layer_id = self.v.layers[1].id
+        with patch.object(QMessageBox, "warning", return_value=QMessageBox.Yes):
+            self.gui.delete_selected_timeline_segment()
+        # Dragging [0, .25] far right past .75 clamps flush to [.50, .75] with no dialog!
+        with patch.object(QMessageBox, "information", side_effect=AssertionError("Unexpected popup")):
+            self.ed.move(self.v.layers[0].id, 0.9)
+        self.assertEqual((round(self.v.layers[0].start, 3), round(self.v.layers[0].end, 3)), (0.5, 0.75))
+        self.assertEqual((round(self.a.layers[0].start, 3), round(self.a.layers[0].end, 3)), (0.5, 0.75))
+        # Dragging [0.5, 0.75] far left past 0:00 clamps flush to [0.0, 0.25] with no dialog!
+        with patch.object(QMessageBox, "information", side_effect=AssertionError("Unexpected popup")):
+            self.ed.move(self.v.layers[0].id, -0.5)
+        self.assertEqual((round(self.v.layers[0].start, 3), round(self.v.layers[0].end, 3)), (0.0, 0.25))
+
+    def test_subtitle_ripple_move_pushes_downstream_cues_and_undoes(self):
+        self.gui.current_segments = [
+            {"start": 0.0, "end": 1.0, "text": "A"},
+            {"start": 1.5, "end": 2.5, "text": "B"},
+            {"start": 3.0, "end": 4.0, "text": "C"},
+        ]
+        self.gui.current_translated_segments = [
+            {"start": 0.0, "end": 1.0, "text": "A"},
+            {"start": 1.5, "end": 2.5, "text": "B"},
+            {"start": 3.0, "end": 4.0, "text": "C"},
+        ]
+        self.gui.current_segment_models = self.gui._dict_segments_to_models(self.gui.current_segments, translated=False)
+        self.gui.current_translated_segment_models = self.gui._dict_segments_to_models(self.gui.current_translated_segments, translated=True)
+        self.gui.on_timeline_segment_ripple_move(0, 0.0, 1.0, 1.5, 0.5)
+        self.assertEqual(
+            [(round(s["start"], 3), round(s["end"], 3)) for s in self.gui.current_segments],
+            [(1.0, 2.0), (2.0, 3.0), (3.5, 4.5)],
+        )
+        self.assertTrue(self.gui.undo_last_timeline_timing_edit())
+        self.assertEqual(
+            [(round(s["start"], 3), round(s["end"], 3)) for s in self.gui.current_segments],
+            [(0.0, 1.0), (1.5, 2.5), (3.0, 4.0)],
+        )
+        self.assertTrue(self.gui.redo_last_timeline_timing_edit())
+        self.assertEqual(
+            [(round(s["start"], 3), round(s["end"], 3)) for s in self.gui.current_segments],
+            [(1.0, 2.0), (2.0, 3.0), (3.5, 4.5)],
+        )
+
+    def test_overlay_ripple_move_persists_and_undoes(self):
+        from copy import deepcopy
+        from app.layers.base import LayerType
+        from app.layers.text import TextLayer
+        from app.layers.timeline import Track
+
+        t1 = TextLayer(id="t1", name="T1", text="One", start=1.0, end=2.0)
+        t2 = TextLayer(id="t2", name="T2", text="Two", start=2.5, end=3.5)
+        track = Track(name="T1 Text", type=LayerType.TEXT, layers=[t1, t2])
+        self.tl._timeline.tracks.append(track)
+        before = deepcopy(track.layers)
+        after = deepcopy(track.layers)
+        after[0].start, after[0].end = 2.0, 3.0
+        after[1].start, after[1].end = 3.0, 4.0
+        self.gui.on_timeline_overlay_ripple_move(track.id, "t1", before, after)
+        self.assertEqual([(l.start, l.end) for l in track.layers], [(2.0, 3.0), (3.0, 4.0)])
+        self.assertTrue(self.gui.undo_last_timeline_timing_edit())
+        self.assertEqual([(l.start, l.end) for l in track.layers], [(1.0, 2.0), (2.5, 3.5)])
+        self.assertTrue(self.gui.redo_last_timeline_timing_edit())
+        self.assertEqual([(l.start, l.end) for l in track.layers], [(2.0, 3.0), (3.0, 4.0)])
+
     def test_split_inside_fit_voice_warp_preserves_bar_width_and_undo_duration(self):
         warps = [{"id": "w1", "type": "slow", "time": 0.8, "media_start": 0.3,
                   "media_end": 0.8, "duration": 0.6, "speed": 0.5 / 1.1}]

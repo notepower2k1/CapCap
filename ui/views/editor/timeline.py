@@ -1,3 +1,4 @@
+import copy
 import math
 import os
 from collections import OrderedDict
@@ -30,6 +31,8 @@ class EditorTimeline(QGraphicsView):
     scrubFinished = Signal(int)
     layerSelected = Signal(str)
     sourceMoveRequested = Signal(str, float)
+    segmentRippleMoveRequested = Signal(int, float, float, float, float)  # idx, orig_start, new_start, push_anchor, push
+    overlayRippleMoveRequested = Signal(str, str, object, object)  # track_id, layer_id, before_layers, after_layers
     layerMoved = Signal(str, float, float)
     playheadMoved = Signal(float)
     segmentSelected = Signal(int)
@@ -104,6 +107,7 @@ class EditorTimeline(QGraphicsView):
         self._selected_layer_ids: set[str] = set()
         self._selected_layer_id: str = ""
         self.source_tracks_edited = False
+        self.ripple_move = False
         # Playback may highlight the current subtitle, but a subtitle that
         # the user explicitly clicks or edits must remain selected.
         self._manual_subtitle_selection = False
@@ -213,6 +217,7 @@ class EditorTimeline(QGraphicsView):
     def reset_timeline(self) -> None:
         """Completely reset the timeline widget to fresh initial default tracks."""
         self.source_tracks_edited = False
+        self.ripple_move = False
         self._selected_layer_id = ""
         self._manual_subtitle_selection = False
         self._hover_layer_id = ""
@@ -1432,6 +1437,46 @@ class EditorTimeline(QGraphicsView):
             if sync_mode == "timeline priority":
                 return False
         return is_subtitle or self._is_dub_track(track) or self._is_region_track(track)
+
+    def _apply_track_ripple_preview(self, track, layer, proposed_start: float, duration: float, drag: dict) -> float:
+        """Slide downstream unlocked layers on the same track during a ripple drag."""
+        snap = drag.get("ripple_snapshot") or {}
+        for other, orig_s, orig_e in snap.values():
+            other.start, other.end = orig_s, orig_e
+        new_start = max(0.0, proposed_start)
+        prev_end = drag.get("prev_end")
+        if prev_end is not None and not self._is_region_track(track):
+            new_start = max(new_start, float(prev_end))
+        new_end = new_start + duration
+        eps = 0.0005
+        push = 0.0
+        anchor = None
+        for other, orig_s, orig_e in snap.values():
+            if new_start < orig_e - eps and new_end > orig_s + eps:
+                overlap = round(new_end - orig_s, 3)
+                if overlap > eps:
+                    push = max(push, overlap)
+                    anchor = orig_s if anchor is None else min(anchor, orig_s)
+        if push > eps and anchor is not None:
+            # Never push a locked downstream layer; clamp flush against it instead.
+            for other, orig_s, _orig_e in snap.values():
+                if orig_s >= anchor - eps and bool(getattr(other, "locked", False)):
+                    new_start = max(0.0, min(new_start, orig_s - duration))
+                    drag["ripple_push"] = 0.0
+                    drag["ripple_anchor"] = None
+                    return new_start
+            for other, orig_s, orig_e in snap.values():
+                if orig_s >= anchor - eps:
+                    other.start = round(orig_s + push, 3)
+                    other.end = round(orig_e + push, 3)
+            drag["ripple_push"] = push
+            drag["ripple_anchor"] = anchor
+            self._overlap_layout_cache.pop(track.id, None)
+            self._track_viewport_index_cache.pop(track.id, None)
+        else:
+            drag["ripple_push"] = 0.0
+            drag["ripple_anchor"] = None
+        return round(new_start, 3)
 
     def _compute_overlap_rows(self, visible_layers, track_id=""):
         """Greedy overlap-aware row assignment.
@@ -3342,7 +3387,7 @@ class EditorTimeline(QGraphicsView):
 
     def _source_drag_start(self, drag: dict, x: float, scroll_x: int) -> float:
         delta_x = x + scroll_x - drag["anchor_x"]
-        if abs(delta_x) < 4:
+        if abs(delta_x) < 6:
             return drag["start_time"]
         plan = TimeWarpService.compile_plan(self._video_time_warps)
         start = TimeWarpService.media_to_timeline_time(drag["start_time"], plan)
@@ -3511,6 +3556,16 @@ class EditorTimeline(QGraphicsView):
                     "anchor_y": pos.y() + scroll_y,
                     "initial_row": row_idx,
                 }
+                if self.ripple_move and not (getattr(layer, "metadata", None) or {}).get("secondary_subtitle"):
+                    self._drag_state["ripple_before_layers"] = copy.deepcopy(track.layers)
+                    self._drag_state["ripple_snapshot"] = {
+                        other.id: (other, float(other.start), float(other.end))
+                        for other in track.layers
+                        if other.id != lid and float(other.start) >= float(layer.start) - 0.0005
+                    }
+                    self._drag_state["ripple_push"] = 0.0
+                    self._drag_state["ripple_anchor"] = None
+                    self._drag_state["ripple_base_duration"] = float(self._duration)
                 setattr(layer, "row_index", row_idx)
                 self.viewport().update()
                 event.accept()
@@ -3582,6 +3637,34 @@ class EditorTimeline(QGraphicsView):
                 # Compact overlay rows only on release. Keep the geometry of
                 # unrelated tracks, particularly long subtitle tracks, intact.
                 idx = self.segment_index_for_layer_id(lid)
+                ripple_push = float(drag.get("ripple_push", 0.0) or 0.0)
+                ripple_anchor = drag.get("ripple_anchor")
+                if ripple_push > 0.0005 and ripple_anchor is not None:
+                    before_layers = drag.get("ripple_before_layers") or []
+                    after_layers = copy.deepcopy(track.layers)
+                    if idx >= 0:
+                        # Restore temporary visual positions so main_window applies the authoritative update cleanly.
+                        for _other, orig_s, orig_e in (drag.get("ripple_snapshot") or {}).values():
+                            _other.start, _other.end = orig_s, orig_e
+                        self._overlap_layout_cache.pop(track.id, None)
+                        self._track_viewport_index_cache.pop(track.id, None)
+                        self.segmentRippleMoveRequested.emit(
+                            idx, float(drag["start_time"]), start, float(ripple_anchor), ripple_push
+                        )
+                    else:
+                        max_end = max((float(l.end) for l in track.layers), default=self._duration)
+                        if max_end > self._duration:
+                            self._duration = max_end
+                            if self._timeline is not None:
+                                self._timeline.duration = max(float(self._timeline.duration or 0.0), max_end)
+                        self.overlayRippleMoveRequested.emit(
+                            str(track.id), lid, before_layers, after_layers
+                        )
+                    self._invalidate_viewport_cache()
+                    self.viewport().update()
+                    self.update()
+                    event.accept()
+                    return
                 if idx >= 0:
                     # Only actual edits should enter undo history or clear redo.
                     self.segmentTimingEditStarted.emit(idx, drag["start_time"], drag["end_time"])
@@ -3669,9 +3752,20 @@ class EditorTimeline(QGraphicsView):
                                     self._overlap_row_assignments.setdefault(str(track.id), {})[drag["layer_id"]] = fallback_row
                                     self.redraw_track(track)
 
-                    new_start = self._clamp_layer_move(
-                        track, layer, proposed_start, proposed_start + duration
-                    )
+                    ripple_snap = drag.get("ripple_snapshot")
+                    if ripple_snap is not None and proposed_start > original_start:
+                        new_start = self._apply_track_ripple_preview(
+                            track, layer, proposed_start, duration, drag
+                        )
+                    else:
+                        if ripple_snap is not None:
+                            for other, orig_s, orig_e in ripple_snap.values():
+                                other.start, other.end = orig_s, orig_e
+                            drag["ripple_push"] = 0.0
+                            drag["ripple_anchor"] = None
+                        new_start = self._clamp_layer_move(
+                            track, layer, proposed_start, proposed_start + duration
+                        )
                     layer.start = new_start
                     layer.end = new_start + duration
                 elif drag["type"] == "resize_left":

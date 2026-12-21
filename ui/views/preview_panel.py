@@ -1304,6 +1304,8 @@ def build_preview_panel(gui):
     gui.timeline.sourceMoveRequested.connect(
         lambda layer_id, start: gui.source_edits.move(layer_id, start) if hasattr(gui, "source_edits") else None
     )
+    gui.timeline.segmentRippleMoveRequested.connect(gui.on_timeline_segment_ripple_move)
+    gui.timeline.overlayRippleMoveRequested.connect(gui.on_timeline_overlay_ripple_move)
     gui.timeline.retranscribeRangeRequested.connect(
         lambda: gui.transcribe_selected_range_alternate()
         if hasattr(gui, "transcribe_selected_range_alternate") else None
@@ -1621,6 +1623,12 @@ def build_preview_panel(gui):
     gui.timeline_merge_btn.setToolTip(t("Merge selected subtitle with the next cue"))
     gui.timeline_delete_btn = QPushButton("Delete")
     gui.timeline_delete_btn.setEnabled(False)
+    gui.timeline_ripple_btn = QPushButton(t("Ripple"))
+    gui.timeline_ripple_btn.setCheckable(True)
+    gui.timeline_ripple_btn.setChecked(False)
+    gui.timeline_ripple_btn.toggled.connect(
+        lambda checked: gui.source_edits.set_ripple(checked) if hasattr(gui, "source_edits") else None
+    )
     gui.timeline_undo_btn.clicked.connect(gui.undo_last_timeline_timing_edit)
     gui.timeline_redo_btn.clicked.connect(gui.redo_last_timeline_timing_edit)
     gui.timeline_split_btn.clicked.connect(gui.split_selected_timeline_segment)
@@ -1672,6 +1680,7 @@ def build_preview_panel(gui):
     edit_group.addWidget(gui.timeline_split_btn)
     edit_group.addWidget(gui.timeline_merge_btn)
     edit_group.addWidget(gui.timeline_delete_btn)
+    edit_group.addWidget(gui.timeline_ripple_btn)
     edit_group.addWidget(_make_sep())
     edit_group.addWidget(gui.timeline_layers_btn)
 

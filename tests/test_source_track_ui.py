@@ -182,3 +182,67 @@ class SourceTrackUiTests(unittest.TestCase):
         bar.set_controls_enabled(False)
         QTest.mouseClick(bar, Qt.LeftButton, pos=point)
         self.assertEqual(changes, [False, True])
+
+    def test_per_track_ripple_move_pushes_same_overlay_track_only(self):
+        from app.layers.text import TextLayer
+        from app.layers.blur import BlurLayer
+
+        text_track = Track(
+            name="T1 Text",
+            type=LayerType.TEXT,
+            layers=[
+                TextLayer(id="t1", name="T1", text="One", start=1.0, end=2.0),
+                TextLayer(id="t2", name="T2", text="Two", start=2.5, end=3.5),
+            ],
+        )
+        blur_track = Track(
+            name="B1 Blur",
+            type=LayerType.BLUR,
+            layers=[BlurLayer(id="b1", name="B1", start=2.5, end=3.5)],
+        )
+        self.timeline._timeline.tracks.extend([text_track, blur_track])
+        self.timeline._redraw()
+        self.timeline.ripple_move = True
+        self.app.processEvents()
+
+        emitted = []
+        self.timeline.overlayRippleMoveRequested.connect(lambda *args: emitted.append(args))
+        viewport = self.timeline.viewport()
+        QTest.mousePress(viewport, Qt.LeftButton, pos=self._point(1.5, text_track))
+        QTest.mouseMove(viewport, self._point(2.5, text_track))  # moves t1 to [2.0, 3.0], overlaps t2 by 0.5s
+        self.assertEqual((round(text_track.layers[0].start, 3), round(text_track.layers[0].end, 3)), (2.0, 3.0))
+        self.assertEqual((round(text_track.layers[1].start, 3), round(text_track.layers[1].end, 3)), (3.0, 4.0))
+        # Unrelated track B1 Blur must stay untouched!
+        self.assertEqual((round(blur_track.layers[0].start, 3), round(blur_track.layers[0].end, 3)), (2.5, 3.5))
+        QTest.mouseRelease(viewport, Qt.LeftButton, pos=self._point(2.5, text_track))
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0][0], text_track.id)
+        self.assertEqual(emitted[0][1], "t1")
+        self.assertEqual((emitted[0][2][1].start, emitted[0][3][1].start), (2.5, 3.0))
+
+    def test_per_track_ripple_move_respects_locked_downstream_overlay(self):
+        from app.layers.text import TextLayer
+
+        text_track = Track(
+            name="T1 Text",
+            type=LayerType.TEXT,
+            layers=[
+                TextLayer(id="t1", name="T1", text="One", start=1.0, end=2.0),
+                TextLayer(id="t2", name="T2", text="Two", start=2.5, end=3.5, locked=True),
+            ],
+        )
+        self.timeline._timeline.tracks.append(text_track)
+        self.timeline._redraw()
+        self.timeline.ripple_move = True
+        self.app.processEvents()
+
+        emitted = []
+        self.timeline.overlayRippleMoveRequested.connect(lambda *args: emitted.append(args))
+        viewport = self.timeline.viewport()
+        QTest.mousePress(viewport, Qt.LeftButton, pos=self._point(1.5, text_track))
+        QTest.mouseMove(viewport, self._point(2.8, text_track))
+        QTest.mouseRelease(viewport, Qt.LeftButton, pos=self._point(2.8, text_track))
+        self.assertEqual(emitted, [])
+        # Clamped flush before locked t2 at 2.5
+        self.assertEqual((round(text_track.layers[0].start, 3), round(text_track.layers[0].end, 3)), (1.5, 2.5))
+        self.assertEqual((round(text_track.layers[1].start, 3), round(text_track.layers[1].end, 3)), (2.5, 3.5))

@@ -8689,6 +8689,85 @@ class VideoTranslatorGUI(QMainWindow):
                 self.on_timeline_layer_selected(layer_id)
                 return
 
+    def on_timeline_overlay_ripple_move(self, track_id: str, layer_id: str, before_layers, after_layers):
+        """Persist a per-track ripple move for overlay or music layers with Undo/Redo."""
+        if self._preview_is_playing() or not hasattr(self, "timeline") or not self.timeline._timeline:
+            return
+        track = next((tr for tr in self.timeline._timeline.tracks if str(tr.id) == str(track_id)), None)
+        if track is None:
+            return
+        track.layers = copy.deepcopy(after_layers)
+        self._push_timeline_undo_entry({
+            "type": "overlay_split",
+            "track_id": track.id,
+            "before_layers": copy.deepcopy(before_layers),
+            "after_layers": copy.deepcopy(after_layers),
+            "before_selection": layer_id,
+            "after_selection": layer_id,
+        })
+        self._timed_layer_preview_signature = None
+        self.refresh_timed_layer_preview()
+        self._finish_overlay_timeline_edit(track, layer_id)
+
+    def on_timeline_segment_ripple_move(self, index: int, orig_start: float, new_start: float, push_anchor: float, push: float):
+        """Move one subtitle cue right and push colliding downstream cues on the same track."""
+        if self._preview_is_playing():
+            return
+        eps = 0.0005
+        shift = round(float(push), 3)
+        anchor = float(push_anchor)
+        history_entry = {
+            "type": "batch_timing",
+            "index": 0,
+            "selected_before": int(index),
+            "selected_after": int(index),
+            "current_before": [],
+            "current_after": [],
+            "translated_before": [],
+            "translated_after": [],
+        }
+        updated = False
+        for key, rows, models in (
+            ("current", self.current_segments, self.current_segment_models),
+            ("translated", self.current_translated_segments, self.current_translated_segment_models),
+        ):
+            if not rows or not (0 <= index < len(rows)):
+                continue
+            history_entry[f"{key}_before"] = [copy.deepcopy(seg) for seg in rows]
+            seg_dur = max(float(getattr(self.timeline, "MIN_DUR", 0.1)), float(rows[index]["end"]) - float(rows[index]["start"]))
+            self._apply_segment_timing(rows[index], float(new_start), float(new_start) + seg_dur)
+            for i, seg in enumerate(rows):
+                if i == index:
+                    continue
+                if float(seg.get("start", 0.0)) >= anchor - eps:
+                    self._apply_segment_timing(
+                        seg,
+                        float(seg["start"]) + shift,
+                        float(seg["end"]) + shift,
+                    )
+            if models:
+                for i, model in enumerate(models):
+                    if i < len(rows):
+                        model.start = float(rows[i]["start"])
+                        model.end = float(rows[i]["end"])
+            history_entry[f"{key}_after"] = [copy.deepcopy(seg) for seg in rows]
+            if key == "translated":
+                self._sync_hidden_translated_text_from_segments()
+            else:
+                self._sync_hidden_transcript_text_from_segments()
+            updated = True
+        if not updated:
+            return
+        self._single_line_split_cache = None
+        self._playback_subtitle_activity_cache = None
+        self._push_timeline_undo_entry(history_entry)
+        self.apply_segments_to_timeline()
+        self.set_selected_segment_index(index, sync_ui=True)
+        self.timeline.set_active_segment_index(index)
+        self.schedule_timeline_project_persist(include_segments=True)
+        self.schedule_live_subtitle_preview_refresh()
+        self.refresh_ui_state()
+
     def on_timeline_layer_selected(self, layer_id: str):
         if not hasattr(self, "timeline") or not self.timeline._timeline:
             return
@@ -12031,11 +12110,15 @@ class VideoTranslatorGUI(QMainWindow):
         return merged
 
     def _refresh_merge_button_state(self):
-        can_merge = self._can_merge_selected_subtitle()
-        for name in ("timeline_merge_btn", "subtitle_merge_next_btn"):
-            button = getattr(self, name, None)
-            if button is not None:
-                button.setEnabled(bool(can_merge))
+        can_merge_sub = self._can_merge_selected_subtitle()
+        editor = getattr(self, "source_edits", None)
+        can_merge_src = bool(editor is not None and editor.can_merge_selected())
+        sub_btn = getattr(self, "subtitle_merge_next_btn", None)
+        if sub_btn is not None:
+            sub_btn.setEnabled(bool(can_merge_sub))
+        tl_btn = getattr(self, "timeline_merge_btn", None)
+        if tl_btn is not None:
+            tl_btn.setEnabled(bool(can_merge_sub or can_merge_src))
 
     def _can_merge_selected_subtitle(self) -> bool:
         if self._preview_is_playing():
@@ -12067,6 +12150,13 @@ class VideoTranslatorGUI(QMainWindow):
     def merge_selected_timeline_segment(self):
         if self._preview_is_playing():
             return
+        timeline = getattr(self, "timeline", None)
+        selected = getattr(timeline, "_selected_layer_id", "")
+        if selected and hasattr(timeline, "_find_layer_by_id"):
+            ids = set(getattr(timeline, "_selected_layer_ids", None) or {selected})
+            track, clip = timeline._find_layer_by_id(selected)
+            if clip and track.name in SOURCE_TRACKS:
+                return self.source_edits.edit("merge", ids)
         segments = list(self.get_active_segments() or [])
         if len(segments) < 2:
             return
@@ -13711,8 +13801,7 @@ class VideoTranslatorGUI(QMainWindow):
                 self.subtitle_next_cue_btn.setEnabled(False)
             if hasattr(self, "subtitle_merge_next_btn"):
                 self.subtitle_merge_next_btn.setEnabled(False)
-            if hasattr(self, "timeline_merge_btn"):
-                self.timeline_merge_btn.setEnabled(False)
+            self._refresh_merge_button_state()
             return
 
         selected_index = self._get_effective_selected_segment_index(rows)

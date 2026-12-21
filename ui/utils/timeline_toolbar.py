@@ -74,6 +74,11 @@ ICON_PATHS = {
         '<path d="m8 6 4-4 4 4"/><path d="M12 2v10.3a4 4 0 0 1-1.172 2.872L4 22"/>'
         '<path d="m20 22-5-5"/>'
     ),
+    # Ripple move: vertical split bar pushing a clip right.
+    "ripple": _svg(
+        '<path d="M4 5v14"/><path d="M8 12h8"/><path d="m12 8 4 4-4 4"/>'
+        '<path d="M20 5v14"/>'
+    ),
     # Delete: trash can with two inner lines (lucide "trash-2").
     "delete": _svg(
         '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>'
@@ -119,6 +124,7 @@ _BUTTON_TOOLTIPS = {
     "timeline_split_btn": "Split the selected segment",
     "timeline_merge_btn": "Merge selected subtitle with the next cue",
     "timeline_delete_btn": "Delete the selected timeline segment",
+    "timeline_ripple_btn": "Ripple Move: automatically push later V1/A1 clips right when moving into them",
     "timeline_layers_btn": "Show or hide layers on the timeline only",
     "add_layer_btn": "Add a new layer",
     "timeline_zoom_out_btn": "Zoom Out Timeline",
@@ -132,6 +138,7 @@ _BUTTON_ACCESSIBLE = {
     "timeline_split_btn": "Split the selected segment",
     "timeline_merge_btn": "Merge selected subtitle with the next cue",
     "timeline_delete_btn": "Delete the selected timeline segment",
+    "timeline_ripple_btn": "Toggle ripple move for V1/A1 clips",
     "timeline_layers_btn": "Show or hide layers on the timeline only",
     "add_layer_btn": "Add a new layer",
     "timeline_zoom_out_btn": "Zoom out the timeline",
@@ -145,6 +152,7 @@ _BUTTON_ICONS = {
     "timeline_split_btn": "split",
     "timeline_merge_btn": "merge",
     "timeline_delete_btn": "delete",
+    "timeline_ripple_btn": "ripple",
     "timeline_layers_btn": "layers",
     "add_layer_btn": "add_layer",
     "timeline_zoom_out_btn": "zoom_out",
@@ -178,6 +186,15 @@ QPushButton:hover {
 }
 QPushButton:pressed {
     background: #182a3d;
+    border-color: %(accent)s;
+}
+QPushButton:checked {
+    background: #134e4a;
+    color: #99f6e4;
+    border-color: %(accent)s;
+}
+QPushButton:checked:hover {
+    background: #115e59;
     border-color: %(accent)s;
 }
 QPushButton:focus {

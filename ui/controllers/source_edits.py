@@ -5,7 +5,7 @@ import os
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import QMessageBox
 
-from app.services.source_edits import SOURCE_TRACKS, edit_sources, render_plan
+from app.services.source_edits import SOURCE_TRACKS, can_merge_sources, edit_sources, merge_sources, render_plan
 from app.services.time_warp_service import TimeWarpService
 from ui.i18n import t
 
@@ -47,6 +47,7 @@ class SourceEdits(QObject):
         super().__init__(gui)
         self.gui = gui
         self.linked = True
+        self.ripple = False
         self.proxy = ""
         self.audio_proxy = ""
         self.edl_uri = ""
@@ -87,6 +88,20 @@ class SourceEdits(QObject):
         bar = getattr(self.gui, "source_link_bar", None)
         if bar is not None:
             bar.set_source_linked(self.linked)
+        btn = getattr(self.gui, "timeline_ripple_btn", None)
+        if btn is not None:
+            blocked = btn.blockSignals(True)
+            btn.setChecked(bool(self.ripple))
+            btn.blockSignals(blocked)
+        tl = getattr(self.gui, "timeline", None)
+        if tl is not None:
+            tl.ripple_move = bool(self.ripple)
+
+    def set_ripple(self, enabled):
+        self.ripple = bool(enabled)
+        self._sync_link()
+        self.gui.persist_current_timeline_project_data(include_segments=False)
+        self.gui.refresh_ui_state()
 
     def set_linked(self, linked):
         if self.gui._preview_is_playing():
@@ -107,6 +122,7 @@ class SourceEdits(QObject):
         self.edl_uri = ""
         self.direct_preview = False
         self.linked = True
+        self.ripple = False
         self.gui.timeline.source_tracks_edited = False
         self._sync_link()
 
@@ -114,6 +130,7 @@ class SourceEdits(QObject):
         self.reset()
         settings = state.settings or {}
         self.linked = bool(settings.get("source_tracks_linked", True))
+        self.ripple = bool(settings.get("source_tracks_ripple", False))
         self._sync_link()
         if restored and settings.get("source_tracks_edited"):
             tl = self.gui.timeline
@@ -128,6 +145,7 @@ class SourceEdits(QObject):
 
     def save(self, state):
         state.set_setting("source_tracks_linked", self.linked)
+        state.set_setting("source_tracks_ripple", self.ripple)
         state.set_setting("source_tracks_edited", self.gui.timeline.source_tracks_edited)
         state.set_setting("source_edit_duration", self.duration())
 
@@ -220,10 +238,23 @@ class SourceEdits(QObject):
         gui.last_preview_video_path = ""
         gui._apply_preview_audio_track_selection()
 
-    def move(self, layer_id, new_start):
-        self.edit("move", {layer_id}, new_start=new_start)
+    def can_merge_selected(self):
+        tl = self.gui.timeline
+        selected = getattr(tl, "_selected_layer_id", "")
+        if not selected or self.gui._preview_is_playing():
+            return False
+        ids = set(getattr(tl, "_selected_layer_ids", None) or {selected})
+        tracks = self.tracks()
+        if not any(c.id in ids for tr in tracks for c in tr.layers):
+            return False
+        if not all(tr.name in SOURCE_TRACKS for i in ids for tr, _ in (tl._find_layer_by_id(i),) if tr is not None):
+            return False
+        return can_merge_sources(tracks, ids, self.linked)
 
-    def edit(self, operation, ids, *, selection=None, new_start=None):
+    def move(self, layer_id, new_start):
+        self.edit("move", {layer_id}, new_start=new_start, ripple=self.ripple)
+
+    def edit(self, operation, ids, *, selection=None, new_start=None, ripple=False):
         gui = self.gui
         tl = gui.timeline
         tracks = self.tracks()
@@ -264,8 +295,11 @@ class SourceEdits(QObject):
                 for tr in current:
                     for c in tr.layers:
                         c.end = duration
-            changed = edit_sources(current, ids, self.linked, operation, cuts=cuts,
-                                   delta=delta, duration=duration)
+            if operation == "merge":
+                changed = merge_sources(current, ids, self.linked)
+            else:
+                changed = edit_sources(current, ids, self.linked, operation, cuts=cuts,
+                                       delta=delta, duration=duration, ripple=ripple)
         except ValueError as exc:
             QMessageBox.information(gui, t("Timeline"), t(str(exc)))
             return False
@@ -287,6 +321,13 @@ class SourceEdits(QObject):
             new_piece = next((c for c in changed.get(src_track, ()) if abs(c.start - cut_target) <= 0.001), None)
             if new_piece is not None:
                 selected_after = new_piece.id
+        elif operation == "merge":
+            src_track = next(tr.name for tr in tracks if any(c.id == selected[0].id for c in tr.layers))
+            surviving = sorted(changed.get(src_track, ()), key=lambda c: c.start)
+            anchor = min(c.start for tr, c in [(tr, c) for tr in tracks for c in tr.layers if c.id in ids] if tr.name == src_track)
+            pick = next((c for c in surviving if c.start <= anchor <= c.end), surviving[0] if surviving else None)
+            if pick is not None:
+                selected_after = pick.id
         entry = dict(type="source_edit", before=before, after={tr.name: changed.get(tr.name, tr.layers) for tr in current},
                      edited_before=tl.source_tracks_edited, selected_before=tl._selected_layer_id,
                      selected_after=selected_after)
