@@ -39,6 +39,7 @@ class PreviewMuxWorker(QThread):
         try:
             from video_processor import get_video_duration
             from preview_processor import apply_timewarp_to_video_clip, mux_audio_into_video_for_preview
+            from app.services.source_render import prepared_source, video_gaps
 
             final_render_applies_filters = bool(
                 self.render_subtitles
@@ -51,7 +52,10 @@ class PreviewMuxWorker(QThread):
             os.makedirs(temp_dir, exist_ok=True)
             warps = (self.subtitle_style or {}).get("video_time_warps")
             has_dubbed_audio = bool(self.mode in ("voice", "both") and self.audio_path and os.path.exists(self.audio_path))
-            current_video = self.video_path
+            plan = self.subtitle_style.get("source_edits") or {}
+            current_video = prepared_source(self.video_path, plan, self.subtitle_style.get("source_edits_cache") or temp_dir,
+                                            include_audio=not has_dubbed_audio)
+            filters = dict(self.video_filter_state, video_gaps=video_gaps(plan, warps)) if plan else self.video_filter_state
 
             # When warps exist and we have dubbed/timeline audio (voice/both):
             # Warp the video track FIRST (without audio) so video frames match timeline audio coordinates.
@@ -59,10 +63,10 @@ class PreviewMuxWorker(QThread):
                 temp_warped_path = os.path.normpath(os.path.join(temp_dir, f"preview_warped_{int(time.time())}.mp4"))
                 temp_paths.append(temp_warped_path)
                 apply_timewarp_to_video_clip(
-                    self.video_path,
+                    current_video,
                     temp_warped_path,
                     warps,
-                    get_video_duration(self.video_path),
+                    get_video_duration(current_video),
                     include_audio=False,
                 )
                 current_video = temp_warped_path
@@ -82,7 +86,7 @@ class PreviewMuxWorker(QThread):
                     scale_mode=self.output_scale_mode,
                     focus_x=self.output_fill_focus_x,
                     focus_y=self.output_fill_focus_y,
-                    video_filter_state={} if final_render_applies_filters else self.video_filter_state,
+                    video_filter_state={} if final_render_applies_filters else filters,
                 )
 
             if self.render_subtitles and self.mode in ("subtitle", "both") and self.srt_path and os.path.exists(self.srt_path):
@@ -99,20 +103,20 @@ class PreviewMuxWorker(QThread):
                     output_scale_mode=self.output_scale_mode,
                     output_fill_focus_x=self.output_fill_focus_x,
                     output_fill_focus_y=self.output_fill_focus_y,
-                    video_filter_state=self.video_filter_state,
+                    video_filter_state=filters,
                     fast=True,
                     video_time_warps=effective_warps_for_subtitles,
                 )
                 if not ok:
                     raise RuntimeError("Failed to render subtitle preview video.")
                 output = self.output_path
-            elif effective_warps_for_subtitles:
-                from video_processor import embed_ass_subtitles, srt_to_ass
+            elif effective_warps_for_subtitles or (plan and not has_dubbed_audio):
+                from video_processor import embed_ass_subtitles, get_video_dimensions, srt_to_ass
                 empty_srt = os.path.join(temp_dir, f"empty_preview_{int(time.time())}.srt")
                 with open(empty_srt, "w", encoding="utf-8") as f:
                     f.write("")
-                empty_ass = os.path.join(temp_dir, f"empty_preview_{int(time.time())}.ass")
-                srt_to_ass(empty_srt, empty_ass)
+                source_w, source_h = get_video_dimensions(current_video)
+                empty_ass = srt_to_ass(empty_srt, self.target_width or source_w, self.target_height or source_h)
                 ok = embed_ass_subtitles(
                     current_video,
                     empty_ass,
@@ -124,7 +128,7 @@ class PreviewMuxWorker(QThread):
                     output_scale_mode=self.output_scale_mode,
                     output_fill_focus_x=self.output_fill_focus_x,
                     output_fill_focus_y=self.output_fill_focus_y,
-                    video_filter_state=self.video_filter_state,
+                    video_filter_state=filters,
                     fast=True,
                     video_time_warps=effective_warps_for_subtitles,
                 )
@@ -188,6 +192,7 @@ class QuickPreviewWorker(QThread):
         temp_paths = []
         try:
             from preview_processor import apply_timewarp_to_video_clip, mux_audio_into_video_clip_for_preview, trim_video_clip
+            from app.services.source_render import prepared_source, video_gaps, window_video_filters
             from app.services.time_warp_service import TimeWarpService
 
             temp_dir = self.temp_dir or os.path.join(os.getcwd(), "temp")
@@ -200,6 +205,11 @@ class QuickPreviewWorker(QThread):
             stamp = int(time.time())
 
             raw_warps = list(self.video_time_warps or (self.subtitle_style or {}).get("video_time_warps") or [])
+            plan = self.subtitle_style.get("source_edits") or {}
+            video_path = prepared_source(self.video_path, plan, self.subtitle_style.get("source_edits_cache") or temp_dir,
+                                         include_audio=self.mode == "subtitle")
+            filters = dict(self.video_filter_state, video_gaps=video_gaps(plan, raw_warps)) if plan else self.video_filter_state
+            filters = window_video_filters(filters, self.start_seconds, self.duration_seconds)
             media_start, media_dur, clip_warps = TimeWarpService.slice_time_warps_for_window(
                 raw_warps, self.start_seconds, self.duration_seconds
             )
@@ -212,17 +222,18 @@ class QuickPreviewWorker(QThread):
                 # empty clip beyond the source. The plan still has zero
                 # source duration, so this decode handle adds no output time.
                 from video_processor import get_video_duration
-                source_duration = get_video_duration(self.video_path)
+                source_duration = get_video_duration(video_path)
                 if source_duration > 0:
                     media_start = min(media_start, max(0., source_duration - 1. / 30.))
-            trim_video_clip(self.video_path, base_clip, media_start, media_dur)
+            trim_video_clip(video_path, base_clip, media_start, media_dur)
 
             # Apply timewarps (slow-motion / freeze) to the base clip if any exist
             if clip_warps:
                 warped_clip = os.path.join(temp_dir, f"preview_warped_{stamp}.mp4")
                 temp_paths.append(warped_clip)
                 # If subtitle-only, keep and warp original audio; if voice/both, audio comes from audio_path
-                include_audio = (self.mode == "subtitle")
+                from video_processor import _has_audio_stream
+                include_audio = self.mode == "subtitle" and _has_audio_stream(base_clip)
                 apply_timewarp_to_video_clip(
                     base_clip,
                     warped_clip,
@@ -245,12 +256,9 @@ class QuickPreviewWorker(QThread):
                     voice_clip,
                     self.start_seconds,
                     self.duration_seconds,
-                    target_width=self.target_width if self.mode == "voice" and not (self.mask_regions or self.blur_regions or self.logo_layers or self.text_image_layers) else None,
-                    target_height=self.target_height if self.mode == "voice" and not (self.mask_regions or self.blur_regions or self.logo_layers or self.text_image_layers) else None,
                     scale_mode=self.output_scale_mode,
                     focus_x=self.output_fill_focus_x,
                     focus_y=self.output_fill_focus_y,
-                    video_filter_state=self.video_filter_state if self.mode == "voice" else {},
                     video_is_pretrimmed=True,
                     audio_quality=self.audio_quality,
                 )
@@ -263,7 +271,7 @@ class QuickPreviewWorker(QThread):
                 or self.text_image_layers
                 or self.text_ass_path
                 or (self.target_width and self.target_height)
-                or self.video_filter_state
+                or filters
             )
 
             if self.mode in ("subtitle", "both") and self.ass_path and os.path.exists(self.ass_path):
@@ -282,7 +290,7 @@ class QuickPreviewWorker(QThread):
                     output_scale_mode=self.output_scale_mode,
                     output_fill_focus_x=self.output_fill_focus_x,
                     output_fill_focus_y=self.output_fill_focus_y,
-                    video_filter_state=self.video_filter_state,
+                    video_filter_state=filters,
                     audio_gain_db=self.original_audio_gain_db if self.mode == "subtitle" else 0.0,
                     fast=True,
                     audio_quality=self.audio_quality if self.mode == "subtitle" else None,
@@ -308,7 +316,7 @@ class QuickPreviewWorker(QThread):
                     output_scale_mode=self.output_scale_mode,
                     output_fill_focus_x=self.output_fill_focus_x,
                     output_fill_focus_y=self.output_fill_focus_y,
-                    video_filter_state=self.video_filter_state,
+                    video_filter_state=filters,
                     audio_gain_db=self.original_audio_gain_db if self.mode == "subtitle" else 0.0,
                     fast=True,
                     audio_quality=self.audio_quality if self.mode == "subtitle" else None,
@@ -338,7 +346,7 @@ class QuickPreviewWorker(QThread):
                     output_scale_mode=self.output_scale_mode,
                     output_fill_focus_x=self.output_fill_focus_x,
                     output_fill_focus_y=self.output_fill_focus_y,
-                    video_filter_state=self.video_filter_state,
+                    video_filter_state=filters,
                     audio_gain_db=self.original_audio_gain_db if self.mode == "subtitle" else 0.0,
                     fast=True,
                     audio_quality=self.audio_quality if self.mode == "subtitle" else None,
@@ -370,11 +378,12 @@ class QuickPreviewWorker(QThread):
 class ExactFramePreviewWorker(QThread):
     finished = Signal(str, str)
 
-    def __init__(self, video_path, output_path, timestamp_seconds, srt_path="", subtitle_style=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, parent=None):
+    def __init__(self, video_path, output_path, timestamp_seconds, srt_path="", subtitle_style=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, parent=None, *, timeline_seconds=None):
         super().__init__(parent)
         self.video_path = video_path
         self.output_path = output_path
         self.timestamp_seconds = timestamp_seconds
+        self.timeline_seconds = timestamp_seconds if timeline_seconds is None else timeline_seconds
         self.srt_path = srt_path
         self.subtitle_style = subtitle_style or {}
         self.target_width = target_width
@@ -387,9 +396,16 @@ class ExactFramePreviewWorker(QThread):
     def run(self):
         try:
             from preview_processor import render_subtitle_frame_preview
+            from app.services.source_render import edited_video, video_gaps, window_video_filters
+
+            plan = self.subtitle_style.get("source_edits") or {}
+            video_path = edited_video(self.video_path, plan, self.subtitle_style.get("source_edits_cache") or os.path.dirname(self.output_path) or ".")
+            warps = self.subtitle_style.get("video_time_warps") or []
+            filters = dict(self.video_filter_state, video_gaps=video_gaps(plan, warps)) if plan else self.video_filter_state
+            filters = window_video_filters(filters, self.timeline_seconds, .05)
 
             output = render_subtitle_frame_preview(
-                self.video_path,
+                video_path,
                 self.srt_path,
                 self.output_path,
                 self.timestamp_seconds,
@@ -423,7 +439,7 @@ class ExactFramePreviewWorker(QThread):
                 scale_mode=self.output_scale_mode,
                 focus_x=self.output_fill_focus_x,
                 focus_y=self.output_fill_focus_y,
-                video_filter_state=self.video_filter_state,
+                video_filter_state=filters,
             )
             self.finished.emit(output, "")
         except Exception as exc:

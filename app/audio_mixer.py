@@ -1097,15 +1097,15 @@ def mix_audio_tracks(
         if volume <= 0.0:
             continue
         try:
-            start_ms = max(0, int(float(raw.get("start", 0.0) or 0.0) * 1000.0))
+            start_ms = max(0, round(float(raw.get("start", 0.0) or 0.0) * 1000.0))
         except (TypeError, ValueError):
             start_ms = 0
         try:
-            end_ms = max(0, int(float(raw.get("end", 0.0) or 0.0) * 1000.0))
+            end_ms = max(0, round(float(raw.get("end", 0.0) or 0.0) * 1000.0))
         except (TypeError, ValueError):
             end_ms = 0
         try:
-            source_start_ms = max(0, int(float(raw.get("source_start", 0.0) or 0.0) * 1000.0))
+            source_start_ms = max(0, round(float(raw.get("source_start", 0.0) or 0.0) * 1000.0))
         except (TypeError, ValueError):
             source_start_ms = 0
         normalized_tracks.append((raw, path, volume, start_ms, end_ms, source_start_ms))
@@ -1122,10 +1122,12 @@ def mix_audio_tracks(
     )
     has_audio = False
     for raw, path, volume, start_ms, end_ms, source_start_ms in normalized_tracks:
+        start_sample = start_ms * sample_rate // 1000
         audio = (_read_audio_to_mono_float32(path, target_sr=sample_rate)[0] if channels == 1
                  else _read_stereo_audio(path, sample_rate))
-        if source_start_ms > 0:
-            source_start_samples = int(source_start_ms * sample_rate / 1000)
+        loop = bool(raw.get("loop", False) and end_ms > start_ms)
+        source_start_samples = source_start_ms * sample_rate // 1000
+        if source_start_samples > 0 and not loop:
             if source_start_samples < len(audio):
                 audio = audio[source_start_samples:]
             else:
@@ -1176,10 +1178,17 @@ def mix_audio_tracks(
                     )
             audio = warped_audio
 
-        requested_samples = int((end_ms - start_ms) * sample_rate / 1000) if end_ms > start_ms else 0
-        if bool(raw.get("loop", False)) and requested_samples > len(audio) and len(audio) > 0:
-            repeats = int(np.ceil(requested_samples / len(audio)))
-            audio = np.tile(audio, (repeats, 1) if shape else repeats)[:requested_samples]
+        requested_samples = max(0, end_ms * sample_rate // 1000 - start_sample)
+        if loop and requested_samples > 0 and len(audio) > 0:
+            offset = source_start_samples % len(audio)
+            first = audio[offset:offset + requested_samples]
+            remaining = requested_samples - len(first)
+            if remaining > 0:
+                repeats, last = divmod(remaining, len(audio))
+                middle = np.tile(audio, (repeats, 1) if shape else repeats) if repeats else audio[:0]
+                audio = np.concatenate((first, middle, audio[:last]), axis=0)
+            else:
+                audio = first
         elif requested_samples > 0 and len(audio) > requested_samples:
             audio = audio[:requested_samples]
 
@@ -1199,7 +1208,6 @@ def mix_audio_tracks(
 
         render_end_ms = start_ms + int(len(audio) * 1000 / sample_rate)
         max_end_ms = max(max_end_ms, render_end_ms, end_ms)
-        start_sample = int(start_ms * sample_rate / 1000)
         end_sample = start_sample + len(audio)
         required = max(end_sample, int(max_end_ms * sample_rate / 1000))
         if required > len(base_buffer):

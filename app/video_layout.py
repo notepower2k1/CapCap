@@ -78,6 +78,8 @@ def movie_path(path):
 
 def background_is_covered(settings, width, height, source_w, source_h, mode="fit"):
     """Whether the opaque source completely fills the canvas without effects."""
+    if settings and (settings.get("_hide_video") or settings.get("_video_gaps")):
+        return False
     cfg = config(settings)
     if cfg["corner"] or cfg["shadow"] or min(width, height, source_w, source_h) <= 0:
         return False
@@ -92,8 +94,65 @@ def layout_is_passthrough(settings, width, height, source_w, source_h):
     )
 
 
+def render_layout(video_filter_state):
+    """Combine the background/frame settings with gaps in the rendered source."""
+    state = video_filter_state or {}
+    layout = state.get("video_layout")
+    gaps = state.get("video_gaps")
+    if not gaps:
+        return layout
+    return {**(layout or {"color": "#000000"}), "_video_gaps": gaps}
+
+
+def _time_condition(start, end):
+    return f"gte(t,{start:.6f})*lt(t,{end:.6f})"
+
+
+def _background_filter_chain(cfg, background_layers, width, height, *, hide_video):
+    """Paint backgrounds back to front, using the source video as the clock."""
+    base = {**cfg, "start": 0, "end": 0}
+    backgrounds = [base, *background_layers]
+    timed_blurs = [index for index, layer in enumerate(backgrounds)
+                   if index > 0 and layer.get("background") == "blur"]
+    outputs = ["layout_bg_src", *(f"layout_blur_src_{index}" for index in timed_blurs)]
+    if not hide_video:
+        outputs.append("layout_main_src")
+    graph = [f"split={len(outputs)}" + "".join(f"[{label}]" for label in outputs)
+             if len(outputs) > 1 else "null[layout_bg_src]"]
+    fill = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+    previous = "[layout_bg_src]"
+    for index, layer in enumerate(backgrounds):
+        style = config(layer)
+        start, end = layer["start"], layer["end"]
+        timed = f":enable='{_time_condition(start, end)}'" if end > start else ""
+        output = "[layout_bg]" if index == len(backgrounds) - 1 else f"[layout_bg_{index}]"
+        mode = style["background"]
+        if mode == "blur":
+            blur_chain = f"{fill},gblur=sigma={style['blur']},setsar=1"
+            if index == 0:
+                graph.append(f"{previous}{blur_chain}{output}")
+            else:
+                graph.append(f"[layout_blur_src_{index}]{blur_chain}[layout_blur_{index}]")
+                graph.append(f"{previous}[layout_blur_{index}]overlay=0:0{timed}{output}")
+        elif mode == "image" and style["image"]:
+            if index == 0:
+                graph.append(f"{previous}scale={width}:{height},drawbox=color=black:t=fill,setsar=1[layout_clock]")
+                previous = "[layout_clock]"
+            # Decode one still. Framesync retains it and uses the video's timestamps.
+            path = movie_path(style["image"])
+            still = f"[layout_still_{index}]"
+            graph.append(f"movie=filename={path}:loop=1:dec_threads=1,trim=end_frame=1,{fill},setsar=1,setpts=PTS-STARTPTS{still}")
+            graph.append(f"{previous}{still}overlay=0:0:eof_action=repeat:repeatlast=1{timed}{output}")
+        else:
+            scale = f"scale={width}:{height}," if index == 0 else ""
+            graph.append(f"{previous}{scale}drawbox=color={style['color']}:t=fill{timed},setsar=1{output}")
+        previous = output
+    return graph
+
+
 def filter_chain(settings, width, height, source_w, source_h, mode="fit", focus=(.5, .5)):
     """Single-input/output lavfi graph; backgrounds inherit source timestamps."""
+    settings = settings or {}
     cfg = config(settings)
     width, height = int(width), int(height)
     slot, displayed = geometry(cfg, width, height, source_w, source_h, mode, focus)
@@ -106,26 +165,16 @@ def filter_chain(settings, width, height, source_w, source_h, mode="fit", focus=
         fw, fh = max(2, int(fw)//2*2), max(2, int(fh)//2*2)
         main = f"scale={fw}:{fh}"
     x, y = int(round(x)), int(round(y))
-    if background_is_covered(cfg, width, height, source_w, source_h, mode):
-        if layout_is_passthrough(cfg, width, height, source_w, source_h):
+    if background_is_covered(settings, width, height, source_w, source_h, mode):
+        if layout_is_passthrough(settings, width, height, source_w, source_h):
             return "setsar=1"
         return main + ",setsar=1"
-    fill = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
-    graph = ["split=2[layout_bg_src][layout_main_src]"]
-    if cfg["background"] == "blur":
-        graph.append(f"[layout_bg_src]{fill},gblur=sigma={cfg['blur']},setsar=1[layout_bg]")
-    elif cfg["background"] == "image" and cfg["image"]:
-        # Escape the option parser, then the surrounding filtergraph parser.
-        # Passing this as one argv value avoids shell quoting entirely.
-        path = movie_path(cfg['image'])
-        # Keep the source video as the clock. A looping 25-fps image source
-        # would otherwise drive the overlay and stutter/drop 30/60-fps video.
-        # Decode/scale one image frame; framesync retains it after EOF.
-        graph += [f"[layout_bg_src]scale={width}:{height},drawbox=color=black:t=fill,setsar=1[layout_clock]",
-                  f"movie=filename={path}:loop=1:dec_threads=1,trim=end_frame=1,{fill},setsar=1,setpts=PTS-STARTPTS[layout_still]",
-                  "[layout_clock][layout_still]overlay=0:0:eof_action=repeat:repeatlast=1[layout_bg]"]
-    else:
-        graph.append(f"[layout_bg_src]scale={width}:{height},drawbox=color={cfg['color']}:t=fill,setsar=1[layout_bg]")
+    hide_video = settings.get("_hide_video", False)
+    graph = _background_filter_chain(cfg, settings.get("_background_layers", []), width, height, hide_video=hide_video)
+    if hide_video:
+        return ";".join([*graph, "[layout_bg]format=yuv420p"])
+    gaps = settings.get("_video_gaps", ())
+    foreground = ":enable='not(" + "+".join(_time_condition(*gap) for gap in gaps) + ")'" if gaps else ""
     main += ",setsar=1,format=yuva420p"
     radius = min(cfg["corner"], fw / 2, fh / 2)
     if radius > 0:
@@ -154,8 +203,8 @@ def filter_chain(settings, width, height, source_w, source_h, mode="fit", focus=
         else:
             shadow += ','
         graph += [f"{shadow}colorchannelmixer=aa=0.5,gblur=sigma={max(1, offset / 2)}[layout_shadow]",
-                  f"[layout_bg][layout_shadow]overlay={x+offset}:{y+offset}:eof_action=repeat:repeatlast=1[layout_shadowed]",
-                  f"[layout_shadowed][layout_face]overlay={x}:{y}:shortest=1,format=yuv420p"]
+                  f"[layout_bg][layout_shadow]overlay={x+offset}:{y+offset}:eof_action=repeat:repeatlast=1{foreground}[layout_shadowed]",
+                  f"[layout_shadowed][layout_face]overlay={x}:{y}:shortest=1{foreground},format=yuv420p"]
     else:
-        graph.append(f"[layout_bg][layout_face]overlay={x}:{y}:shortest=1,format=yuv420p")
+        graph.append(f"[layout_bg][layout_face]overlay={x}:{y}:shortest=1{foreground},format=yuv420p")
     return ";".join(graph)

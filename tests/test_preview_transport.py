@@ -1160,11 +1160,13 @@ class TestPreviewTransport(unittest.TestCase):
 
         with patch("preview_processor.trim_video_clip") as mock_trim, \
              patch("preview_processor.apply_timewarp_to_video_clip") as mock_timewarp, \
+             patch("video_processor._has_audio_stream", return_value=True) as mock_has_audio, \
              patch("os.path.exists", return_value=False), \
              patch("shutil.copyfile") as mock_copy:
 
             worker.run()
 
+            mock_has_audio.assert_called_once()
             mock_timewarp.assert_called_once()
             tw_kwargs = mock_timewarp.call_args[1]
             self.assertTrue(tw_kwargs.get("include_audio"))

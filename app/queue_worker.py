@@ -146,7 +146,18 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
     timeline=Timeline.from_dict(json.loads(Path(timeline_file).read_text(encoding="utf-8"))) if Path(timeline_file).is_file() else Timeline(duration=duration)
     for point, extra in rhythm_shifts:
         TimeWarpService.ripple_shift_timeline_layers(timeline, point, extra)
-    ensure_v1_a1_tracks(timeline,video,runtime.voice_workflow.engine_runtime.get_video_duration(video))
+    source_plan = {}
+    if state.settings.get("source_tracks_edited") and Path(timeline_file).is_file():
+        from app.services.source_edits import render_plan, SOURCE_TRACKS
+        source_plan = render_plan(
+            [tr for tr in timeline.tracks if tr.name in SOURCE_TRACKS],
+            float(state.settings.get("source_edit_duration") or runtime.voice_workflow.engine_runtime.get_video_duration(video)),
+        )
+        if source_plan:
+            style["source_edits"] = source_plan
+            style["source_edits_cache"] = str(Path(state.project_root) / "export" / "cache" / "source_edits")
+    else:
+        ensure_v1_a1_tracks(timeline,video,runtime.voice_workflow.engine_runtime.get_video_duration(video))
     sync_segments_to_dub_subtitle_layers(timeline,segments)
     if generated:sync_tts_to_dub_subtitle_layers(timeline,generated,segments)
     timeline.duration=max(timeline.duration,duration)
@@ -160,6 +171,9 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
     tracks = []
     audio = config.get("audio", {})
     original = context["last_music_path"] if prepare.get("audio_handling_mode") == "clean" else context["last_extracted_audio"]
+    if original and source_plan and mode in {"voice", "both"} and not existing_audio:
+        from app.services.source_render import edited_audio
+        original = edited_audio(original, source_plan, style["source_edits_cache"])
     if original:
         tracks.append(dict(path=original, start=0, end=duration, time_warps=warps, **audio.get("original", {})))
     if generated:

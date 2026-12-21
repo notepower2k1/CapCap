@@ -1301,6 +1301,9 @@ def build_preview_panel(gui):
         except Exception:
             pass
     gui.timeline.layerSelected.connect(gui.on_timeline_layer_selected)
+    gui.timeline.sourceMoveRequested.connect(
+        lambda layer_id, start: gui.source_edits.move(layer_id, start) if hasattr(gui, "source_edits") else None
+    )
     gui.timeline.retranscribeRangeRequested.connect(
         lambda: gui.transcribe_selected_range_alternate()
         if hasattr(gui, "transcribe_selected_range_alternate") else None
@@ -1709,6 +1712,10 @@ def build_preview_panel(gui):
 
     from views.editor.track_labels import TrackLabelBar
     gui.track_label_bar = TrackLabelBar()
+    gui.source_link_bar = gui.track_label_bar
+    gui.track_label_bar.sourceLinkToggled.connect(
+        lambda linked: gui.source_edits.set_linked(linked) if hasattr(gui, "source_edits") else None
+    )
     if hasattr(gui, "timeline"):
         gui.track_label_bar.set_timeline(gui.timeline)
     gui.track_label_bar.muteToggled.connect(gui.on_track_mute_toggled)

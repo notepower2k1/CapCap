@@ -271,8 +271,8 @@ class PerformanceEditor(VideoTranslatorGUI):
             self.on_timeline_layer_selected(added[-1].id)
         self._refresh_layer_choices()
 
-    def persist_current_timeline_project_data(self, *, include_segments=True):
-        super().persist_current_timeline_project_data(include_segments=include_segments)
+    def persist_current_timeline_project_data(self, *, include_segments=True, sync_music=False):
+        super().persist_current_timeline_project_data(include_segments=include_segments, sync_music=sync_music)
         self._refresh_layer_choices()
 
     def sync_segment_editor_rows(self):
@@ -341,9 +341,13 @@ class PerformanceEditor(VideoTranslatorGUI):
     def _set_live_subtitle_effects(self,*args,**kwargs):
         return
 
-    def refresh_timed_layer_preview(self,*args,**kwargs):
+    def refresh_timed_layer_preview(self, position_ms=None):
         if getattr(self,"_project_loading_in_progress",False) or not hasattr(self,"timeline"):
             return
+        layout = getattr(self, "video_layout_controller", None)
+        if layout is not None:
+            time_seconds = self._preview_layer_time(self) if position_ms is None else position_ms / 1000.0
+            layout.refresh_preview_background(time_seconds, layout.in_video_gap(time_seconds))
         self.video_view.overlay_order = self._overlay_stack_order()
         selected=str(getattr(self.timeline,"_selected_layer_id","") or "")
         self._refresh_text_layer_preview(selected)
@@ -475,7 +479,14 @@ class PerformanceEditor(VideoTranslatorGUI):
         self._selected_segment_index=-1
         folder = Path(self.get_project_temp_dir("performance"))
         folder.mkdir(parents=True,exist_ok=True)
-        worker = StillFrameWorker(video,str(folder/(uuid4().hex+".jpg")),self._frame_time.value(),self)
+        requested = self._frame_time.value()
+        source_time = requested
+        plan = self.source_edits.plan()
+        if plan:
+            # Keep layer timing on the project clock while reading a moved clip.
+            source_time = next((clip["source_start"] + requested - clip["start"]
+                                for clip in plan["video"] if clip["start"] <= requested < clip["end"]), 0)
+        worker = StillFrameWorker(video,str(folder/(uuid4().hex+".jpg")),source_time,self)
         self._frame_worker = worker
         self._frame_button.setEnabled(False)
         def ready(path,error):
@@ -483,7 +494,7 @@ class PerformanceEditor(VideoTranslatorGUI):
                 return
             self._frame_button.setEnabled(True)
             if path:
-                self._still_time=float(worker.seconds)
+                self._still_time=float(requested)
                 self.video_view.set_frame(path)
                 self.update_subtitle_preview_style()
                 self.refresh_timed_layer_preview()

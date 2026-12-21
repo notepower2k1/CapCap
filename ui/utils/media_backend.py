@@ -563,7 +563,8 @@ class MpvMediaPlayerBackend(QObject):
         player_options = {
             "wid": str(target_wid),
             "vo": "gpu-next" if gpu_next_enabled else "gpu",
-            "ao": "null",  # No audio output from mpv — we use QMediaPlayer sidecars
+            "ao": "null",  # No audio output from mpv — we use QMediaPlayer sidecars / PreviewAudioEngine
+            "aid": "no",  # Skip demuxing/decoding audio in mpv (also prevents EDL PTS warnings on silent gap fillers)
             "input_default_bindings": False,
             "input_vo_keyboard": False,
             "force_window": "no",
@@ -617,6 +618,14 @@ class MpvMediaPlayerBackend(QObject):
 
         @self._player.event_callback("file-loaded")
         def _on_file_loaded(event):
+            self._loading_source = False
+            pending = getattr(self, "_pending_seek", None)
+            self._pending_seek = None
+            if pending:
+                try:
+                    self._player.command("seek", pending[0], "absolute", pending[1])
+                except Exception:
+                    pass
             self._apply_current_subtitle()
             self._apply_blur_filter()
             try:
@@ -931,6 +940,9 @@ class MpvMediaPlayerBackend(QObject):
         self._source_path = source_path
         self._position_ms = 0
         self._duration_ms = 0
+        self._pending_seek = None
+        self._loading_source = True
+        self._load_started_mono = time.monotonic()
         self._state = QMediaPlayer.PausedState
         self._set_poll_interval(False)
         self._player.pause = True
@@ -946,10 +958,11 @@ class MpvMediaPlayerBackend(QObject):
         
         # Use ffprobe as fallback for duration detection
         # mpv might not report duration immediately after loading
-        ffprobe_duration = _ffprobe_video_duration(source_path)
-        if ffprobe_duration > 0:
-            self._duration_ms = int(ffprobe_duration * 1000)
-            self.durationChanged.emit(self._duration_ms)
+        if not source_path.startswith("edl://"):
+            ffprobe_duration = _ffprobe_video_duration(source_path)
+            if ffprobe_duration > 0:
+                self._duration_ms = int(ffprobe_duration * 1000)
+                self.durationChanged.emit(self._duration_ms)
         
         # Reset applied tracking on source change
         self._applied_subtitle_path = ""
@@ -1171,13 +1184,17 @@ class MpvMediaPlayerBackend(QObject):
             return
         seconds = max(0.0, position / 1000.0)
         flag = "exact" if exact else "keyframes"
-        try:
-            self._player.command("seek", seconds, "absolute", flag)
-        except Exception:
+        if getattr(self, "_loading_source", False) and (time.monotonic() - getattr(self, "_load_started_mono", 0.0)) < 5.0:
+            # loadfile is asynchronous; a seek issued now would be dropped, so replay it on file-loaded.
+            self._pending_seek = (seconds, flag)
+        else:
             try:
-                self._player.command("seek", seconds, "absolute")
+                self._player.command("seek", seconds, "absolute", flag)
             except Exception:
-                pass
+                try:
+                    self._player.command("seek", seconds, "absolute")
+                except Exception:
+                    pass
 
         warps = getattr(self, "_video_time_warps", [])
         if timeline_pos is not None:

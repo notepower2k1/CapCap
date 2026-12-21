@@ -86,27 +86,30 @@ class StaticVideoView(MpvVideoView):
             canvas = self.get_preview_canvas_rect()
             w, h = max(2, round(canvas.width())), max(2, round(canvas.height()))
             frame = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-            frame.fill(QColor(cfg['color']))
+            hidden = bool(cfg.get('_hide_video'))
+            color = '#000000' if hidden and cfg['background'] == 'blur' else cfg['color']
+            frame.fill(QColor(color))
             p = QPainter(frame); p.setRenderHint(QPainter.SmoothPixmapTransform)
             bg = QImage()
             if cfg['background'] == 'image':
                 bg = self._scaled_image_background(cfg['image'], w, h)
-            elif cfg['background'] == 'blur':
+            elif cfg['background'] == 'blur' and not hidden:
                 bg = image.scaled(max(2,w//int(cfg['blur'])), max(2,h//int(cfg['blur'])),
                                   Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 bg = bg.scaled(w,h,Qt.KeepAspectRatioByExpanding,Qt.SmoothTransformation)
             if not bg.isNull():
                 p.drawImage(round((w-bg.width())/2),round((h-bg.height())/2),bg)
-            slot, displayed = geometry(cfg,w,h,image.width(),image.height(),self.preview_scale_mode,self.get_preview_fill_focus())
-            face = QRectF(*(slot if self.preview_scale_mode == 'fill' else displayed))
-            radius = cfg['corner'] * h / max(1,cfg['_canvas_height'])
-            if cfg['shadow']:
-                offset = cfg['shadow'] * h / max(1,cfg['_canvas_height'])
-                p.setPen(Qt.NoPen); p.setBrush(QColor(0,0,0,110))
-                p.drawRoundedRect(face.translated(offset,offset),radius,radius)
-            clip = QPainterPath(); clip.addRoundedRect(face,radius,radius)
-            p.setClipPath(clip)
-            p.drawImage(QRectF(*displayed), image)
+            if not hidden:
+                slot, displayed = geometry(cfg,w,h,image.width(),image.height(),self.preview_scale_mode,self.get_preview_fill_focus())
+                face = QRectF(*(slot if self.preview_scale_mode == 'fill' else displayed))
+                radius = cfg['corner'] * h / max(1,cfg['_canvas_height'])
+                if cfg['shadow']:
+                    offset = cfg['shadow'] * h / max(1,cfg['_canvas_height'])
+                    p.setPen(Qt.NoPen); p.setBrush(QColor(0,0,0,110))
+                    p.drawRoundedRect(face.translated(offset,offset),radius,radius)
+                clip = QPainterPath(); clip.addRoundedRect(face,radius,radius)
+                p.setClipPath(clip)
+                p.drawImage(QRectF(*displayed), image)
             p.end(); image = frame
         self._image.setPixmap(QPixmap.fromImage(image))
         self._image.setGeometry(self.video_surface.rect())

@@ -4,6 +4,7 @@ from app.layers.stack import TRACK_GROUPS
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QMouseEvent, QPainter, QPen, QPolygonF
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QFrame, QSizePolicy
 
 try:
@@ -19,6 +20,11 @@ except ImportError:  # pragma: no cover - source-tree fallback
 
 _ICON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "assets", "icons"))
 _ICON_CACHE = {}
+
+_SOURCE_LINK_PATHS = {
+    True: "M10 13a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5M14 11a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5",
+    False: "M13 6l1.3-1.3a4 4 0 0 1 5.7 5.7l-1.5 1.5M6 13l-1.3 1.3a4 4 0 0 0 5.7 5.7l1.5-1.5M4 4l16 16",
+}
 
 
 def _asset_icon(filename: str):
@@ -78,6 +84,7 @@ class TrackLabelBar(QFrame):
     trackSelected = Signal(str)  # track_name
     lockToggled = Signal(str, bool)  # track_name, is_locked
     stackMoved = Signal(str, str, bool)  # dragged track, target track, before target
+    sourceLinkToggled = Signal(bool)
 
     TRACK_HEADER_W = 188
     RULER_HEIGHT = 30
@@ -85,6 +92,7 @@ class TrackLabelBar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedWidth(self.TRACK_HEADER_W)
+        self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         self.setStyleSheet("background-color: #142030; border: none;")
         self._track_names: list[str] = []
@@ -97,6 +105,15 @@ class TrackLabelBar(QFrame):
         self._track_text_shown: list[bool] = []
         self._track_subtitle_shown: list[bool] = []
         self._controls_enabled = True
+        self._source_linked = True
+        self._source_link_icons = {
+            linked: QSvgRenderer(
+                ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                 f'<path d="{path}" fill="none" stroke="#9cb4cc" stroke-width="2" '
+                 'stroke-linecap="round" stroke-linejoin="round"/></svg>').encode(), self
+            )
+            for linked, path in _SOURCE_LINK_PATHS.items()
+        }
         self._timeline_widget = None  # for vertical scroll sync
         self._drag_stack = ""
         self._stack_target = -1
@@ -156,6 +173,35 @@ class TrackLabelBar(QFrame):
     def set_controls_enabled(self, enabled: bool):
         self._controls_enabled = bool(enabled)
         self.update()
+
+    def set_source_linked(self, linked: bool) -> None:
+        self._source_linked = bool(linked)
+        self.update()
+
+    def _source_link_geometry(self) -> tuple[QRectF, float | None, float | None]:
+        names = self._track_names
+        if "V1 Video" not in names or "A1 Audio" not in names:
+            return QRectF(), None, None
+        video, audio = names.index("V1 Video"), names.index("A1 Audio")
+        first, second = min(video, audio), max(video, audio)
+        heights = self._get_track_heights()
+        scroll = self._timeline_widget.verticalScrollBar().value() if self._timeline_widget else 0
+        boundary = self.RULER_HEIGHT + sum(heights[:first + 1]) - scroll
+        if second - first > 1:
+            top_mid = self.RULER_HEIGHT + sum(heights[:first]) + heights[first] / 2.0 - scroll
+            bot_mid = self.RULER_HEIGHT + sum(heights[:second]) + heights[second] / 2.0 - scroll
+            if bot_mid < self.RULER_HEIGHT or top_mid > self.height():
+                return QRectF(), None, None
+            rect = QRectF(self.TRACK_HEADER_W - 52, boundary - 10, 24, 20)
+            if boundary - 10 < self.RULER_HEIGHT or boundary + 10 > self.height():
+                rect = QRectF()
+            return rect, max(float(self.RULER_HEIGHT), top_mid), min(float(self.height()), bot_mid)
+        if boundary - 10 < self.RULER_HEIGHT or boundary + 10 > self.height():
+            return QRectF(), None, None
+        return QRectF(self.TRACK_HEADER_W - 52, boundary - 10, 24, 20), None, None
+
+    def _source_link_rect(self) -> QRectF:
+        return self._source_link_geometry()[0]
 
     @staticmethod
     def _draw_visibility_icon(painter, x: float, y: float, h: float, hidden: bool, color: QColor):
@@ -279,6 +325,11 @@ class TrackLabelBar(QFrame):
         # Track labels select/focus only. Visibility/mute and lock changes
         # are handled by the two dedicated icon cells on the right.
         if event.button() == Qt.LeftButton:
+            if self._source_link_rect().contains(event.position()):
+                if self._controls_enabled:
+                    self.sourceLinkToggled.emit(not self._source_linked)
+                event.accept()
+                return
             idx = self._track_index_at(event.position().y())
             if 0 <= idx < len(self._track_names):
                 name = self._track_names[idx]
@@ -400,6 +451,10 @@ class TrackLabelBar(QFrame):
                 top = self._track_top(idx)
                 self._stack_before = event.position().y() < top + self._track_heights[idx] / 2
             self.update()
+            return
+        if self._source_link_rect().contains(event.position()):
+            self.setToolTip(t("Unlink source video and audio") if self._source_linked else t("Link source video and audio"))
+            self.setCursor(Qt.PointingHandCursor if self._controls_enabled else Qt.ForbiddenCursor)
             return
         is_clickable = False
         if 0 <= idx < len(self._track_names):
@@ -671,6 +726,25 @@ class TrackLabelBar(QFrame):
                 self._draw_lock_icon(painter, self.TRACK_HEADER_W - 28, y + 4, h - 8, locked, icon_color)
 
             y += h
+
+        link_rect, link_top, link_bottom = self._source_link_geometry()
+        if link_top is not None and link_bottom is not None:
+            painter.save()
+            painter.setOpacity(1.0 if self._controls_enabled else 0.45)
+            pen = QPen(QColor("#5eead4" if self._source_linked else "#4a5d73"), 2)
+            if not self._source_linked:
+                pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(self.TRACK_HEADER_W - 3, link_top), QPointF(self.TRACK_HEADER_W - 3, link_bottom))
+            painter.restore()
+        if not link_rect.isEmpty():
+            painter.save()
+            painter.setOpacity(1.0 if self._controls_enabled else 0.45)
+            painter.setBrush(QColor("#1e2d42"))
+            painter.setPen(QPen(QColor("#3d5571"), 1))
+            painter.drawRoundedRect(link_rect, 4, 4)
+            self._source_link_icons[self._source_linked].render(painter, link_rect.adjusted(4, 2, -4, -2))
+            painter.restore()
 
         if self._stack_target >= 0 and self._drag_stack:
             line = self._track_top(self._stack_target)

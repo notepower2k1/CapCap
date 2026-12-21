@@ -247,15 +247,17 @@ class _PreviewAudioWorker(QObject):
             new_tracks.append({
                 "id": track_id,
                 "path": path,
-                "start_ms": max(0, int(float(raw.get("start", 0.0)) * 1000.0)) if raw.get("start") is not None else int(raw.get("start_ms", 0) or 0),
-                "end_ms": max(0, int(float(raw.get("end", 0.0)) * 1000.0)) if raw.get("end") is not None else int(raw.get("end_ms", 0) or 0),
-                "source_start_ms": max(0, int(float(raw.get("source_start", 0.0)) * 1000.0)) if raw.get("source_start") is not None else int(raw.get("source_start_ms", 0) or 0),
+                "start_ms": max(0, round(float(raw.get("start", 0.0)) * 1000.0)) if raw.get("start") is not None else int(raw.get("start_ms", 0) or 0),
+                "end_ms": max(0, round(float(raw.get("end", 0.0)) * 1000.0)) if raw.get("end") is not None else int(raw.get("end_ms", 0) or 0),
+                "source_start_ms": max(0, round(float(raw.get("source_start", 0.0)) * 1000.0)) if raw.get("source_start") is not None else int(raw.get("source_start_ms", 0) or 0),
                 "volume": vol,
                 "muted": muted,
                 "target_gain": target_gain,
                 "current_gain": cur_gain,
                 "loop": bool(raw.get("loop", False)),
                 "is_original_video": bool(raw.get("is_original_video", False)),
+                "source_edit": bool(raw.get("source_edit", False)),
+                "timeline_end_ms": max(0, round(float(raw.get("timeline_end", 0.0) or 0.0) * 1000.0)),
             })
 
         # Close readers no longer needed
@@ -286,7 +288,17 @@ class _PreviewAudioWorker(QObject):
                 self.errorOccurred.emit(f"Failed to open AudioReader for {p}: {exc}")
 
         self._tracks = new_tracks
-        self._max_end_ms = max((int(t.get("end_ms", 0) or 0) for t in new_tracks), default=0)
+        max_end_ms = 0
+        for t in new_tracks:
+            end_ms = int(t.get("end_ms", 0) or 0)
+            if t.get("source_edit") and end_ms > 0 and self._warp_plan:
+                end_ms = int(round(TimeWarpService.media_to_timeline_time(end_ms / 1000.0, self._warp_plan) * 1000.0))
+            if t.get("source_edit"):
+                # A1 clips may stop early (trimmed/deleted tail); the clock must still run to the project end.
+                end_ms = max(end_ms, int(t.get("timeline_end_ms", 0) or 0))
+            if end_ms > max_end_ms:
+                max_end_ms = end_ms
+        self._max_end_ms = max_end_ms
         self._generation_id += 1
         if opened_new_reader and not self._is_playing and self._tracks:
             try:
@@ -304,7 +316,6 @@ class _PreviewAudioWorker(QObject):
                 t["muted"] = muted
                 t["volume"] = gain * 100.0
                 t["target_gain"] = 0.0 if muted else max(0.0, min(2.0, gain))
-                break
 
     @Slot(int)
     def seek(self, timeline_ms: int) -> None:
@@ -437,13 +448,70 @@ class _PreviewAudioWorker(QObject):
             start_ms = track["start_ms"]
             end_ms = track["end_ms"]
 
-            if cur_timeline_pos_ms < start_ms:
-                continue
-            if end_ms > start_ms and cur_timeline_pos_ms >= end_ms:
+            looping = track.get("loop", False) and not track["is_original_video"]
+            is_source_edit = bool(track.get("source_edit", False) and track["is_original_video"])
+            if looping:
+                start_sample = start_ms * self.internal_sr // 1000
+                first = max(cur_sample, start_sample)
+                last = cur_sample + self.block_size
+                if end_ms > start_ms:
+                    last = min(last, end_ms * self.internal_sr // 1000)
+                if first >= last or reader.total_samples <= 0:
+                    continue
+            elif not is_source_edit and (
+                cur_timeline_pos_ms < start_ms
+                or (end_ms > start_ms and cur_timeline_pos_ms >= end_ms)
+            ):
                 continue
 
             # Compute track-relative sample offset
-            if track["is_original_video"]:
+            if is_source_edit:
+                t0_sec = cur_t_sec
+                t1_sec = cur_t_sec + float(self.block_size) / float(self.internal_sr)
+                plan = getattr(self, "_warp_plan", self._warps)
+                m0_sec = TimeWarpService.timeline_to_media_time(t0_sec, plan)
+                m1_sec = TimeWarpService.timeline_to_media_time(t1_sec, plan)
+                clip_s = start_ms / 1000.0
+                clip_e = end_ms / 1000.0 if end_ms > start_ms else float("inf")
+                ov0 = max(m0_sec, clip_s)
+                ov1 = min(m1_sec, clip_e)
+                if ov1 <= ov0:
+                    continue
+                span_m = max(1e-9, m1_sec - m0_sec)
+                dst0 = max(0, min(self.block_size, int(round(((ov0 - m0_sec) / span_m) * self.block_size))))
+                dst1 = max(dst0, min(self.block_size, int(round(((ov1 - m0_sec) / span_m) * self.block_size))))
+                dst_len = dst1 - dst0
+                if dst_len <= 0:
+                    continue
+                src_offset_s = track["source_start_ms"] / 1000.0
+                sample_start = int(round((src_offset_s + ov0 - clip_s) * self.internal_sr))
+                sample_end = int(round((src_offset_s + ov1 - clip_s) * self.internal_sr))
+                num_src_samples = max(0, sample_end - sample_start)
+
+                cache_key = (track["path"], "src_edit", sample_start, num_src_samples, dst_len, self._generation_id)
+                piece = self._pcm_cache.get(cache_key)
+                if piece is None:
+                    if num_src_samples == dst_len:
+                        piece = reader.read(sample_start, dst_len)
+                    elif num_src_samples <= 0:
+                        piece = np.zeros(dst_len, dtype=np.float32)
+                    else:
+                        raw = reader.read(sample_start, num_src_samples)
+                        if len(raw) == 0:
+                            piece = np.zeros(dst_len, dtype=np.float32)
+                        elif len(raw) == 1:
+                            piece = np.full(dst_len, raw[0], dtype=np.float32)
+                        else:
+                            x_src = np.linspace(0.0, 1.0, len(raw), endpoint=True)
+                            x_dst = np.linspace(0.0, 1.0, dst_len, endpoint=True)
+                            piece = np.interp(x_dst, x_src, raw).astype(np.float32)
+                    self._pcm_cache.put(cache_key, piece)
+                if dst0 == 0 and dst1 == self.block_size:
+                    block = piece
+                else:
+                    block = np.zeros(self.block_size, dtype=np.float32)
+                    block[dst0:dst1] = piece
+            elif track["is_original_video"]:
                 t0_sec = cur_t_sec
                 t1_sec = cur_t_sec + float(self.block_size) / float(self.internal_sr)
                 plan = getattr(self, "_warp_plan", self._warps)
@@ -473,6 +541,24 @@ class _PreviewAudioWorker(QObject):
                             x_dst = np.linspace(0.0, 1.0, self.block_size, endpoint=True)
                             block = np.interp(x_dst, x_src, raw).astype(np.float32)
                     self._pcm_cache.put(cache_key, block)
+            elif looping:
+                offset = track["source_start_ms"] * self.internal_sr // 1000 + first - start_sample
+                sample_in_loop = offset % reader.total_samples
+                frames = last - first
+                cache_key = (track["path"], sample_in_loop, frames, "loop", self._generation_id)
+                samples = self._pcm_cache.get(cache_key)
+                if samples is None:
+                    first_len = min(frames, reader.total_samples - sample_in_loop)
+                    samples = reader.read(sample_in_loop, first_len)
+                    tail_len = frames - first_len
+                    if tail_len > 0:
+                        period_len = min(reader.total_samples, tail_len)
+                        period = reader.read(0, period_len)
+                        repeats = (tail_len + period_len - 1) // period_len
+                        samples = np.concatenate((samples, np.tile(period, repeats)[:tail_len]))
+                    self._pcm_cache.put(cache_key, samples)
+                block = np.zeros(self.block_size, dtype=np.float32)
+                block[first - cur_sample:last - cur_sample] = samples
             else:
                 offset_ms = cur_timeline_pos_ms - start_ms + track["source_start_ms"]
                 track_sample = int(offset_ms * self.internal_sr / 1000.0)
@@ -481,17 +567,7 @@ class _PreviewAudioWorker(QObject):
                 cache_key = (track["path"], track_sample, self.block_size, self._generation_id)
                 block = self._pcm_cache.get(cache_key)
                 if block is None:
-                    if track.get("loop", False) and reader.total_samples > 0:
-                        sample_in_loop = track_sample % reader.total_samples
-                        if sample_in_loop + self.block_size > reader.total_samples:
-                            first_len = reader.total_samples - sample_in_loop
-                            p1 = reader.read(sample_in_loop, first_len)
-                            p2 = reader.read(0, self.block_size - first_len)
-                            block = np.concatenate([p1, p2])
-                        else:
-                            block = reader.read(sample_in_loop, self.block_size)
-                    else:
-                        block = reader.read(track_sample, self.block_size)
+                    block = reader.read(track_sample, self.block_size)
                     self._pcm_cache.put(cache_key, block)
 
             # Apply smooth 5ms ramp toward target gain

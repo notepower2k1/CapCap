@@ -185,24 +185,76 @@ class VideoLayoutController:
         self.sync_selection()
         self.refresh()
 
-    def current(self):
-        has_slot = has_video_frame(self.applied)
-        result = copy.deepcopy(self.applied) if has_slot else config(dict(template='free',inset=0,video_height=100,corner=0,shadow=0))
-        result.update(background='color', color='#000000', image='')
+    def background_layers(self):
         timeline = getattr(getattr(self.gui, 'timeline', None), '_timeline', None)
-        found = False
+        backgrounds = []
         for track in timeline.tracks if timeline else []:
+            if not track.visible:
+                continue
             for layer in track.layers:
-                if getattr(getattr(layer,'type',None),'value','') != 'background' or not track.visible or not layer.visible:
+                if getattr(getattr(layer, 'type', None), 'value', '') != 'background' or not layer.visible:
                     continue
-                found = True
                 image = layer.source
                 state = getattr(self.gui, 'current_project_state', None)
                 if image and not Path(image).is_absolute() and state:
                     image = str(Path(state.project_root) / image)
-                result.update(background=layer.mode, color=layer.color, image=image, blur=layer.blur)
-        if not has_slot and not found:
-            return None
+                backgrounds.append(dict(start=layer.start, end=layer.end, background=layer.mode,
+                                        color=layer.color, image=image, blur=layer.blur))
+        return backgrounds
+
+    def in_video_gap(self, time_seconds=None):
+        """time_seconds is on the project timeline clock; default is the live player position."""
+        edits = getattr(self.gui, 'source_edits', None)
+        player = getattr(self.gui, 'media_player', None)
+        if not edits:
+            return False
+        if time_seconds is None:
+            return bool(player and edits.in_video_gap(player.position()))
+        warps = getattr(self.gui, 'video_time_warps', None)
+        if warps:
+            from app.services.time_warp_service import TimeWarpService
+            time_seconds = TimeWarpService.timeline_to_media_time(time_seconds, warps)
+        return bool(edits.in_video_gap(time_seconds * 1000))
+
+    def export_layout(self):
+        return self.current(for_export=True)
+
+    def current(self, time_seconds=None, *, for_export=False, hide_video=None):
+        has_slot = has_video_frame(self.applied)
+        result = copy.deepcopy(self.applied) if has_slot else config(dict(template='free',inset=0,video_height=100,corner=0,shadow=0))
+        result.update(background='color', color='#000000', image='')
+        backgrounds = self.background_layers()
+        if for_export:
+            if not has_slot and not backgrounds:
+                return None
+            if backgrounds:
+                result['_background_layers'] = backgrounds
+        else:
+            if time_seconds is None:
+                preview_time = getattr(self.gui, '_preview_layer_time', None)
+                time_seconds = preview_time(self.gui) if callable(preview_time) else 0.0
+            active = next((item for item in reversed(backgrounds)
+                           if item['end'] <= item['start'] or item['start'] <= time_seconds < item['end']), None)
+            in_gap = self.in_video_gap(time_seconds) if hide_video is None else hide_video
+            edits = getattr(self.gui, 'source_edits', None)
+            source_proxy = getattr(edits, 'proxy', '')
+            edl_uri = getattr(edits, 'edl_uri', '')
+            has_live_black_gaps = (
+                (isinstance(source_proxy, str) and bool(source_proxy))
+                or (isinstance(edl_uri, str) and bool(edl_uri))
+            )
+            if (in_gap and active is None and not has_slot
+                    and has_live_black_gaps
+                    and not getattr(self.gui, 'performance_mode', False)):
+                # The proxy/EDL already bakes black frames in V1 gaps; skip toggling
+                # mpv's lavfi filtergraph at every gap boundary during playback.
+                in_gap = False
+            if not has_slot and active is None and not in_gap:
+                return None
+            if active is not None:
+                result.update({key: active[key] for key in ('background', 'color', 'image', 'blur')})
+            if in_gap:
+                result['_hide_video'] = True
         cw, ch = self.canvas_size()
         view = getattr(self.gui, 'video_view', None)
         result.update(_canvas_width=cw, _canvas_height=ch,
@@ -210,6 +262,27 @@ class VideoLayoutController:
             _source_height=getattr(view, 'video_source_height', 0) or ch,
             _mode=self.gui.get_output_scale_mode_key(), _focus=self.gui.get_output_fill_focus())
         return result
+
+    def refresh_preview_background(self, time_seconds, hide_video):
+        view = getattr(self.gui, 'video_view', None)
+        if view is None:
+            return
+        current = self.current(time_seconds, hide_video=hide_video)
+        if getattr(view, 'video_layout', None) == current:
+            return
+        view.video_layout = current
+        self.gui._sync_preview_framing_to_player()
+        view._sync_preview_stack()
+        player = getattr(self.gui, 'media_player', None)
+        if player is not None and hasattr(player, 'set_color_filter_state'):
+            state = self.gui.get_video_filter_state()
+            state['video_layout'] = current
+            player.set_color_filter_state(state)
+        if hasattr(view, '_render_frame'):
+            view._render_frame()
+        self.gui.update_subtitle_preview_style()
+        self.gui.sync_live_subtitle_preview()
+        view.update()
 
     def snapshot(self):
         p = self.gui.subtitle_presentation_controller; p.capture_style()

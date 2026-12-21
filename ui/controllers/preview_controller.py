@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from audio_output import FORMATS, normalize_audio_quality
+from app.services.source_render import edited_audio, has_source_edits
 from runtime_paths import bin_path
 from services.gui_project_bridge import uses_original_subtitles
 from worker_adapters import ExactFramePreviewWorker, FinalExportWorker, PreviewMuxWorker, QuickPreviewWorker
@@ -232,6 +233,16 @@ class ExportSummaryDialog(QDialog):
 class PreviewController:
     def __init__(self, gui):
         self.gui = gui
+
+    def _source_render_options(self, style):
+        editor = getattr(self.gui, "source_edits", None)
+        plan = editor.plan() if editor is not None else {}
+        if plan:
+            return dict(style, source_edits=plan, source_edits_cache=self.gui.get_project_temp_dir("source_edits"))
+        return style
+
+    def _has_source_timeline_edits(self):
+        return bool(getattr(getattr(self.gui, "timeline", None), "source_tracks_edited", False))
 
     def _extract_fast_preview_blur_regions(self, start_seconds: float, duration_seconds: float) -> list[dict]:
         """Return visible B1 layers rebased to a trimmed Fast Preview clip.
@@ -887,11 +898,16 @@ class PreviewController:
         original_volume = float(self.gui._get_audio_track_volume("A1 Audio"))
         original_muted = bool(self.gui._is_audio_track_muted("A1 Audio"))
         original_path = self.gui._resolve_preview_original_audio_path()
+        editor = getattr(self.gui, "source_edits", None)
+        source_plan = editor.plan() if editor is not None else {}
+        audio_edited = has_source_edits(source_plan, "audio")
         rate, channels, _ = FORMATS.get(audio_quality, FORMATS["economy"])
-        if channels == 2:
+        if channels == 2 or (not original_path and audio_edited):
             source_video = self.gui.video_path_edit.text().strip()
             if os.path.isfile(source_video) and self._video_has_audio_stream(source_video):
                 original_path = source_video
+        if original_path and os.path.isfile(original_path) and not original_muted and audio_edited:
+            original_path = edited_audio(original_path, source_plan, self.gui.get_project_temp_dir("source_edits"))
         if original_path and os.path.exists(original_path):
             tracks.append({
                 "path": original_path,
@@ -943,7 +959,7 @@ class PreviewController:
             duration_ms = self.gui._audio_total_duration_ms()
             signature = hashlib.sha1(
                 json.dumps(
-                    [rate, channels, bool(audio_quality), duration_ms, [
+                    ["timeline-mix-v2", rate, channels, bool(audio_quality), duration_ms, [
                         {
                             "file": self._file_signature(str(item.get("path", ""))),
                             "volume": round(float(item.get("volume", 100.0)), 3),
@@ -983,6 +999,8 @@ class PreviewController:
             print(f"[Export] Mixed timeline audio created: {output_path}")
             return output_path
         except Exception as e:
+            if audio_edited or any(item.get("loop") for item in active_tracks):
+                raise RuntimeError(f"Could not mix edited timeline audio: {e}") from e
             print(f"[Export] Failed to mix timeline audio: {e}")
             import traceback
             traceback.print_exc()
@@ -1071,7 +1089,7 @@ class PreviewController:
             "output_scale_mode": self.gui.get_output_scale_mode_key(),
             "output_fill_focus": self.gui.get_output_fill_focus(),
             "output_fps": self.gui.get_output_fps_key(),
-            "video_filter": self.gui.get_video_filter_state() if hasattr(self.gui, "get_video_filter_state") else {},
+            "video_filter": self.gui.get_video_filter_state(for_export=True) if hasattr(self.gui, "get_video_filter_state") else {},
             "mask_regions": mask_regions or [],
             "logo_layers": logo_layers or [],
         }
@@ -1116,6 +1134,9 @@ class PreviewController:
         if str(mode or "").strip().lower() != "subtitle":
             return 0.0
         try:
+            is_muted = getattr(self.gui, "_is_audio_track_muted", None)
+            if callable(is_muted) and is_muted("A1 Audio") is True:
+                return float(self.gui._percent_to_db(0))
             percent = int(self.gui.audio_a1_volume_slider.value())
             return float(self.gui._percent_to_db(percent))
         except Exception:
@@ -1136,6 +1157,7 @@ class PreviewController:
         mode = self._effective_render_mode_without_tts(self.gui.get_output_mode_key())
         if joining and not self.gui.resolve_selected_audio_path():
             mode = "subtitle"
+        source_timeline_edited = self._has_source_timeline_edits()
         audio_quality = self._export_audio_quality()
         presentation = getattr(self.gui, "subtitle_presentation_controller", None)
         if presentation is not None:
@@ -1144,7 +1166,6 @@ class PreviewController:
             except ValueError as exc:
                 QMessageBox.warning(self.gui, t("Secondary subtitles"), str(exc))
                 return
-        original_audio_gain_db = self._original_audio_gain_db_for_render(mode)
         video_name = os.path.splitext(os.path.basename(video_path))[0]
         translated_srt_path = self.gui.last_translated_srt_path
         translated_ass_path = self.gui.live_preview_ass_path
@@ -1152,12 +1173,19 @@ class PreviewController:
         # For voice/both modes, regenerate mixed audio with current volume settings
         chosen_audio = ""
         if mode in ("voice", "both"):
-            chosen_audio = self._regenerate_mixed_audio_with_current_volumes(audio_quality)
+            try:
+                chosen_audio = self._regenerate_mixed_audio_with_current_volumes(audio_quality)
+            except (OSError, ValueError, RuntimeError) as exc:
+                QMessageBox.warning(self.gui, t("Error"), str(exc))
+                return
             if not chosen_audio:
                 # Fallback to cached audio if regeneration failed
                 chosen_audio = self.gui.resolve_selected_audio_path()
+            if source_timeline_edited and not (chosen_audio and os.path.exists(chosen_audio)):
+                mode = "subtitle"
         else:
             chosen_audio = self.gui.resolve_selected_audio_path()
+        original_audio_gain_db = self._original_audio_gain_db_for_render(mode)
 
         # Check if audio needs regeneration due to changed settings
         if mode in ("voice", "both") and chosen_audio:
@@ -1182,7 +1210,7 @@ class PreviewController:
             has_overlays = bool(hasattr(self.gui, "has_active_overlay_layers") and self.gui.has_active_overlay_layers())
             if joining:
                 translated_srt_path = translated_ass_path = ""
-            elif has_overlays:
+            elif has_overlays or source_timeline_edited:
                 empty_srt = self.gui.get_project_temp_path("subtitles", "empty_export.srt", create_parent=True)
                 with open(empty_srt, "w", encoding="utf-8") as f:
                     f.write("")
@@ -1252,14 +1280,14 @@ class PreviewController:
             srt_path=translated_srt_path,
             ass_path=translated_ass_path,
             audio_path=chosen_audio,
-            subtitle_style=self.gui.get_subtitle_export_style(segments=self.gui.get_active_segments()),
+            subtitle_style=self._source_render_options(self.gui.get_subtitle_export_style(segments=self.gui.get_active_segments())),
             output_quality=self.gui.get_output_quality_key(),
             output_fps=self.gui.get_output_fps_key(),
             output_ratio=self.gui.get_output_ratio_key(),
             output_scale_mode=self.gui.get_output_scale_mode_key(),
             output_fill_focus_x=fill_focus_x,
             output_fill_focus_y=fill_focus_y,
-            video_filter_state=self.gui.get_video_filter_state() if hasattr(self.gui, "get_video_filter_state") else {},
+            video_filter_state=self.gui.get_video_filter_state(for_export=True) if hasattr(self.gui, "get_video_filter_state") else {},
             original_audio_gain_db=original_audio_gain_db,
             project_state_path=project_state_path,
             project_temp_dir=self.gui.get_project_temp_dir("export"),
@@ -1299,7 +1327,7 @@ class PreviewController:
 
         mode = self._effective_render_mode_without_tts(self.gui.get_output_mode_key())
         audio_quality = self._export_audio_quality()
-        original_audio_gain_db = self._original_audio_gain_db_for_render(mode)
+        source_timeline_edited = self._has_source_timeline_edits()
         default_dir = self.gui.final_output_folder_edit.text().strip() or os.path.join(self.gui.workspace_root, "output")
         out_dir = QFileDialog.getExistingDirectory(
             self.gui,
@@ -1313,15 +1341,23 @@ class PreviewController:
         translated_srt_path = self.gui.last_translated_srt_path
         chosen_audio = ""
         if mode in ("voice", "both"):
-            chosen_audio = self._regenerate_mixed_audio_with_current_volumes(audio_quality)
+            try:
+                chosen_audio = self._regenerate_mixed_audio_with_current_volumes(audio_quality)
+            except (OSError, ValueError, RuntimeError) as exc:
+                QMessageBox.warning(self.gui, t("Error"), str(exc))
+                return
             if not chosen_audio:
                 chosen_audio = self.gui.resolve_selected_audio_path()
+            if source_timeline_edited and not (chosen_audio and os.path.exists(chosen_audio)):
+                mode = "subtitle"
         else:
             chosen_audio = self.gui.resolve_selected_audio_path()
+        original_audio_gain_db = self._original_audio_gain_db_for_render(mode)
 
         if mode in ("subtitle", "both"):
             translated_srt_path = self._prepare_current_export_srt()
-        if mode in ("subtitle", "both") and (not translated_srt_path or not os.path.exists(translated_srt_path)):
+        if (mode in ("subtitle", "both") and not source_timeline_edited
+                and (not translated_srt_path or not os.path.exists(translated_srt_path))):
             QMessageBox.warning(self.gui, t("Error"), t("Translated subtitle file not found. Translate or import an SRT first."))
             return
 
@@ -1367,7 +1403,7 @@ class PreviewController:
             self.gui.get_project_temp_dir("preview"),
             source_size=self._source_video_dimensions(video_path),
             scale_mode=self.gui.get_output_scale_mode_key(), focus=(fill_focus_x, fill_focus_y),
-            video_layout=self.gui.get_video_filter_state().get("video_layout"),
+            video_layout=self.gui.get_video_filter_state(for_export=True).get("video_layout"),
         )
 
         if mode in ("subtitle", "both"):
@@ -1398,13 +1434,13 @@ class PreviewController:
             srt_path=preview_srt_path,
             ass_path=preview_ass_path,
             audio_path=chosen_audio,
-            subtitle_style=self.gui.get_subtitle_export_style(segments=preview_segments),
+            subtitle_style=self._source_render_options(self.gui.get_subtitle_export_style(segments=preview_segments)),
             target_width=target_width,
             target_height=target_height,
             output_scale_mode=self.gui.get_output_scale_mode_key(),
             output_fill_focus_x=fill_focus_x,
             output_fill_focus_y=fill_focus_y,
-            video_filter_state=self.gui.get_video_filter_state() if hasattr(self.gui, "get_video_filter_state") else {},
+            video_filter_state=self.gui.get_video_filter_state(for_export=True) if hasattr(self.gui, "get_video_filter_state") else {},
             original_audio_gain_db=original_audio_gain_db,
             mask_regions=mask_regions,
             blur_regions=blur_regions,
@@ -1430,12 +1466,13 @@ class PreviewController:
         mode = self._effective_render_mode_without_tts(self.gui.get_output_mode_key())
         preview_srt_path = ""
         preview_segments = []
+        has_source_changes = self._has_source_timeline_edits()
         if mode in ("subtitle", "both"):
             preview_srt_path, preview_segments = self.build_full_active_subtitle_srt()
         has_active_video_filters = bool(hasattr(self.gui, "has_active_video_filters") and self.gui.has_active_video_filters())
         has_overlays = bool(hasattr(self.gui, "has_active_overlay_layers") and self.gui.has_active_overlay_layers())
         if mode in ("subtitle", "both") and not preview_srt_path:
-            if has_active_video_filters or has_overlays:
+            if has_active_video_filters or has_overlays or has_source_changes:
                 empty_srt = self.gui.get_project_temp_path("subtitles", "empty_frame_preview.srt", create_parent=True)
                 with open(empty_srt, "w", encoding="utf-8") as f:
                     f.write("")
@@ -1451,6 +1488,13 @@ class PreviewController:
             return
 
         timestamp_seconds = max(0.0, self.gui.media_player.position() / 1000.0)
+        timeline_position = getattr(self.gui.media_player, "timeline_position_ms", None)
+        timeline_seconds = max(0.0, timeline_position() / 1000.0) if callable(timeline_position) else timestamp_seconds
+        warps = getattr(self.gui, "video_time_warps", None)
+        if callable(timeline_position) and warps:
+            from app.services.time_warp_service import TimeWarpService
+
+            timestamp_seconds = TimeWarpService.timeline_to_media_time(timeline_seconds, warps)
         out_dir = self.gui.get_project_temp_dir("preview")
         video_name = os.path.splitext(os.path.basename(video_path))[0]
         self.gui.cleanup_file_if_exists(self.gui.last_exact_preview_frame_path)
@@ -1477,14 +1521,15 @@ class PreviewController:
             video_path=video_path,
             output_path=frame_output,
             timestamp_seconds=timestamp_seconds,
+            timeline_seconds=timeline_seconds,
             srt_path=preview_srt_path,
-            subtitle_style=self.gui.get_subtitle_export_style(segments=preview_segments),
+            subtitle_style=self._source_render_options(self.gui.get_subtitle_export_style(segments=preview_segments)),
             target_width=target_width,
             target_height=target_height,
             output_scale_mode=self.gui.get_output_scale_mode_key(),
             output_fill_focus_x=fill_focus_x,
             output_fill_focus_y=fill_focus_y,
-            video_filter_state=self.gui.get_video_filter_state() if hasattr(self.gui, "get_video_filter_state") else {},
+            video_filter_state=self.gui.get_video_filter_state(for_export=True) if hasattr(self.gui, "get_video_filter_state") else {},
             parent=self.gui,
         )
         self.gui.frame_preview_thread.finished.connect(self.gui.on_exact_frame_ready)
@@ -1690,11 +1735,18 @@ class PreviewController:
             self.gui.ensure_media_backend_ready()
         video_path = self.gui.video_path_edit.text().strip()
         mode = self._effective_render_mode_without_tts(self.gui.get_output_mode_key())
+        source_timeline_edited = self._has_source_timeline_edits()
         audio_path = ""
         if mode in ("voice", "both"):
-            audio_path = self._regenerate_mixed_audio_with_current_volumes()
+            try:
+                audio_path = self._regenerate_mixed_audio_with_current_volumes()
+            except (OSError, ValueError, RuntimeError) as exc:
+                QMessageBox.warning(self.gui, t("Error"), str(exc))
+                return
             if not audio_path:
                 audio_path = self.gui.resolve_selected_audio_path()
+            if source_timeline_edited and not (audio_path and os.path.exists(audio_path)):
+                mode = "subtitle"
         else:
             audio_path = self.gui.resolve_selected_audio_path()
         if not video_path or not os.path.exists(video_path):
@@ -1727,7 +1779,12 @@ class PreviewController:
                     self.gui.video_view.set_preview_aspect_ratio(self.gui.get_output_ratio_key())
                 if hasattr(self.gui.video_view, "set_preview_scale_mode"):
                     self.gui.video_view.set_preview_scale_mode(self.gui.get_output_scale_mode_key())
-                self.gui.media_player.setSource(QUrl.fromLocalFile(video_path))
+                editor = getattr(self.gui, "source_edits", None)
+                live_edl = editor.edl_uri if editor is not None and getattr(editor, "direct_preview", False) else ""
+                if isinstance(live_edl, str) and live_edl:
+                    self.gui.media_player.setSource(live_edl)
+                else:
+                    self.gui.media_player.setSource(QUrl.fromLocalFile((editor.proxy if editor else "") or video_path))
                 self.gui.sync_live_subtitle_preview()
                 self.gui.sync_preview_audio_track_to_output(apply_to_player=True, force=True)
                 self.gui.refresh_ui_state()
@@ -1747,7 +1804,7 @@ class PreviewController:
         if mode in ("subtitle", "both"):
             preview_srt_path, preview_segments = self.build_full_active_subtitle_srt()
             if not preview_srt_path:
-                if has_active_video_filters or has_overlays:
+                if has_active_video_filters or has_overlays or source_timeline_edited:
                     empty_srt = self.gui.get_project_temp_path("subtitles", "empty_preview.srt", create_parent=True)
                     with open(empty_srt, "w", encoding="utf-8") as f:
                         f.write("")
@@ -1755,9 +1812,9 @@ class PreviewController:
                 else:
                     QMessageBox.warning(self.gui, t("Error"), t("No active subtitle track is available for video preview."))
                     return
-            subtitle_style = self.gui.get_subtitle_export_style(segments=preview_segments)
+            subtitle_style = self._source_render_options(self.gui.get_subtitle_export_style(segments=preview_segments))
         else:
-            subtitle_style = self.gui.get_subtitle_export_style()
+            subtitle_style = self._source_render_options(self.gui.get_subtitle_export_style())
             styled_signature = self._build_styled_preview_signature(
                 video_path=video_path,
                 audio_path=audio_path,
@@ -1823,7 +1880,7 @@ class PreviewController:
             output_scale_mode=self.gui.get_output_scale_mode_key(),
             output_fill_focus_x=fill_focus_x,
             output_fill_focus_y=fill_focus_y,
-            video_filter_state=self.gui.get_video_filter_state() if hasattr(self.gui, "get_video_filter_state") else {},
+            video_filter_state=self.gui.get_video_filter_state(for_export=True) if hasattr(self.gui, "get_video_filter_state") else {},
             mask_regions=mask_regions,
             logo_layers=logo_layers,
             temp_dir=self.gui.get_project_temp_dir("preview"),

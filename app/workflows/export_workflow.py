@@ -761,6 +761,14 @@ class ExportWorkflow:
             if is_canceled and is_canceled():
                 raise InterruptedError("Export canceled")
             warps = (subtitle_style or {}).get("video_time_warps")
+            source_plan = subtitle_style.get("source_edits") or {}
+            if source_plan:
+                from app.services.source_render import prepared_source, video_gaps
+
+                self._emit_progress(on_progress, 8, "Preparing edited source tracks...")
+                source_cache = subtitle_style.get("source_edits_cache") or os.path.join(project_temp_dir or self.workspace_root, "source_edits")
+                video_path = prepared_source(video_path, source_plan, source_cache, include_audio=mode == "subtitle")
+                video_filter_state = dict(video_filter_state or {}, video_gaps=video_gaps(source_plan, warps))
             if mode == "subtitle":
                 video_for_sub = video_path
                 effective_style = subtitle_style

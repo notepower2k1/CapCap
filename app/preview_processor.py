@@ -86,10 +86,10 @@ def _run_ffmpeg_with_h264_fallback(
 
 
 def _build_canvas_vf(target_width=None, target_height=None, scale_mode: str = "fit", focus_x: float = 0.5, focus_y: float = 0.5, video_filter_state=None, video_path=None) -> str:
-    layout = (video_filter_state or {}).get("video_layout")
+    from app.video_layout import filter_chain, render_layout
+    layout = render_layout(video_filter_state)
     if layout:
         from video_processor import get_video_dimensions
-        from app.video_layout import filter_chain
         sw, sh = get_video_dimensions(video_path)
         return filter_chain(layout, target_width or sw, target_height or sh, sw, sh, scale_mode, (focus_x, focus_y))
     try:

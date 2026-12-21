@@ -445,6 +445,31 @@ class TestPreviewAudioEngine(unittest.TestCase):
             except OSError:
                 pass
 
+    def test_split_loop_with_source_offset_matches_rendered_audio_at_partial_block(self):
+        from tempfile import TemporaryDirectory
+        from app.audio_mixer import mix_audio_tracks
+        from ui.utils.preview_audio import _PreviewAudioWorker
+
+        with TemporaryDirectory() as temp:
+            source = os.path.join(temp, "split_loop.wav")
+            output = os.path.join(temp, "split_mix.wav")
+            rate = 16000
+            period = np.linspace(0.0, 0.5, 64, dtype=np.float32)
+            sf.write(source, period, rate, subtype="FLOAT")
+            tracks = [dict(path=source, start=0.003, end=0.007, source_start=0.023, loop=True)]
+            mix_audio_tracks(tracks=tracks, output_wav_path=output, total_duration_ms=10)
+            rendered, _ = sf.read(output, dtype="float32")
+            expected = np.zeros(160, dtype=np.float32)
+            expected[48:112] = period[(368 + np.arange(64)) % len(period)]
+            np.testing.assert_allclose(rendered, expected, atol=4e-5)
+
+            worker = _PreviewAudioWorker()
+            try:
+                worker.set_tracks(tracks)
+                np.testing.assert_allclose(worker._read_mixed_block(0), expected, atol=1e-6)
+            finally:
+                worker.close()
+
     def test_engine_lifecycle(self):
         """Ensure PreviewAudioEngine initializes, sets tracks, seeks, and closes cleanly."""
         from ui.utils.preview_audio import PreviewAudioEngine
@@ -1297,5 +1322,4 @@ class TestTask4NativeAudioProcessing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
 

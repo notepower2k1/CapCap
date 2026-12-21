@@ -164,6 +164,44 @@ def _default_asr_engine() -> str:
     return "sensevoice"
 
 
+from ui.controllers.source_edits import SourceEdits, update_edit_buttons, delete_multiple, replay_multiple
+from app.services.source_edits import SOURCE_TRACKS
+
+
+def _source_edit_proxy(gui) -> str:
+    """Return the edited-source preview proxy file path only when it is a real local path."""
+    proxy = getattr(getattr(gui, "source_edits", None), "proxy", "")
+    return proxy if isinstance(proxy, str) else ""
+
+
+def _source_edit_video(gui) -> str:
+    """Return the live preview video source (zero-encode mpv EDL URI or fallback proxy path)."""
+    edits = getattr(gui, "source_edits", None)
+    if edits is not None and getattr(edits, "direct_preview", False):
+        edl_uri = getattr(edits, "edl_uri", "")
+        if isinstance(edl_uri, str) and edl_uri:
+            return edl_uri
+    return _source_edit_proxy(gui)
+
+
+def _source_edit_audio_proxy(gui) -> str:
+    """Return the edited-source WAV audio proxy only when it is a real path."""
+    proxy = getattr(getattr(gui, "source_edits", None), "audio_proxy", "")
+    return proxy if isinstance(proxy, str) else ""
+
+
+def _same_media_source(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    if left.startswith("edl://") or right.startswith("edl://"):
+        return left == right
+    return os.path.abspath(left) == os.path.abspath(right)
+
+
+def _to_media_source(path: str):
+    return path if isinstance(path, str) and path.startswith("edl://") else QUrl.fromLocalFile(path)
+
+
 class VideoTranslatorGUI(QMainWindow):
     _update_workers_combo_state = staticmethod(_update_workers_combo_state)
     _format_sub_label = staticmethod(format_elevenlabs_sub_label)
@@ -381,6 +419,7 @@ class VideoTranslatorGUI(QMainWindow):
         self._active_freeze_warp = None
         self._completed_freeze_warps = set()
 
+        self.source_edits = SourceEdits(self)
         self.setup_ui()
         self._configure_local_voice_mode_ui()
         localize_widget_tree(self)
@@ -2580,8 +2619,7 @@ class VideoTranslatorGUI(QMainWindow):
         for track in getattr(model, "tracks", []) or []:
             metadata = getattr(track, "metadata", {}) or {}
             name = str(getattr(track, "name", "") or "")
-            role = str(metadata.get("_audio_role", "") or "").strip().lower()
-            if role != "music" and name.lower() not in {"a2 music", "music"}:
+            if not VideoTranslatorGUI._is_music_layer_track(track):
                 continue
             try:
                 track_volume = float(metadata.get("_volume", 30.0))
@@ -2678,6 +2716,18 @@ class VideoTranslatorGUI(QMainWindow):
                 duration = int(tl_dur or 0)
             except Exception:
                 duration = 0
+        plan = getattr(getattr(self, "source_edits", None), "_plan", None)
+        if isinstance(plan, dict) and plan.get("duration"):
+            try:
+                plan_ms = int(round(float(plan["duration"]) * 1000.0))
+                if not _is_warped_preview(self):
+                    plan_ms += int(round(sum(
+                        float(w.get("duration", 0.0))
+                        for w in (getattr(self, "video_time_warps", []) or [])
+                    ) * 1000.0))
+                duration = max(duration, plan_ms)
+            except (TypeError, ValueError):
+                pass
         return max(0, duration)
 
     def _refresh_music_layer_summary(self):
@@ -2876,7 +2926,7 @@ class VideoTranslatorGUI(QMainWindow):
         ducking_amount_db = float(self._audio_ducking_db()) if ducking_enabled else 0.0
         ducking_segments = self._audio_ducking_segments() if ducking_enabled else []
         signature_payload = {
-            "kind": "tts-plus-music-v1",
+            "kind": "tts-plus-music-v2",
             "voice": os.path.abspath(voice_only) if voice_only else "",
             "voice_size": int(voice_stat.st_size) if voice_stat is not None else 0,
             "voice_mtime_ns": int(getattr(voice_stat, "st_mtime_ns", int(voice_stat.st_mtime * 1_000_000_000))) if voice_stat is not None else 0,
@@ -3091,15 +3141,17 @@ class VideoTranslatorGUI(QMainWindow):
         if not apply_to_player or not getattr(self, "media_player", None):
             return
 
-        source_video = self._resolve_preview_original_video_path()
-        current_source = self._normalize_local_file_path(str(getattr(self.media_player, "_source_path", "") or ""))
+        source_video = _source_edit_video(self) or self._resolve_preview_original_video_path()
+        current_source = str(getattr(self.media_player, "_source_path", "") or "")
+        if not current_source.startswith("edl://"):
+            current_source = self._normalize_local_file_path(current_source)
         preview_source = self._normalize_local_file_path(str(getattr(self, "last_preview_video_path", "") or ""))
         should_apply = bool(force) or not current_source
         if source_video and current_source:
             should_apply = (
                 bool(force)
-                or os.path.abspath(current_source) == os.path.abspath(source_video)
-                or (bool(preview_source) and os.path.abspath(current_source) == os.path.abspath(preview_source))
+                or _same_media_source(current_source, source_video)
+                or (bool(preview_source) and _same_media_source(current_source, preview_source))
             )
 
         if should_apply:
@@ -3114,10 +3166,12 @@ class VideoTranslatorGUI(QMainWindow):
             or not getattr(self, "media_player", None)
         ):
             return
-        source_video = self._resolve_preview_original_video_path()
-        if not source_video:
+        real_source_video = self._resolve_preview_original_video_path()
+        if not real_source_video:
             return
 
+        source_proxy = _source_edit_proxy(self)
+        source_video = _source_edit_video(self) or real_source_video
         # Always load the original audio sidecar. Resolve/build the composed
         # dubbed sidecar only when the current output mode actually selects
         # it; otherwise a subtitle-only/original preview would needlessly
@@ -3139,7 +3193,8 @@ class VideoTranslatorGUI(QMainWindow):
             dubbed_audio_kind, dubbed_audio = "original", ""
         if not dubbed_audio or dubbed_audio_kind == "original":
             dubbed_audio = ""
-        original_audio = self._resolve_preview_original_audio_path()
+        source_audio_proxy = _source_edit_audio_proxy(self)
+        original_audio = source_audio_proxy or self._resolve_preview_original_audio_path() or source_proxy
 
         try:
             current_position = int(self.media_player.position())
@@ -3150,13 +3205,15 @@ class VideoTranslatorGUI(QMainWindow):
         except Exception:
             was_playing = False
 
-        current_source = self._normalize_local_file_path(str(getattr(self.media_player, "_source_path", "") or ""))
+        current_source = str(getattr(self.media_player, "_source_path", "") or "")
+        if not current_source.startswith("edl://"):
+            current_source = self._normalize_local_file_path(current_source)
         preview_source = self._normalize_local_file_path(str(getattr(self, "last_preview_video_path", "") or ""))
         is_preview_video = bool(
-            preview_source and os.path.exists(preview_source) and os.path.abspath(current_source) == os.path.abspath(preview_source)
+            preview_source and os.path.exists(preview_source) and _same_media_source(current_source, preview_source)
         )
         should_reset_source = not current_source or (
-            os.path.abspath(current_source) != os.path.abspath(source_video) and not is_preview_video
+            not _same_media_source(current_source, source_video) and not is_preview_video
         )
 
         self._preview_audio_track_switching = True
@@ -3166,8 +3223,8 @@ class VideoTranslatorGUI(QMainWindow):
                     self.media_player.pause()
                 except Exception:
                     pass
-                self.media_player.setSource(QUrl.fromLocalFile(source_video))
-                self.refresh_video_dimensions(source_video)
+                self.media_player.setSource(_to_media_source(source_video))
+                self.refresh_video_dimensions(real_source_video if source_video.startswith("edl://") else source_video)
                 self._preview_video_has_burned_subtitles = False
                 self.sync_live_subtitle_preview()
             # Always load the original audio sidecar when available
@@ -3221,15 +3278,33 @@ class VideoTranslatorGUI(QMainWindow):
                 tracks_snapshot = []
                 is_dubbed_mode = getattr(self, "_preview_audio_track_mode", "dubbed") != "original"
                 orig_vol = self._compute_audio_track_volume("A1 Audio", base=100.0) * (10 ** (self._get_audio_track_gain_db("A1 Audio") / 20.0))
-                orig_path = original_audio or source_video
-                if orig_path and os.path.exists(orig_path):
+                orig_muted = self._is_audio_track_muted("A1 Audio")
+                orig_path = original_audio or (source_proxy or real_source_video)
+                edits = getattr(self, "source_edits", None)
+                edit_plan = getattr(edits, "_plan", None) if (edits is not None and getattr(edits, "direct_preview", False)) else None
+                if isinstance(edit_plan, dict) and "audio" in edit_plan:
+                    if orig_path and os.path.exists(orig_path):
+                        for clip in edit_plan["audio"]:
+                            tracks_snapshot.append({
+                                "id": "A1 Audio",
+                                "path": orig_path,
+                                "start": float(clip["start"]),
+                                "end": float(clip["end"]),
+                                "source_start": float(clip.get("source_start", 0.0)),
+                                "volume": orig_vol,
+                                "muted": orig_muted,
+                                "is_original_video": True,
+                                "source_edit": True,
+                                "timeline_end": self._audio_total_duration_ms() / 1000.0,
+                            })
+                elif orig_path and os.path.exists(orig_path):
                     tracks_snapshot.append({
                         "id": "A1 Audio",
                         "path": orig_path,
                         "start": 0.0,
                         "end": self._audio_total_duration_ms() / 1000.0,
                         "volume": orig_vol,
-                        "muted": self._is_audio_track_muted("A1 Audio"),
+                        "muted": orig_muted,
                         "is_original_video": True,
                     })
                 voice_only = self._resolve_preview_voice_only_audio_path()
@@ -3281,7 +3356,10 @@ class VideoTranslatorGUI(QMainWindow):
                 self.log(f"[Preview] audio: {active_label}")
         finally:
             self._preview_audio_track_switching = False
-        self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True)
+        need_waveform = getattr(self, "_timeline_waveform_cache_key", None) != self._timeline_waveform_request_signature()
+        need_thumbs = getattr(self, "_timeline_video_thumb_cache_key", None) != self._timeline_thumbnail_request_signature()
+        if need_waveform or need_thumbs:
+            self.schedule_timeline_visual_refresh(waveform=need_waveform, thumbnails=need_thumbs)
 
     def _is_path_from_other_project(self, candidate: str) -> bool:
         if not candidate:
@@ -3627,14 +3705,19 @@ class VideoTranslatorGUI(QMainWindow):
     def _compute_viewport_waveform_window(self, *, ahead=False) -> tuple[float, float, int] | None:
         if not hasattr(self, "timeline"):
             return None
+        source_edited = getattr(self.timeline, "source_tracks_edited", False) is True
         duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
         if duration_s <= 0.0:
             duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
+        if source_edited:
+            duration_s = self.timeline._base_video_duration or duration_s
         max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
-        if duration_s <= 0.0 or duration_s > max_visual_dur:
+        if duration_s <= 0.0 or (duration_s > max_visual_dur and not source_edited):
             return None
 
         vis_start, vis_end, pps = self.timeline.visible_time_range()
+        if source_edited:
+            vis_start, vis_end = self.timeline.visible_waveform_source_range()
         if vis_end <= vis_start:
             return None
 
@@ -3680,6 +3763,9 @@ class VideoTranslatorGUI(QMainWindow):
                 # normal playback does not request a new window every scroll.
                 start, end, pps = self.timeline.visible_time_range()
                 duration = max(0., float(getattr(self.timeline, "_duration", 0.) or 0.))
+                if getattr(self.timeline, "source_tracks_edited", False) is True:
+                    start, end = self.timeline.visible_waveform_source_range()
+                    duration = self.timeline._base_video_duration or duration
                 if key[2] < min(duration, end + (end-start)*.75):
                     window = ahead_window or window
                 else:
@@ -3702,7 +3788,7 @@ class VideoTranslatorGUI(QMainWindow):
         worker = getattr(self, "_timeline_viewport_waveform_worker", None)
         if worker is not None and worker.isRunning():
             pending = getattr(worker, "request_signature", None)
-            vis_start, vis_end, _ = self.timeline.visible_time_range()
+            vis_start, vis_end = win_start, win_end
             if (pending != cache_key and (not isinstance(pending, tuple) or len(pending) != 4
                     or pending[0] != base_sig or pending[2] <= vis_start or pending[1] >= vis_end)):
                 try:
@@ -3749,6 +3835,8 @@ class VideoTranslatorGUI(QMainWindow):
             while len(cache) > max_entries:
                 cache.popitem(last=False)
             vis_start, vis_end, _ = self.timeline.visible_time_range()
+            if getattr(self.timeline, "source_tracks_edited", False) is True:
+                vis_start, vis_end = self.timeline.visible_waveform_source_range()
             if start_s <= vis_start and end_s >= vis_end:
                 self.timeline.set_waveform_detail_window(start_s, end_s, sample_list)
 
@@ -4029,13 +4117,16 @@ class VideoTranslatorGUI(QMainWindow):
     def _compute_viewport_thumbnail_timestamps(self, *, ahead=False) -> tuple[list[float], float]:
         if not hasattr(self, "timeline"):
             return ([], 1.0)
+        source_edited = getattr(self.timeline, "source_tracks_edited", False) is True
         duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
         if duration_s <= 0.0:
             duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
+        if source_edited:
+            duration_s = self.timeline._base_video_duration or duration_s
         if duration_s <= 0.0:
             return ([], 1.0)
         max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
-        if duration_s > max_visual_dur:
+        if duration_s > max_visual_dur and not source_edited:
             return ([], 1.0)
 
         vis_start, vis_end, pps = self.timeline.visible_time_range()
@@ -4055,18 +4146,21 @@ class VideoTranslatorGUI(QMainWindow):
                 return ([], step)
 
         max_ts = max(0.0, duration_s - 0.05)
-        t = max(0.0, math.floor(vis_start / step) * step)
-        end_limit = min(max_ts, vis_end + step + (max(0., vis_end-vis_start) if ahead else 0.))
-        candidates = []
-        while t <= end_limit + 1e-6 and len(candidates) < (36 if ahead else 18):
-            ts = min(max_ts, round(t, 3))
-            if not candidates or abs(ts - candidates[-1]) > 1e-6:
-                candidates.append(ts)
-            t += step
+        if source_edited:
+            ranges = self.timeline.visible_source_ranges("V1 Video", ahead=ahead)
+        else:
+            ranges = [(vis_start, vis_end + (max(0., vis_end - vis_start) if ahead else 0.))]
+        candidates = set()
+        for start, end in ranges:
+            t = max(0.0, math.floor(start / step) * step)
+            end_limit = min(max_ts, end + step)
+            while t <= end_limit + 1e-6 and len(candidates) < (36 if ahead else 18):
+                candidates.add(min(max_ts, round(t, 3)))
+                t += step
 
         failures = getattr(self, "_timeline_viewport_thumb_failures", set())
         base_sig = self._timeline_thumbnail_request_signature()
-        candidates = [ts for ts in candidates if (base_sig, ts) not in failures]
+        candidates = [ts for ts in sorted(candidates) if (base_sig, ts) not in failures]
         cache = getattr(self, "_timeline_viewport_thumb_cache", None)
         if not cache:
             return (candidates, step)
@@ -4099,6 +4193,8 @@ class VideoTranslatorGUI(QMainWindow):
         if worker is not None and worker.isRunning():
             pending = getattr(worker, "request_signature", None)
             vis_start, vis_end, _ = self.timeline.visible_time_range()
+            if getattr(self.timeline, "source_tracks_edited", False) is True:
+                vis_start, vis_end = missing[0], missing[-1]
             if (pending != vp_sig and (not isinstance(pending, tuple) or len(pending) != 5
                     or pending[0] != base_sig or abs(float(pending[1])-step) > .001
                     or pending[3] < vis_start or pending[2] > vis_end + (vis_end-vis_start))):
@@ -4111,6 +4207,8 @@ class VideoTranslatorGUI(QMainWindow):
         duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0)
         if duration_s <= 0.0:
             duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
+        if getattr(self.timeline, "source_tracks_edited", False) is True:
+            duration_s = self.timeline._base_video_duration or duration_s
         video_path = self._normalize_local_file_path(self.video_path_edit.text().strip())
         thumb_dir = os.path.join(self.get_workspace_temp_root(create=True), "timeline_thumbnails")
         worker = TimelineThumbnailWorker(
@@ -4297,14 +4395,14 @@ class VideoTranslatorGUI(QMainWindow):
         if not self._is_realtime_color_filter_state():
             return False
         try:
-            source_path = self.video_path_edit.text().strip()
-            if not source_path or not os.path.exists(source_path):
+            source_path = _source_edit_video(self) or self.video_path_edit.text().strip()
+            if not source_path or (not source_path.startswith("edl://") and not os.path.exists(source_path)):
                 return False
             current_source = str(getattr(self.media_player, "_source_path", "") or "")
             was_playing = bool(self.media_player.is_playing())
             position = int(self.media_player.position() or 0)
-            if os.path.abspath(current_source) != os.path.abspath(source_path):
-                self.media_player.setSource(QUrl.fromLocalFile(source_path))
+            if not _same_media_source(current_source, source_path):
+                self.media_player.setSource(_to_media_source(source_path))
                 # Changing video source clears the native preview audio tracks.
                 self.sync_preview_audio_track_to_output(apply_to_player=True, force=True)
                 if position > 0:
@@ -4370,8 +4468,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.preview_controller.preview_video()
 
     def revert_video_filter_preview_to_source(self):
-        video_path = self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else ""
-        if not video_path or not os.path.exists(video_path):
+        video_path = _source_edit_video(self) or self._resolve_preview_original_video_path()
+        if not video_path or (not video_path.startswith("edl://") and not os.path.exists(video_path)):
             return
         self._play_video_filter_preview_when_ready = False
         self.hide_filter_thumbnail_preview()
@@ -4384,12 +4482,14 @@ class VideoTranslatorGUI(QMainWindow):
         except Exception:
             pass
         try:
-            self.media_player.setSource(QUrl.fromLocalFile(video_path))
+            self.media_player.setSource(_to_media_source(video_path))
             if current_position > 0:
                 self.media_player.setPosition(current_position)
         except Exception:
             pass
-        self.refresh_video_dimensions(video_path)
+        self.refresh_video_dimensions(
+            self._resolve_preview_original_video_path() if video_path.startswith("edl://") else video_path
+        )
         self._preview_video_has_burned_subtitles = False
         self.sync_live_subtitle_preview()
         if hasattr(self, "timeline"):
@@ -5045,7 +5145,7 @@ class VideoTranslatorGUI(QMainWindow):
             language_code=effective_language_code,
         )
 
-    def persist_current_timeline_project_data(self, *, include_segments=True):
+    def persist_current_timeline_project_data(self, *, include_segments=True, sync_music=False):
         if getattr(self, "_is_cleaning_or_resetting", False):
             return
         if include_segments:
@@ -5059,6 +5159,8 @@ class VideoTranslatorGUI(QMainWindow):
             if (state is None or not video_path
                     or os.path.normcase(os.path.abspath(state.input_video)) != os.path.normcase(os.path.abspath(video_path))):
                 state = self.ensure_current_project(persist_presentation=False)
+        if sync_music:
+            self._sync_music_timeline_artifact(state)
         if not state:
             return
         if not include_segments:
@@ -5102,6 +5204,7 @@ class VideoTranslatorGUI(QMainWindow):
         
         # Save timeline data (includes mask and logo layers)
         if hasattr(self, "timeline") and self.timeline._timeline:
+            self.source_edits.save(state)
             timeline_data = self.timeline._timeline.to_dict()
             # Save timeline to a file in the project directory
             timeline_path = os.path.join(state.project_root, "timeline", "timeline.json")
@@ -5386,6 +5489,9 @@ class VideoTranslatorGUI(QMainWindow):
             hidden_text_blockers.clear()
         self._saved_timeline_model_restored = False
         if hasattr(self, "timeline"):
+            self.source_edits.reset()
+            self._timeline_timing_undo_stack.clear()
+            self._timeline_timing_redo_stack.clear()
             self.timeline.set_segments([])
             self.timeline.set_video_thumbnails([])
             self.timeline.set_playing(False)
@@ -5395,6 +5501,7 @@ class VideoTranslatorGUI(QMainWindow):
             self._saved_timeline_model_restored = bool(
                 self._restore_saved_timeline_model(state)
             )
+            self.source_edits.restore(state, self._saved_timeline_model_restored)
         self._timeline_video_thumb_cache_key = None
         self._timeline_video_thumbnails = []
         self._reset_viewport_thumbnail_state()
@@ -6177,7 +6284,7 @@ class VideoTranslatorGUI(QMainWindow):
         self._mark_video_filter_preview_dirty()
         self.schedule_live_video_filter_preview()
 
-    def get_video_filter_state(self):
+    def get_video_filter_state(self, *, for_export=False):
         base_values = self._get_video_filter_base_values()
         scaled_values = self._get_video_filter_scaled_values()
         effective_values = self._get_video_filter_effective_values()
@@ -6189,7 +6296,9 @@ class VideoTranslatorGUI(QMainWindow):
         if lut_path:
             lut_strength = max(0.0, min(1.0, float(self._video_filter_intensity) / 100.0))
         layout_controller = getattr(self, "video_layout_controller", None)
-        layout = layout_controller.current() if layout_controller else None
+        layout = None
+        if layout_controller:
+            layout = layout_controller.export_layout() if for_export else layout_controller.current()
         mirror = getattr(self, "_video_mirror_horizontal", False) is True
         active = mirror or any(abs(int(value)) > 0 for value in effective_values.values()) or bool(
             lut_path and lut_strength > 0.001
@@ -6211,7 +6320,7 @@ class VideoTranslatorGUI(QMainWindow):
         }
 
     def has_active_video_filters(self):
-        state = self.get_video_filter_state()
+        state = self.get_video_filter_state(for_export=True)
         active = bool(state.get("active"))
         return active
 
@@ -7928,6 +8037,10 @@ class VideoTranslatorGUI(QMainWindow):
     def _push_timeline_undo_entry(self, entry: dict):
         if getattr(self, "_suspend_timeline_undo", False):
             return
+        collected = getattr(self, "_collect_timeline_history", None)
+        if isinstance(collected, list):
+            collected.append(entry)
+            return
         self._timeline_timing_undo_stack.append(entry)
         self._timeline_timing_redo_stack = []
         max_depth = getattr(self, "MAX_TIMELINE_HISTORY_DEPTH", 30)
@@ -8321,6 +8434,8 @@ class VideoTranslatorGUI(QMainWindow):
             self.video_view.overlay_order = overlay_order
         time_seconds = float(position_ms) / 1000.0 if position_ms is not None else VideoTranslatorGUI._preview_layer_time(self)
         tracks = self.timeline._timeline.tracks
+        layout_controller = getattr(self, "video_layout_controller", None)
+        in_video_gap = layout_controller.in_video_gap(time_seconds) if layout_controller else False
         tracks_key = (
             len(tracks),
             tuple((getattr(t, "id", None), getattr(t, "name", None), len(t.layers)) for t in tracks),
@@ -8333,6 +8448,7 @@ class VideoTranslatorGUI(QMainWindow):
             and interval_cache.get("signature") == prev_sig
             and interval_cache.get("tracks_key") == tracks_key
             and interval_cache.get("overlay_order") == overlay_order
+            and interval_cache.get("in_video_gap") == in_video_gap
             and interval_cache["stable_start"] <= time_seconds < interval_cache["stable_end"]
         ):
             self._update_animated_logo_preview(time_seconds)
@@ -8353,7 +8469,7 @@ class VideoTranslatorGUI(QMainWindow):
             for layer in track.layers:
                 layer_type = str(getattr(getattr(layer, "type", ""), "value", getattr(layer, "type", ""))).lower()
                 is_logo = layer_type == "image" and str(getattr(track, "name", "")) == "L1 Logo"
-                if layer_type in {"blur", "mask", "text"} or is_logo:
+                if layer_type in {"blur", "mask", "text", "background"} or is_logo:
                     tracked.append((layer.id, self._layer_is_active_at_preview_time(layer, time_seconds)))
                     try:
                         start_raw = getattr(layer, "start", None)
@@ -8378,9 +8494,12 @@ class VideoTranslatorGUI(QMainWindow):
             "signature": signature,
             "tracks_key": tracks_key,
             "overlay_order": overlay_order,
+            "in_video_gap": in_video_gap,
             "stable_start": stable_start,
             "stable_end": stable_end,
         }
+        if layout_controller:
+            layout_controller.refresh_preview_background(time_seconds, in_video_gap)
         if signature == prev_sig:
             self._update_animated_logo_preview(time_seconds)
             update_text_fn = getattr(self, "_update_animated_text_preview", None)
@@ -8632,27 +8751,12 @@ class VideoTranslatorGUI(QMainWindow):
         self._timed_layer_preview_signature = None
         self.refresh_timed_layer_preview()
         layer_type = str(getattr(layer.type, "value", layer.type)).lower()
+        update_edit_buttons(self, is_review_mode)
         if layer_type == "background":
             from ui.controllers.background_controller import controller
-            if hasattr(self,'timeline_split_btn'):self.timeline_split_btn.setEnabled(False)
-            if hasattr(self,'timeline_delete_btn'):self.timeline_delete_btn.setEnabled(not is_review_mode and not track.locked and not layer.locked)
-            refresh_merge = getattr(self, "_refresh_merge_button_state", None)
-            if callable(refresh_merge):
-                try:
-                    refresh_merge()
-                except Exception:
-                    pass
+            self._refresh_merge_button_state()
             controller(self).show(layer)
             return
-        can_modify_layer = not bool(getattr(track, "locked", False)) and not bool(getattr(layer, "locked", False))
-        if hasattr(self, "timeline_split_btn"):
-            self.timeline_split_btn.setEnabled(
-                not is_review_mode and can_modify_layer and (layer_type in {"subtitle", "dub_subtitle", "blur", "mask", "text"}
-                or (layer_type == "image" and str(getattr(track, "name", "")) == "L1 Logo")
-                )
-            )
-        if hasattr(self, "timeline_delete_btn"):
-            self.timeline_delete_btn.setEnabled(not is_review_mode and can_modify_layer)
         refresh_merge = getattr(self, "_refresh_merge_button_state", None)
         if callable(refresh_merge):
             try:
@@ -12023,12 +12127,24 @@ class VideoTranslatorGUI(QMainWindow):
         if self._preview_is_playing():
             return
         selection = getattr(self.timeline, "selection_range", lambda: None)() if hasattr(self, "timeline") else None
+        timeline = getattr(self, "timeline", None)
+        selected = getattr(timeline, "_selected_layer_id", "")
+        if selected and hasattr(timeline, "_find_layer_by_id"):
+            track, clip = timeline._find_layer_by_id(selected)
+            if not clip or len(getattr(timeline, "_selected_layer_ids", ())) > 1:
+                return
+            if track.name in SOURCE_TRACKS:
+                return self.source_edits.edit("split", {selected}, selection=selection)
+            if track.locked or clip.locked:
+                return
         presentation = getattr(self, "subtitle_presentation_controller", None)
         if presentation is not None and presentation.edit_selected_structure("split", selection):
             return
         # A selected overlay always owns Split. The selection supplies cut
         # times only; it must never redirect the command to TS1.
         if self._split_selected_overlay_layer(selection):
+            return
+        if selected and hasattr(timeline, "_find_layer_by_id") and track.name not in ("TS1", "S1"):
             return
         if selection:
             start, end = selection
@@ -12645,7 +12761,7 @@ class VideoTranslatorGUI(QMainWindow):
         return True
 
     def _split_selected_overlay_layer(self, selection=None) -> bool:
-        """Split a selected Blur, Logo, Mask, or Text layer at the playhead."""
+        """Split a selected timed overlay or music layer."""
         timeline = getattr(self, "timeline", None)
         if timeline is None or not getattr(timeline, "_timeline", None):
             return False
@@ -12670,12 +12786,18 @@ class VideoTranslatorGUI(QMainWindow):
             return True
         layer_type = str(getattr(getattr(selected_layer, "type", ""), "value", getattr(selected_layer, "type", ""))).lower()
         is_logo = layer_type == "image" and str(getattr(selected_track, "name", "")) == "L1 Logo"
-        if layer_type not in {"blur", "mask", "text"} and not is_logo:
+        is_music = layer_type == "audio" and self._is_music_layer_track(selected_track)
+        if layer_type not in {"blur", "mask", "text", "background"} and not (is_logo or is_music):
             return False
-        split_times = list(selection or (float(self.media_player.position()) / 1000.0,))
+        boundaries = sorted({float(time) for time in (selection or (VideoTranslatorGUI._preview_layer_time(self),))})
         start, end = float(selected_layer.start), float(selected_layer.end)
         min_duration = max(0.1, float(getattr(timeline, "MIN_DUR", 0.1)))
-        split_times = sorted({float(t) for t in split_times if start + min_duration < float(t) < end - min_duration})
+        split_times = []
+        previous = start
+        for boundary in boundaries:
+            if previous + min_duration <= boundary <= end - min_duration:
+                split_times.append(boundary)
+                previous = boundary
         if not split_times:
             QMessageBox.information(
                 self,
@@ -12692,17 +12814,78 @@ class VideoTranslatorGUI(QMainWindow):
             piece.id = selected_layer.id if part_index == 0 else uuid4().hex[:12]
             piece.name = str(getattr(selected_layer, "name", "Layer") or "Layer") if part_index == 0 else f"{str(getattr(selected_layer, 'name', 'Layer') or 'Layer')} {part_index + 1}"
             piece.start, piece.end = piece_start, split_time
+            if is_music:
+                piece.source_start = round(selected_layer.source_start + (piece_start - start), 6)
             piece_start = split_time
             pieces.append(piece)
         selected_track.layers[index:index + 1] = pieces
         new_layer = pieces[-1]
-        timeline._selected_layer_id = new_layer.id
-        self._push_timeline_undo_entry({"type": "overlay_split", "track_id": selected_track.id, "before_layers": before_layers, "after_layers": copy.deepcopy(selected_track.layers)})
-        timeline._redraw()
-        self.persist_current_timeline_project_data()
-        self.on_timeline_layer_selected(new_layer.id)
-        self.refresh_ui_state()
+        self._push_timeline_undo_entry({
+            "type": "overlay_split",
+            "track_id": selected_track.id,
+            "before_layers": before_layers,
+            "after_layers": copy.deepcopy(selected_track.layers),
+            "before_selection": selected_layer.id,
+            "after_selection": new_layer.id,
+        })
+        self._finish_overlay_timeline_edit(selected_track, new_layer.id)
         return True
+
+    @staticmethod
+    def _is_music_layer_track(track) -> bool:
+        metadata = getattr(track, "metadata", {}) or {}
+        name = str(getattr(track, "name", "") or "").lower()
+        return str(metadata.get("_audio_role", "")).strip().lower() == "music" or name in {"a2 music", "music"}
+
+    def _finish_overlay_timeline_edit(self, track, selected_id: str):
+        timeline = self.timeline
+        timeline.select_layer(selected_id)
+        timeline._redraw()
+        is_music = self._is_music_layer_track(track)
+        self.persist_current_timeline_project_data(include_segments=False, sync_music=is_music)
+        if is_music:
+            self._refresh_music_layer_summary()
+            self._schedule_preview_audio_refresh(force=True)
+        self.on_timeline_layer_selected(selected_id)
+        self.refresh_ui_state()
+
+    def _sync_music_timeline_artifact(self, state):
+        sources = (getattr(layer, "source", "") for track in self.timeline._timeline.tracks
+                   if self._is_music_layer_track(track) for layer in track.layers)
+        source_path = next((source for source in sources if source), "")
+        path = self._normalize_local_file_path(source_path) if source_path else ""
+        field = getattr(self, "bg_music_edit", None)
+        if field is not None:
+            field.setText(path)
+        self.last_music_path = path
+        if path:
+            self.processed_artifacts["music"] = path
+            if state is not None:
+                state.set_artifact("music", path)
+        else:
+            self.processed_artifacts.pop("music", None)
+            if state is not None:
+                state.artifacts.pop("music", None)
+
+    def _delete_music_timeline_layer(self, track, layer):
+        timeline = self.timeline
+        tracks = timeline._timeline.tracks
+        entry = {
+            "type": "overlay_split",
+            "track_id": track.id,
+            "track_index": tracks.index(track),
+            "track_snapshot": track.to_dict(),
+            "before_layers": copy.deepcopy(track.layers),
+            "before_selection": layer.id,
+            "after_selection": "",
+        }
+        track.layers.remove(layer)
+        entry["after_layers"] = copy.deepcopy(track.layers)
+        if not track.layers and not track.clips:
+            tracks.remove(track)
+            timeline._track_heights.pop(track.id, None)
+        self._push_timeline_undo_entry(entry)
+        self._finish_overlay_timeline_edit(track, "")
 
     def populate_timeline_layers_menu(self):
         """Build the Layers menu without touching project/preview visibility."""
@@ -12764,6 +12947,17 @@ class VideoTranslatorGUI(QMainWindow):
         if self._preview_is_playing():
             return
         presentation = getattr(self, "subtitle_presentation_controller", None)
+        tl = getattr(self, "timeline", None)
+        ids = getattr(tl, "_selected_layer_ids", set())
+        if len(ids) > 1:
+            return delete_multiple(self, set(ids))
+        selected = getattr(tl, "_selected_layer_id", "")
+        if selected and hasattr(tl, "_find_layer_by_id"):
+            track, clip = tl._find_layer_by_id(selected)
+            if not clip:
+                return
+            if track.name in SOURCE_TRACKS:
+                return self.source_edits.edit("delete", {selected})
         if presentation is not None and presentation.edit_selected_structure("delete"):
             return
         # If a layer is currently selected in the timeline, remove it
@@ -12833,6 +13027,9 @@ class VideoTranslatorGUI(QMainWindow):
                     if layer_type == 'background':
                         from ui.controllers.background_controller import controller
                         background=controller(self);background.layer_id=layer.id;background.delete()
+                        return
+                    if layer_type == "audio" and self._is_music_layer_track(track):
+                        self._delete_music_timeline_layer(track, layer)
                         return
                     if layer_type == "image" and str(getattr(track, "name", "")) == "L1 Logo":
                         self._delete_logo_layer(layer)
@@ -12943,24 +13140,6 @@ class VideoTranslatorGUI(QMainWindow):
                         # refresh it after deletion so only the selected
                         # layer is removed and surviving text stays visible.
                         self._refresh_text_layer_preview("")
-                    if layer_type == "audio" and str(getattr(track, "name", "")) == "A2 Music":
-                        # Removing a Music Layer must also remove it from the
-                        # composed preview sidecar.  Do not leave the hidden
-                        # legacy path/artifact as a fallback after the last
-                        # music layer has been deleted.
-                        if not track.layers:
-                            try:
-                                self.bg_music_edit.clear()
-                            except Exception:
-                                pass
-                            self.last_music_path = ""
-                            self.processed_artifacts.pop("music", None)
-                            state = getattr(self, "current_project_state", None)
-                            if state is not None:
-                                state.artifacts.pop("music", None)
-                                self.project_service.save_project(state)
-                        self._refresh_music_layer_summary()
-                        self._schedule_preview_audio_refresh(force=True)
                     try:
                         self.persist_current_timeline_project_data()
                     except Exception:
@@ -13192,6 +13371,12 @@ class VideoTranslatorGUI(QMainWindow):
         if not self._timeline_timing_undo_stack:
             return False
         entry = self._timeline_timing_undo_stack.pop()
+        if entry.get("type") == "multi_delete":
+            return replay_multiple(self, entry, True)
+        if entry.get("type") == "source_edit":
+            self.source_edits.apply(entry, False)
+            self._push_timeline_redo_entry(entry)
+            return True
         if entry.get("type") == "range_freeze":
             return self._replay_range_freeze(entry, undo=True)
         if entry.get("type") == "review_shorten":
@@ -13281,6 +13466,12 @@ class VideoTranslatorGUI(QMainWindow):
         if not self._timeline_timing_redo_stack:
             return False
         entry = self._timeline_timing_redo_stack.pop()
+        if entry.get("type") == "multi_delete":
+            return replay_multiple(self, entry, False)
+        if entry.get("type") == "source_edit":
+            self.source_edits.apply(entry, True)
+            self._push_timeline_undo_repush(entry)
+            return True
         if entry.get("type") == "range_freeze":
             return self._replay_range_freeze(entry, undo=False)
         if entry.get("type") == "review_shorten":
@@ -13369,14 +13560,25 @@ class VideoTranslatorGUI(QMainWindow):
         if timeline is None or not timeline._timeline:
             return
         track_id = str(entry.get("track_id", ""))
-        for track in timeline._timeline.tracks:
-            if track.id == track_id:
-                track.layers = copy.deepcopy(entry.get("after_layers" if use_after else "before_layers", []))
-                timeline._selected_layer_id = track.layers[-1].id if track.layers else ""
-                timeline._redraw()
-                self.persist_current_timeline_project_data()
-                self.refresh_ui_state()
+        tracks = timeline._timeline.tracks
+        track = next((track for track in tracks if track.id == track_id), None)
+        suffix = "after" if use_after else "before"
+        layers = copy.deepcopy(entry.get(f"{suffix}_layers", []))
+        snapshot = entry.get("track_snapshot")
+        if track is None:
+            if not (snapshot and layers):
                 return
+            from app.layers.timeline import Track
+
+            track = Track.from_dict(copy.deepcopy(snapshot))
+            tracks.insert(entry["track_index"], track)
+            timeline._track_heights[track.id] = track.height
+        track.layers = layers
+        if snapshot and not track.layers and not track.clips:
+            tracks.remove(track)
+            timeline._track_heights.pop(track.id, None)
+        selected_id = entry.get(f"{suffix}_selection", layers[-1].id if layers else "")
+        self._finish_overlay_timeline_edit(track, selected_id)
 
     def _apply_range_split_history(self, entry, *, use_after: bool):
         suffix = "after" if use_after else "before"
@@ -17772,6 +17974,7 @@ class VideoTranslatorGUI(QMainWindow):
         has_overlays = self.has_active_overlay_layers()
         can_export = v_ok and (
             has_subtitle_track
+            or bool(getattr(self, "source_edits", None) and self.source_edits.has_changes)
             or (mode == "voice" and has_voice_audio)
             or has_overlays
             or (hasattr(self, "sequence_controller") and self.sequence_controller.enabled())
@@ -17923,35 +18126,8 @@ class VideoTranslatorGUI(QMainWindow):
             self.preview_voice_btn.setVisible(True)
             self.preview_voice_btn.setEnabled(bool(self.voice_catalog_entries_all))
         has_timeline_segments = bool(self.get_active_segments())
-        selected_overlay_is_splittable = False
-        selected_layer_locked = False
-        has_selected_timeline_layer = False
-        selected_layer_id = str(getattr(getattr(self, "timeline", None), "_selected_layer_id", "") or "")
-        if selected_layer_id and getattr(getattr(self, "timeline", None), "_timeline", None):
-            for track in self.timeline._timeline.tracks:
-                for layer in track.layers:
-                    if layer.id != selected_layer_id:
-                        continue
-                    has_selected_timeline_layer = True
-                    selected_layer_locked = bool(getattr(track, "locked", False)) or bool(getattr(layer, "locked", False))
-                    layer_type = str(getattr(getattr(layer, "type", ""), "value", getattr(layer, "type", ""))).lower()
-                    selected_overlay_is_splittable = layer_type in {"blur", "mask", "text"} or (
-                        layer_type == "image" and str(getattr(track, "name", "")) == "L1 Logo"
-                    )
-                    break
-                if selected_overlay_is_splittable:
-                    break
-        if hasattr(self, "timeline_split_btn"):
-            self.timeline_split_btn.setEnabled(
-                (has_timeline_segments or selected_overlay_is_splittable)
-                and (not has_selected_timeline_layer or not selected_layer_locked)
-                and not review_mode
-            )
-        if hasattr(self, "timeline_delete_btn"):
-            self.timeline_delete_btn.setEnabled(
-                has_timeline_segments and (not has_selected_timeline_layer or not selected_layer_locked)
-                and not review_mode
-            )
+        if hasattr(self, "timeline_split_btn") and hasattr(self, "timeline_delete_btn"):
+            update_edit_buttons(self, review_mode)
         refresh_merge = getattr(self, "_refresh_merge_button_state", None)
         if callable(refresh_merge):
             try:
@@ -20423,7 +20599,7 @@ class VideoTranslatorGUI(QMainWindow):
                         media_ready_binding["sig"] = media_ready_sig
                         media_ready_binding["slot"] = _on_media_ready
                     if player is not None:
-                        player.setSource(QUrl.fromLocalFile(video_path))
+                        player.setSource(_to_media_source(_source_edit_video(self) or video_path))
                     if not getattr(self, "performance_mode", False):
                         self._initial_visuals_loading = True
                         if hasattr(self, "schedule_timeline_visual_refresh"):

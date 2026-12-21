@@ -73,7 +73,7 @@ def _capture(gui):
         audio=dict(original=original, tts=gui._tts_audio_track_state(), music=gui._music_audio_tracks()),
         export=dict(subtitle_style=gui.get_subtitle_export_style(), output_quality=gui.get_output_quality_key(),
             output_fps=gui.get_output_fps_key(), output_ratio=gui.get_output_ratio_key(), output_scale_mode=gui.get_output_scale_mode_key(),
-            output_fill_focus_x=fx, output_fill_focus_y=fy, video_filter_state=gui.get_video_filter_state(),
+            output_fill_focus_x=fx, output_fill_focus_y=fy, video_filter_state=gui.get_video_filter_state(for_export=True),
             video_quality=str(gui.settings.value("export_video_quality", "medium") or "medium"),
             strip_source_metadata=bool((getattr(getattr(gui, "current_project_state", None), "settings", None) or {}).get("strip_source_metadata", False))),
         use_existing_audio=gui.using_existing_audio_source(), existing_audio_path=gui.resolve_selected_audio_path() if gui.using_existing_audio_source() else "",

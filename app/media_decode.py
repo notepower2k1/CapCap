@@ -197,6 +197,10 @@ class AudioReader:
             self._total_orig_frames = len(self._sf_file)
             self.total_samples = int(round(self._total_orig_frames * (self.sample_rate / self._orig_sr)))
             self._backend = "soundfile"
+            self._sf_buffer = np.empty(0, dtype=np.float32)
+            self._sf_buffer_start: Optional[int] = None
+            self._sf_resampler = None
+            self._sf_next_orig_frame = 0
         except Exception:
             if av is None:
                 raise ValueError(f"Cannot open {self.path} with SoundFile and PyAV is unavailable")
@@ -275,18 +279,84 @@ class AudioReader:
         orig_end = int(math.ceil((start_sample + sample_count) * (self._orig_sr / self.sample_rate)))
 
         if av is not None:
-            margin = 64
-            m_start = max(0, orig_start - margin)
-            m_end = min(self._total_orig_frames, orig_end + margin)
-            m_count = max(0, m_end - m_start)
+            buf_end = (self._sf_buffer_start or 0) + len(self._sf_buffer)
+            if (
+                self._sf_buffer_start is not None
+                and self._sf_buffer_start <= start_sample
+                and start_sample + sample_count <= buf_end
+            ):
+                offset = start_sample - self._sf_buffer_start
+                if offset > 32000:
+                    trim = offset - 16000
+                    self._sf_buffer = self._sf_buffer[trim:]
+                    self._sf_buffer_start += trim
+                    offset -= trim
+                return self._sf_buffer[offset : offset + sample_count]
 
-            if m_count <= 0:
+            needs_seek = (
+                self._sf_resampler is None
+                or self._sf_buffer_start is None
+                or start_sample < self._sf_buffer_start
+                or start_sample > buf_end + 16000
+            )
+            if needs_seek:
+                margin = 64
+                m_start = max(0, orig_start - margin)
+                self._sf_file.seek(m_start)
+                self._sf_next_orig_frame = m_start
+                self._sf_resampler = av.AudioResampler(format="flt", layout="mono", rate=self.sample_rate)
+                self._sf_buffer = np.empty(0, dtype=np.float32)
+                self._sf_buffer_start = int(round(m_start * (self.sample_rate / self._orig_sr)))
+
+            needed_end = start_sample + sample_count
+            chunk_orig = max(orig_end - self._sf_next_orig_frame, int(round(self._orig_sr * 0.5)))
+            while (
+                self._sf_buffer_start is not None
+                and self._sf_buffer_start + len(self._sf_buffer) < needed_end
+                and self._sf_next_orig_frame < self._total_orig_frames
+            ):
+                to_read = min(chunk_orig, self._total_orig_frames - self._sf_next_orig_frame)
+                if to_read <= 0:
+                    break
+                self._sf_file.seek(self._sf_next_orig_frame)
+                data = self._sf_file.read(to_read, dtype="float32")
+                if len(data) == 0:
+                    self._sf_next_orig_frame = self._total_orig_frames
+                    break
+                self._sf_next_orig_frame += len(data)
+                mono = np.ascontiguousarray(_downmix_to_mono(data), dtype=np.float32)
+                frame = av.AudioFrame.from_ndarray(mono.reshape(1, -1), format="flt", layout="mono")
+                frame.sample_rate = self._orig_sr
+                parts = [of.to_ndarray().flatten().astype(np.float32, copy=False) for of in self._sf_resampler.resample(frame)]
+                if self._sf_next_orig_frame >= self._total_orig_frames:
+                    parts.extend(of.to_ndarray().flatten().astype(np.float32, copy=False) for of in self._sf_resampler.resample(None))
+                if parts:
+                    chunk_pcm = np.concatenate(parts) if len(parts) > 1 else parts[0]
+                    self._sf_buffer = np.concatenate([self._sf_buffer, chunk_pcm]) if len(self._sf_buffer) else chunk_pcm
+                chunk_orig = max(4096, int(round(self._orig_sr * 0.5)))
+
+            if self._sf_buffer_start is None or len(self._sf_buffer) == 0:
                 return np.zeros(sample_count, dtype=np.float32)
 
-            self._sf_file.seek(m_start)
-            data = self._sf_file.read(m_count, dtype="float32")
-            mono = _downmix_to_mono(data)
-            resampled = _resample_audio(mono, self._orig_sr, self.sample_rate)
+            offset = start_sample - self._sf_buffer_start
+            if offset < 0:
+                pad_len = -offset
+                valid_len = min(len(self._sf_buffer), sample_count - pad_len)
+                valid = self._sf_buffer[:valid_len] if valid_len > 0 else np.empty(0, dtype=np.float32)
+                res = np.concatenate([np.zeros(pad_len, dtype=np.float32), valid])
+                if len(res) < sample_count:
+                    res = np.concatenate([res, np.zeros(sample_count - len(res), dtype=np.float32)])
+                return res[:sample_count]
+
+            slice_data = self._sf_buffer[offset : offset + sample_count]
+            if len(slice_data) < sample_count:
+                pad = np.zeros(sample_count - len(slice_data), dtype=np.float32)
+                return np.concatenate([slice_data, pad])
+            if offset > 32000:
+                trim = offset - 16000
+                self._sf_buffer = self._sf_buffer[trim:]
+                self._sf_buffer_start += trim
+            return slice_data
         else:
             gcd = math.gcd(self.sample_rate, self._orig_sr)
             up = self.sample_rate // gcd
@@ -381,7 +451,10 @@ class AudioReader:
                     frame_mono = np.concatenate(resampled_parts) if len(resampled_parts) > 1 else resampled_parts[0]
                     current_end = self._av_buffer_start + len(self._av_buffer)
                     gap_samples = frame_start_sample - current_end
-                    if gap_samples > 0:
+                    # Ignore sub-frame container PTS rounding jitter (e.g. MKV's
+                    # 1ms time_base quantizes 4096@48k frames by ±1ms, which
+                    # otherwise injects audible zero dropouts every ~85ms).
+                    if gap_samples > max(32, int(self.sample_rate * 0.02)):
                         silence = np.zeros(gap_samples, dtype=np.float32)
                         self._av_buffer = np.concatenate([self._av_buffer, silence]) if len(self._av_buffer) else silence
                     self._av_buffer = np.concatenate([self._av_buffer, frame_mono]) if len(self._av_buffer) else frame_mono
@@ -428,6 +501,9 @@ class AudioReader:
         self._is_closed = True
         self._av_buffer = np.empty(0, dtype=np.float32)
         self._av_resampler = None
+        self._sf_buffer = np.empty(0, dtype=np.float32)
+        self._sf_resampler = None
+        self._sf_buffer_start = None
         if self._sf_file is not None:
             try:
                 self._sf_file.close()

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView, QMenu, QPus
 from app.layers.base import BaseLayer, LayerType
 from app.layers.timeline import Timeline, Track, Clip
 from app.layers.dub_subtitle import DubSubtitleLayer
+from app.services.time_warp_service import TimeWarpService
 from app.voice_timing_status import layer_voice_timing_status
 from app.runtime_paths import subprocess_hidden_kwargs
 from ui.views.editor.timeline_palette import SECONDARY_SUBTITLE_FILL, SECONDARY_SUBTITLE_BORDER, SECONDARY_SUBTITLE_ACCENT, SELECTED_LAYER_ACCENT, LOCK_ACCENT, speaker_timeline_hue
@@ -28,6 +29,7 @@ class EditorTimeline(QGraphicsView):
     scrubStarted = Signal()
     scrubFinished = Signal(int)
     layerSelected = Signal(str)
+    sourceMoveRequested = Signal(str, float)
     layerMoved = Signal(str, float, float)
     playheadMoved = Signal(float)
     segmentSelected = Signal(int)
@@ -43,6 +45,7 @@ class EditorTimeline(QGraphicsView):
     selectionRangeChanged = Signal(float, float)
     selectionRangeCleared = Signal()
     splitRequested = Signal()
+    SOURCE_TRACK_NAMES = frozenset({"V1 Video", "A1 Audio"})
     retranscribeRangeRequested = Signal()
     extendRangeRequested = Signal()
 
@@ -98,7 +101,9 @@ class EditorTimeline(QGraphicsView):
         self._track_heights: dict[str, int] = {}
         self._drag_state = None
         self._hover_layer_id: str = ""
+        self._selected_layer_ids: set[str] = set()
         self._selected_layer_id: str = ""
+        self.source_tracks_edited = False
         # Playback may highlight the current subtitle, but a subtitle that
         # the user explicitly clicks or edits must remain selected.
         self._manual_subtitle_selection = False
@@ -127,14 +132,18 @@ class EditorTimeline(QGraphicsView):
         self._waveform_duration_s = 0.0
         self._waveform_detail_window: tuple[float, float, list[float]] | None = None
         self._waveform_pixmap_cache: tuple | None = None  # tuple: (key, QPixmap)
+        self._waveform_clip_pixmap_cache: OrderedDict = OrderedDict()
         self._waveform_tile_cache: OrderedDict = OrderedDict()
         self._video_thumbnails: list[tuple[float, object]] = []
         self._thumbnail_signature: list[tuple[float, int]] = []
         self._thumbnails_pixmap_cache: tuple | None = None  # tuple: (key, QPixmap)
+        self._thumbnails_clip_pixmap_cache: OrderedDict = OrderedDict()
         self._thumbnails_tile_cache: OrderedDict = OrderedDict()
+        self._CLIP_PIXMAP_CACHE_MAX_ENTRIES = 16
         self._TILE_CACHE_WIDTH = 1024
         self._TILE_CACHE_MAX_ENTRIES = 8
         self._video_time_warps: list[dict] = []
+        self._compiled_warp_plan: tuple | None = ()
         self._warp_timeline_spans_cache: list[dict] | None = None
         self._content_revision = 0
         self._viewport_backing_cache: tuple | None = None
@@ -203,6 +212,7 @@ class EditorTimeline(QGraphicsView):
 
     def reset_timeline(self) -> None:
         """Completely reset the timeline widget to fresh initial default tracks."""
+        self.source_tracks_edited = False
         self._selected_layer_id = ""
         self._manual_subtitle_selection = False
         self._hover_layer_id = ""
@@ -219,12 +229,15 @@ class EditorTimeline(QGraphicsView):
         self._waveform_duration_s = 0.0
         self._waveform_detail_window = None
         self._waveform_pixmap_cache = None
+        self._waveform_clip_pixmap_cache.clear()
         self._waveform_tile_cache.clear()
         self._video_thumbnails = []
         self._thumbnail_signature = []
         self._thumbnails_pixmap_cache = None
+        self._thumbnails_clip_pixmap_cache.clear()
         self._thumbnails_tile_cache.clear()
         self._video_time_warps = []
+        self._compiled_warp_plan = ()
         self._warp_timeline_spans_cache = None
         self._duration = 0.0
         self._duration_explicit = False
@@ -263,10 +276,11 @@ class EditorTimeline(QGraphicsView):
             self._timeline_hidden_track_ids.discard(track_id)
         else:
             self._timeline_hidden_track_ids.add(track_id)
-            if self._selected_layer_id:
-                track, _layer = self._find_layer_by_id(self._selected_layer_id)
-                if track is not None and track.id == track_id:
-                    self._selected_layer_id = ""
+            track = next((item for item in self._timeline.tracks if item.id == track_id), None) if self._timeline else None
+            if track is not None:
+                self._selected_layer_ids.difference_update(layer.id for layer in track.layers)
+                if self._selected_layer_id not in self._selected_layer_ids:
+                    self._primary_selected_layer_id = min(self._selected_layer_ids, default="")
         self._redraw()
 
     def set_video_time_warps(self, warps: list[dict]) -> None:
@@ -274,10 +288,13 @@ class EditorTimeline(QGraphicsView):
         if updated == self._video_time_warps:
             return
         self._video_time_warps = updated
+        self._compiled_warp_plan = None if updated else ()
         self._warp_timeline_spans_cache = None
         self._waveform_pixmap_cache = None
+        self._waveform_clip_pixmap_cache.clear()
         self._waveform_tile_cache.clear()
         self._thumbnails_pixmap_cache = None
+        self._thumbnails_clip_pixmap_cache.clear()
         self._thumbnails_tile_cache.clear()
         self._invalidate_viewport_cache()
         # Time mapping changes the ribbons/media drawings; cue geometry is
@@ -287,10 +304,14 @@ class EditorTimeline(QGraphicsView):
     def get_video_time_warps(self) -> list[dict]:
         return list(self._video_time_warps)
 
+    def _get_compiled_warp_plan(self) -> tuple:
+        if self._compiled_warp_plan is None:
+            self._compiled_warp_plan = TimeWarpService.compile_plan(self._video_time_warps) if self._video_time_warps else ()
+        return self._compiled_warp_plan
+
     def compute_warp_timeline_spans(self) -> list[dict]:
         if self._warp_timeline_spans_cache is not None:
             return list(self._warp_timeline_spans_cache)
-        from app.services.time_warp_service import TimeWarpService
         warps = getattr(self, "_video_time_warps", [])
         if not warps:
             self._warp_timeline_spans_cache = []
@@ -371,12 +392,12 @@ class EditorTimeline(QGraphicsView):
 
         end_times = [float(d.get("end", 0.0)) for d in seg_dicts if float(d.get("end", 0.0)) > 0]
         max_seg_end = max(end_times) if end_times else base_dur
-        self._duration = max(base_dur, max_seg_end)
+        self._duration = max(base_dur, max_seg_end, self._source_tracks_end())
         self._duration_explicit = True
         if self._timeline is not None:
             self._timeline.duration = self._duration
             for t in self._timeline.tracks:
-                if t.type in (LayerType.VIDEO, LayerType.AUDIO):
+                if self._uses_legacy_source_layer(t):
                     for layer in t.layers:
                         layer.end = self._duration
 
@@ -467,8 +488,30 @@ class EditorTimeline(QGraphicsView):
         self._invalidate_viewport_cache()
         self.viewport().update()
 
+    def _uses_legacy_source_layer(self, track) -> bool:
+        return not self.source_tracks_edited and track.name in self.SOURCE_TRACK_NAMES
+
+    def _source_tracks_end(self) -> float:
+        if not self.source_tracks_edited or self._timeline is None:
+            return 0.0
+        media_end = max(
+            (layer.end for track in self._timeline.tracks if track.name in self.SOURCE_TRACK_NAMES
+             for layer in track.layers),
+            default=0.0,
+        )
+        return TimeWarpService.media_to_timeline_time(media_end, self._video_time_warps) if media_end else 0.0
+
+    def _source_bar_geometry(self, start: float, duration: float, plan) -> tuple[float, int, int]:
+        end = start + duration
+        if plan:
+            start = TimeWarpService.media_to_timeline_time(start, plan)
+            end = TimeWarpService.media_to_timeline_time(end, plan)
+        pps = self.pixels_per_second
+        start_px = round(start * pps)
+        return start, self.CONTENT_LEFT_PAD + start_px, max(1, round(end * pps) - start_px)
+
     def _ensure_tracks_populated(self):
-        if not self._timeline:
+        if not self._timeline or self.source_tracks_edited:
             return
         from app.layers.audio import AudioLayer
         from app.layers.video import VideoLayer
@@ -512,7 +555,7 @@ class EditorTimeline(QGraphicsView):
     def set_duration_ms(self, ms: int) -> None:
         new_dur = max(0, ms / 1000.0)
         old_dur = self._duration
-        content_dur = 0.0
+        content_dur = self._source_tracks_end()
         if self._timeline:
             for t in self._timeline.tracks:
                 if t.name not in ("V1 Video", "A1 Audio"):
@@ -528,7 +571,7 @@ class EditorTimeline(QGraphicsView):
         if self._timeline is not None:
             self._timeline.duration = self._duration
             for t in self._timeline.tracks:
-                if t.type in (LayerType.VIDEO, LayerType.AUDIO):
+                if self._uses_legacy_source_layer(t):
                     for layer in t.layers:
                         layer.end = self._duration
                 elif t.type == LayerType.MASK:
@@ -563,7 +606,7 @@ class EditorTimeline(QGraphicsView):
         self.viewport().update()
 
     def set_active_segment_index(self, index: int) -> None:
-        if not self._timeline:
+        if not self._timeline or len(self._selected_layer_ids) > 1:
             return
         request = (index, self._selected_layer_id, self._manual_subtitle_selection)
         if request == self._last_active_request:
@@ -643,7 +686,7 @@ class EditorTimeline(QGraphicsView):
         if (
             duration_s == self._waveform_duration_s
             and normalized_samples == self._waveform_samples
-            and self._waveform_detail_window is None
+            and (bool(normalized_samples) or self._waveform_detail_window is None)
         ):
             return
         self._waveform_samples = normalized_samples
@@ -651,6 +694,7 @@ class EditorTimeline(QGraphicsView):
         if not normalized_samples:
             self._waveform_detail_window = None
         self._waveform_pixmap_cache = None
+        self._waveform_clip_pixmap_cache.clear()
         self._waveform_tile_cache.clear()
         self._invalidate_viewport_cache()
         self.viewport().update()
@@ -660,6 +704,7 @@ class EditorTimeline(QGraphicsView):
             if self._waveform_detail_window is not None:
                 self._waveform_detail_window = None
                 self._waveform_pixmap_cache = None
+                self._waveform_clip_pixmap_cache.clear()
                 self._waveform_tile_cache.clear()
                 self._invalidate_viewport_cache()
                 self.viewport().update()
@@ -673,6 +718,7 @@ class EditorTimeline(QGraphicsView):
             if self._waveform_detail_window is not None:
                 self._waveform_detail_window = None
                 self._waveform_pixmap_cache = None
+                self._waveform_clip_pixmap_cache.clear()
                 self._waveform_tile_cache.clear()
                 self._invalidate_viewport_cache()
                 self.viewport().update()
@@ -682,6 +728,7 @@ class EditorTimeline(QGraphicsView):
             return
         self._waveform_detail_window = new_val
         self._waveform_pixmap_cache = None
+        self._waveform_clip_pixmap_cache.clear()
         self._waveform_tile_cache.clear()
         self._invalidate_viewport_cache()
         self.viewport().update()
@@ -701,6 +748,37 @@ class EditorTimeline(QGraphicsView):
             end_s = min(end_s, self._duration)
         return (start_s, end_s, pps)
 
+    def visible_source_ranges(self, track_name: str, *, ahead=False) -> list[tuple[float, float]]:
+        """Return source-media intervals represented by a track in the viewport."""
+        start, end, _ = self.visible_time_range()
+        if not self.source_tracks_edited or self._timeline is None:
+            return [(start, end)]
+        track = next((item for item in self._timeline.tracks if item.name == track_name), None)
+        if track is None or not self.is_track_shown_on_timeline(track):
+            return []
+        if ahead:
+            end = min(self._duration, end + max(0.0, end - start))
+        plan = TimeWarpService.compile_plan(self._video_time_warps)
+        media_start = TimeWarpService.timeline_to_media_time(start, plan)
+        media_end = TimeWarpService.timeline_to_media_time(end, plan)
+        ranges = []
+        for layer in track.layers:
+            clip_start, clip_end = max(layer.start, media_start), min(layer.end, media_end)
+            if not layer.visible or clip_end < clip_start:
+                continue
+            offset = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0))) - layer.start
+            ranges.append((clip_start + offset, clip_end + offset))
+        return ranges
+
+    def visible_waveform_source_range(self) -> tuple[float, float]:
+        ranges = self.visible_source_ranges("A1 Audio")
+        if not ranges:
+            return 0.0, 0.0
+        start, end = min(a for a, _ in ranges), max(b for _, b in ranges)
+        if end - start <= 90.0:
+            return start, end
+        return max(ranges, key=lambda interval: interval[1] - interval[0])
+
     def set_video_thumbnails(self, thumbnails: list) -> None:
         normalized = [
             (max(0.0, float(timestamp)), pixmap)
@@ -718,6 +796,7 @@ class EditorTimeline(QGraphicsView):
         self._video_thumbnails = normalized
         self._thumbnail_signature = signature
         self._thumbnails_pixmap_cache = None
+        self._thumbnails_clip_pixmap_cache.clear()
         self._thumbnails_tile_cache.clear()
         self._invalidate_viewport_cache()
         self.viewport().update()
@@ -730,10 +809,11 @@ class EditorTimeline(QGraphicsView):
             duration_s = self._probe_video_duration(path)
         if duration_s > 0:
             slider = getattr(self.window(), "audio_a1_volume_slider", None)
-            ensure_v1_a1_tracks(self._timeline, path, duration_s,
-                                original_volume=slider.value() if slider is not None else 50.0)
+            if not self.source_tracks_edited:
+                ensure_v1_a1_tracks(self._timeline, path, duration_s,
+                                    original_volume=slider.value() if slider is not None else 50.0)
             self._base_video_duration = float(duration_s)
-            content_dur = 0.0
+            content_dur = self._source_tracks_end()
             if self._timeline:
                 for t in self._timeline.tracks:
                     if t.name not in ("V1 Video", "A1 Audio"):
@@ -745,7 +825,7 @@ class EditorTimeline(QGraphicsView):
             # span the whole video (Mask track) use the real length.
             self._timeline.duration = self._duration
             for t in self._timeline.tracks:
-                if t.type in (LayerType.VIDEO, LayerType.AUDIO):
+                if self._uses_legacy_source_layer(t):
                     for layer in t.layers:
                         layer.end = self._duration
         self._redraw()
@@ -1066,6 +1146,17 @@ class EditorTimeline(QGraphicsView):
 
     def zoom_percent(self) -> int:
         return max(1, int(round(self.pixels_per_second / self.DEFAULT_PPS * 100)))
+
+    @property
+    def _selected_layer_id(self) -> str:
+        return self._primary_selected_layer_id
+
+    @_selected_layer_id.setter
+    def _selected_layer_id(self, layer_id: str) -> None:
+        self._primary_selected_layer_id = layer_id
+        self._selected_layer_ids.clear()
+        if layer_id:
+            self._selected_layer_ids.add(layer_id)
 
     def select_layer(self, layer_id: str) -> None:
         self._selected_layer_id = layer_id
@@ -1856,6 +1947,8 @@ class EditorTimeline(QGraphicsView):
             if y + th >= 0 and y <= view_h:
                 self._draw_track_body(painter, track, scroll_x, y, th)
                 self._draw_track_layers(painter, track, scroll_x, y, th)
+                if track.name == "V1 Video":
+                    self._draw_video_timewarp_overlays(painter, 0, y + 4, view_w, max(0, th - 8), view_w)
             y += th
 
         # Draw the sticky ruler LAST so it stays on top of any
@@ -1998,6 +2091,19 @@ class EditorTimeline(QGraphicsView):
                     painter.drawLine(x, ruler_y + self.RULER_HEIGHT - 5, x, ruler_y + self.RULER_HEIGHT)
             t += tick_step
 
+        # Highlight Fit Voice (slow/freeze) spans directly on the global ruler
+        # so users clearly see they follow the project/TS1 clock, not individual V1 clips.
+        spans = self.compute_warp_timeline_spans()
+        if spans and self._duration > 0.0:
+            for span in spans:
+                px_start = self.CONTENT_LEFT_PAD + int(round(span["t_start"] * pps)) - scroll_x
+                px_end = self.CONTENT_LEFT_PAD + int(round(span["t_end"] * pps)) - scroll_x
+                if px_end < 0 or px_start > view_w:
+                    continue
+                px_w = max(3, px_end - px_start)
+                band_color = QColor(167, 139, 250, 220) if span["type"] == "slow" else QColor(45, 212, 191, 220)
+                painter.fillRect(QRectF(px_start, ruler_y + self.RULER_HEIGHT - 4, px_w, 3), band_color)
+
     def _draw_track_header(self, painter: QPainter, track: Track,
                            y: int, h: int) -> None:
         header_rect = QRectF(0, y, self.TRACK_HEADER_W, h)
@@ -2076,7 +2182,8 @@ class EditorTimeline(QGraphicsView):
 
     def _visible_layers_for_non_overlap_track(self, track: Track, scroll_x: int, view_w: int) -> list:
         """Return visible layers on a non-overlap track intersecting the viewport."""
-        if len(track.layers) <= 32:
+        if len(track.layers) <= 32 or (self.source_tracks_edited and self._video_time_warps
+                                      and track.name in self.SOURCE_TRACK_NAMES):
             return [layer for layer in track.layers if layer.visible]
         cached = self._track_viewport_index_cache.get(track.id)
         if cached is None:
@@ -2165,6 +2272,10 @@ class EditorTimeline(QGraphicsView):
         else:
             visible_layers = self._visible_layers_for_non_overlap_track(track, scroll_x, view_w)
         pps = max(0.001, self.pixels_per_second)
+        source_track = track.name in self.SOURCE_TRACK_NAMES
+        warp_plan = self._get_compiled_warp_plan() if source_track else ()
+        source_plan = warp_plan if self.source_tracks_edited else ()
+        source_dragged = dragged_only and drag.get("type") == "source_move"
         if dragged_id and not dragged_only:
             visible_layers = [item for item in visible_layers if item.id != dragged_id]
         visible_count = len(visible_layers)
@@ -2173,9 +2284,18 @@ class EditorTimeline(QGraphicsView):
             or getattr(track, "type", None) in (LayerType.DUB_SUBTITLE, LayerType.SUBTITLE)
         )
         for i, layer in enumerate(visible_layers):
-            x = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
-            actual_w = max(1, int(round(layer.duration * pps)))
-            if pps < 30.0:
+            start = drag["preview_start"] if source_dragged else layer.start
+            if source_track:
+                draw_start, x, actual_w = self._source_bar_geometry(start, layer.duration, source_plan)
+                if source_dragged and not self.source_tracks_edited and warp_plan:
+                    draw_start = TimeWarpService.media_to_timeline_time(start, warp_plan)
+                    x = self.CONTENT_LEFT_PAD + round(draw_start * pps)
+                x -= scroll_x
+            else:
+                draw_start = start
+                x = self.CONTENT_LEFT_PAD + int(round(start * pps)) - scroll_x
+                actual_w = max(1, int(round(layer.duration * pps)))
+            if source_track or pps < 30.0:
                 w = actual_w
             else:
                 w = max(actual_w, 20)
@@ -2191,7 +2311,12 @@ class EditorTimeline(QGraphicsView):
                             w = max(1, min(w, max_allowed))
                         break
             elif i + 1 < visible_count:
-                next_x = self.CONTENT_LEFT_PAD + int(round(visible_layers[i + 1].start * pps)) - scroll_x
+                if source_track:
+                    next_x = self._source_bar_geometry(
+                        visible_layers[i + 1].start, visible_layers[i + 1].duration, source_plan
+                    )[1] - scroll_x
+                else:
+                    next_x = self.CONTENT_LEFT_PAD + int(round(visible_layers[i + 1].start * pps)) - scroll_x
                 if next_x > x:
                     max_allowed = (next_x - x - 1) if pps < 30.0 else (next_x - x)
                     w = max(1, min(w, max_allowed))
@@ -2214,7 +2339,7 @@ class EditorTimeline(QGraphicsView):
             else:
                 bar_y = y + margin
                 bar_h = h - margin * 2
-            is_selected = layer.id == self._selected_layer_id
+            is_selected = layer.id in self._selected_layer_ids
             locked = bool(track.locked or getattr(layer, "locked", False))
             track_name = (getattr(track, "name", "") or "").split(" ")[0]
             is_subtitle_track_name = track_name in ("TS1", "S1")
@@ -2232,11 +2357,15 @@ class EditorTimeline(QGraphicsView):
             # V1/A1 visuals are precomputed when media is opened. Drawing
             # uses only the cached data and clips to the current viewport, so
             # playback never decodes video or reads audio samples.
-            if track.type == LayerType.VIDEO:
-                self._draw_video_thumbnails(painter, x, bar_y, w, bar_h, view_w)
-                self._draw_video_timewarp_overlays(painter, x, bar_y, w, bar_h, view_w)
-            elif track.type == LayerType.AUDIO:
-                self._draw_waveform(painter, x, bar_y, w, bar_h, view_w)
+            source_start = None
+            if self.source_tracks_edited and source_track:
+                source_start = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+            if track.name == "V1 Video":
+                self._draw_video_thumbnails(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
+                                            media_start=start, draw_start=draw_start, source_plan=source_plan)
+            elif track.name == "A1 Audio":
+                self._draw_waveform(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
+                                    media_start=start, draw_start=draw_start, source_plan=source_plan)
             if is_selected and track.type in (LayerType.VIDEO, LayerType.AUDIO):
                 painter.setPen(QPen(QColor(SELECTED_LAYER_ACCENT), 2))
                 painter.setBrush(Qt.NoBrush)
@@ -2263,6 +2392,12 @@ class EditorTimeline(QGraphicsView):
 
         samples = self._waveform_samples
         duration_s = self._waveform_duration_s or self._duration
+        source_start = kwargs.get("source_start")
+        sample_start = source_start if source_start is not None else 0.0
+        seconds_per_pixel = 1.0 / self.pixels_per_second if source_start is not None else duration_s / max(1, w)
+        source_plan = kwargs.get("source_plan", ())
+        media_start = kwargs.get("media_start", 0.0) if source_plan else 0.0
+        draw_start = kwargs.get("draw_start", 0.0)
         detail = self._waveform_detail_window
         has_detail = bool(detail is not None and detail[2])
         if (not samples and not has_detail) or duration_s <= 0.0 or h <= 4:
@@ -2275,6 +2410,12 @@ class EditorTimeline(QGraphicsView):
 
         detail_sig = (round(detail[0], 2), round(detail[1], 2), len(detail[2]), id(detail[2])) if detail is not None else None
         n_samples = len(samples)
+
+        def _sample_time(local_x: int) -> float:
+            offset = local_x * seconds_per_pixel
+            if source_plan:
+                offset = TimeWarpService.timeline_to_media_time(draw_start + offset, source_plan) - media_start
+            return sample_start + offset
 
         def _sample_amplitude(time_s: float, max_amp: float) -> float:
             if detail is not None and detail[0] <= time_s <= detail[1] and detail[2]:
@@ -2291,11 +2432,16 @@ class EditorTimeline(QGraphicsView):
                 raw_amp = samples[index]
             return raw_amp * max_amp
 
-        cache_key = (int(w), int(h), round(float(self.pixels_per_second), 3), len(self.waveform_samples), id(self.waveform_samples), detail_sig)
+        cache_key = (int(w), int(h), round(float(self.pixels_per_second), 3), n_samples, id(samples),
+                     detail_sig, source_start, duration_s, source_plan, media_start)
 
         if w <= 8192:
             if self._waveform_pixmap_cache is not None and self._waveform_pixmap_cache[0] == cache_key:
                 pix = self._waveform_pixmap_cache[1]
+            elif cache_key in self._waveform_clip_pixmap_cache:
+                pix = self._waveform_clip_pixmap_cache[cache_key]
+                self._waveform_clip_pixmap_cache.move_to_end(cache_key)
+                self._waveform_pixmap_cache = (cache_key, pix)
             else:
                 w_int = max(1, int(w))
                 h_int = max(1, int(h))
@@ -2318,7 +2464,7 @@ class EditorTimeline(QGraphicsView):
 
                 strokes = []
                 for local_x in range(0, w_int, 2):
-                    time_s = (local_x / max(1, w)) * duration_s
+                    time_s = _sample_time(local_x)
                     amplitude = _sample_amplitude(time_s, max_amp)
                     strokes.append((local_x, int(center_y - amplitude), int(center_y + amplitude)))
                 p.setPen(soft_pen)
@@ -2329,6 +2475,10 @@ class EditorTimeline(QGraphicsView):
                     p.drawLine(local_x, top_y, local_x, bottom_y)
                 p.end()
                 self._waveform_pixmap_cache = (cache_key, pix)
+                self._waveform_clip_pixmap_cache[cache_key] = pix
+                self._waveform_clip_pixmap_cache.move_to_end(cache_key)
+                while len(self._waveform_clip_pixmap_cache) > self._CLIP_PIXMAP_CACHE_MAX_ENTRIES:
+                    self._waveform_clip_pixmap_cache.popitem(last=False)
 
             painter.drawPixmap(vis_l, int(y), pix, vis_l - x, 0, vis_r - vis_l, int(h))
             return
@@ -2344,13 +2494,12 @@ class EditorTimeline(QGraphicsView):
 
         first_tile = local_l // tile_w_max
         last_tile = (local_r - 1) // tile_w_max
-        pps_key = round(float(self.pixels_per_second), 3)
 
         for tile_idx in range(first_tile, last_tile + 1):
             tile_start = tile_idx * tile_w_max
             tile_end = min(w_int, tile_start + tile_w_max)
             tile_w = max(1, tile_end - tile_start)
-            tile_key = (tile_idx, int(w), int(h), pps_key, n_samples, id(samples), detail_sig)
+            tile_key = (tile_idx,) + cache_key
 
             if tile_key in self._waveform_tile_cache:
                 tile_pix = self._waveform_tile_cache[tile_key]
@@ -2375,7 +2524,7 @@ class EditorTimeline(QGraphicsView):
 
                 strokes = []
                 for local_x in range(tile_start + (tile_start % 2), tile_end, 2):
-                    time_s = (local_x / max(1, w)) * duration_s
+                    time_s = _sample_time(local_x)
                     amplitude = _sample_amplitude(time_s, max_amp)
                     strokes.append((local_x - tile_start, int(center_y - amplitude), int(center_y + amplitude)))
                 p.setPen(soft_pen)
@@ -2429,11 +2578,32 @@ class EditorTimeline(QGraphicsView):
         if vis_r <= vis_l:
             return
 
-        cache_key = (int(w), int(h), round(float(self.pixels_per_second), 3), len(self.video_thumbnails), id(self.video_thumbnails))
+        source_start = kwargs.get("source_start")
+        pps_val = float(self.pixels_per_second)
+        start_s = source_start if source_start is not None else 0.0
+        source_plan = kwargs.get("source_plan", ())
+        media_start = kwargs.get("media_start", 0.0) if source_plan else 0.0
+        draw_start = kwargs.get("draw_start", 0.0)
+        end_s = start_s + w / pps_val if source_start is not None else self._duration
+        if source_plan:
+            end_s = start_s + TimeWarpService.timeline_to_media_time(draw_start + w / pps_val, source_plan) - media_start
+
+        def _source_pixel(timestamp: float) -> int:
+            offset = timestamp - start_s
+            if source_plan:
+                offset = TimeWarpService.media_to_timeline_time(media_start + offset, source_plan) - draw_start
+            return int(offset * pps_val)
+
+        cache_key = (int(w), int(h), round(pps_val, 3), len(thumbnails), id(thumbnails),
+                     start_s, end_s, source_plan, media_start)
 
         if w <= 8192:
             if self._thumbnails_pixmap_cache is not None and self._thumbnails_pixmap_cache[0] == cache_key:
                 pix = self._thumbnails_pixmap_cache[1]
+            elif cache_key in self._thumbnails_clip_pixmap_cache:
+                pix = self._thumbnails_clip_pixmap_cache[cache_key]
+                self._thumbnails_clip_pixmap_cache.move_to_end(cache_key)
+                self._thumbnails_pixmap_cache = (cache_key, pix)
             else:
                 w_int = max(1, int(w))
                 h_int = max(1, int(h))
@@ -2443,13 +2613,17 @@ class EditorTimeline(QGraphicsView):
                 p = QPainter(pix)
                 p.setRenderHint(QPainter.SmoothPixmapTransform, True)
                 for index, (timestamp_s, pixmap) in enumerate(thumbnails):
+                    if timestamp_s >= end_s:
+                        break
                     block_end_s = (
                         thumbnails[index + 1][0]
                         if index + 1 < len(thumbnails)
-                        else self._duration
+                        else end_s
                     )
-                    block_left = int(timestamp_s * self.pixels_per_second)
-                    block_right = int(block_end_s * self.pixels_per_second)
+                    if block_end_s <= start_s:
+                        continue
+                    block_left = max(0, _source_pixel(timestamp_s))
+                    block_right = min(w_int, _source_pixel(block_end_s))
                     if block_right <= 0 or block_left >= w_int:
                         continue
                     source_w = max(1, int(pixmap.width()))
@@ -2486,6 +2660,10 @@ class EditorTimeline(QGraphicsView):
                         p.drawLine(block_right, 4, block_right, 4 + target_h)
                 p.end()
                 self._thumbnails_pixmap_cache = (cache_key, pix)
+                self._thumbnails_clip_pixmap_cache[cache_key] = pix
+                self._thumbnails_clip_pixmap_cache.move_to_end(cache_key)
+                while len(self._thumbnails_clip_pixmap_cache) > self._CLIP_PIXMAP_CACHE_MAX_ENTRIES:
+                    self._thumbnails_clip_pixmap_cache.popitem(last=False)
 
             painter.drawPixmap(vis_l, int(y), pix, vis_l - x, 0, vis_r - vis_l, int(h))
             return
@@ -2502,15 +2680,13 @@ class EditorTimeline(QGraphicsView):
         target_h = max(12, int(h_int - 8))
         first_tile = local_l // tile_w_max
         last_tile = (local_r - 1) // tile_w_max
-        pps_val = float(self.pixels_per_second)
-        pps_key = round(pps_val, 3)
         n_thumbs = len(thumbnails)
 
         for tile_idx in range(first_tile, last_tile + 1):
             tile_start = tile_idx * tile_w_max
             tile_end = min(w_int, tile_start + tile_w_max)
             tile_w = max(1, tile_end - tile_start)
-            tile_key = (tile_idx, int(w), int(h), pps_key, n_thumbs, id(thumbnails))
+            tile_key = (tile_idx,) + cache_key
 
             if tile_key in self._thumbnails_tile_cache:
                 tile_pix = self._thumbnails_tile_cache[tile_key]
@@ -2521,20 +2697,24 @@ class EditorTimeline(QGraphicsView):
                 p = QPainter(tile_pix)
                 p.setRenderHint(QPainter.SmoothPixmapTransform, True)
                 for index, (timestamp_s, pixmap) in enumerate(thumbnails):
+                    if timestamp_s >= end_s:
+                        break
                     block_end_s = (
                         thumbnails[index + 1][0]
                         if index + 1 < n_thumbs
-                        else self._duration
+                        else end_s
                     )
-                    block_left = int(timestamp_s * pps_val)
-                    block_right = int(block_end_s * pps_val)
+                    if block_end_s <= start_s:
+                        continue
+                    block_left = max(0, _source_pixel(timestamp_s))
+                    block_right = min(w_int, _source_pixel(block_end_s))
                     if block_right <= tile_start - 14 or block_left >= tile_end:
                         continue
                     source_w = max(1, int(pixmap.width()))
                     source_h = max(1, int(pixmap.height()))
                     max_tile_w = max(48, source_w * 2)
-                    tile_left = block_left
-                    while tile_left < block_right:
+                    tile_left = block_left + max(0, (tile_start - block_left) // max_tile_w) * max_tile_w
+                    while tile_left < min(block_right, tile_end):
                         tile_right = min(block_right, tile_left + max_tile_w)
                         if tile_right > tile_start and tile_left < tile_end:
                             target_w = max(1, tile_right - tile_left)
@@ -3098,7 +3278,9 @@ class EditorTimeline(QGraphicsView):
                 continue
             overlap_stack = self._should_overlap_stack(track)
             pps = max(0.001, self.pixels_per_second)
-            min_bar_w = 1 if pps < 30.0 else 20
+            source_track = track.name in self.SOURCE_TRACK_NAMES
+            min_bar_w = 1 if source_track or pps < 30.0 else 20
+            source_plan = TimeWarpService.compile_plan(self._video_time_warps) if source_track and self.source_tracks_edited else ()
             if overlap_stack:
                 layers_in_row = self._overlap_candidates_in_row(
                     track, pos.x(), click_y, y, margin, scroll_x, pps, min_bar_w
@@ -3107,6 +3289,11 @@ class EditorTimeline(QGraphicsView):
                 layers_in_row = [l for l in track.layers if l.visible]
 
             for layer in layers_in_row:
+                if source_track:
+                    _, lx, lw = self._source_bar_geometry(layer.start, layer.duration, source_plan)
+                    if lx <= pos.x() + scroll_x < lx + lw:
+                        return "body", layer.id
+                    continue
                 lx = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
                 lw = max(int(round(layer.duration * pps)), min_bar_w)
                 lw_hit = lw
@@ -3138,6 +3325,28 @@ class EditorTimeline(QGraphicsView):
                 if layer.id == layer_id:
                     return track, layer
         return None, None
+
+    def _toggle_layer_selection(self, layer_id: str) -> None:
+        if layer_id in self._selected_layer_ids:
+            self._selected_layer_ids.remove(layer_id)
+            if self._selected_layer_id == layer_id:
+                self._primary_selected_layer_id = min(self._selected_layer_ids, default="")
+        else:
+            self._selected_layer_ids.add(layer_id)
+            self._primary_selected_layer_id = layer_id
+        track, _ = self._find_layer_by_id(self._selected_layer_id)
+        self._manual_subtitle_selection = track is not None and self._is_subtitle_track(track)
+        self._invalidate_viewport_cache()
+        self.layerSelected.emit(self._selected_layer_id)
+        self.viewport().update()
+
+    def _source_drag_start(self, drag: dict, x: float, scroll_x: int) -> float:
+        delta_x = x + scroll_x - drag["anchor_x"]
+        if abs(delta_x) < 4:
+            return drag["start_time"]
+        plan = TimeWarpService.compile_plan(self._video_time_warps)
+        start = TimeWarpService.media_to_timeline_time(drag["start_time"], plan)
+        return TimeWarpService.timeline_to_media_time(start + delta_x / self.pixels_per_second, plan)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
@@ -3194,6 +3403,33 @@ class EditorTimeline(QGraphicsView):
                     return
 
             edge, lid = self._hit_test_edge(pos, scroll_x, scroll_y)
+            if lid:
+                track, layer = self._find_layer_by_id(lid)
+                if track.locked:
+                    if len(self._selected_layer_ids) > 1 and not (event.modifiers() & Qt.ControlModifier):
+                        self.select_layer("")
+                        self.layerSelected.emit("")
+                    event.accept()
+                    return
+                if event.modifiers() & Qt.ControlModifier:
+                    self._toggle_layer_selection(lid)
+                    event.accept()
+                    return
+                if track.name in self.SOURCE_TRACK_NAMES:
+                    self.select_layer(lid)
+                    self.layerSelected.emit(lid)
+                    if not layer.locked:
+                        self._drag_state = {
+                            "type": "source_move",
+                            "layer_id": lid,
+                            "track_id": track.id,
+                            "layer": layer,
+                            "anchor_x": pos.x() + scroll_x,
+                            "start_time": layer.start,
+                            "preview_start": layer.start,
+                        }
+                    event.accept()
+                    return
             if lid and edge in ("left", "right"):
                 track, layer = self._find_layer_by_id(lid)
                 if layer:
@@ -3201,7 +3437,7 @@ class EditorTimeline(QGraphicsView):
                         event.accept()
                         return
                     if bool(getattr(layer, "locked", False)) or layer.type == LayerType.BACKGROUND:
-                        if self._selected_layer_id != lid:
+                        if self._selected_layer_id != lid or len(self._selected_layer_ids) > 1:
                             self._selected_layer_id = lid
                             self._invalidate_viewport_cache()
                         self.layerSelected.emit(lid)
@@ -3243,7 +3479,7 @@ class EditorTimeline(QGraphicsView):
                     event.accept()
                     return
                 if bool(getattr(layer, "locked", False)) or layer.type == LayerType.BACKGROUND:
-                    if self._selected_layer_id != lid:
+                    if self._selected_layer_id != lid or len(self._selected_layer_ids) > 1:
                         self._selected_layer_id = lid
                         self._invalidate_viewport_cache()
                     self.layerSelected.emit(lid)
@@ -3281,6 +3517,9 @@ class EditorTimeline(QGraphicsView):
                 return
 
             if pos.x() >= self.CONTENT_LEFT_PAD:
+                if len(self._selected_layer_ids) > 1:
+                    self.select_layer("")
+                    self.layerSelected.emit("")
                 t = self._pos_to_time(pos.x(), scroll_x)
                 if t >= 0:
                     self._manual_subtitle_selection = False
@@ -3317,6 +3556,15 @@ class EditorTimeline(QGraphicsView):
             self._set_cursor_if_changed(Qt.ArrowCursor)
             lid = drag["layer_id"]
             track, layer = self._find_layer_by_id(lid)
+            if drag["type"] == "source_move":
+                self._invalidate_viewport_cache()
+                self.viewport().update()
+                start = self._source_drag_start(drag, event.position().x(), self.horizontalScrollBar().value())
+                if (not self._playing and layer is drag["layer"] and not track.locked and not layer.locked
+                        and layer.start == drag["start_time"] and start != layer.start):
+                    self.sourceMoveRequested.emit(lid, start)
+                event.accept()
+                return
             if layer and str(getattr(track, "id", "") or "") == str(drag.get("track_id", "") or ""):
                 start = float(layer.start)
                 end = float(self._get_effective_layer_end(layer))
@@ -3369,6 +3617,12 @@ class EditorTimeline(QGraphicsView):
 
         if self._drag_state:
             drag = self._drag_state
+            if drag["type"] == "source_move":
+                drag["preview_start"] = self._source_drag_start(drag, pos.x(), scroll_x)
+                self._set_cursor_if_changed(Qt.SizeAllCursor)
+                self.viewport().update()
+                event.accept()
+                return
             t = self._pos_to_time(pos.x(), scroll_x)
             t = max(0.0, min(t, self._duration))
             track = drag.get("track")
@@ -3549,6 +3803,16 @@ class EditorTimeline(QGraphicsView):
             event.ignore()
             return
         if event.key() == Qt.Key_Escape:
+            if (self._drag_state or {}).get("type") == "source_move":
+                self._drag_state = None
+                self._set_cursor_if_changed(Qt.ArrowCursor)
+                self._invalidate_viewport_cache()
+                self.viewport().update()
+                event.accept()
+                return
+            if len(self._selected_layer_ids) > 1:
+                self.select_layer("")
+                self.layerSelected.emit("")
             self.clear_selection_range(); event.accept(); return
         if event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_BracketLeft:
             current = self._selection_range or (self._playhead, self._playhead + self.MIN_DUR)
@@ -3615,6 +3879,14 @@ class EditorTimeline(QGraphicsView):
             if not (y <= click_y <= y + th):
                 y += th
                 continue
+            if track.name in self.SOURCE_TRACK_NAMES:
+                plan = TimeWarpService.compile_plan(self._video_time_warps) if self.source_tracks_edited else ()
+                for layer in track.layers:
+                    if layer.visible:
+                        _, x, w = self._source_bar_geometry(layer.start, layer.duration, plan)
+                        if x <= pos.x() + scroll_x < x + w:
+                            return layer.id
+                return ""
             overlap_stack = self._should_overlap_stack(track)
             pps = max(0.001, self.pixels_per_second)
             min_bar_w = 1 if pps < 30.0 else 20

@@ -211,8 +211,11 @@ class BackgroundController:
         self.layer_id=selected
         layout=self.gui.video_layout_controller
         # Keep a template-owned background editable through the same inspector.
+        # Only sync back to the global template when it is still a single layer;
+        # editing one slice of a split background must not overwrite other slices.
         track,layer=self.target()
-        if layer is not None and layer.metadata.get('layout_role')=='background' and layout.applied:
+        if (layer is not None and layer.metadata.get('layout_role')=='background'
+                and layout.applied and track is not None and len(track.layers)==1):
             layout.applied.update(background=layer.mode,color=layer.color,image=layer.source,blur=layer.blur)
             state=self.gui.ensure_current_project()
             if state:state.set_setting(KEY,copy.deepcopy(layout.applied));self.gui.project_service.save_project(state)

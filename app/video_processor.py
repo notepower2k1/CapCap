@@ -1982,9 +1982,9 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
     except Exception:
         canvas_w, canvas_h = source_w, source_h
 
-    layout = (video_filter_state or {}).get('video_layout')
+    from app.video_layout import filter_chain, render_layout
+    layout = render_layout(video_filter_state)
     if layout:
-        from app.video_layout import filter_chain
         scale_chain = filter_chain(layout, canvas_w, canvas_h, source_w, source_h,
                                    output_scale_mode, (output_fill_focus_x, output_fill_focus_y))
 

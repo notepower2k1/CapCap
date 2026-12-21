@@ -124,6 +124,7 @@ class PreviewResumeTests(unittest.TestCase):
         view.blur_overlay = SimpleNamespace(_active_index=0)
         model = SimpleNamespace(tracks=tracks, overlay_order=list(overlay_order))
         gui = SimpleNamespace(
+            _on_visual_layer_edit_finished=MagicMock(),
             media_player=player,
             video_view=view,
             timeline=SimpleNamespace(_timeline=model, _playing=False, _selected_layer_id=""),
