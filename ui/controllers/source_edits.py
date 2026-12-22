@@ -328,7 +328,7 @@ class SourceEdits(QObject):
             pick = next((c for c in surviving if c.start <= anchor <= c.end), surviving[0] if surviving else None)
             if pick is not None:
                 selected_after = pick.id
-        entry = dict(type="source_edit", before=before, after={tr.name: changed.get(tr.name, tr.layers) for tr in current},
+        entry = dict(type="source_edit", op=operation, before=before, after={tr.name: changed.get(tr.name, tr.layers) for tr in current},
                      edited_before=tl.source_tracks_edited, selected_before=tl._selected_layer_id,
                      selected_after=selected_after)
         self.apply(entry, True)

@@ -1,3 +1,4 @@
+import copy
 import os
 import time
 
@@ -38,6 +39,35 @@ try:
     from i18n import t, qt_label
 except ImportError:
     from ui.i18n import t, qt_label
+
+
+def _segment_is_locked(gui, index: int) -> bool:
+    rows = getattr(gui, "current_translated_segments", None) or getattr(gui, "current_segments", None) or []
+    if 0 <= int(index) < len(rows) and isinstance(rows[int(index)], dict) and rows[int(index)].get("locked"):
+        return True
+    checker = getattr(gui, "_is_segment_locked", None)
+    if callable(checker):
+        try:
+            return bool(checker(index))
+        except Exception:
+            return False
+    return False
+
+
+def _preserve_locked_rows(gui, rows, base_rows):
+    helper = getattr(gui, "_preserve_locked_segments", None)
+    if callable(helper):
+        return helper(rows, base_rows)
+    base = list(base_rows or [])
+    result = [copy.deepcopy(row) if isinstance(row, dict) else row for row in (rows or [])]
+    for idx, base_row in enumerate(base):
+        if not isinstance(base_row, dict) or not bool(base_row.get("locked", False)):
+            continue
+        if idx < len(result):
+            result[idx] = copy.deepcopy(base_row)
+        else:
+            result.append(copy.deepcopy(base_row))
+    return result
 
 
 class TranslationPromptDialog(QDialog):
@@ -1130,6 +1160,8 @@ class SubtitleController:
             else:
                 merged = [dict(cue) for cue in self.gui.current_translated_segments]
                 for index, row in zip(indexes, rows):
+                    if _segment_is_locked(self.gui, index):
+                        continue
                     merged[index]["text"] = row["text"]
                 srt = self.gui.format_to_srt(merged)
         state = self.gui.current_project_state
@@ -1360,6 +1392,9 @@ class SubtitleController:
             state.set_setting("character_translation_dirty_cues", [])
             state.set_setting("translation_fallback_notice", fallback_notice.removeprefix("BING_FALLBACK\n"))
         self.gui.apply_edited_translation(show_message=False, force_apply=True, provider=actual_provider)
+        final_srt = translated_srt
+        if any(bool(seg.get("locked", False)) for seg in (self.gui.current_translated_segments or [])):
+            final_srt = self.gui.format_to_srt(self.gui.current_translated_segments)
 
         video_path = self.gui.video_path_edit.text()
         if video_path:
@@ -1368,7 +1403,7 @@ class SubtitleController:
             os.makedirs(out_folder, exist_ok=True)
             out_path = os.path.join(out_folder, file_basename + "_vi.srt")
             with open(out_path, "w", encoding="utf-8") as handle:
-                handle.write(translated_srt)
+                handle.write(final_srt)
             self.gui.last_translated_srt_path = out_path
             self.gui.processed_artifacts["srt_translated"] = out_path
             self.gui.persist_translation_project_data(self.gui.current_translated_segments, out_path)
@@ -1585,6 +1620,11 @@ class SubtitleController:
             self.gui.refresh_ui_state()
             _cleanup_selected_rewrite_state()
             return
+        if _segment_is_locked(self.gui, index):
+            QMessageBox.information(self.gui, t("Layer Locked"), t("This subtitle cue is locked."))
+            self.gui.refresh_ui_state()
+            _cleanup_selected_rewrite_state()
+            return
 
         is_valid_srt, parsed_segments, _mode, validation_error = self._validate_rewrite_srt(translated_srt)
         if not is_valid_srt or not parsed_segments:
@@ -1635,6 +1675,7 @@ class SubtitleController:
 
         rewrite_source_segments = getattr(self.gui, "_rewrite_source_segments", None) or list(self.gui.current_segments or [])
         applied_segments = self._expand_rewrite_segments_for_current_layout(parsed_segments, rewrite_source_segments)
+        locked_base = copy.deepcopy(list(self.gui.current_translated_segments or []))
 
         selected_indices = [
             int(index)
@@ -1651,17 +1692,25 @@ class SubtitleController:
                 )
                 return
             for target_index, replacement in zip(selected_indices, applied_segments):
+                if _segment_is_locked(self.gui, target_index):
+                    continue
                 self.gui.current_translated_segments[target_index] = replacement
-            self.gui.current_translated_segment_models = self.gui._dict_segments_to_models(self.gui.current_translated_segments, translated=True)
-            normalized_srt = self.gui.format_to_srt(self.gui.current_translated_segments)
         elif segment_index >= 0 and segment_index < len(self.gui.current_translated_segments or []):
-            self.gui.current_translated_segments[segment_index] = applied_segments[0] if applied_segments else dict(self.gui.current_translated_segments[segment_index])
-            self.gui.current_translated_segment_models = self.gui._dict_segments_to_models(self.gui.current_translated_segments, translated=True)
-            normalized_srt = self.gui.format_to_srt(self.gui.current_translated_segments)
+            if _segment_is_locked(self.gui, segment_index):
+                QMessageBox.information(self.gui, t("Layer Locked"), t("This subtitle cue is locked."))
+                self.gui.refresh_ui_state()
+                return
+            self.gui.current_translated_segments[segment_index] = (
+                applied_segments[0] if applied_segments else dict(self.gui.current_translated_segments[segment_index])
+            )
         else:
             self.gui.current_translated_segments = applied_segments
-            self.gui.current_translated_segment_models = self.gui._dict_segments_to_models(applied_segments, translated=True)
-            normalized_srt = self.gui.format_to_srt(self.gui.current_translated_segments)
+        if locked_base:
+            self.gui.current_translated_segments = _preserve_locked_rows(
+                self.gui, self.gui.current_translated_segments, locked_base
+            )
+        self.gui.current_translated_segment_models = self.gui._dict_segments_to_models(self.gui.current_translated_segments, translated=True)
+        normalized_srt = self.gui.format_to_srt(self.gui.current_translated_segments)
 
         self.gui.translated_text.setText(normalized_srt)
         self.gui.apply_segments_to_timeline()
@@ -2110,6 +2159,7 @@ class SubtitleController:
 
     def apply_edited_translation(self, show_message=True, force_apply=True, provider=None):
         srt_text = self.gui.translated_text.toPlainText()
+        locked_base = copy.deepcopy(list(getattr(self.gui, "current_translated_segments", None) or []))
         segments = []
         if self.gui.keep_timeline_cb.isChecked():
             base_segments = self.gui.current_translated_segments or self.gui.current_segments
@@ -2193,8 +2243,17 @@ class SubtitleController:
                 if not segment.get("provider") and not segment.get("translation_provider"):
                     segment["provider"] = default_provider
 
+        previous_segments = copy.deepcopy(segments)
+        if locked_base:
+            segments = _preserve_locked_rows(self.gui, segments, locked_base)
+        locked_changed = segments != previous_segments
         self.gui.current_translated_segments = segments
         self.gui.current_translated_segment_models = self.gui._dict_segments_to_models(segments, translated=True)
+        if locked_changed and hasattr(self.gui, "_sync_hidden_translated_text_from_segments"):
+            try:
+                self.gui._sync_hidden_translated_text_from_segments()
+            except Exception:
+                pass
         if provider:
             for model in self.gui.current_translated_segment_models:
                 model.metadata["translation_provider"] = default_provider

@@ -190,6 +190,8 @@ def sync_segments_to_dub_subtitle_layers(
             existing.metadata["_tts_dirty"] = bool(
                 d.get("_tts_dirty", False) or d_meta.get("_tts_dirty", False)
             )
+            if "locked" in d or "locked" in d_meta:
+                existing.locked = bool(d.get("locked", False) or d_meta.get("locked", False))
             layer = existing
         else:
             seg_speed = d.get("voice_speed", 1.0)
@@ -248,6 +250,8 @@ def sync_segments_to_dub_subtitle_layers(
             layer.metadata["_tts_dirty"] = bool(
                 d.get("_tts_dirty", False) or d_meta.get("_tts_dirty", False)
             )
+            if "locked" in d or "locked" in d_meta:
+                layer.locked = bool(d.get("locked", False) or d_meta.get("locked", False))
             target.layers.append(layer)
         new_layers.append(layer)
 
@@ -286,6 +290,7 @@ def sync_layers_to_segments(timeline: Timeline) -> list[dict[str, Any]]:
             d["subtitle_vi"] = layer.text
             d["voice_speed"] = layer.voice_speed
             d["_tts_dirty"] = bool(layer.metadata.get("_tts_dirty", False))
+            d["locked"] = bool(getattr(layer, "locked", False))
             if "final_text" in d and d["final_text"]:
                 d["final_text"] = layer.text
             segments.append(d)

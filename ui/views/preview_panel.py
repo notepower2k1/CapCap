@@ -1616,6 +1616,10 @@ def build_preview_panel(gui):
     gui.timeline_undo_btn.setEnabled(False)
     gui.timeline_redo_btn = QPushButton("Redo")
     gui.timeline_redo_btn.setEnabled(False)
+    gui.timeline_history_btn = QPushButton(t("History"))
+    gui.timeline_history_btn.setEnabled(False)
+    from ui.utils.timeline_history import show_history_popup
+    gui.timeline_history_btn.clicked.connect(lambda: show_history_popup(gui, gui.timeline_history_btn))
     gui.timeline_split_btn = QPushButton("Split")
     gui.timeline_split_btn.setEnabled(False)
     gui.timeline_merge_btn = QPushButton(t("Merge"))
@@ -1676,6 +1680,7 @@ def build_preview_panel(gui):
     edit_group.setSpacing(4)
     edit_group.addWidget(gui.timeline_undo_btn)
     edit_group.addWidget(gui.timeline_redo_btn)
+    edit_group.addWidget(gui.timeline_history_btn)
     edit_group.addWidget(_make_sep())
     edit_group.addWidget(gui.timeline_split_btn)
     edit_group.addWidget(gui.timeline_merge_btn)
@@ -1977,9 +1982,18 @@ def build_preview_panel(gui):
     )
     gui.audio_inspector_regenerate_voice_btn.setEnabled(False)
     gui.audio_inspector_regenerate_voice_btn.setVisible(True)
+    gui.subtitle_lock_cue_btn = QPushButton(t("Lock Cue"), edit_page_content)
+    gui.subtitle_lock_cue_btn.setCheckable(True)
+    gui.subtitle_lock_cue_btn.setToolTip(t("Lock Cue"))
+    gui.subtitle_lock_cue_btn.setEnabled(False)
+    if hasattr(gui, "toggle_selected_subtitle_lock"):
+        gui.subtitle_lock_cue_btn.clicked.connect(
+            lambda checked=False: gui.toggle_selected_subtitle_lock(bool(checked))
+        )
     inspector_voice_actions_row.addWidget(gui.restore_subtitle_timing_btn)
     inspector_voice_actions_row.addWidget(gui.subtitle_merge_next_btn)
     inspector_voice_actions_row.addWidget(gui.audio_inspector_regenerate_voice_btn)
+    inspector_voice_actions_row.addWidget(gui.subtitle_lock_cue_btn)
     inspector_voice_actions_row.addStretch(1)
     gui.inspector_voice_actions_row = inspector_voice_actions_row
     edit_page_layout.addLayout(inspector_voice_actions_row)
@@ -2041,6 +2055,11 @@ def build_preview_panel(gui):
 
     gui.import_translation_btn = QPushButton("Import SRT", tools_page_content)
     tools_page_layout.addWidget(gui.import_translation_btn)
+    gui.export_bilingual_script_btn = QPushButton(t("Export Bilingual Script"), tools_page_content)
+    gui.export_bilingual_script_btn.setToolTip(t("Export source and translated subtitles with speaker names (.txt/.csv/.md)."))
+    if hasattr(gui, "download_bilingual_script"):
+        gui.export_bilingual_script_btn.clicked.connect(gui.download_bilingual_script)
+    tools_page_layout.addWidget(gui.export_bilingual_script_btn)
     import_helper_label = QLabel(
         t("Import external translated SRT subtitles into this project."),
         tools_page_content,
@@ -2092,7 +2111,9 @@ def build_preview_panel(gui):
     gui.rewrite_translation_btn = QPushButton("Rewrite", tools_page_content)
     gui.subtitle_editor_btn = QPushButton("Subtitle Editor", tools_page_content)
     gui.normalizer_dict_btn = QPushButton("Normalizer Dictionary", tools_page_content)
-    gui.normalizer_dict_btn.setToolTip("Project-specific Piper pronunciation dictionary")
+    gui.normalizer_dict_btn.setToolTip(
+        t("Project pronunciation dictionary applied to all TTS engines (translated subtitles stay unchanged).")
+    )
     gui.rewrite_translation_btn.setEnabled(False)
     gui.subtitle_editor_btn.setEnabled(False)
     gui.normalizer_dict_btn.setEnabled(False)
@@ -2268,8 +2289,13 @@ def build_preview_panel(gui):
     gui.blur_restore_original_btn = QPushButton(t("Restore original blur"))
     blur_layout.addWidget(gui.blur_restore_original_btn)
     from controllers.subtitle_region_controller import SubtitleRegionController
+    try:
+        from ui.utils.layer_style_clipboard import attach_layer_style_actions
+    except ImportError:
+        from utils.layer_style_clipboard import attach_layer_style_actions
     gui.subtitle_region_controller = SubtitleRegionController(gui)
     _add_layer_timing_controls(blur_layout, "blur")
+    attach_layer_style_actions(gui, blur_layout, "blur")
 
     # --- Blur Radius ---
     radius_header = QHBoxLayout()
@@ -2376,6 +2402,7 @@ def build_preview_panel(gui):
     gui.logo_inspector_summary_label.setWordWrap(True)
     logo_layout.addWidget(gui.logo_inspector_summary_label)
     _add_layer_timing_controls(logo_layout, "logo")
+    attach_layer_style_actions(gui, logo_layout, "logo")
 
     image_label = QLabel(t('Image'))
     image_label.setObjectName('sectionTitle')
@@ -2508,6 +2535,7 @@ def build_preview_panel(gui):
     mask_layout.addLayout(mask_image_row)
     mask_layout.addWidget(gui.mask_remove_image)
     _add_layer_timing_controls(mask_layout, "mask")
+    attach_layer_style_actions(gui, mask_layout, "mask")
 
     # --- Colour ---
     color_row = QHBoxLayout()
@@ -2564,6 +2592,7 @@ def build_preview_panel(gui):
     text_layout.setContentsMargins(12, 10, 12, 10)
     text_layout.setSpacing(8)
     _add_layer_timing_controls(text_layout, "text")
+    attach_layer_style_actions(gui, text_layout, "text")
     gui.text_inspector_content = QTextEdit()
     gui.text_inspector_content.setPlaceholderText("Enter text")
     gui.text_inspector_content.setFixedHeight(82)

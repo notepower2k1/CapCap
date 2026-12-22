@@ -566,6 +566,56 @@ class AiSubtitleQaDialogTests(unittest.TestCase):
         self.assertTrue(qa.apply_history(entry, use_after=True))
         self.assertEqual(gui.current_translated_segments, after)
 
+    def test_ai_qa_apply_skips_locked_cues(self):
+        original_source = [
+            dict(start=0.0, end=2.0, text="原文一", speaker="SPEAKER_00"),
+        ]
+        original_translated = [
+            dict(
+                start=0.0,
+                end=2.0,
+                text="Cũ một",
+                speaker="SPEAKER_00",
+                locked=True,
+                _wav_path="keep.wav",
+            ),
+        ]
+        gui = _StubGui(original_source, original_translated)
+        self.addCleanup(gui.deleteLater)
+        review = _StubReview(gui, self.root)
+        qa = AiSubtitleQaController(review)
+        self.addCleanup(qa.clear)
+
+        findings = [
+            dict(
+                id="cue:0",
+                index=0,
+                issue_type="pronoun",
+                severity="high",
+                reason="Sai cách xưng hô.",
+                suggested_text="Em đi đâu?",
+            )
+        ]
+
+        def fake_audit(source, **kwargs):
+            kwargs["progress"]("ai_qa", len(source["cues"]), len(source["cues"]))
+            return deepcopy(findings)
+
+        qa.open()
+        with patch("translation.TranslationOrchestrator.audit_subtitles", side_effect=fake_audit):
+            qa.dialog.run_btn.click()
+            self.wait_until(lambda: qa.job is None and qa.dialog.model.rowCount() == 1)
+
+        qa.apply()
+        after = gui.current_translated_segments
+        self.assertEqual(after[0]["text"], "Cũ một")
+        self.assertTrue(after[0]["locked"])
+        self.assertEqual(after[0]["_wav_path"], "keep.wav")
+        self.assertNotIn("_tts_dirty", after[0])
+        self.assertEqual(gui.undo_entries, [])
+        status = qa.dialog.status.text().lower()
+        self.assertTrue("locked" in status or "khóa" in status)
+
     def test_ai_qa_auto_analyzes_missing_context_before_audit(self):
         original_source = [
             dict(start=0.0, end=2.0, text="原文一", speaker="SPEAKER_00"),

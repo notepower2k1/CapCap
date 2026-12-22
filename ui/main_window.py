@@ -202,6 +202,60 @@ def _to_media_source(path: str):
     return path if isinstance(path, str) and path.startswith("edl://") else QUrl.fromLocalFile(path)
 
 
+def _segment_is_locked_with(gui, index: int) -> bool:
+    """Safe lock check for GUI stubs used in tests."""
+    checker = getattr(gui, "_is_segment_locked", None)
+    if callable(checker):
+        try:
+            return bool(checker(index))
+        except Exception:
+            return False
+    rows = getattr(gui, "current_translated_segments", None) or getattr(
+        gui, "current_segments", None
+    ) or []
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        return False
+    if 0 <= idx < len(rows) and isinstance(rows[idx], dict):
+        return bool(rows[idx].get("locked", False))
+    return False
+
+
+def _preserve_locked_with(gui, rows, base_rows):
+    """Restore locked cue snapshots over a replacement cue list.
+
+    Works with partial GUI stubs used by tests as well as the full main window.
+    """
+    helper = getattr(gui, "_preserve_locked_segments", None)
+    if callable(helper):
+        return helper(rows, base_rows)
+    base = list(base_rows or [])
+    result = [copy.deepcopy(row) if isinstance(row, dict) else row for row in (rows or [])]
+    if not base:
+        return result
+    checker = getattr(gui, "_is_segment_locked", None)
+    for idx, base_row in enumerate(base):
+        if not isinstance(base_row, dict):
+            continue
+        locked = bool(base_row.get("locked", False))
+        if not locked and callable(checker):
+            try:
+                locked = bool(checker(idx))
+            except Exception:
+                locked = False
+        if not locked:
+            continue
+        if idx < len(result):
+            result[idx] = copy.deepcopy(base_row)
+            result[idx]["locked"] = True
+        else:
+            snapshot = copy.deepcopy(base_row)
+            snapshot["locked"] = True
+            result.append(snapshot)
+    return result
+
+
 class VideoTranslatorGUI(QMainWindow):
     _update_workers_combo_state = staticmethod(_update_workers_combo_state)
     _format_sub_label = staticmethod(format_elevenlabs_sub_label)
@@ -549,7 +603,64 @@ class VideoTranslatorGUI(QMainWindow):
         self._setup_shortcuts()
 
     def _setup_shortcuts(self):
-        pass
+        """Register quick review/edit keyboard shortcuts (never hijack text typing)."""
+        self._editor_shortcuts = []
+        bindings = (
+            ("Alt+Left", lambda: self.step_selected_segment(-1)),
+            ("Alt+Right", lambda: self.step_selected_segment(1)),
+            ("F2", self.focus_selected_segment_editor),
+            ("Ctrl+B", self.split_selected_timeline_segment),
+            ("Alt+M", self.merge_selected_timeline_segment),
+            ("Alt+R", lambda: self.timeline_ripple_btn.click() if hasattr(self, "timeline_ripple_btn") else None),
+            ("Alt+H", lambda: self.timeline_history_btn.click() if hasattr(self, "timeline_history_btn") and self.timeline_history_btn.isEnabled() else None),
+            ("Delete", self._delete_selected_via_shortcut),
+        )
+        helper = getattr(self, "_run_editor_shortcut", None)
+        if not callable(helper):
+            helper = lambda handler: handler() if callable(handler) else None
+        for seq, handler in bindings:
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.WindowShortcut)
+            sc.activated.connect(lambda h=handler: helper(h))
+            self._editor_shortcuts.append(sc)
+        for seq, action_name in (("F1", "help_guide_action"), ("Shift+F1", "inspect_ui_action")):
+            action = getattr(self, action_name, None)
+            if action is not None and hasattr(action, "trigger"):
+                sc = QShortcut(QKeySequence(seq), self)
+                sc.setContext(Qt.WindowShortcut)
+                sc.activated.connect(lambda act=action: helper(lambda: act.trigger()))
+                self._editor_shortcuts.append(sc)
+        app = QApplication.instance()
+        update_state = getattr(self, "_update_editor_shortcut_state", None)
+        if app is not None and callable(update_state):
+            try:
+                if getattr(self, "_editor_shortcut_focus_connection", None) is None:
+                    app.focusChanged.connect(update_state)
+                    self._editor_shortcut_focus_connection = True
+            except Exception:
+                pass
+            update_state()
+
+    def _run_editor_shortcut(self, handler):
+        """Run a window shortcut only when no text input currently owns the keyboard."""
+        if self._is_text_input_focused():
+            return
+        if callable(handler):
+            handler()
+
+    def _update_editor_shortcut_state(self, *_args):
+        """Disable editor QShortcuts while a text input is focused so keys reach the widget."""
+        enabled = not self._is_text_input_focused()
+        for shortcut in getattr(self, "_editor_shortcuts", ()) or ():
+            try:
+                shortcut.setEnabled(enabled)
+            except Exception:
+                pass
+
+    def _is_text_input_focused(self) -> bool:
+        from PySide6.QtWidgets import QAbstractSpinBox, QPlainTextEdit
+        focused = self.focusWidget()
+        return isinstance(focused, (QTextEdit, QLineEdit, QPlainTextEdit, QAbstractSpinBox))
 
     def show_loading_overlay(self, video_path: str = "", timeout_ms: int = 8000):
         self._project_loading_in_progress = True
@@ -2126,6 +2237,8 @@ class VideoTranslatorGUI(QMainWindow):
         """Apply a manual diarization correction without rerunning analysis."""
         if getattr(self, "_syncing_segment_editor", False):
             return
+        if self._is_segment_locked(index):
+            return
         speaker = str(speaker or "").strip()
         updated = False
         for segments_list in (
@@ -2171,6 +2284,8 @@ class VideoTranslatorGUI(QMainWindow):
             if not segments_list:
                 continue
             for index, segment in enumerate(segments_list):
+                if self._is_segment_locked(index):
+                    continue
                 if str(segment.get("speaker", "") or "").strip() == source_speaker:
                     segment["speaker"] = target_speaker
                     if isinstance(segment.get("metadata"), dict):
@@ -6656,6 +6771,7 @@ class VideoTranslatorGUI(QMainWindow):
             "sequence": {"enabled": has_video, "reason": "Please choose a video first."},
             "summary": {"enabled": has_video, "reason": ""},
             "review": {"enabled": True, "reason": ""},
+            "help": {"enabled": True, "reason": ""},
         }
 
     def update_workflow_availability(self):
@@ -6739,21 +6855,32 @@ class VideoTranslatorGUI(QMainWindow):
 
     def keyPressEvent(self, event):
         if event.matches(QKeySequence.Undo):
-            focused = self.focusWidget()
-            if isinstance(focused, (QTextEdit, QLineEdit)):
+            if self._is_text_input_focused():
                 super().keyPressEvent(event)
                 return
             if self.undo_last_timeline_timing_edit():
                 event.accept()
                 return
         if event.matches(QKeySequence.Redo):
-            focused = self.focusWidget()
-            if isinstance(focused, (QTextEdit, QLineEdit)):
+            if self._is_text_input_focused():
                 super().keyPressEvent(event)
                 return
             if self.redo_last_timeline_timing_edit():
                 event.accept()
                 return
+        if not self._is_text_input_focused():
+            if event.key() == Qt.Key_Space and not event.modifiers():
+                toggle = getattr(self, "toggle_play", None)
+                if callable(toggle):
+                    toggle()
+                    event.accept()
+                    return
+            if event.key() == Qt.Key_Delete and not event.modifiers():
+                tl = getattr(self, "timeline", None)
+                if getattr(tl, "_selected_layer_id", "") and not self._preview_is_playing():
+                    self.delete_selected_timeline_segment()
+                    event.accept()
+                    return
         super().keyPressEvent(event)
 
     def reposition_subtitle(self):
@@ -7697,6 +7824,14 @@ class VideoTranslatorGUI(QMainWindow):
             return
         if not (0 <= index < len(self.current_translated_segments or [])):
             return
+        if self._is_segment_locked(index):
+            segment = self.current_translated_segments[index]
+            try:
+                editor.blockSignals(True)
+                editor.setPlainText(str(segment.get("tts_text") or segment.get("dubbing_vi") or ""))
+            finally:
+                editor.blockSignals(False)
+            return
         value = " ".join(editor.toPlainText().split()).strip()
         segment = self.current_translated_segments[index]
         segment["tts_text"] = value
@@ -7710,6 +7845,8 @@ class VideoTranslatorGUI(QMainWindow):
 
     def use_spoken_text_for_subtitle(self, index: int):
         if not (0 <= index < len(self.current_translated_segments or [])):
+            return
+        if self._is_segment_locked(index):
             return
         segment = self.current_translated_segments[index]
         spoken_text = " ".join(str(segment.get("tts_text") or segment.get("dubbing_vi") or "").split()).strip()
@@ -7783,6 +7920,8 @@ class VideoTranslatorGUI(QMainWindow):
         if index < 0 or index >= len(self.current_translated_segments):
             QMessageBox.warning(self, t("Highlight"), t("Please prepare translated subtitles first."))
             return
+        if self._is_segment_locked(index):
+            return
 
         selected_text = self._normalize_manual_highlight(editor.textCursor().selectedText())
         if not selected_text:
@@ -7804,6 +7943,8 @@ class VideoTranslatorGUI(QMainWindow):
     def remove_segment_manual_highlight(self, index: int, phrase: str):
         if index < 0 or index >= len(self.current_translated_segments):
             return
+        if self._is_segment_locked(index):
+            return
         target = self._normalize_manual_highlight(phrase).lower()
         segment = self.current_translated_segments[index]
         segment["manual_highlights"] = [
@@ -7824,7 +7965,7 @@ class VideoTranslatorGUI(QMainWindow):
         if button is None:
             return
         has_selection = bool(self._normalize_manual_highlight(editor.textCursor().selectedText()))
-        button.setEnabled(has_selection)
+        button.setEnabled(has_selection and not self._is_segment_locked(index))
 
     def _clear_segment_editor_rows(self):
         self._persistent_segment_card = None
@@ -7889,7 +8030,7 @@ class VideoTranslatorGUI(QMainWindow):
             except Exception:
                 pass
 
-    MAX_TIMELINE_HISTORY_DEPTH = 30
+    MAX_TIMELINE_HISTORY_DEPTH = 50
     _VISUAL_UNDO_TRACK_NAMES = ("L1 Logo", "M1", "B1", "T1 Text")
 
     def _capture_visual_layers_snapshot(self) -> dict:
@@ -8203,12 +8344,16 @@ class VideoTranslatorGUI(QMainWindow):
 
         pattern = re.compile(re.escape(find_text), 0 if match_case else re.IGNORECASE)
         replaced_count = 0
-        for segment in target_segments:
+        skipped_locked = 0
+        for idx, segment in enumerate(target_segments):
             if not isinstance(segment, dict):
                 continue
             old_text = str(segment.get("text", "") or "")
             new_text = pattern.sub(lambda _match: replace_text, old_text)
             if new_text == old_text:
+                continue
+            if self._is_segment_locked(idx):
+                skipped_locked += 1
                 continue
             segment["text"] = new_text
             segment.pop("tts_text", None)
@@ -8222,7 +8367,10 @@ class VideoTranslatorGUI(QMainWindow):
             replaced_count += 1
 
         if replaced_count == 0:
-            _set_replace_status(t("No matching subtitles found."))
+            if skipped_locked > 0:
+                _set_replace_status(t("This subtitle cue is locked."))
+            else:
+                _set_replace_status(t("No matching subtitles found."))
             return 0
 
         self._voiceover_force_refresh = True
@@ -8714,8 +8862,14 @@ class VideoTranslatorGUI(QMainWindow):
         if self._preview_is_playing():
             return
         eps = 0.0005
-        shift = round(float(push), 3)
         anchor = float(push_anchor)
+        active_rows = list(self.get_active_segments() or [])
+        if self._is_segment_locked(index):
+            return
+        for i, seg in enumerate(active_rows):
+            if i != index and float(seg.get("start", 0.0)) >= anchor - eps and self._is_segment_locked(i):
+                return
+        shift = round(float(push), 3)
         history_entry = {
             "type": "batch_timing",
             "index": 0,
@@ -9518,6 +9672,11 @@ class VideoTranslatorGUI(QMainWindow):
         self._switch_inspector("blur")
         self._wire_blur_inspector_controls()
         self._wire_layer_timing_controls("blur")
+        try:
+            from ui.utils.layer_style_clipboard import sync_layer_style_buttons
+        except ImportError:
+            from utils.layer_style_clipboard import sync_layer_style_buttons
+        sync_layer_style_buttons(self, "blur")
         if hasattr(self, "blur_restore_original_btn"):
             self.blur_restore_original_btn.setEnabled(bool(
                 layer and (layer.metadata or {}).get("_blur_original")
@@ -9861,6 +10020,11 @@ class VideoTranslatorGUI(QMainWindow):
         self._switch_inspector("text")
         self._wire_text_inspector_controls()
         self._wire_layer_timing_controls("text")
+        try:
+            from ui.utils.layer_style_clipboard import sync_layer_style_buttons
+        except ImportError:
+            from utils.layer_style_clipboard import sync_layer_style_buttons
+        sync_layer_style_buttons(self, "text")
         self._set_layer_timing_controls("text", layer)
         self.text_inspector_content.blockSignals(True)
         self.text_inspector_content.setPlainText(str(getattr(layer, "text", "")))
@@ -10033,6 +10197,11 @@ class VideoTranslatorGUI(QMainWindow):
         self._switch_inspector("logo")
         self._wire_logo_inspector_controls()
         self._wire_layer_timing_controls("logo")
+        try:
+            from ui.utils.layer_style_clipboard import sync_layer_style_buttons
+        except ImportError:
+            from utils.layer_style_clipboard import sync_layer_style_buttons
+        sync_layer_style_buttons(self, "logo")
         if layer is None:
             return
         self._set_layer_timing_controls("logo", layer)
@@ -11786,11 +11955,122 @@ class VideoTranslatorGUI(QMainWindow):
         if presentation is not None and hasattr(presentation, "inspector"):
             presentation.inspector.refresh(presentation.selected_secondary_index)
 
+    def _is_segment_locked(self, index: int) -> bool:
+        idx = int(index)
+        if idx < 0:
+            return False
+        for rows in (
+            getattr(self, "current_translated_segments", None) or [],
+            getattr(self, "current_segments", None) or [],
+        ):
+            if 0 <= idx < len(rows) and isinstance(rows[idx], dict) and bool(rows[idx].get("locked", False)):
+                return True
+        timeline = getattr(self, "timeline", None)
+        model = getattr(timeline, "_timeline", None)
+        for track in getattr(model, "tracks", []) or []:
+            t_meta = getattr(track, "metadata", {}) or {}
+            if t_meta.get("secondary_subtitle"):
+                continue
+            for layer in getattr(track, "layers", []) or []:
+                meta = getattr(layer, "metadata", {}) or {}
+                if meta.get("secondary_subtitle"):
+                    continue
+                if meta.get("_seg_index") == idx:
+                    if bool(getattr(track, "locked", False)) or bool(getattr(layer, "locked", False)):
+                        return True
+        return False
+
+    def _locked_segment_snapshot(self, index: int):
+        """Return a deep copy of the locked cue at ``index`` or None."""
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            return None
+        if idx < 0 or not self._is_segment_locked(idx):
+            return None
+        for rows in (
+            getattr(self, "current_translated_segments", None) or [],
+            getattr(self, "current_segments", None) or [],
+        ):
+            if 0 <= idx < len(rows) and isinstance(rows[idx], dict):
+                snapshot = copy.deepcopy(rows[idx])
+                snapshot["locked"] = True
+                return snapshot
+        return None
+
+    def _preserve_locked_segments(self, rows, base_rows):
+        """Restore locked cue content/timing over a replacement cue list."""
+        base = list(base_rows or [])
+        result = [copy.deepcopy(row) if isinstance(row, dict) else row for row in (rows or [])]
+        if not base:
+            return result
+        for idx, base_row in enumerate(base):
+            if not isinstance(base_row, dict):
+                continue
+            locked = bool(base_row.get("locked", False))
+            if not locked:
+                try:
+                    locked = bool(self._is_segment_locked(idx))
+                except Exception:
+                    locked = False
+            if not locked:
+                continue
+            if idx < len(result):
+                result[idx] = copy.deepcopy(base_row)
+                result[idx]["locked"] = True
+            else:
+                snapshot = copy.deepcopy(base_row)
+                snapshot["locked"] = True
+                result.append(snapshot)
+        return result
+
+    def toggle_selected_subtitle_lock(self, checked: bool | None = None) -> bool:
+        index = int(getattr(self, "_selected_segment_index", -1))
+        rows = self.get_active_segments() or []
+        if not (0 <= index < len(rows)):
+            return False
+        current = self._is_segment_locked(index)
+        new_state = (not current) if checked is None else bool(checked)
+        for bank in (
+            getattr(self, "current_segments", None) or [],
+            getattr(self, "current_translated_segments", None) or [],
+        ):
+            if 0 <= index < len(bank) and isinstance(bank[index], dict):
+                bank[index]["locked"] = new_state
+        timeline = getattr(self, "timeline", None)
+        model = getattr(timeline, "_timeline", None)
+        for track in getattr(model, "tracks", []) or []:
+            t_meta = getattr(track, "metadata", {}) or {}
+            if t_meta.get("secondary_subtitle"):
+                continue
+            for layer in getattr(track, "layers", []) or []:
+                meta = getattr(layer, "metadata", {}) or {}
+                if meta.get("secondary_subtitle"):
+                    continue
+                if meta.get("_seg_index") == index:
+                    layer.locked = new_state
+        if hasattr(self, "persist_current_timeline_project_data"):
+            try:
+                self.persist_current_timeline_project_data()
+            except Exception:
+                pass
+        if timeline is not None and hasattr(timeline, "_redraw"):
+            timeline._redraw()
+        if hasattr(self, "sync_segment_editor_rows"):
+            try:
+                self.sync_segment_editor_rows()
+            except Exception:
+                pass
+        self._update_subtitle_inspector_summary()
+        return new_state
+
     def can_restore_subtitle_timing(self, index=None):
         from app.subtitle_timing import restored
         index = int(getattr(self, "_selected_segment_index", -1) if index is None else index)
         rows = self.current_translated_segments or self.current_segments or []
         if self._preview_is_playing() or not 0 <= index < len(rows):
+            return False
+        if self._is_segment_locked(index):
             return False
         times = restored(rows[index], getattr(self, "video_time_warps", []) or [])
         if times is None or (abs(times[0] - rows[index]["start"]) < .001 and abs(times[1] - rows[index]["end"]) < .001):
@@ -11867,6 +12147,8 @@ class VideoTranslatorGUI(QMainWindow):
             index = self._find_active_segment_index(self.media_player.position(), segments)
         if not (0 <= index < len(segments)):
             return
+        if self._is_segment_locked(index):
+            return
 
         target = segments[index]
         start = float(target.get("start", 0.0))
@@ -11895,6 +12177,8 @@ class VideoTranslatorGUI(QMainWindow):
         if not (0 <= index < len(segments)):
             index = self._find_active_segment_index(self.media_player.position(), segments)
         if not (0 <= index < len(segments)):
+            return
+        if any(self._is_segment_locked(i) for i in range(index, len(segments))):
             return
 
         gap = float(getattr(self.timeline, "SEGMENT_GAP", 0.0))
@@ -12129,6 +12413,8 @@ class VideoTranslatorGUI(QMainWindow):
         index = int(getattr(self, "_selected_segment_index", -1))
         if not (0 <= index < len(segments) - 1):
             return False
+        if self._is_segment_locked(index) or self._is_segment_locked(index + 1):
+            return False
         timeline = getattr(self, "timeline", None)
         selected_layer_id = str(getattr(timeline, "_selected_layer_id", "") or "")
         if timeline is not None and selected_layer_id:
@@ -12164,6 +12450,9 @@ class VideoTranslatorGUI(QMainWindow):
         if not (0 <= index < len(segments) - 1):
             index = self._find_active_segment_index(self.media_player.position(), segments)
         if not (0 <= index < len(segments) - 1):
+            return
+        if self._is_segment_locked(index) or self._is_segment_locked(index + 1):
+            QMessageBox.information(self, t("Layer Locked"), t("This subtitle cue is locked."))
             return
         merge_history_entry = {
             "type": "merge",
@@ -12251,6 +12540,9 @@ class VideoTranslatorGUI(QMainWindow):
             index = self._find_active_segment_index(self.media_player.position(), segments)
         if not (0 <= index < len(segments)):
             QMessageBox.information(self, t("Split Segment"), t("Please select an audio/subtitle block first."))
+            return
+        if self._is_segment_locked(index):
+            QMessageBox.information(self, t("Layer Locked"), t("This subtitle cue is locked."))
             return
 
         target = segments[index]
@@ -12738,6 +13030,8 @@ class VideoTranslatorGUI(QMainWindow):
             {"start": max(float(start), float(seg.get("start", start))), "end": min(float(end), float(seg.get("end", end))), "text": str(seg.get("text", "")).strip()}
             for seg in list(segments or []) if str(seg.get("text", "")).strip()
         ]
+        locked_source = copy.deepcopy(list(self.current_segments or []))
+        locked_translated = copy.deepcopy(list(self.current_translated_segments or []))
         if mode == "replace":
             self.current_segments = self._replace_subtitle_segments_in_range(
                 self.current_segments, fresh, start, end,
@@ -12753,6 +13047,11 @@ class VideoTranslatorGUI(QMainWindow):
                     self.current_translated_segments + [dict(seg) for seg in fresh],
                     key=lambda seg: float(seg.get("start", 0.0)),
                 )
+        self.current_segments = _preserve_locked_with(self, self.current_segments, locked_source)
+        if self.current_translated_segments:
+            self.current_translated_segments = _preserve_locked_with(
+                self, self.current_translated_segments, locked_translated
+            )
         self.current_segment_models = self._dict_segments_to_models(self.current_segments, translated=False)
         self.current_translated_segment_models = self._dict_segments_to_models(self.current_translated_segments, translated=True)
         self._sync_hidden_transcript_text_from_segments()
@@ -12808,6 +13107,9 @@ class VideoTranslatorGUI(QMainWindow):
         index = int(getattr(self, "_selected_segment_index", -1))
         if not (0 <= index < len(self.get_active_segments() or [])):
             QMessageBox.information(self, t("Split by Selection"), t("Select a subtitle segment before splitting it."))
+            return True
+        if self._is_segment_locked(index):
+            QMessageBox.information(self, t("Layer Locked"), t("This subtitle cue is locked."))
             return True
         boundaries = (float(range_start), float(range_end))
         history = {"type": "range_split", "current_before": copy.deepcopy(self.current_segments), "translated_before": copy.deepcopy(self.current_translated_segments)}
@@ -13278,6 +13580,9 @@ class VideoTranslatorGUI(QMainWindow):
         if not (0 <= index < len(segments)):
             QMessageBox.information(self, t("Delete Segment"), t("Please select an audio/subtitle block first."))
             return
+        if self._is_segment_locked(index):
+            QMessageBox.information(self, t("Layer Locked"), t("This subtitle cue is locked."))
+            return
 
         remaining_count = max(0, len(segments) - 1)
         target_selection = min(index, max(0, remaining_count - 1)) if remaining_count else -1
@@ -13359,6 +13664,8 @@ class VideoTranslatorGUI(QMainWindow):
     def on_timeline_segment_timing_changed(self, index: int, start: float, end: float):
         from app.layers.follow_subtitles import sync_follow_groups
 
+        if self._is_segment_locked(index):
+            return
         row_idx = self.timeline.get_segment_row_index(index)
         updated = False
         for rows, models, translated in (
@@ -13416,6 +13723,10 @@ class VideoTranslatorGUI(QMainWindow):
             self.timeline_undo_btn.setEnabled(bool(self._timeline_timing_undo_stack))
         if hasattr(self, "timeline_redo_btn"):
             self.timeline_redo_btn.setEnabled(bool(self._timeline_timing_redo_stack))
+        if hasattr(self, "timeline_history_btn"):
+            self.timeline_history_btn.setEnabled(
+                bool(self._timeline_timing_undo_stack or self._timeline_timing_redo_stack)
+            )
 
     def _overlay_stack_order(self):
         model = getattr(getattr(self, "timeline", None), "_timeline", None)
@@ -13702,6 +14013,68 @@ class VideoTranslatorGUI(QMainWindow):
         else:
             self.set_selected_segment_index(target_index, sync_ui=True)
 
+    def focus_selected_segment_editor(self) -> bool:
+        """Move keyboard focus into the selected cue's translated text editor."""
+        playing = getattr(self, "_preview_is_playing", None)
+        if callable(playing) and playing():
+            return False
+        if hasattr(self, "_switch_inspector"):
+            try:
+                self._switch_inspector("subtitle")
+            except Exception:
+                pass
+        stack = getattr(self, "inspector_stack", None)
+        if stack is not None and hasattr(stack, "setCurrentIndex"):
+            try:
+                stack.setCurrentIndex(0)
+            except Exception:
+                pass
+        if bool(getattr(self, "_inspector_collapsed", False)) and hasattr(self, "set_inspector_collapsed"):
+            try:
+                self.set_inspector_collapsed(False)
+            except Exception:
+                pass
+        tabs = getattr(self, "subtitle_inspector_tabs", None)
+        if tabs is not None and hasattr(tabs, "setCurrentIndex"):
+            try:
+                tabs.setCurrentIndex(1)
+            except Exception:
+                pass
+        rows = self._segment_editor_display_rows() if hasattr(self, "_segment_editor_display_rows") else []
+        if not rows:
+            return False
+        index = self._get_effective_selected_segment_index(rows)
+        row = self._find_segment_editor_row(index) if hasattr(self, "_find_segment_editor_row") else None
+        if not isinstance(row, dict) and hasattr(self, "sync_segment_editor_rows"):
+            try:
+                self.sync_segment_editor_rows()
+            except Exception:
+                pass
+            row = self._find_segment_editor_row(index) if hasattr(self, "_find_segment_editor_row") else None
+        editor = row.get("translated_editor") if isinstance(row, dict) else None
+        if editor is None or not hasattr(editor, "setFocus"):
+            return False
+        try:
+            if hasattr(editor, "isEnabled") and not editor.isEnabled():
+                return False
+            if hasattr(editor, "isReadOnly") and editor.isReadOnly():
+                return False
+            editor.setFocus(Qt.ShortcutFocusReason)
+            if hasattr(editor, "textCursor") and hasattr(editor, "setTextCursor"):
+                cursor = editor.textCursor()
+                if hasattr(cursor, "movePosition"):
+                    cursor.movePosition(QTextCursor.End)
+                editor.setTextCursor(cursor)
+        except Exception:
+            return False
+        return True
+
+    def _delete_selected_via_shortcut(self):
+        tl = getattr(self, "timeline", None)
+        if not getattr(tl, "_selected_layer_id", "") or self._preview_is_playing():
+            return
+        self.delete_selected_timeline_segment()
+
     def _find_segment_editor_row(self, segment_index: int):
         for row in getattr(self, "_segment_editor_rows", []):
             if int(row.get("segment_index", -1)) == int(segment_index):
@@ -13801,6 +14174,14 @@ class VideoTranslatorGUI(QMainWindow):
                 self.subtitle_next_cue_btn.setEnabled(False)
             if hasattr(self, "subtitle_merge_next_btn"):
                 self.subtitle_merge_next_btn.setEnabled(False)
+            lock_btn = getattr(self, "subtitle_lock_cue_btn", None)
+            if lock_btn is not None:
+                blocked = lock_btn.blockSignals(True)
+                lock_btn.setChecked(False)
+                lock_btn.setText(t("Lock Cue"))
+                lock_btn.setToolTip(t("Lock Cue"))
+                lock_btn.setEnabled(False)
+                lock_btn.blockSignals(blocked)
             self._refresh_merge_button_state()
             return
 
@@ -13826,7 +14207,9 @@ class VideoTranslatorGUI(QMainWindow):
             self.subtitle_inspector_duration_label.setText(t("Duration") + f"  {duration:.3f}s")
             self.subtitle_inspector_duration_label.setVisible(True)
         if hasattr(self, "rewrite_selected_segment_btn"):
-            self.rewrite_selected_segment_btn.setEnabled(translation_ready)
+            self.rewrite_selected_segment_btn.setEnabled(
+                translation_ready and not self._is_segment_locked(selected_index)
+            )
 
         is_dirty = False
         if 0 <= selected_index < len(self.current_translated_segments or []):
@@ -13851,6 +14234,16 @@ class VideoTranslatorGUI(QMainWindow):
             if regen_btn is not None:
                 regen_btn.setText(t("Regenerate voice"))
                 regen_btn.setEnabled(bool(getattr(self, "last_voice_vi_path", "") or translation_ready))
+        lock_btn = getattr(self, "subtitle_lock_cue_btn", None)
+        if lock_btn is not None:
+            is_locked = self._is_segment_locked(selected_index)
+            blocked = lock_btn.blockSignals(True)
+            lock_btn.setChecked(is_locked)
+            label = t("Unlock Cue") if is_locked else t("Lock Cue")
+            lock_btn.setText(label)
+            lock_btn.setToolTip(label)
+            lock_btn.setEnabled(not self._preview_is_playing())
+            lock_btn.blockSignals(blocked)
         refresh_merge = getattr(self, "_refresh_merge_button_state", None)
         if callable(refresh_merge):
             try:
@@ -14354,6 +14747,25 @@ class VideoTranslatorGUI(QMainWindow):
             finally:
                 translated_editor.blockSignals(False)
 
+        locked = False
+        try:
+            locked = bool(self._is_segment_locked(idx))
+        except Exception:
+            locked = False
+        translated_editor.setReadOnly(locked)
+        translated_editor.setToolTip(t("This subtitle cue is locked.") if locked else "")
+        for control in (speed_spin, ext_spin, extend_slow_btn, extend_btn, revert_btn):
+            if control is not None:
+                control.setEnabled(not locked)
+        if fit_voice_btn is not None:
+            if locked:
+                fit_voice_btn.setEnabled(False)
+        if speaker_combo is not None:
+            speaker_combo.setEnabled(not locked and bool(handle.get("diarization_enabled", False)))
+        highlight_btn = handle.get("highlight_button")
+        if highlight_btn is not None and locked:
+            highlight_btn.setEnabled(False)
+
         self._segment_editor_rows = [
             {
                 "segment_index": idx,
@@ -14538,6 +14950,15 @@ class VideoTranslatorGUI(QMainWindow):
     def on_segment_translation_edited(self, index: int, editor: QTextEdit):
         if getattr(self, "_syncing_segment_editor", False):
             return
+        if self._is_segment_locked(index):
+            rows = self.current_translated_segments or self.current_segments or []
+            if 0 <= index < len(rows):
+                try:
+                    editor.blockSignals(True)
+                    editor.setPlainText(str(rows[index].get("text", "") or ""))
+                finally:
+                    editor.blockSignals(False)
+            return
 
         base_segments = self.current_segments or self.current_translated_segments
         if not base_segments or index >= len(base_segments):
@@ -14598,6 +15019,17 @@ class VideoTranslatorGUI(QMainWindow):
 
     def on_segment_voice_speed_changed(self, index: int, value: float):
         if getattr(self, "_syncing_segment_editor", False):
+            return
+        if self._is_segment_locked(index):
+            rows = self.current_translated_segments or self.current_segments or []
+            handle = getattr(self, "_persistent_segment_card", None)
+            spin = handle.get("speed_spin") if isinstance(handle, dict) else None
+            if spin is not None and 0 <= index < len(rows):
+                spin.blockSignals(True)
+                try:
+                    spin.setValue(float(rows[index].get("voice_speed", 1.0) or 1.0))
+                finally:
+                    spin.blockSignals(False)
             return
         for segments_list in (self.current_translated_segments, self.current_segments):
             if segments_list and 0 <= index < len(segments_list):
@@ -14782,6 +15214,8 @@ class VideoTranslatorGUI(QMainWindow):
 
     def extend_segment_video(self, segment_index: int, added_duration: float, warp_type: str = "slow"):
         from app.services.time_warp_service import TimeWarpService
+        if self._is_segment_locked(segment_index):
+            return
         if not self.current_segments and not self.current_translated_segments:
             return
         target_list = self.current_translated_segments or self.current_segments
@@ -14828,6 +15262,8 @@ class VideoTranslatorGUI(QMainWindow):
 
     def revert_segment_video_extension(self, segment_index: int):
         from app.services.time_warp_service import TimeWarpService
+        if self._is_segment_locked(segment_index):
+            return
         if not self.current_segments and not self.current_translated_segments:
             return
         try:
@@ -14877,6 +15313,8 @@ class VideoTranslatorGUI(QMainWindow):
         # 1. Scan for segments where voice duration exceeds segment duration
         candidates = []
         for i, seg in enumerate(target_list):
+            if self._is_segment_locked(i):
+                continue
             audio_end = self._get_segment_audio_end(seg, i)
             seg_end = float(seg.get("end", 0.0) or 0.0)
             excess = round(audio_end - seg_end, 2)
@@ -14961,9 +15399,34 @@ class VideoTranslatorGUI(QMainWindow):
         from app.services.time_warp_service import TimeWarpService
         target_list = self.current_translated_segments or self.current_segments
         warps = getattr(self, "video_time_warps", []) or []
+        locked_indices = {
+            i for i in range(len(target_list or [])) if self._is_segment_locked(i)
+        }
+        locked_source_snapshot = copy.deepcopy(list(self.current_segments or []))
+        locked_translated_snapshot = copy.deepcopy(list(self.current_translated_segments or []))
+
+        def _warp_touches_locked(warp) -> bool:
+            if warp.get("segment_index") in locked_indices:
+                return True
+            if not locked_indices or not target_list:
+                return False
+            try:
+                w_start = float(warp.get("start", warp.get("time", -1.0)))
+            except (TypeError, ValueError):
+                return False
+            for li in locked_indices:
+                if 0 <= li < len(target_list):
+                    seg = target_list[li]
+                    s0 = float(seg.get("start", 0.0) or 0.0)
+                    s1 = float(seg.get("end", s0) or s0)
+                    if s0 - 0.01 <= w_start <= s1 + 0.01:
+                        return True
+            return False
+
+        warps = [w for w in warps if not _warp_touches_locked(w)]
         extended_indices = [
             i for i, s in enumerate(target_list or [])
-            if float(s.get("extended_duration", 0.0) or 0.0) > 0
+            if float(s.get("extended_duration", 0.0) or 0.0) > 0 and i not in locked_indices
         ]
         if not extended_indices and not warps:
             QMessageBox.information(self, t("Revert Freezes"), t("No freeze frames are currently applied."))
@@ -14998,7 +15461,7 @@ class VideoTranslatorGUI(QMainWindow):
                     self._shift_range_freeze(warp, undo=True)
             extended_indices = [
                 i for i, seg in enumerate(target_list or [])
-                if float(seg.get("extended_duration") or 0) > 0
+                if float(seg.get("extended_duration") or 0) > 0 and not self._is_segment_locked(i)
             ]
             # Revert backwards from highest index to lowest index so subsequent ripple shifts don't affect lower indices
             for idx in sorted(extended_indices, reverse=True):
@@ -15022,12 +15485,24 @@ class VideoTranslatorGUI(QMainWindow):
                 if delta > 0 and hasattr(self, "timeline") and self.timeline._timeline:
                     TimeWarpService.ripple_shift_timeline_layers(self.timeline._timeline, split_time, -delta)
 
-            # Ensure all warps are cleared
-            self.video_time_warps = []
+            # Keep time warps that belong to locked cues; clear only editable ones.
+            self.video_time_warps = [
+                w for w in (getattr(self, "video_time_warps", []) or [])
+                if _warp_touches_locked(w)
+            ]
+            if locked_source_snapshot:
+                self.current_segments = _preserve_locked_with(
+                    self, self.current_segments, locked_source_snapshot
+                )
+            if locked_translated_snapshot:
+                self.current_translated_segments = _preserve_locked_with(
+                    self, self.current_translated_segments, locked_translated_snapshot
+                )
             for stack in (self._timeline_timing_undo_stack, self._timeline_timing_redo_stack):
                 stack[:] = [item for item in stack if item.get("type") != "range_freeze"]
             self._refresh_timeline_history_buttons()
-            self.timeline.set_video_time_warps([])
+            if hasattr(self.timeline, "set_video_time_warps"):
+                self.timeline.set_video_time_warps(self.video_time_warps)
             if hasattr(self, "media_player") and hasattr(self.media_player, "set_time_warps"):
                 self.media_player.set_time_warps(self.video_time_warps)
 
@@ -16281,6 +16756,11 @@ class VideoTranslatorGUI(QMainWindow):
         self._switch_inspector("mask")
         self._wire_mask_inspector_controls()
         self._wire_layer_timing_controls("mask")
+        try:
+            from ui.utils.layer_style_clipboard import sync_layer_style_buttons
+        except ImportError:
+            from utils.layer_style_clipboard import sync_layer_style_buttons
+        sync_layer_style_buttons(self, "mask")
         if layer is None:
             return
         self._set_layer_timing_controls("mask", layer)
@@ -16890,6 +17370,40 @@ class VideoTranslatorGUI(QMainWindow):
             handle.write(srt_text)
         QMessageBox.information(self, t("Saved"), f"{t('Translated subtitle exported to:')}\n\n{file_path}")
 
+    def download_bilingual_script(self):
+        from app.services.script_export import format_bilingual_script, resolve_script_export_path
+
+        src_segs = list(getattr(self, "current_segments", None) or [])
+        dst_segs = list(getattr(self, "current_translated_segments", None) or [])
+        if not src_segs and not dst_segs:
+            QMessageBox.warning(self, t("Missing Script"), t("No subtitles are ready to export yet."))
+            return
+        speaker_names = {}
+        assignments = self._speaker_voice_assignments() if hasattr(self, "_speaker_voice_assignments") else {}
+        ordered_ids = []
+        for seg in (*src_segs, *dst_segs):
+            sid = str(seg.get("speaker") or seg.get("speaker_id") or "").strip() if isinstance(seg, dict) else ""
+            if sid and sid not in ordered_ids:
+                ordered_ids.append(sid)
+        for pos, sid in enumerate(ordered_ids):
+            entry = assignments.get(sid, {}) if isinstance(assignments, dict) else {}
+            speaker_names[sid] = str(entry.get("name") or self._speaker_display_name(sid, pos))
+        base = os.path.splitext(os.path.basename(self.video_path_edit.text().strip() or "script"))[0]
+        suggested = f"{base}_bilingual.txt"
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            t("Export Bilingual Script"),
+            suggested,
+            t("Text Script (*.txt);;CSV Table (*.csv);;Markdown Table (*.md)"),
+        )
+        if not file_path:
+            return
+        file_path, ext = resolve_script_export_path(file_path, selected_filter)
+        content = format_bilingual_script(src_segs, dst_segs, fmt=ext, speaker_names=speaker_names)
+        with open(file_path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        QMessageBox.information(self, t("Saved"), f"{t('Bilingual script exported to:')}\n\n{file_path}")
+
     def export_dubbed_voice(self):
         voice_path = str(
             self.processed_artifacts.get("voice_vi")
@@ -17013,6 +17527,12 @@ class VideoTranslatorGUI(QMainWindow):
             )
             return
 
+        old_original_segments = copy.deepcopy(list(self.current_segments or []))
+        if old_original_segments:
+            preserved = _preserve_locked_with(self, imported_segments, old_original_segments)
+            if preserved != imported_segments:
+                imported_segments = preserved
+                srt_text = self.format_to_srt(imported_segments)
         self.current_segments = imported_segments
         self.transcript_text.setText(srt_text)
         self.last_original_srt_path = file_path
@@ -17174,6 +17694,12 @@ class VideoTranslatorGUI(QMainWindow):
             imported_segments = merged_segments
             srt_text = self.format_to_srt(imported_segments)
 
+        old_translated_segments = copy.deepcopy(list(self.current_translated_segments or []))
+        if old_translated_segments:
+            preserved = _preserve_locked_with(self, imported_segments, old_translated_segments)
+            if preserved != imported_segments:
+                imported_segments = preserved
+                srt_text = self.format_to_srt(imported_segments)
         self.translated_text.setText(srt_text)
         self.apply_edited_translation(show_message=False, force_apply=True)
         # ``apply_edited_translation`` rebuilds dictionaries from SRT (which
@@ -17183,11 +17709,15 @@ class VideoTranslatorGUI(QMainWindow):
         if imported_segments and self.current_translated_segments:
             if len(imported_segments) == len(self.current_translated_segments):
                 for idx, imported in enumerate(imported_segments):
+                    if _segment_is_locked_with(self, idx):
+                        continue
                     speaker = str(imported.get("speaker", "") or "").strip()
                     if speaker:
                         self.current_translated_segments[idx]["speaker"] = speaker
             else:
-                for target in self.current_translated_segments:
+                for target_idx, target in enumerate(self.current_translated_segments):
+                    if _segment_is_locked_with(self, target_idx):
+                        continue
                     try:
                         start = float(target.get("start", 0.0))
                         end = float(target.get("end", start))
@@ -17363,6 +17893,8 @@ class VideoTranslatorGUI(QMainWindow):
                         if key in base:
                             d[key] = base[key]
                     out.append(d)
+                if base_segments:
+                    return _preserve_locked_with(self, out, base_segments)
                 return out
 
         parsed_segments = self.parse_srt_to_segments(srt_text)
@@ -17391,6 +17923,8 @@ class VideoTranslatorGUI(QMainWindow):
                 for key in ("voice_speed", "_auto_fit_applied"):
                     if key in base:
                         segment[key] = base[key]
+        if base_segments:
+            return _preserve_locked_with(self, parsed_segments, base_segments)
         return parsed_segments
 
     def _uses_exact_full_block_subtitle_background(self) -> bool:
@@ -18661,6 +19195,8 @@ class VideoTranslatorGUI(QMainWindow):
             if isinstance(item, dict)
         }
         for index, segment in enumerate(editor_segments):
+            segment["locked"] = bool(self._is_segment_locked(index))
+        for index, segment in enumerate(editor_segments):
             if not str(segment.get("source_text") or segment.get("original_text") or "").strip():
                 key = (
                     round(float(segment.get("start", 0.0) or 0.0), 3),
@@ -18739,7 +19275,19 @@ class VideoTranslatorGUI(QMainWindow):
         updated = []
         changed_count = 0
         deleted_count = 0
-        for row, original in zip(rows, source):
+        skipped_locked = 0
+        for idx, (row, original) in enumerate(zip(rows, source)):
+            locked = bool(original.get("locked", False)) or self._is_segment_locked(idx)
+            if locked:
+                text = str(row.get("text", "") or "").strip()
+                if bool(row.get("deleted")) or (
+                    text and text != str(original.get("text", "") or "").strip()
+                ):
+                    skipped_locked += 1
+                preserved = copy.deepcopy(original)
+                preserved["locked"] = True
+                updated.append(preserved)
+                continue
             if bool(row.get("deleted")):
                 deleted_count += 1
                 continue
@@ -18762,6 +19310,12 @@ class VideoTranslatorGUI(QMainWindow):
             updated.append(segment)
 
         if not changed_count and not deleted_count:
+            if skipped_locked:
+                QMessageBox.information(
+                    self,
+                    t("Subtitle Editor"),
+                    t("This subtitle cue is locked."),
+                )
             return True
 
         self.current_translated_segments = updated
@@ -19233,12 +19787,15 @@ class VideoTranslatorGUI(QMainWindow):
         from services.reading_rhythm import shift_source_subtitles
         from services.time_warp_service import TimeWarpService
 
+        locked_translated = copy.deepcopy(list(self.current_translated_segments or []))
+        locked_source = copy.deepcopy(list(self.current_segments or []))
         if self.current_translated_segments:
-            self.current_translated_segments = fit.subtitles
+            self.current_translated_segments = _preserve_locked_with(self, fit.subtitles, locked_translated)
             if fit.shifts:
                 shift_source_subtitles(self.current_segments, fit)
+                self.current_segments = _preserve_locked_with(self, self.current_segments, locked_source)
         else:
-            self.current_segments = fit.subtitles
+            self.current_segments = _preserve_locked_with(self, fit.subtitles, locked_source)
         if fit.shifts:
             self.video_time_warps = fit.warps
             self.media_player.set_time_warps(fit.warps)

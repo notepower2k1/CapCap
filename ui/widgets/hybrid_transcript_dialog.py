@@ -1381,10 +1381,19 @@ class HybridTranscriptDialog(QDialog):
         screen_text_cues: list[dict] | None = None,
     ) -> None:
         gui = self.gui
+        locked_source = deepcopy(list(gui.current_segments or []))
+        locked_translated = deepcopy(list(getattr(gui, "current_translated_segments", None) or []))
         gui.current_segments = deepcopy(list(new_segments or []))
+        preserve = getattr(gui, "_preserve_locked_segments", None)
+        if callable(preserve) and locked_source:
+            gui.current_segments = preserve(gui.current_segments, locked_source)
         gui._single_line_split_cache = None
         if new_translated_segments is not None:
             gui.current_translated_segments = deepcopy(list(new_translated_segments))
+            if callable(preserve) and locked_translated:
+                gui.current_translated_segments = preserve(
+                    gui.current_translated_segments, locked_translated
+                )
 
         state = getattr(gui, "current_project_state", None)
         if state is not None:

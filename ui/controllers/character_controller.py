@@ -252,6 +252,15 @@ class CharacterController(QObject):
             if not (0 <= idx < len(rows)):
                 continue
             row = rows[idx]
+            if bool(row.get("locked", False)):
+                continue
+            locked_check = getattr(self.gui, "_is_segment_locked", None)
+            if callable(locked_check):
+                try:
+                    if locked_check(idx):
+                        continue
+                except Exception:
+                    pass
             row["text"] = new_text
             for alias in ("subtitle_vi", "final_text"):
                 if alias in row:
@@ -268,6 +277,8 @@ class CharacterController(QObject):
                 dirty_groups.add(row["tts_group_id"])
         if mark_tts_dirty:
             for idx, row in enumerate(rows):
+                if bool(row.get("locked", False)):
+                    continue
                 if idx in updated_indices or (
                     row.get("tts_group_id") and row.get("tts_group_id") in dirty_groups
                 ):
@@ -296,6 +307,26 @@ class CharacterController(QObject):
 
     def restore_open_episode_translations(self, entry: dict) -> bool:
         rows = deepcopy(entry.get("pre_translated") or [])
+        current_rows = deepcopy(list(self.gui.current_translated_segments or []))
+        checker = getattr(self.gui, "_is_segment_locked", None)
+        for idx, base in enumerate(current_rows):
+            if not isinstance(base, dict):
+                continue
+            locked = bool(base.get("locked", False))
+            if not locked and callable(checker):
+                try:
+                    locked = bool(checker(idx))
+                except Exception:
+                    locked = False
+            if not locked:
+                continue
+            if idx < len(rows):
+                rows[idx] = deepcopy(base)
+                rows[idx]["locked"] = True
+            else:
+                snapshot = deepcopy(base)
+                snapshot["locked"] = True
+                rows.append(snapshot)
         self.gui.current_translated_segments = rows
         self.gui._single_line_split_cache = None
         self.gui._voiceover_force_refresh = True
@@ -633,7 +664,24 @@ class CharacterController(QObject):
         if len(cues) != len(original):
             QMessageBox.warning(self.gui, t("Characters & context"), t("Transcript changed. Reopen the character editor."))
             return False
-        changed = [i for i, cue in enumerate(cues) if speaker_of(cue) != speaker_of(original[i])]
+        locked_indices = {
+            i for i, row in enumerate(original)
+            if isinstance(row, dict) and bool(row.get("locked", False))
+        }
+        locked_check = getattr(self.gui, "_is_segment_locked", None)
+        if callable(locked_check):
+            for i in range(len(original)):
+                if i in locked_indices:
+                    continue
+                try:
+                    if locked_check(i):
+                        locked_indices.add(i)
+                except Exception:
+                    pass
+        changed = [
+            i for i, cue in enumerate(cues)
+            if i not in locked_indices and speaker_of(cue) != speaker_of(original[i])
+        ]
         profile_changed = workspace != self.workspace()
         voice_changed = assignments != self.gui._speaker_voice_assignments()
         if manual and (changed or profile_changed or voice_changed):
@@ -657,7 +705,7 @@ class CharacterController(QObject):
         if len(translated) == len(cues):
             translated_changed = [
                 i for i, cue in enumerate(cues)
-                if speaker_of(cue) != speaker_of(translated[i])
+                if i not in locked_indices and speaker_of(cue) != speaker_of(translated[i])
             ]
             for i in translated_changed:
                 speaker = speaker_of(cues[i])
@@ -665,10 +713,15 @@ class CharacterController(QObject):
                 translated[i].setdefault("metadata", {})["speaker"] = speaker
         elif changed:
             from workflows.prepare_workflow import PrepareWorkflow
+            locked_base = deepcopy(translated)
             turns = [{"start": cue["start"], "end": cue["end"], "speaker": speaker_of(cue)} for cue in cues]
-            self.gui.current_translated_segments = PrepareWorkflow._apply_speaker_labels(
+            updated_translated = PrepareWorkflow._apply_speaker_labels(
                 translated, turns, clear_unmatched=True
             )
+            preserve = getattr(self.gui, "_preserve_locked_segments", None)
+            if callable(preserve):
+                updated_translated = preserve(updated_translated, locked_base)
+            self.gui.current_translated_segments = updated_translated
             translated_changed = list(changed)
         for speaker, profile in workspace["profiles"].items():
             assignments.setdefault(speaker, {})["name"] = profile.get("name") or speaker
@@ -681,7 +734,10 @@ class CharacterController(QObject):
         if changed or profile_changed or voice_changed:
             state.set_setting("translation_signature", "")
             state.set_setting("voice_signature", "")
-            affected = set(range(len(cues))) if profile_changed or voice_changed else set(changed)
+            if profile_changed or voice_changed:
+                affected = set(range(len(cues))) - locked_indices
+            else:
+                affected = set(changed)
             for key in ("character_translation_dirty_cues", "character_voice_dirty_cues"):
                 state.set_setting(key, sorted(set(state.settings.get(key, [])) | affected))
             self.gui._voiceover_force_refresh = True

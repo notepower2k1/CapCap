@@ -63,6 +63,11 @@ ICON_PATHS = {
     "undo": _svg('<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/>'),
     # Redo: rounded arrow rejoining the end (lucide "redo-2").
     "redo": _svg('<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5v0A5.5 5.5 0 0 0 9.5 20H13"/>'),
+    # History: clock with counter-clockwise arrow (lucide "history").
+    "history": _svg(
+        '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
+        '<path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>'
+    ),
     # Split: scissors (lucide "scissors").
     "split": _svg(
         '<circle cx="6" cy="6" r="3"/><path d="M8.12 8.12 12 12"/>'
@@ -121,6 +126,7 @@ ICON_PATHS = {
 _BUTTON_TOOLTIPS = {
     "timeline_undo_btn": "Undo last timeline edit (Ctrl+Z)",
     "timeline_redo_btn": "Redo last timeline edit (Ctrl+Y)",
+    "timeline_history_btn": "Edit history",
     "timeline_split_btn": "Split the selected segment",
     "timeline_merge_btn": "Merge selected subtitle with the next cue",
     "timeline_delete_btn": "Delete the selected timeline segment",
@@ -135,6 +141,7 @@ _BUTTON_TOOLTIPS = {
 _BUTTON_ACCESSIBLE = {
     "timeline_undo_btn": "Undo last timeline edit",
     "timeline_redo_btn": "Redo last timeline edit",
+    "timeline_history_btn": "Open edit history",
     "timeline_split_btn": "Split the selected segment",
     "timeline_merge_btn": "Merge selected subtitle with the next cue",
     "timeline_delete_btn": "Delete the selected timeline segment",
@@ -149,6 +156,7 @@ _BUTTON_ACCESSIBLE = {
 _BUTTON_ICONS = {
     "timeline_undo_btn": "undo",
     "timeline_redo_btn": "redo",
+    "timeline_history_btn": "history",
     "timeline_split_btn": "split",
     "timeline_merge_btn": "merge",
     "timeline_delete_btn": "delete",

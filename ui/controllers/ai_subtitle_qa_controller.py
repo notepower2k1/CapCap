@@ -474,17 +474,39 @@ class AiSubtitleQaController(QObject):
         model = self.dialog.model
         if not model.checked:
             return
+        locked_check = getattr(self.gui, "_is_segment_locked", None)
+
+        def _is_locked(index: int, row: dict | None = None) -> bool:
+            if isinstance(row, dict) and bool(row.get("locked", False)):
+                return True
+            rows = getattr(self.gui, "current_translated_segments", None) or getattr(
+                self.gui, "current_segments", None
+            ) or []
+            if 0 <= int(index) < len(rows) and isinstance(rows[int(index)], dict):
+                if bool(rows[int(index)].get("locked", False)):
+                    return True
+            if callable(locked_check):
+                try:
+                    return bool(locked_check(index))
+                except Exception:
+                    return False
+            return False
+
         selected = []
         for cue_id in list(model.checked):
             finding = next((item for item in model.findings if item.get("id") == cue_id), None)
             cue = self.cues_by_id.get(cue_id)
             if finding is None or cue is None:
                 continue
+            if _is_locked(int(cue.get("index", -1))):
+                continue
             text = model.effective_suggestion(finding).strip()
             if not text or text == model.current_text(cue_id).strip():
                 continue
             selected.append((cue, text))
         if not selected:
+            if model.checked:
+                self.dialog.status.setText(t("This subtitle cue is locked."))
             return
         before = self.review.shortening.capture({"primary"})
         bank = self.primary_bank()
@@ -493,12 +515,15 @@ class AiSubtitleQaController(QObject):
         self.gui._single_line_split_cache = None
         dirty_groups = set()
         selected_indices = set()
+
         for cue, text in selected:
             index = cue["index"]
             if not 0 <= index < len(rows):
                 continue
-            selected_indices.add(index)
             row = rows[index]
+            if _is_locked(index, row):
+                continue
+            selected_indices.add(index)
             row["text"] = text
             for alias in ("subtitle_vi", "final_text"):
                 if alias in row:
@@ -513,7 +538,7 @@ class AiSubtitleQaController(QObject):
             if row.get("tts_group_id"):
                 dirty_groups.add(row["tts_group_id"])
         for index, row in enumerate(rows):
-            if index in selected_indices or row.get("tts_group_id") in dirty_groups:
+            if (index in selected_indices or row.get("tts_group_id") in dirty_groups) and not _is_locked(index, row):
                 row.update(_tts_dirty=True, voice_edited=False)
                 row.pop("_wav_path", None)
                 row.pop("pre_speed_ratio", None)

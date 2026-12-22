@@ -12,18 +12,23 @@ Kế hoạch phát triển tính năng cho CapCap. Danh sách tính năng và m�
 
 ## Giai đoạn 1 — Cải thiện trải nghiệm sử dụng (6)
 
-- [ ] **Phím tắt duyệt sửa nhanh** — Dùng bàn phím di chuyển khung hiện hành, chọn/sửa câu phụ đề và gọi lệnh thường dùng mà không cần chạm chuột; kiểm tra bằng cách thao tác một ca sửa hoàn chỉnh chỉ bằng phím tắt.
-- [ ] **Khóa câu phụ đề chống ghi đè** — Câu đã khóa không bị thay đổi khi cập nhật lại, thao tác hàng loạt hoặc chỉnh sửa câu lân cận; kiểm tra bằng cách khóa một câu rồi thực hiện các thao tác ghi đè và xác nhận nội dung câu giữ nguyên.
-- [ ] **Nâng cấp chuẩn hóa phát âm tiếng Việt hiện có** — Quy tắc chuẩn hóa phát âm (viết tắt, số, từ mượn…) xử lý đúng hơn các trường hợp hiện sai; kiểm tra bằng bộ mẫu câu đối chiếu đầu vào/đầu ra trước và sau khi nâng cấp.
-- [ ] **Sao chép thuộc tính layer** — Sao chép định dạng/nội dung của một layer rồi dán vào layer khác; kiểm tra bằng cách dán các thuộc tính sang layer đích và xác nhận đúng từng thuộc tính đã chọn.
-- [ ] **Áp dụng cấu hình hàng loạt** — Chọn nhiều item rồi áp dụng một cấu hình (font, kích thước, màu, hiệu ứng…) một lượt; kiểm tra bằng cách áp dụng cấu hình cho nhiều item và xác nhận toàn bộ item phản ánh đúng cấu hình.
-- [ ] **Xuất kịch bản song ngữ kèm tên nhân vật** — File kịch bản xuất ra gồm hai ngôn ngữ và gán đúng tên nhân vật cho từng dòng; kiểm tra bằng cách xuất một dự án mẫu và rà soát từng dòng về nội dung, ngôn ngữ và tên nhân vật.
+- [x] **Phím tắt duyệt sửa nhanh** — Dùng bàn phím di chuyển khung hiện hành, chọn/sửa câu phụ đề và gọi lệnh thường dùng mà không cần chạm chuột; kiểm tra bằng cách thao tác một ca sửa hoàn chỉnh chỉ bằng phím tắt.
+- [x] **Khóa câu phụ đề chống ghi đè** — Câu đã khóa không bị thay đổi khi cập nhật lại, thao tác hàng loạt hoặc chỉnh sửa câu lân cận; kiểm tra bằng cách khóa một câu rồi thực hiện các thao tác ghi đè và xác nhận nội dung câu giữ nguyên.
+- [x] **Nâng cấp chuẩn hóa phát âm tiếng Việt hiện có** — Quy tắc chuẩn hóa phát âm (viết tắt, số, từ mượn…) xử lý đúng hơn các trường hợp hiện sai; kiểm tra bằng bộ mẫu câu đối chiếu đầu vào/đầu ra trước và sau khi nâng cấp.
+- [x] **Sao chép thuộc tính layer** — Sao chép định dạng/nội dung của một layer rồi dán vào layer khác; kiểm tra bằng cách dán các thuộc tính sang layer đích và xác nhận đúng từng thuộc tính đã chọn.
+- [x] **Áp dụng cấu hình hàng loạt** — Chọn nhiều item rồi áp dụng một cấu hình (font, kích thước, màu, hiệu ứng…) một lượt; kiểm tra bằng cách áp dụng cấu hình cho nhiều item và xác nhận toàn bộ item phản ánh đúng cấu hình.
+- [x] **Xuất kịch bản song ngữ kèm tên nhân vật** — File kịch bản xuất ra gồm hai ngôn ngữ và gán đúng tên nhân vật cho từng dòng; kiểm tra bằng cách xuất một dự án mẫu và rà soát từng dòng về nội dung, ngôn ngữ và tên nhân vật.
 
 ### Nhật ký — Giai đoạn 1
 
 | Ngày | Mục | Kết quả kiểm thử | Còn thiếu / giới hạn |
 |------|-----|------------------|----------------------|
-|      |     |                  |                      |
+| 2026-12-22 | Phím tắt duyệt sửa nhanh | Pass `test_phase1_ux.py`, `test_shortcuts_dialog.py`: đủ `QShortcut` (`Alt+Left/Right`, `F2` focus ô sửa câu, `Ctrl+B`, `Alt+M`, `Alt+R`, `Alt+H`, `Delete`, `F1`, `Shift+F1`), `Space`/`Delete` trong `keyPressEvent`; tự tắt phím tắt editor và guard `_run_editor_shortcut` khi focus ô nhập; cập nhật danh sách hộp thoại phím tắt. | Chưa kiểm thử thủ công một ca sửa hoàn chỉnh trên cửa sổ desktop thật (chỉ test offscreen). |
+| 2026-12-22 | Khóa câu phụ đề chống ghi đè | Pass `test_phase1_ux.py`, `test_ai_subtitle_qa.py`, `test_subtitle_shortening.py`, `test_srt_import.py`: đồng bộ 2 chiều `locked` qua `sync_bridge`; chặn `replace_all_subtitle_text`, timing, ripple move/nudge, restore, merge, split, delete, inspector (text/voice/highlight/speed), `SubtitleEditorDialog`, nhập SRT/hidden editor, hybrid transcript, reading rhythm fit; bảo toàn cue khóa qua `SubtitleController` (dịch lại/rewrite/áp dụng), `CharacterController` (áp dụng/khôi phục tập phim, speaker label), AI QA/Shortening bỏ qua cue khóa. | Chưa bấm nút `Khóa câu` trực tiếp trên UI desktop thật. |
+| 2026-12-22 | Nâng cấp chuẩn hóa phát âm tiếng Việt hiện có | Pass `test_vietnamese_tts_context.py` (`vi-context-3`): `km/h`, `m²`, `m³`, `%`, tiền tệ nghìn/thập phân (`50,000 VND`, `1,250.50 USD`, `$1,250.50`, `$` đứng trước/sau, `vnđ/đ/USD` hoa-thường), giờ `HH:MM`, viết tắt phổ biến (`TP.HCM`, `PGS.TS`, `UBND`, `CCCD`, `CMND`, `SĐT`, `NXB`, `ThS.`, `TS.`); giữ nguyên `16:9` và các ca mơ hồ. | Chưa nghe TTS thực tế (chỉ đối chiếu văn bản chuẩn hóa & cache key). |
+| 2026-12-22 | Sao chép thuộc tính layer | Pass `test_phase1_ux.py`: sao chép/dán style tách biệt timing/id/text/source cho `text`/`blur`/`mask`/`logo`, giữ `mode="image"` của mask, giữ `motion` của text/logo, bỏ qua layer khóa, có Undo/Redo (`overlay_split`). | Chưa kiểm tra trực quan refresh preview trên desktop thật. |
+| 2026-12-22 | Áp dụng cấu hình hàng loạt | Pass `test_phase1_ux.py`: chọn nhiều layer tùy ý (`_compatible_targets`) áp dụng style qua nhiều track, fallback theo track khi chỉ chọn 1 layer, nút đổi theo ngữ cảnh (`Áp dụng cho layer đã chọn` / `Áp dụng cả track`), Undo cho từng track bị ảnh hưởng, giữ nguyên selection, bỏ qua layer/track khóa và layer khác loại. | Chưa kiểm tra trực quan refresh preview trên desktop thật. |
+| 2026-12-22 | Xuất kịch bản song ngữ kèm tên nhân vật | Pass `test_script_export.py`: xuất `.txt`, `.csv` (UTF-8 BOM), `.md` kèm giải quyết tên nhân vật và xử lý rỗng/ký tự `\|`; `resolve_script_export_path()` tự thêm đuôi đúng theo filter/đường dẫn; `download_bilingual_script()` dùng helper này. | Chưa bấm hộp thoại lưu file `download_bilingual_script()` trên UI desktop thật. |
 
 ---
 

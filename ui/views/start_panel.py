@@ -326,8 +326,9 @@ def build_start_group(gui, left_layout):
     sequence_page, sequence_layout = _make_page("sequence")
     summary_page, summary_layout = _make_page("summary")
     review_page, review_layout = _make_page("review")
+    help_page, help_layout = _make_page("help")
     pages.extend([media_page, audio_page, language_page, characters_page, voice_page, style_page, layout_page,
-                  sequence_page, summary_page, review_page, advanced_page])
+                  sequence_page, summary_page, review_page, advanced_page, help_page])
 
     def _add_tab(label: str, page_index: int, page_key: str, checked: bool = False):
         btn = QPushButton(label)
@@ -358,10 +359,13 @@ def build_start_group(gui, left_layout):
     _add_tab(t("Summary"), 8, "summary")
     _add_tab(t("Result assessment"), 9, "review")
     _add_tab("Advanced", 10, "advanced")
+    _add_tab(t("Help"), 11, "help")
     for page_key, tab_btn in gui.workflow_tab_buttons.items():
-        bind_help(tab_btn, f"editor.tab_{page_key}")
+        if page_key != "help":
+            bind_help(tab_btn, f"editor.tab_{page_key}")
     for page_key, container in gui.workflow_page_containers.items():
-        bind_help(container, f"editor.tab_{page_key}")
+        if page_key != "help":
+            bind_help(container, f"editor.tab_{page_key}")
     gui.show_progress_btn = QPushButton("Show Progress")
     gui.show_progress_btn.clicked.connect(gui.show_active_progress_dialog)
     gui.show_progress_btn.setVisible(False)
@@ -370,7 +374,7 @@ def build_start_group(gui, left_layout):
     gui.show_progress_btn.setMinimumHeight(34)
     gui.show_progress_btn.setMinimumWidth(0)
     gui.show_progress_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-    tab_bar_layout.addWidget(gui.show_progress_btn, 5, 1)
+    tab_bar_layout.addWidget(gui.show_progress_btn, 6, 0, 1, 2)
     workflow_shell_layout.addWidget(tab_bar)
 
     upload_card, upload_layout = _build_collapsible_section("Video")
@@ -1113,6 +1117,47 @@ def build_start_group(gui, left_layout):
     gui.result_review_controller = ResultReviewController(gui, review_layout)
     if getattr(gui.result_review_controller, "details_button", None) is not None:
         bind_help(gui.result_review_controller.details_button, "result_review.dialog")
+
+    shortcuts_card = QFrame()
+    shortcuts_card.setObjectName("statusCard")
+    shortcuts_card_layout = QVBoxLayout(shortcuts_card)
+    shortcuts_card_layout.setContentsMargins(12, 12, 12, 12)
+    shortcuts_card_layout.setSpacing(8)
+    shortcuts_title = QLabel(t("Quick Actions & Shortcuts"))
+    shortcuts_title.setObjectName("sectionTitle")
+    shortcuts_card_layout.addWidget(shortcuts_title)
+    shortcuts_card_layout.addWidget(
+        gui.make_helper_label(
+            t("View all keyboard shortcuts for navigating, editing, and managing the timeline.")
+        )
+    )
+    gui.shortcuts_help_btn = QPushButton(t("View Keyboard Shortcuts"))
+    try:
+        from ui.views.shortcuts_dialog import show_shortcuts_dialog
+    except ImportError:
+        from views.shortcuts_dialog import show_shortcuts_dialog
+    gui.shortcuts_help_btn.clicked.connect(lambda _checked=False: show_shortcuts_dialog(gui))
+    shortcuts_card_layout.addWidget(gui.shortcuts_help_btn)
+    help_layout.addWidget(shortcuts_card)
+
+    dict_card = QFrame()
+    dict_card.setObjectName("statusCard")
+    dict_card_layout = QVBoxLayout(dict_card)
+    dict_card_layout.setContentsMargins(12, 12, 12, 12)
+    dict_card_layout.setSpacing(8)
+    dict_title = QLabel(t("Normalizer Dictionary"))
+    dict_title.setObjectName("sectionTitle")
+    dict_card_layout.addWidget(dict_title)
+    dict_card_layout.addWidget(
+        gui.make_helper_label(
+            t("Project pronunciation dictionary applied to all TTS engines (translated subtitles stay unchanged).")
+        )
+    )
+    gui.help_normalizer_dict_btn = QPushButton(t("Open Normalizer Dictionary"))
+    if hasattr(gui, "open_normalizer_dict_dialog"):
+        gui.help_normalizer_dict_btn.clicked.connect(gui.open_normalizer_dict_dialog)
+    dict_card_layout.addWidget(gui.help_normalizer_dict_btn)
+    help_layout.addWidget(dict_card)
 
     for page in pages:
         if page is not summary_page:

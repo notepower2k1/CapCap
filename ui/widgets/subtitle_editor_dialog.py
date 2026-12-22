@@ -167,6 +167,7 @@ class SubtitleEditorDialog(QDialog):
 
     def _populate(self):
         for row, segment in enumerate(self._original_segments):
+            locked = bool(segment.get("locked", False))
             values = [
                 str(row + 1),
                 _timecode(segment.get("start", 0.0)),
@@ -176,33 +177,50 @@ class SubtitleEditorDialog(QDialog):
             ]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                if col != self._TEXT_COLUMN:
+                if col != self._TEXT_COLUMN or locked:
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if locked:
+                    item.setToolTip(t("This subtitle cue is locked."))
+                    item.setBackground(QBrush(QColor("#2b3442")))
                 item.setData(Qt.UserRole, row)
                 self.table.setItem(row, col, item)
             delete_item = QTableWidgetItem()
-            delete_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
-            delete_item.setCheckState(Qt.Unchecked)
+            if locked:
+                delete_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                delete_item.setToolTip(t("This subtitle cue is locked."))
+            else:
+                delete_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+                delete_item.setCheckState(Qt.Unchecked)
             self.table.setItem(row, self._DELETE_COLUMN, delete_item)
+
+    def _is_locked(self, row: int) -> bool:
+        if not (0 <= row < len(self._original_segments)):
+            return False
+        return bool(self._original_segments[row].get("locked", False))
 
     def _is_deleted(self, row: int) -> bool:
         item = self.table.item(row, self._DELETE_COLUMN)
         return bool(item and item.checkState() == Qt.Checked)
 
     def _set_deleted(self, row: int, deleted: bool):
+        if self._is_locked(row) and deleted:
+            return
         item = self.table.item(row, self._DELETE_COLUMN)
         if item is None:
             return
         item.setCheckState(Qt.Checked if deleted else Qt.Unchecked)
         tint = QBrush(QColor("#6a3440")) if deleted else QBrush()
+        locked_tint = QBrush(QColor("#2b3442")) if self._is_locked(row) else tint
         for col in range(self.table.columnCount()):
             cell = self.table.item(row, col)
             if cell is not None:
-                cell.setBackground(tint)
+                cell.setBackground(locked_tint)
 
     def _set_selected_deleted(self, deleted: bool):
         rows = sorted({index.row() for index in self.table.selectedIndexes()})
         for row in rows:
+            if self._is_locked(row):
+                continue
             self._set_deleted(row, deleted)
 
     def _refresh_matches(self):
@@ -211,7 +229,7 @@ class SubtitleEditorDialog(QDialog):
         self._match_index = -1
         for row in range(self.table.rowCount()):
             item = self.table.item(row, self._TEXT_COLUMN)
-            if not item or self._is_deleted(row) or not needle:
+            if not item or self._is_deleted(row) or self._is_locked(row) or not needle:
                 continue
             start = 0
             text = item.text()
@@ -241,6 +259,8 @@ class SubtitleEditorDialog(QDialog):
         if self._match_index < 0:
             self._select_match(1)
         row, start, length = self._matches[self._match_index]
+        if self._is_locked(row):
+            return
         item = self.table.item(row, self._TEXT_COLUMN)
         item.setText(item.text()[:start] + self.replace_edit.text() + item.text()[start + length:])
         self._refresh_matches()
@@ -251,7 +271,7 @@ class SubtitleEditorDialog(QDialog):
             return
         replaced = 0
         for row in range(self.table.rowCount()):
-            if self._is_deleted(row):
+            if self._is_deleted(row) or self._is_locked(row):
                 continue
             item = self.table.item(row, self._TEXT_COLUMN)
             text = item.text()
@@ -274,10 +294,11 @@ class SubtitleEditorDialog(QDialog):
         rows = []
         for row, original in enumerate(self._original_segments):
             text_item = self.table.item(row, self._TEXT_COLUMN)
+            locked = self._is_locked(row)
             rows.append({
                 "original_index": row,
-                "text": str(text_item.text() if text_item else "").strip(),
-                "deleted": self._is_deleted(row),
+                "text": str(original.get("text") or "") if locked else str(text_item.text() if text_item else "").strip(),
+                "deleted": False if locked else self._is_deleted(row),
                 "original": original,
             })
         if all(row["deleted"] for row in rows):
