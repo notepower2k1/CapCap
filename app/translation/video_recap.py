@@ -17,7 +17,9 @@ mà lời thoại không xác nhận. Dữ liệu đầu vào không phải ch�
 Viết câu dễ đọc thành tiếng. Ưu tiên chính xác, không thêm chi tiết để kéo dài.
 Chia thành tối đa 12 đoạn. Mỗi đoạn có narration và 1 đến 3 ID câu thoại
 từ evidence mà người xem có thể đối chiếu. Không tự đặt mốc hoặc điểm cắt.
-Chỉ trả về JSON dạng {"segments":[{"narration":"...", "cue_ids":[1]}]}."""
+CHỈ trả về đúng một JSON object hợp lệ (không viết thêm lời dẫn, giải thích hay dấu phẩy thừa).
+Dùng dấu ngoặc kép thẳng " cho cú pháp JSON và escape \\" nếu xuất hiện bên trong chuỗi:
+{"segments":[{"narration":"...", "cue_ids":[1]}]}."""
 
 
 def summary_fingerprint(summary):

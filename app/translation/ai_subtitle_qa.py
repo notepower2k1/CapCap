@@ -30,7 +30,8 @@ Rules:
 - reason: concise, {reason_language}.
 - suggested_text: a clean, ready-to-use replacement subtitle in the target language,
   or "" when a manual audio check is needed.
-Return only JSON:
+Output ONLY one valid JSON object (no prose, no explanations, no trailing commas).
+Use straight ASCII double quotes " for JSON syntax and single quotes '...' when quoting words inside reason/text values:
 {{"findings":[{{"id":"cue:5","issue_type":"pronoun","severity":"high","reason":"...","suggested_text":"..."}}]}}
 """
 

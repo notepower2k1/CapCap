@@ -298,8 +298,11 @@ class PrepareWorkflow:
         """Assign each transcript cue to the speaker with the most overlap."""
         def _clear_speaker(item: dict) -> None:
             item["speaker"] = ""
+            item.pop("speaker_gender", None)
             if isinstance(item.get("metadata"), dict):
-                item["metadata"] = dict(item["metadata"], speaker="")
+                meta = dict(item["metadata"], speaker="")
+                meta.pop("speaker_gender", None)
+                item["metadata"] = meta
 
         if not speaker_turns:
             copied = [dict(segment) for segment in (segments or [])]
@@ -319,6 +322,7 @@ class PrepareWorkflow:
                 labeled.append(item)
                 continue
             best_speaker = ""
+            best_gender = ""
             best_overlap = 0.0
             for turn in speaker_turns:
                 try:
@@ -328,10 +332,21 @@ class PrepareWorkflow:
                 if overlap > best_overlap:
                     best_overlap = overlap
                     best_speaker = str(turn.get("speaker", "") or "").strip()
+                    raw_gender = str(turn.get("gender", "") or "").strip().lower()
+                    best_gender = raw_gender if raw_gender in ("male", "female") else ""
             if best_speaker:
                 item["speaker"] = best_speaker
+                if best_gender:
+                    item["speaker_gender"] = best_gender
+                else:
+                    item.pop("speaker_gender", None)
                 if isinstance(item.get("metadata"), dict):
-                    item["metadata"] = dict(item["metadata"], speaker=best_speaker)
+                    meta = dict(item["metadata"], speaker=best_speaker)
+                    if best_gender:
+                        meta["speaker_gender"] = best_gender
+                    else:
+                        meta.pop("speaker_gender", None)
+                    item["metadata"] = meta
             elif clear_unmatched:
                 _clear_speaker(item)
             labeled.append(item)

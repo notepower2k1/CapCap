@@ -32,6 +32,36 @@ MULTI_SPEAKER_MAX_WINDOW_SECONDS = 8.0
 MULTI_SPEAKER_CLUSTER_THRESHOLD = 0.50
 DIARIZATION_MODES = ("standard", "multi", "gender_2")
 GENDER_F0_THRESHOLD_HZ = 165.0
+GENDER_SOFT_MALE_MAX_HZ = 140.0
+GENDER_SOFT_FEMALE_MIN_HZ = 190.0
+
+
+def classify_soft_gender(median_f0: float | None) -> str:
+    """Return a conservative vocal-pitch gender hint, or 'unknown' in the overlap band."""
+    if median_f0 is None:
+        return "unknown"
+    try:
+        hz = float(median_f0)
+    except (TypeError, ValueError):
+        return "unknown"
+    if hz < GENDER_SOFT_MALE_MAX_HZ:
+        return "male"
+    if hz > GENDER_SOFT_FEMALE_MIN_HZ:
+        return "female"
+    return "unknown"
+
+
+def _weighted_median_hz(samples: list[tuple[float, float]]) -> float:
+    ordered = sorted(samples, key=lambda item: item[0])
+    total = sum(weight for _, weight in ordered)
+    if total <= 0:
+        return float(ordered[len(ordered) // 2][0])
+    cumulative = 0.0
+    for value, weight in ordered:
+        cumulative += weight
+        if cumulative >= total / 2.0:
+            return float(value)
+    return float(ordered[-1][0])
 
 
 class SpeakerDiarizationService:
@@ -127,9 +157,48 @@ class SpeakerDiarizationService:
         if progress_callback:
             progress_callback(0, 1)
         turns = self._run_nemotron(audio_path)
+        self._attach_soft_gender_hints(audio_path, turns)
         if progress_callback:
             progress_callback(1, 1)
         return turns
+
+    def _attach_soft_gender_hints(self, audio_path: str, turns: list[dict]) -> None:
+        """Populate conservative F0-based gender hints ('male'|'female'|'unknown') on turns."""
+        if not turns or not audio_path or not Path(audio_path).is_file():
+            return
+        try:
+            import numpy as np
+            import soundfile as sf
+
+            f0_by_speaker: dict[str, list[tuple[float, float]]] = defaultdict(list)
+            with sf.SoundFile(str(audio_path)) as source_audio:
+                sr = int(source_audio.samplerate)
+                for turn in turns:
+                    speaker = str(turn.get("speaker") or "").strip()
+                    if not speaker:
+                        continue
+                    start = float(turn.get("start", 0.0))
+                    end = float(turn.get("end", start))
+                    dur = end - start
+                    if dur < 0.5:
+                        continue
+                    source_audio.seek(min(len(source_audio), max(0, int(start * sr))))
+                    data = source_audio.read(max(0, int(dur * sr)), dtype="float32", always_2d=True)
+                    mono = np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
+                    if len(mono) < int(0.5 * sr):
+                        continue
+                    f0 = self._estimate_voiced_f0(mono, sr)
+                    if f0 is not None:
+                        f0_by_speaker[speaker].append((float(f0), dur))
+            speaker_gender = {
+                spk: classify_soft_gender(_weighted_median_hz(samples))
+                for spk, samples in f0_by_speaker.items()
+            }
+            for turn in turns:
+                speaker = str(turn.get("speaker") or "").strip()
+                turn["gender"] = speaker_gender.get(speaker, "unknown")
+        except Exception as exc:
+            print(f"[Diarization] Soft gender hint skipped: {exc}")
 
     def _run_nemotron(self, audio_path: str) -> list[dict]:
         cuda_directory = self._cuda_directory()
@@ -309,10 +378,9 @@ class SpeakerDiarizationService:
                         continue
                     if float(np.sqrt(np.mean(data * data))) < 0.003:
                         continue
-                    if group_by_gender:
-                        f0 = self._estimate_voiced_f0(data, samplerate)
-                        if f0 is not None:
-                            turn_f0s[index] = f0
+                    f0 = self._estimate_voiced_f0(data, samplerate)
+                    if f0 is not None:
+                        turn_f0s[index] = f0
                     turn_vectors = []
                     windows = np.array_split(
                         data,
@@ -339,7 +407,7 @@ class SpeakerDiarizationService:
             embedded_indices,
             vectors,
             group_by_gender=group_by_gender,
-            turn_f0s=turn_f0s if group_by_gender else None,
+            turn_f0s=turn_f0s,
         )
         if progress_callback:
             progress_callback(total_steps, total_steps)
@@ -530,11 +598,24 @@ class SpeakerDiarizationService:
             cluster: f"SPEAKER_{new_id:02d}"
             for new_id, cluster in enumerate(ordered_clusters)
         }
+        soft_gender_by_cluster: dict[int, str] = {}
+        if turn_f0s:
+            f0_by_cluster: dict[int, list[tuple[float, float]]] = defaultdict(list)
+            for index, cluster in turn_clusters.items():
+                f0 = turn_f0s.get(index)
+                if f0 is None:
+                    continue
+                turn = tagged_turns[index]
+                duration = max(0.0, float(turn["end"]) - float(turn["start"]))
+                f0_by_cluster[cluster].append((float(f0), duration))
+            for cluster, samples_f0 in f0_by_cluster.items():
+                soft_gender_by_cluster[cluster] = classify_soft_gender(_weighted_median_hz(samples_f0))
         return [
             {
                 "start": round(float(tagged_turns[index]["start"]), 4),
                 "end": round(float(tagged_turns[index]["end"]), 4),
                 "speaker": cluster_to_speaker[turn_clusters[index]],
+                **({"gender": soft_gender_by_cluster.get(turn_clusters[index], "unknown")} if turn_f0s else {}),
             }
             for index in ordered_indices
         ]

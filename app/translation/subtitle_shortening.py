@@ -14,7 +14,9 @@ combine cues, return timestamps, or change speaker labels.
 Fit each proposal to its duration and target_characters when possible without losing
 meaning. A target is a guideline: keep the original text if it cannot safely be shortened.
 Never make a cue longer than its original text. Return exactly one proposal per supplied ID.
-Return only a JSON object: {"rewrites":[{"id":"primary:0","text":"..."}]}.
+Output ONLY one valid JSON object (no prose, no explanations, no trailing commas).
+Use straight ASCII double quotes " for JSON syntax and escape any inner \\" inside string values:
+{"rewrites":[{"id":"primary:0","text":"..."}]}.
 """
 
 

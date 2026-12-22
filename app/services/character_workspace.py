@@ -111,20 +111,41 @@ def analyze_characters(cues, source_language, target_language, provider="", prog
             {"speaker": speaker_of(cue), "text": str(cue.get("original_text") or cue.get("text") or "")}
             for cue in sample
         ]
+        # Build conservative acoustic pitch hints per speaker (only clear male/female F0 bands).
+        gender_votes: dict[str, dict[str, int]] = {}
+        for cue in rows:
+            spk = speaker_of(cue)
+            raw_g = str(cue.get("speaker_gender") or (cue.get("metadata") or {}).get("speaker_gender") or "").strip().lower()
+            if spk and raw_g in ("male", "female"):
+                counts = gender_votes.setdefault(spk, {})
+                counts[raw_g] = counts.get(raw_g, 0) + 1
+        pitch_hints = {}
+        for spk, counts in gender_votes.items():
+            if counts.get("male", 0) > counts.get("female", 0):
+                pitch_hints[spk] = "low_pitch_hint_male"
+            elif counts.get("female", 0) > counts.get("male", 0):
+                pitch_hints[spk] = "high_pitch_hint_female"
+        user_payload = (
+            {"dialogue": transcript, "voice_pitch_hints": pitch_hints}
+            if pitch_hints else transcript
+        )
         progress("Analyzing characters and context", 0, 1)
         reply = generate_text(
             system_msg=(
                 f"Analyze this {source_language} dialogue for translation into {target_language}. "
-                "Return a JSON object with context (string) and profiles (object keyed by the provided speaker IDs). "
+                "Return ONLY one valid JSON object (no prose, no explanations, no trailing commas). "
+                "Use straight ASCII double quotes \" for JSON syntax and single quotes '...' inside string values. "
+                "The JSON object has context (string) and profiles (object keyed by the provided speaker IDs). "
                 "Each profile has name, gender, role, description (strings), and relations (object keyed by other speaker IDs). "
                 "Each relation has self (how the speaker refers to themself), address (how they call the other person), "
                 "and relationship (string). Write all values in the target language. "
-                "Speaker tags are fallible hints. Mark uncertain or merged identities in description. "
+                "Speaker tags and voice_pitch_hints (if provided) are fallible acoustic hints (pitch can mislead on children, "
+                "shouting, or music); always prioritize dialogue evidence over pitch hints. Mark uncertain or merged identities in description. "
                 "If no speaker IDs are provided, use SPEAKER_00, SPEAKER_01, etc. for distinct characters. "
                 "Do not invent identities, genders or relationships without dialogue evidence. Use empty strings when unknown. "
-                "Include both directions of each evidenced relationship. Return only JSON."
+                "Include both directions of each evidenced relationship."
             ),
-            user_msg=json.dumps(transcript, ensure_ascii=False),
+            user_msg=json.dumps(user_payload, ensure_ascii=False),
             max_tokens=5000, timeout=180,
         )
         data = _read_json_reply(reply, expected_key="profiles")
