@@ -969,6 +969,19 @@ class ExportWorkflow:
                 output_path = final_path
             if is_canceled and is_canceled():
                 raise InterruptedError("Export canceled")
+            if not preview_only:
+                from app.audio_output import normalize_target_lufs, normalize_video_audio_lufs
+                target_lufs = normalize_target_lufs(
+                    (getattr(state, "settings", {}) or {}).get("export_target_lufs")
+                    if state is not None else None
+                )
+                if target_lufs != "off":
+                    self._emit_progress(on_progress, 94, f"Normalizing output loudness ({target_lufs} LUFS)...")
+                    normalize_video_audio_lufs(
+                        output_path,
+                        target_lufs,
+                        audio_quality=audio_quality,
+                    )
             if preview_only:
                 self._emit_progress(on_progress, 100, "Preview ready.")
                 return output_path

@@ -708,6 +708,43 @@ def _voice_track_sample_rate(paths):
     return rate or 16000
 
 
+DEFAULT_TTS_TARGET_DBFS = -18.0
+
+
+def normalize_tts_clip_loudness(
+    clip_data: np.ndarray,
+    *,
+    target_dbfs: float = DEFAULT_TTS_TARGET_DBFS,
+    min_gain_db: float = -12.0,
+    max_gain_db: float = 10.0,
+    peak_limit: float = 0.95,
+    silence_threshold_dbfs: float = -40.0,
+) -> np.ndarray:
+    """Level a mono float32 TTS clip to ``target_dbfs`` using active-speech RMS.
+
+    Ignores quiet regions below ``silence_threshold_dbfs`` so trailing silence
+    never inflates background noise, clamps gain, and caps peak amplitude.
+    """
+    if clip_data is None or clip_data.size == 0:
+        return clip_data
+    data = np.asarray(clip_data, dtype=np.float32)
+    threshold = 10.0 ** (float(silence_threshold_dbfs) / 20.0)
+    active = data[np.abs(data) >= threshold]
+    if active.size < max(1, int(data.size * 0.01)):
+        return data
+    rms = float(np.sqrt(np.mean(np.square(active, dtype=np.float64))))
+    if rms <= 1e-6:
+        return data
+    current_dbfs = 20.0 * float(np.log10(rms))
+    gain_db = max(float(min_gain_db), min(float(max_gain_db), float(target_dbfs) - current_dbfs))
+    scaled = data * np.float32(10.0 ** (gain_db / 20.0))
+    peak = float(np.max(np.abs(scaled)))
+    limit = max(0.1, min(1.0, float(peak_limit)))
+    if peak > limit:
+        scaled = scaled * np.float32(limit / peak)
+    return scaled
+
+
 def build_voice_track_from_srt_segments(
     *,
     segments: list,
@@ -715,6 +752,7 @@ def build_voice_track_from_srt_segments(
     output_wav_path: str,
     total_duration_ms: int | None = None,
     gain_db: float = 0.0,
+    balance_loudness: bool = True,
 ) -> str:
     """
     Build a single voice track by placing each segment wav at its start time.
@@ -751,6 +789,9 @@ def build_voice_track_from_srt_segments(
         clip_data, _ = _read_audio_to_mono_float32(wav_path, target_sr=target_sr)
         if clip_data.size == 0:
             continue
+
+        if balance_loudness:
+            clip_data = normalize_tts_clip_loudness(clip_data)
 
         if linear_gain != 1.0:
             clip_data = clip_data * linear_gain
@@ -1263,6 +1304,7 @@ def patch_audio_segment_inplace(
     duration_seconds: float,
     new_segment_wav_path: str | None = None,
     target_sr: int | None = None,
+    balance_loudness: bool = True,
 ) -> bool:
     """Patch a segment in a 16-bit PCM mono WAV file in-place without rewriting the entire file.
 
@@ -1309,6 +1351,8 @@ def patch_audio_segment_inplace(
             if new_segment_wav_path and os.path.exists(new_segment_wav_path):
                 clip_data, _ = _read_audio_to_mono_float32(new_segment_wav_path, target_sr=target_sr)
                 if clip_data.size > 0:
+                    if balance_loudness:
+                        clip_data = normalize_tts_clip_loudness(clip_data)
                     pcm_int16 = np.clip(clip_data * 32767.0, -32768, 32767).astype(np.int16)
                     pcm_bytes = pcm_int16.tobytes()
                 else:

@@ -622,6 +622,21 @@ def build_start_group(gui, left_layout):
     # deliberately kept outside the per-speaker diarization controls below.
     voice_setup_layout.addWidget(gui.preview_voice_btn)
     voice_setup_layout.addWidget(gui.voice_preview_meta_label)
+    voice_setup_layout.addWidget(
+        gui.make_helper_label(
+            t("Above is the default voice. You can assign separate voices per character/speaker.")
+        )
+    )
+    gui.assign_speaker_voices_btn = QPushButton(t("Assign voices per speaker"))
+    gui.assign_speaker_voices_btn.setToolTip(
+        t("Open Characters & Context to assign a voice for each detected speaker.")
+    )
+    gui.assign_speaker_voices_btn.clicked.connect(
+        lambda _checked=False: gui.character_controller.open_editor()
+        if hasattr(gui, "character_controller") and hasattr(gui.character_controller, "open_editor")
+        else None
+    )
+    voice_setup_layout.addWidget(gui.assign_speaker_voices_btn)
     # These legacy tuning controls are retained for internal compatibility
     # after removing the Voice Tuning panel, but must never become orphaned
     # top-level widgets.
@@ -1090,6 +1105,15 @@ def build_start_group(gui, left_layout):
     duck_row.addWidget(gui.audio_ducking_db_label)
     audio_tracks_layout.addWidget(gui.audio_ducking_amount_row)
 
+    gui.tts_loudness_balance_cb = QCheckBox(t("Balance TTS clip loudness"))
+    gui.tts_loudness_balance_cb.setChecked(True)
+    gui.tts_loudness_balance_cb.setToolTip(
+        t("Level each dubbed TTS clip to a consistent loudness without boosting silence or clipping.")
+    )
+    if hasattr(gui, "save_tts_loudness_balance"):
+        gui.tts_loudness_balance_cb.toggled.connect(gui.save_tts_loudness_balance)
+    audio_tracks_layout.addWidget(gui.tts_loudness_balance_cb)
+
     audio_mix_layout.addWidget(audio_tracks_card)
     quality_label = QLabel("Export Audio Quality")
     quality_label.setObjectName("sectionTitle")
@@ -1103,6 +1127,21 @@ def build_start_group(gui, left_layout):
     audio_tracks_layout.addWidget(gui.export_audio_quality_combo)
     audio_tracks_layout.addWidget(gui.make_helper_label("Applies to Export and Fast Preview."))
     gui.export_audio_quality_combo.currentIndexChanged.connect(gui.save_export_audio_quality)
+
+    lufs_label = QLabel(t("Output Loudness (LUFS)"))
+    lufs_label.setObjectName("sectionTitle")
+    audio_tracks_layout.addWidget(lufs_label)
+    gui.export_lufs_combo = QComboBox()
+    gui.export_lufs_combo.addItem(t("Off"), "off")
+    gui.export_lufs_combo.addItem("-14 LUFS (YouTube)", "-14")
+    gui.export_lufs_combo.addItem("-16 LUFS (TikTok / Podcast)", "-16")
+    gui.export_lufs_combo.addItem("-18 LUFS (Gentle)", "-18")
+    gui.export_lufs_combo.setCurrentIndex(0)
+    lufs_label.setBuddy(gui.export_lufs_combo)
+    audio_tracks_layout.addWidget(gui.export_lufs_combo)
+    audio_tracks_layout.addWidget(gui.make_helper_label(t("Applies FFmpeg loudnorm to the exported MP4 audio track.")))
+    if hasattr(gui, "save_export_target_lufs"):
+        gui.export_lufs_combo.currentIndexChanged.connect(gui.save_export_target_lufs)
     from ui.utils.audio_mix_settings import restore_mix
     restore_mix(gui)
     from ui.controllers.subtitle_presentation_controller import SubtitlePresentationController
@@ -1158,6 +1197,58 @@ def build_start_group(gui, left_layout):
         gui.help_normalizer_dict_btn.clicked.connect(gui.open_normalizer_dict_dialog)
     dict_card_layout.addWidget(gui.help_normalizer_dict_btn)
     help_layout.addWidget(dict_card)
+
+    doctor_card = QFrame()
+    doctor_card.setObjectName("statusCard")
+    doctor_card_layout = QVBoxLayout(doctor_card)
+    doctor_card_layout.setContentsMargins(12, 12, 12, 12)
+    doctor_card_layout.setSpacing(8)
+    doctor_title = QLabel(t("System Doctor"))
+    doctor_title.setObjectName("sectionTitle")
+    doctor_card_layout.addWidget(doctor_title)
+    doctor_card_layout.addWidget(
+        gui.make_helper_label(
+            t("Check FFmpeg, libmpv, GPU/CUDA, OCR, browser extension, disk space, and folder permissions.")
+        )
+    )
+    gui.system_doctor_btn = QPushButton(t("Run System Doctor"))
+    try:
+        from ui.views.system_doctor_dialog import show_system_doctor_dialog
+    except ImportError:
+        from views.system_doctor_dialog import show_system_doctor_dialog
+    gui.system_doctor_btn.clicked.connect(
+        lambda _checked=False: show_system_doctor_dialog(getattr(gui, "workspace_root", "."), gui)
+    )
+    doctor_card_layout.addWidget(gui.system_doctor_btn)
+    help_layout.addWidget(doctor_card)
+
+    cache_card = QFrame()
+    cache_card.setObjectName("statusCard")
+    cache_card_layout = QVBoxLayout(cache_card)
+    cache_card_layout.setContentsMargins(12, 12, 12, 12)
+    cache_card_layout.setSpacing(8)
+    cache_title = QLabel(t("Cache Cleanup"))
+    cache_title.setObjectName("sectionTitle")
+    cache_card_layout.addWidget(cache_title)
+    cache_card_layout.addWidget(
+        gui.make_helper_label(
+            t("Clean expired or oversized temporary caches without touching the open project.")
+        )
+    )
+    gui.cache_cleanup_btn = QPushButton(t("Open Cache Cleanup"))
+    try:
+        from ui.views.cache_cleanup_dialog import show_cache_cleanup_dialog
+    except ImportError:
+        from views.cache_cleanup_dialog import show_cache_cleanup_dialog
+
+    def _open_cache_cleanup():
+        state = getattr(gui, "current_project_state", None)
+        active_id = str(getattr(state, "project_id", "") or "")
+        show_cache_cleanup_dialog(getattr(gui, "workspace_root", "."), active_project_id=active_id, parent=gui)
+
+    gui.cache_cleanup_btn.clicked.connect(lambda _checked=False: _open_cache_cleanup())
+    cache_card_layout.addWidget(gui.cache_cleanup_btn)
+    help_layout.addWidget(cache_card)
 
     for page in pages:
         if page is not summary_page:

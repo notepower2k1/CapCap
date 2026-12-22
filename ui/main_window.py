@@ -5529,6 +5529,17 @@ class VideoTranslatorGUI(QMainWindow):
             combo = self.export_audio_quality_combo
             with QSignalBlocker(combo):
                 combo.setCurrentIndex(combo.findData(normalize_audio_quality(state.settings.get("export_audio_quality"))))
+        if hasattr(self, "export_lufs_combo"):
+            from app.audio_output import normalize_target_lufs
+            lufs_combo = self.export_lufs_combo
+            with QSignalBlocker(lufs_combo):
+                idx = lufs_combo.findData(normalize_target_lufs(state.settings.get("export_target_lufs")))
+                lufs_combo.setCurrentIndex(max(0, idx))
+        if hasattr(self, "tts_loudness_balance_cb"):
+            with QSignalBlocker(self.tts_loudness_balance_cb):
+                self.tts_loudness_balance_cb.setChecked(
+                    bool(state.settings.get("tts_loudness_balance", True))
+                )
         if audio_handling_mode and hasattr(self, "audio_handling_combo"):
             combo_index = self.audio_handling_combo.findData(audio_handling_mode)
             if combo_index >= 0:
@@ -6631,6 +6642,27 @@ class VideoTranslatorGUI(QMainWindow):
         state = getattr(self, "current_project_state", None)
         if state is not None:
             state.set_setting("export_audio_quality", self.get_export_audio_quality())
+            self.project_service.save_project(state)
+
+    def get_export_target_lufs(self) -> str:
+        from app.audio_output import normalize_target_lufs
+        combo = getattr(self, "export_lufs_combo", None)
+        return normalize_target_lufs(combo.currentData() if combo is not None else "off")
+
+    def save_export_target_lufs(self, _index=None):
+        state = getattr(self, "current_project_state", None)
+        if state is not None:
+            state.set_setting("export_target_lufs", self.get_export_target_lufs())
+            self.project_service.save_project(state)
+
+    def _tts_loudness_balance_enabled(self) -> bool:
+        cb = getattr(self, "tts_loudness_balance_cb", None)
+        return True if cb is None else bool(cb.isChecked())
+
+    def save_tts_loudness_balance(self, _checked=None):
+        state = getattr(self, "current_project_state", None)
+        if state is not None:
+            state.set_setting("tts_loudness_balance", self._tts_loudness_balance_enabled())
             self.project_service.save_project(state)
 
     def get_audio_handling_mode(self):
@@ -15178,12 +15210,14 @@ class VideoTranslatorGUI(QMainWindow):
                 pass
 
         from app.audio_mixer import build_voice_track_from_srt_segments
+        balance_tts = self._tts_loudness_balance_enabled()
         try:
             build_voice_track_from_srt_segments(
                 segments=track_segments,
                 tts_wav_paths=tts_wav_paths,
                 output_wav_path=voice_track,
                 gain_db=0.0,
+                balance_loudness=balance_tts,
             )
         except PermissionError:
             import time
@@ -15193,6 +15227,7 @@ class VideoTranslatorGUI(QMainWindow):
                 tts_wav_paths=tts_wav_paths,
                 output_wav_path=alt_voice_track,
                 gain_db=0.0,
+                balance_loudness=balance_tts,
             )
             voice_track = alt_voice_track
 
@@ -17280,7 +17315,13 @@ class VideoTranslatorGUI(QMainWindow):
 
         if getattr(self, "last_voice_vi_path", "") and os.path.exists(self.last_voice_vi_path):
             from app.audio_mixer import patch_audio_segment_inplace
-            patch_audio_segment_inplace(self.last_voice_vi_path, start_s, dur_s, new_segment_wav_path=audio_path)
+            patch_audio_segment_inplace(
+                self.last_voice_vi_path,
+                start_s,
+                dur_s,
+                new_segment_wav_path=audio_path,
+                balance_loudness=self._tts_loudness_balance_enabled(),
+            )
             if seg:
                 seg["_wav_path"] = audio_path
                 seg["_tts_dirty"] = False

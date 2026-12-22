@@ -50,9 +50,9 @@ Kế hoạch phát triển tính năng cho CapCap. Danh sách tính năng và m�
 
 ## Giai đoạn 3 — Nâng cao chất lượng đầu ra (6)
 
-- [ ] **Cân bằng âm lượng TTS** — Các đoạn TTS trong dự án có âm lượng đồng đều, không lệch giọng/câu; kiểm tra bằng cách phát hoặc đo mức âm lượng các đoạn TTS và xác nhận chênh lệch trong ngưỡng chấp nhận.
-- [ ] **Chuẩn hóa LUFS đầu ra** — File xuất ra đạt mức âm lượng chuẩn (LUFS) đã định sẵn; kiểm tra bằng công cụ đo LUFS trên file xuất và xác nhận trong khoảng mục tiêu.
-- [ ] **Audio Ducking** — Nhạc nền tự hạ xuống khi có lời thoại và trở lại bình thường khi hết thoại; kiểm tra bằng ca có nhạc nền + thoại và nghe/đo sự thay đổi mức âm đúng thời điểm.
+- [x] **Cân bằng âm lượng TTS** — Các đoạn TTS trong dự án có âm lượng đồng đều, không lệch giọng/câu; kiểm tra bằng cách phát hoặc đo mức âm lượng các đoạn TTS và xác nhận chênh lệch trong ngưỡng chấp nhận.
+- [x] **Chuẩn hóa LUFS đầu ra** — File xuất ra đạt mức âm lượng chuẩn (LUFS) đã định sẵn; kiểm tra bằng công cụ đo LUFS trên file xuất và xác nhận trong khoảng mục tiêu.
+- [x] **Audio Ducking** — Nhạc nền tự hạ xuống khi có lời thoại và trở lại bình thường khi hết thoại; kiểm tra bằng ca có nhạc nền + thoại và nghe/đo sự thay đổi mức âm đúng thời điểm.
 - [ ] **Auto-Split Export tránh cắt lời và tăng Part** — Xuất tự động chia đoạn (Part) không cắt giữa lời thoại và có cơ chế tăng Part khi cần; kiểm tra bằng cách xuất dự án dài và rà soát ranh giới các Part không làm mất chữ/ngắt giữa từ.
 - [ ] **Quét từ nhạy cảm** — Tự động phát hiện và đánh dấu từ ngữ nhạy cảm trong phụ đề/kịch bản; kiểm tra bằng bộ từ mẫu và xác nhận các từ đó được liệt kê/đánh dấu đầy đủ.
 - [ ] **Smart Subtitle Layout** — Vị trí phụ đề tự tránh che mặt/điểm quan trọng của hình; kiểm tra bằng vài đoạn video có nhân vật di chuyển và xác nhận phụ đề luôn đọc rõ, không che vùng cần thấy.
@@ -61,14 +61,16 @@ Kế hoạch phát triển tính năng cho CapCap. Danh sách tính năng và m�
 
 | Ngày | Mục | Kết quả kiểm thử | Còn thiếu / giới hạn |
 |------|-----|------------------|----------------------|
-|      |     |                  |                      |
+| 2026-12-22 | Cân bằng âm lượng TTS | Pass `test_pre_95_features.py`: `normalize_tts_clip_loudness()` đo RMS vùng có tiếng, giới hạn gain `-12/+10 dB`, peak limiter `0.95`, bỏ qua khoảng lặng; đồng bộ cho `build_voice_track_from_srt_segments()` và `patch_audio_segment_inplace()` kèm checkbox `tts_loudness_balance_cb`. | Chưa nghe thực tế dự án nhiều nhân vật trên desktop. |
+| 2026-12-22 | Chuẩn hóa LUFS đầu ra | Pass `test_pre_95_features.py`: `normalize_target_lufs()`, `loudnorm_filter()`, và chạy FFmpeg `loudnorm` thật (`-c:v copy`) trên MP4 mẫu; gắn `export_lufs_combo` (Tắt / `-14` / `-16` / `-18`) vào `export_workflow.py`. | Chưa đo LUFS bằng công cụ ngoài trên video xuất dài thực tế. |
+| 2026-12-22 | Audio Ducking | Pass `test_audio_ducking.py` và `test_subtitle_merge_and_ducking_ui.py` (tính năng đã có từ commit `938447c`). | Chưa nghe thực tế trên bản xuất mới của đợt này. |
 
 ---
 
 ## Giai đoạn 4 — Quản lý và mở rộng (6)
 
-- [ ] **System Doctor** — Kiểm tra và báo trạng thái môi trường (debug, plugin, môi trường chạy) và gợi ý khắc phục sự cố; kiểm tra bằng cách chạy kiểm tra trên môi trường có vấn đề giả lập và xác nhận chẩn đoán đúng + hướng dẫn xử lý.
-- [ ] **Dọn cache theo dung lượng** — Dọn cache dựa trên dung lượng/thời gian khi vượt ngưỡng, giữ cache đang dùng; kiểm tra bằng cách tạo cache vượt ngưỡng và xác nhận dung lượng giảm, file đang dùng không bị xóa.
+- [x] **System Doctor** — Kiểm tra và báo trạng thái môi trường (debug, plugin, môi trường chạy) và gợi ý khắc phục sự cố; kiểm tra bằng cách chạy kiểm tra trên môi trường có vấn đề giả lập và xác nhận chẩn đoán đúng + hướng dẫn xử lý.
+- [x] **Dọn cache theo dung lượng** — Dọn cache dựa trên dung lượng/thời gian khi vượt ngưỡng, giữ cache đang dùng; kiểm tra bằng cách tạo cache vượt ngưỡng và xác nhận dung lượng giảm, file đang dùng không bị xóa.
 - [ ] **Project Snapshot** — Lưu trạng thái dự án (timeline, cấu hình, tài sản) để quay lại khi cần; kiểm tra bằng cách tạo snapshot, thay đổi dự án rồi khôi phục và xác nhận trạng thái khớp thời điểm lưu.
 - [ ] **Audio-only** — Làm việc với nguồn chỉ có âm thanh (không cần video) cho toàn bộ quy trình; kiểm tra bằng cách nạp file âm thanh và chạy nhập, STT và xuất kết quả đầy đủ.
 - [ ] **Một nguồn nhiều ngôn ngữ tái dùng kết quả nguồn** — Từ một nguồn đã xử lý, tạo nhiều ngôn ngữ tái dùng kết quả nguồn (timeline, TTS…) không xử lý lại; kiểm tra bằng cách tạo hai ngôn ngữ từ cùng nguồn và xác nhận kết quả chung dùng chung, chỉ phần ngôn ngữ khác biệt được tạo mới.
@@ -78,7 +80,8 @@ Kế hoạch phát triển tính năng cho CapCap. Danh sách tính năng và m�
 
 | Ngày | Mục | Kết quả kiểm thử | Còn thiếu / giới hạn |
 |------|-----|------------------|----------------------|
-|      |     |                  |                      |
+| 2026-12-22 | System Doctor | Pass `test_pre_95_features.py`: kiểm tra FFmpeg, FFprobe, libmpv, GPU/CUDA, RapidOCR, browser extension, dung lượng đĩa (giả lập `< 1 GB` → ERROR), quyền ghi `projects/` & `temp/`; xuất báo cáo text và hiển thị dialog từ tab **Trợ giúp**. | Chưa kiểm tra trực quan giao diện bảng trên desktop thật. |
+| 2026-12-22 | Dọn cache theo dung lượng | Pass `test_pre_95_features.py`: dry-run + xóa thật theo hạn ngày và ngưỡng MB, bảo vệ tuyệt đối `proj_active`, file `.log` và voice cache ElevenLabs; dialog cập nhật dung lượng live từ tab **Trợ giúp**. | Chưa bấm thử nút dọn cache trên thư mục dự án thực lớn. |
 
 ---
 
