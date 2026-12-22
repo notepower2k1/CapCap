@@ -624,6 +624,49 @@ class LogoMotionExportAndUiTests(unittest.TestCase):
         for key in motion_keys:
             self.assertEqual(keys.count(key), 1, msg=f"Duplicate/missing key: {key}")
 
+    def test_logo_overlay_clips_instead_of_squashing_at_frame_edge(self):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor, QImage, QPixmap
+        from ui.widgets.mpv_video_view import _LogoRegionOverlayWindow
+
+        app = QApplication.instance() or QApplication([])
+        _ = app
+        # Left half red, right half blue. When half past the right edge
+        # (x=0.9, w=0.2), only the red left half must remain visible (no blue).
+        src = QImage(40, 20, QImage.Format_ARGB32)
+        src.fill(QColor(255, 0, 0, 255))
+        for px in range(20, 40):
+            for py in range(20):
+                src.setPixelColor(px, py, QColor(0, 0, 255, 255))
+
+        class _FakeView:
+            def get_preview_canvas_rect(self):
+                return QRectF(0.0, 0.0, 100.0, 50.0)
+
+        overlay = _LogoRegionOverlayWindow()
+        self.addCleanup(overlay.deleteLater)
+        overlay._target_view = _FakeView()
+        overlay.resize(100, 50)
+        overlay._source_display_rect = lambda: QRectF(0.0, 0.0, 100.0, 50.0)
+        overlay._visible_canvas_rect = lambda: QRectF(0.0, 0.0, 100.0, 50.0)
+        overlay._regions = [QRectF(0.9, 0.2, 0.2, 0.4)]
+        overlay._logo_items = [{"pixmap": QPixmap.fromImage(src), "opacity": 1.0, "rotation": 0.0}]
+        overlay._editable = False
+        overlay.show()
+
+        rendered = overlay.grab().toImage()
+        sample = rendered.pixelColor(95, 25)
+        self.assertGreater(sample.red(), 200)
+        self.assertLess(sample.blue(), 50)
+
+        # Same check crossing the left edge (x=-0.1, w=0.2): only blue remains.
+        overlay._regions = [QRectF(-0.1, 0.2, 0.2, 0.4)]
+        overlay.update()
+        rendered_left = overlay.grab().toImage()
+        sample_left = rendered_left.pixelColor(5, 25)
+        self.assertGreater(sample_left.blue(), 200)
+        self.assertLess(sample_left.red(), 50)
+
 
 if __name__ == "__main__":
     unittest.main()

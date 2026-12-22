@@ -1806,8 +1806,10 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
         if self._target_view is not None:
             painter.setClipRect(self._target_view.get_preview_canvas_rect())
         for index, _region in enumerate(self._regions):
-            rect = self.region_rect(index)
-            if rect.width() <= 0 or rect.height() <= 0:
+            # Use the unclipped rect so moving/rotated logos keep their true
+            # aspect ratio while painter.setClipRect() cleanly crops overflow.
+            draw_rect = self.region_rect(index, clip=False)
+            if draw_rect.width() <= 0 or draw_rect.height() <= 0:
                 continue
             # Apply opacity and rotation around the center of the logo.
             painter.save()
@@ -1816,20 +1818,21 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
             rotation = float(item.get("rotation", self._rotation))
             pixmap = item.get("pixmap", self._pixmap)
             painter.setOpacity(opacity)
-            cx = rect.center().x()
-            cy = rect.center().y()
+            cx = draw_rect.center().x()
+            cy = draw_rect.center().y()
             painter.translate(cx, cy)
             painter.rotate(rotation)
             painter.translate(-cx, -cy)
             if pixmap is not None and not pixmap.isNull():
                 painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-                painter.drawPixmap(rect, pixmap, pixmap.rect())
+                painter.drawPixmap(draw_rect, pixmap, pixmap.rect())
             # Reset transform/opacity before drawing chrome (handles and
             # border) so they remain axis-aligned and
             # fully opaque even when the logo is rotated or faded.
             painter.restore()
             is_active = bool(self._editable and index == self._active_index)
             if is_active:
+                rect = self.region_rect(index)
                 pen = QPen(QColor(110, 231, 214), 2, Qt.DashLine)
                 painter.setPen(pen)
                 painter.setBrush(Qt.NoBrush)
