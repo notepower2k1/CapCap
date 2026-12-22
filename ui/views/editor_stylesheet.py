@@ -45,6 +45,11 @@ EDITOR_STYLESHEET = """
                 border: 1px solid #293d56;
                 border-radius: 10px;
             }
+            QFrame#workflowStageBox {
+                background-color: #192438;
+                border: 1px solid #314866;
+                border-radius: 10px;
+            }
             QLabel#audioSourceTitle {
                 color: #edf7ff;
                 font-weight: 700;
@@ -260,9 +265,9 @@ EDITOR_STYLESHEET = """
                 margin: 6px 8px;
             }
             QPushButton#workflowTabBtn {
-                background-color: #141e2e;
-                color: #9fb3ca;
-                border: 1px solid #233248;
+                background-color: #192436;
+                color: #b4c6dc;
+                border: 1px solid #2d405a;
                 border-radius: 9px;
                 padding: 5px 8px;
                 font-size: 10px;

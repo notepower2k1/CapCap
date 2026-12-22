@@ -111,7 +111,7 @@ from views.model_settings_dialog import (
     show_model_settings_dialog,
     update_elevenlabs_workers_combo_state,
 )
-from widgets.progress_dialog import BackgroundableProgressDialog
+from widgets.progress_dialog import BackgroundableProgressDialog, ExportProgressDialog
 from widgets.spin_boxes import ReliableDoubleSpinBox
 from widgets.subtitle_editor_dialog import SubtitleEditorDialog
 try:
@@ -8572,6 +8572,7 @@ class VideoTranslatorGUI(QMainWindow):
             "blur_opacity": float(getattr(layer, "blur_opacity", 1.0)),
             "pixelate": bool(getattr(layer, "pixelate", False)),
             "pixelate_size": int(getattr(layer, "pixelate_size", 12)),
+            "delogo": bool(getattr(layer, "delogo", False)),
         }
 
     def _update_animated_logo_preview(self, time_seconds=None) -> None:
@@ -9754,13 +9755,15 @@ class VideoTranslatorGUI(QMainWindow):
                 opacity = 1.0
             opacity = max(0.0, min(1.0, opacity))
             pixelate = bool(getattr(layer, "pixelate", False))
+            delogo = bool(getattr(layer, "delogo", False))
             try:
                 pixel_size = int(getattr(layer, "pixelate_size", 12))
             except (TypeError, ValueError):
                 pixel_size = 12
             pixel_size = max(2, min(60, pixel_size))
         else:
-            strength, opacity, pixelate, pixel_size = 20, 1.0, False, 12
+            strength, opacity, pixelate, delogo, pixel_size = 20, 1.0, False, False, 12
+        blur_mode = "delogo" if delogo else ("pixelate" if pixelate else "blur")
 
         if hasattr(self, "blur_inspector_radius_slider"):
             self.blur_inspector_radius_slider.blockSignals(True)
@@ -9776,6 +9779,18 @@ class VideoTranslatorGUI(QMainWindow):
             self.blur_inspector_opacity_value_label.setText(
                 f"{int(round(opacity * 100))}%"
             )
+        if hasattr(self, "blur_inspector_mode_combo"):
+            self.blur_inspector_mode_combo.blockSignals(True)
+            idx = self.blur_inspector_mode_combo.findData(blur_mode)
+            if idx >= 0:
+                self.blur_inspector_mode_combo.setCurrentIndex(idx)
+            self.blur_inspector_mode_combo.blockSignals(False)
+        if hasattr(self, "blur_inspector_radius_slider"):
+            self.blur_inspector_radius_slider.setEnabled(blur_mode == "blur")
+        if hasattr(self, "blur_inspector_opacity_slider"):
+            self.blur_inspector_opacity_slider.setEnabled(blur_mode != "delogo")
+        if hasattr(self, "blur_inspector_pixel_size_slider"):
+            self.blur_inspector_pixel_size_slider.setEnabled(blur_mode == "pixelate")
         if hasattr(self, "blur_inspector_pixelate_cb"):
             self.blur_inspector_pixelate_cb.blockSignals(True)
             self.blur_inspector_pixelate_cb.setChecked(pixelate)
@@ -9843,8 +9858,30 @@ class VideoTranslatorGUI(QMainWindow):
                 return
             try:
                 layer.pixelate = bool(checked)
+                if checked:
+                    layer.delogo = False
             except Exception:
                 return
+            self._sync_blur_layer_to_preview(layer)
+
+        def _on_mode_changed(_index):
+            layer, _ = _selected_blur_layer()
+            combo = getattr(self, "blur_inspector_mode_combo", None)
+            if layer is None or combo is None:
+                return
+            mode = str(combo.currentData() or "blur")
+            layer.pixelate = (mode == "pixelate")
+            layer.delogo = (mode == "delogo")
+            if hasattr(self, "blur_inspector_pixelate_cb"):
+                self.blur_inspector_pixelate_cb.blockSignals(True)
+                self.blur_inspector_pixelate_cb.setChecked(layer.pixelate)
+                self.blur_inspector_pixelate_cb.blockSignals(False)
+            if hasattr(self, "blur_inspector_radius_slider"):
+                self.blur_inspector_radius_slider.setEnabled(mode == "blur")
+            if hasattr(self, "blur_inspector_opacity_slider"):
+                self.blur_inspector_opacity_slider.setEnabled(mode != "delogo")
+            if hasattr(self, "blur_inspector_pixel_size_slider"):
+                self.blur_inspector_pixel_size_slider.setEnabled(mode == "pixelate")
             self._sync_blur_layer_to_preview(layer)
 
         def _on_pixel_size_changed(value):
@@ -9862,6 +9899,7 @@ class VideoTranslatorGUI(QMainWindow):
         self._blur_radius_handler = _on_radius_changed
         self._blur_opacity_handler = _on_opacity_changed
         self._blur_pixelate_handler = _on_pixelate_toggled
+        self._blur_mode_handler = _on_mode_changed
         self._blur_pixel_size_handler = _on_pixel_size_changed
 
         if hasattr(self, "blur_inspector_radius_slider"):
@@ -9870,6 +9908,8 @@ class VideoTranslatorGUI(QMainWindow):
             self.blur_inspector_opacity_slider.valueChanged.connect(_on_opacity_changed)
         if hasattr(self, "blur_inspector_pixelate_cb"):
             self.blur_inspector_pixelate_cb.toggled.connect(_on_pixelate_toggled)
+        if hasattr(self, "blur_inspector_mode_combo"):
+            self.blur_inspector_mode_combo.currentIndexChanged.connect(_on_mode_changed)
         if hasattr(self, "blur_inspector_pixel_size_slider"):
             self.blur_inspector_pixel_size_slider.valueChanged.connect(_on_pixel_size_changed)
 
@@ -9919,10 +9959,13 @@ class VideoTranslatorGUI(QMainWindow):
         # write it through the normal persist + preview path.
         payload = [{
             "x": x, "y": y, "width": w, "height": h,
+            "start": float(getattr(layer, "start", 0.0) or 0.0),
+            "end": float(getattr(layer, "end", 0.0) or 0.0),
             "blur_strength": int(getattr(layer, "blur_strength", 20)),
             "blur_opacity": float(getattr(layer, "blur_opacity", 1.0)),
             "pixelate": bool(getattr(layer, "pixelate", False)),
             "pixelate_size": int(getattr(layer, "pixelate_size", 12)),
+            "delogo": bool(getattr(layer, "delogo", False)),
         }]
         try:
             if hasattr(self.video_view, "set_blur_regions_normalized"):
@@ -9952,6 +9995,12 @@ class VideoTranslatorGUI(QMainWindow):
                             l.blur_opacity = float(payload[i].get("blur_opacity", 1.0))
                             l.pixelate = bool(payload[i].get("pixelate", False))
                             l.pixelate_size = int(payload[i].get("pixelate_size", 12))
+                            l.delogo = bool(payload[i].get("delogo", False))
+        if hasattr(self, "schedule_timeline_project_persist"):
+            try:
+                self.schedule_timeline_project_persist(blur_state=True)
+            except Exception:
+                pass
 
     def _show_default_inspector(self):
         self._switch_inspector("default")
@@ -16302,6 +16351,8 @@ class VideoTranslatorGUI(QMainWindow):
                     entry["pixelate_size"] = int(region.get("pixelate_size", 12))
                 except (TypeError, ValueError):
                     entry["pixelate_size"] = 12
+            if bool(region.get("delogo", False)):
+                entry["delogo"] = True
             regions.append(entry)
         # Preview rectangles store geometry only. Preserve timing and per-layer
         # style from B1 whenever its layers correspond one-to-one with those
@@ -16333,6 +16384,7 @@ class VideoTranslatorGUI(QMainWindow):
                         "blur_opacity": float(getattr(layer, "blur_opacity", 1.0) or 1.0),
                         "pixelate": bool(getattr(layer, "pixelate", False)),
                         "pixelate_size": int(getattr(layer, "pixelate_size", 12) or 12),
+                        "delogo": bool(getattr(layer, "delogo", False)),
                         **follow_payload(layer),
                     })
                 except (TypeError, ValueError):
@@ -16346,6 +16398,7 @@ class VideoTranslatorGUI(QMainWindow):
                     entry["blur_opacity"] = float(getattr(layer, "blur_opacity", entry.get("blur_opacity", 1.0)) or 1.0)
                     entry["pixelate"] = bool(getattr(layer, "pixelate", entry.get("pixelate", False)))
                     entry["pixelate_size"] = int(getattr(layer, "pixelate_size", entry.get("pixelate_size", 12)) or 12)
+                    entry["delogo"] = bool(getattr(layer, "delogo", entry.get("delogo", False)))
                     entry.update(follow_payload(layer))
                 except (TypeError, ValueError):
                     continue
@@ -16429,6 +16482,7 @@ class VideoTranslatorGUI(QMainWindow):
                         "blur_opacity": float(getattr(layer, "blur_opacity", 1.0) or 1.0),
                         "pixelate": bool(getattr(layer, "pixelate", False)),
                         "pixelate_size": int(getattr(layer, "pixelate_size", 12) or 12),
+                        "delogo": bool(getattr(layer, "delogo", False)),
                         **follow_payload(layer),
                     })
                 except (TypeError, ValueError):
@@ -19110,7 +19164,7 @@ class VideoTranslatorGUI(QMainWindow):
         dlg = getattr(self, "export_progress_dialog", None)
         if dlg is not None:
             return dlg
-        dlg = BackgroundableProgressDialog(t("Preparing final export..."), t("Hide"), 0, 100, self)
+        dlg = ExportProgressDialog(t("Preparing final export..."), t("Hide"), 0, 100, self)
         if hasattr(self, "light_window_icon") and self.light_window_icon and not self.light_window_icon.isNull():
             dlg.setWindowIcon(self.light_window_icon)
         dlg.setWindowTitle(t("Exporting Video"))
@@ -19122,10 +19176,12 @@ class VideoTranslatorGUI(QMainWindow):
         dlg.setValue(0)
         dlg.setLabelText(t("Exporting final video...\n\nWaiting to start..."))
         dlg.setStyleSheet(
-            "QProgressDialog { background-color: #101826; color: #e6eef9; }"
+            "QDialog { background-color: #101826; color: #e6eef9; }"
             "QLabel { color: #e6eef9; background: transparent; }"
             "QPushButton { background-color: #24364f; color: #ffffff; border: 1px solid #335171; border-radius: 10px; padding: 8px 14px; font-weight: 700; }"
             "QPushButton:hover { background-color: #2d4665; border-color: #4575a8; }"
+            "QPushButton#exportCancelBtn { background-color: #3a2229; border-color: #6e3947; color: #ffcad4; }"
+            "QPushButton#exportCancelBtn:hover { background-color: #4e2a35; border-color: #9e4e63; color: #ffffff; }"
             "QProgressBar { border: 1px solid #2a3a50; border-radius: 10px; text-align: center; background-color: #111927; color: white; min-height: 16px; }"
             "QProgressBar::chunk { background-color: #4ed0b3; border-radius: 10px; }"
         )
@@ -19134,11 +19190,8 @@ class VideoTranslatorGUI(QMainWindow):
             dlg.canceled.connect(dlg.hide)
         except Exception:
             pass
-        self._export_cancel_button = QPushButton(t("Cancel export"), dlg)
+        self._export_cancel_button = dlg.cancel_button
         self._export_cancel_button.clicked.connect(self.cancel_final_export)
-        layout = dlg.layout()
-        if layout is not None:
-            layout.addWidget(self._export_cancel_button)
         self.export_progress_dialog = dlg
         self._register_progress_dialog(dlg)
         dlg.show()

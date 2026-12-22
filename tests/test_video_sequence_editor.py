@@ -318,6 +318,11 @@ class SequenceEditorTests(unittest.TestCase):
         buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
         self.assertIn(t("Run in background"), buttons)
         self.assertIn(t("Cancel export"), buttons)
+        cancel_btn = buttons[t("Cancel export")]
+        bg_btn = buttons[t("Run in background")]
+        # Both buttons must share the bottom action row side-by-side without overlapping.
+        self.assertEqual(cancel_btn.geometry().y(), bg_btn.geometry().y())
+        self.assertLess(cancel_btn.geometry().right(), bg_btn.geometry().left())
 
         class Worker:
             interrupted = False

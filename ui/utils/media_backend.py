@@ -1442,19 +1442,37 @@ class MpvMediaPlayerBackend(QObject):
                 opacity = 1.0
             opacity = max(0.0, min(1.0, opacity))
             pixelate = bool(blur.get("pixelate", False))
+            delogo = bool(blur.get("delogo", False))
             try:
                 pixel_size = int(blur.get("pixelate_size", 12))
             except (TypeError, ValueError):
                 pixel_size = 12
             pixel_size = max(2, min(60, pixel_size))
-            regions.append((x, y, w, h, luma_radius, chroma_radius, opacity, pixelate, pixel_size))
+            regions.append((x, y, w, h, luma_radius, chroma_radius, opacity, pixelate, pixel_size, delogo))
         if not regions:
             return ""
 
+        delogo_parts = []
+        normal_regions = []
+        for region in regions:
+            x, y, w, h, luma_radius, chroma_radius, opacity, pixelate, pixel_size, delogo = region
+            if delogo:
+                dx = max(1, min(video_width - 3, x))
+                dy = max(1, min(video_height - 3, y))
+                dw = max(2, min(video_width - 1 - dx, w))
+                dh = max(2, min(video_height - 1 - dy, h))
+                delogo_parts.append(f"delogo=x={dx}:y={dy}:w={dw}:h={dh}")
+            else:
+                normal_regions.append(region)
+
+        split_inputs = f"[{source_label}]" if source_label else ""
+        if not normal_regions:
+            return f"{split_inputs}{','.join(delogo_parts)}[b_last]"
+
         crop_parts = []
         overlay_parts = []
-        for index, region in enumerate(regions):
-            x, y, w, h, luma_radius, chroma_radius, opacity, pixelate, pixel_size = region
+        for index, region in enumerate(normal_regions):
+            x, y, w, h, luma_radius, chroma_radius, opacity, pixelate, pixel_size, _delogo = region
             if pixelate:
                 cell_w = max(1, w // pixel_size)
                 cell_h = max(1, h // pixel_size)
@@ -1463,7 +1481,8 @@ class MpvMediaPlayerBackend(QObject):
                     f"scale={w}:{h}:flags=neighbor"
                 )
             else:
-                effect = f"boxblur={luma_radius}:3:{chroma_radius}:3"
+                sigma = max(1.0, round(luma_radius * 0.9, 1))
+                effect = f"gblur=sigma={sigma}"
             if opacity < 0.999:
                 effect = (
                     f"format=yuva420p,{effect},"
@@ -1478,12 +1497,12 @@ class MpvMediaPlayerBackend(QObject):
             # intermediate regions output to `[b{index}]` so the
             # next region's `[base_label]` (= `b{index-1}`) finds
             # its input.
-            output_label = "[b_last]" if index == len(regions) - 1 else f"[b{index}]"
+            output_label = "[b_last]" if index == len(normal_regions) - 1 else f"[b{index}]"
             overlay_parts.append(f"[{base_label}][blur{index}]overlay={x}:{y}{output_label}")
-        split_inputs = f"[{source_label}]" if source_label else ""
-        split_outputs = "[main]" + "".join(f"[tmp{i}]" for i in range(len(regions)))
+        prefix = f"{split_inputs}{','.join(delogo_parts)}," if delogo_parts else split_inputs
+        split_outputs = "[main]" + "".join(f"[tmp{i}]" for i in range(len(normal_regions)))
         return (
-            f"{split_inputs}split={len(regions) + 1}{split_outputs};"
+            f"{prefix}split={len(normal_regions) + 1}{split_outputs};"
             + ";".join(crop_parts + overlay_parts)
         )
 

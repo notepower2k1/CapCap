@@ -244,10 +244,10 @@ def build_start_group(gui, left_layout):
     # provider that actually completed the most recent translation.
     gui.workflow_stage_labels = {}
     stage_box = QFrame()
-    stage_box.setObjectName("statusCard")
+    stage_box.setObjectName("workflowStageBox")
     stage_layout = QVBoxLayout(stage_box)
-    stage_layout.setContentsMargins(10, 8, 10, 8)
-    stage_layout.setSpacing(4)
+    stage_layout.setContentsMargins(12, 10, 12, 10)
+    stage_layout.setSpacing(6)
     for key, title in (("prepare", "Prepare"), ("transcript", "Transcript"),
                        ("translate", "Translate"), ("tts", "Generate Voice"),
                        ("export", "Export")):

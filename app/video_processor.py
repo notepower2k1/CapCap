@@ -583,6 +583,9 @@ def _build_blur_filter_chain(blur_region, video_width, video_height):
         y = max(0, min(video_height - 2, int(round(y_norm * video_height))))
         w = max(2, min(video_width - x, int(round(w_norm * video_width))))
         h = max(2, min(video_height - y, int(round(h_norm * video_height))))
+        # Keep crop/mask dimensions even so yuv420p crop matches gray pad in alphamerge.
+        w = max(2, (w // 2) * 2)
+        h = max(2, (h // 2) * 2)
         min_dimension = min(w, h)
         luma_radius = max(1, min(20, int(min_dimension // 2)))
         chroma_radius = max(0, min(20, int(min_dimension // 4)))
@@ -591,40 +594,77 @@ def _build_blur_filter_chain(blur_region, video_width, video_height):
             end = float(region.get("end", 0.0) or 0.0)
         except (TypeError, ValueError):
             start, end = 0.0, 0.0
-        regions.append((x, y, w, h, luma_radius, chroma_radius, start, end))
+        regions.append((x, y, w, h, luma_radius, chroma_radius, start, end, bool(region.get("delogo", False))))
     if not regions:
         return ""
 
+    delogo_groups = {}
     groups = {}
-    for x, y, w, h, luma_radius, chroma_radius, start, end in regions:
-        key = (x, y, w, h, luma_radius, chroma_radius)
-        groups.setdefault(key, []).append((start, end))
+    for x, y, w, h, luma_radius, chroma_radius, start, end, is_delogo in regions:
+        if is_delogo:
+            # FFmpeg delogo requires at least a 1px border inside the frame.
+            dx = max(1, min(video_width - 3, x))
+            dy = max(1, min(video_height - 3, y))
+            dw = max(2, min(video_width - 1 - dx, w))
+            dh = max(2, min(video_height - 1 - dy, h))
+            delogo_groups.setdefault((dx, dy, dw, dh), []).append((start, end))
+        else:
+            key = (x, y, w, h, luma_radius, chroma_radius)
+            groups.setdefault(key, []).append((start, end))
+
+    def _window_timing(windows):
+        if any(end <= start for start, end in windows):
+            return ""
+        merged = []
+        for start, end in sorted(windows):
+            if not merged or start > merged[-1][1]:
+                merged.append([start, end])
+            elif end > merged[-1][1]:
+                merged[-1][1] = end
+        enable_expr = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in merged)
+        return f":enable='{enable_expr}'"
+
+    delogo_chain = ",".join(
+        f"delogo=x={dx}:y={dy}:w={dw}:h={dh}{_window_timing(windows)}"
+        for (dx, dy, dw, dh), windows in delogo_groups.items()
+    )
+    if not groups:
+        return f"format=yuv420p,{delogo_chain}"
 
     crop_parts = []
     overlay_parts = []
     group_count = len(groups)
+    mask_parts = []
     for index, ((x, y, w, h, luma_radius, chroma_radius), windows) in enumerate(groups.items()):
-        crop_parts.append(
-            f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},boxblur={luma_radius}:3:{chroma_radius}:3[blur{index}]"
-        )
         base_label = "main" if index == 0 else f"b{index - 1}"
         output_label = "" if index == group_count - 1 else f"[b{index}]"
-        if any(end <= start for start, end in windows):
-            timing = ""
+        timing = _window_timing(windows)
+        sigma = max(1.0, round(luma_radius * 0.9, 1))
+        feather = min(int(min(w, h) // 4), 16)
+        inner_w = w - 2 * feather
+        inner_h = h - 2 * feather
+        if feather >= 2 and inner_w >= 2 and inner_h >= 2:
+            mask_blur = max(1, min(feather // 2, min(w, h) // 2 - 1))
+            crop_parts.append(
+                f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},gblur=sigma={sigma}{timing},format=yuv420p[bl{index}]"
+            )
+            mask_parts.append(
+                f"color=c=white:s={inner_w}x{inner_h}:r=30,format=gray,"
+                f"pad={w}:{h}:{feather}:{feather}:black,boxblur={mask_blur}:2,"
+                f"trim=end_frame=1,loop=-1:size=1:start=0[mk{index}];"
+                f"[bl{index}][mk{index}]alphamerge[blur{index}]"
+            )
+            overlay_parts.append(f"[{base_label}][blur{index}]overlay={x}:{y}:shortest=1{timing}{output_label}")
         else:
-            merged = []
-            for start, end in sorted(windows):
-                if not merged or start > merged[-1][1]:
-                    merged.append([start, end])
-                elif end > merged[-1][1]:
-                    merged[-1][1] = end
-            enable_expr = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in merged)
-            timing = f":enable='{enable_expr}'"
-        overlay_parts.append(f"[{base_label}][blur{index}]overlay={x}:{y}{timing}{output_label}")
+            crop_parts.append(
+                f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},gblur=sigma={sigma}{timing}[blur{index}]"
+            )
+            overlay_parts.append(f"[{base_label}][blur{index}]overlay={x}:{y}{timing}{output_label}")
     split_outputs = "[main]" + "".join(f"[tmp{i}]" for i in range(group_count))
-    # Hardware decoding can supply NV12 (interleaved UV). boxblur must receive
+    prefix = f"format=yuv420p,{delogo_chain}," if delogo_chain else "format=yuv420p,"
+    # Hardware decoding can supply NV12 (interleaved UV). Blur must receive
     # planar chroma: otherwise part of the cropped region can turn green.
-    return f"format=yuv420p,split={group_count + 1}{split_outputs};" + ";".join(crop_parts + overlay_parts)
+    return f"{prefix}split={group_count + 1}{split_outputs};" + ";".join(crop_parts + mask_parts + overlay_parts)
 
 
 def _build_mask_filter_chain(mask_regions, video_width, video_height, *, canvas_overlay=False):
@@ -678,6 +718,9 @@ def _build_mask_filter_chain(mask_regions, video_width, video_height, *, canvas_
         y = max(0, min(video_height - 2, int(round(y_norm * video_height))))
         w = max(2, min(video_width - x, int(round(w_norm * video_width))))
         h = max(2, min(video_height - y, int(round(h_norm * video_height))))
+        # Keep crop/mask dimensions even so yuv420p crop matches gray pad in alphamerge.
+        w = max(2, (w // 2) * 2)
+        h = max(2, (h // 2) * 2)
         if canvas_overlay:
             x, y = round(x_norm * video_width), round(y_norm * video_height)
             w, h = max(2, round(w_norm * video_width)), max(2, round(h_norm * video_height))
@@ -746,7 +789,7 @@ def _build_mask_filter_chain(mask_regions, video_width, video_height, *, canvas_
             chroma_radius = max(0, min(20, int(min_dimension // 4)))
             filter_statements.append(
                 f"{current_input}format=yuv420p,split=2[main{index}][tmp{index}];"
-                f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},boxblur={luma_radius}:3:{chroma_radius}:3[blur{index}];"
+                f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},gblur=sigma={max(1.0, round(luma_radius * 0.9, 1))}{timing}[blur{index}];"
                 f"[main{index}][blur{index}]overlay={x}:{y}{timing}{output_label}"
             )
 

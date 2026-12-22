@@ -39,6 +39,7 @@ STYLE_FIELDS_BY_KIND: dict[str, tuple[str, ...]] = {
         "blur_opacity",
         "pixelate",
         "pixelate_size",
+        "delogo",
     ),
     "mask": (
         "opacity",

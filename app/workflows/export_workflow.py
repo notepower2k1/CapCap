@@ -320,6 +320,7 @@ class ExportWorkflow:
                                     "height": float(layer.get("height", 0.0)),
                                     "blur_strength": float(layer.get("blur_strength", 20.0)),
                                     "blur_opacity": float(layer.get("blur_opacity", 1.0)),
+                                    "delogo": bool(layer.get("delogo", False)),
                                     "start": max(0.0, float(layer.get("start", 0.0))),
                                     "end": max(0.0, float(layer.get("end", 0.0))),
                                 })
@@ -428,6 +429,7 @@ class ExportWorkflow:
                             "height": float(region.get("height", 0.0)),
                             "blur_strength": float(region.get("blur_strength", 20.0)),
                             "blur_opacity": float(region.get("blur_opacity", 1.0)),
+                            "delogo": bool(region.get("delogo", False)),
                             "start": max(0.0, float(region.get("start", 0.0))),
                             "end": max(0.0, float(region.get("end", 0.0))),
                         })

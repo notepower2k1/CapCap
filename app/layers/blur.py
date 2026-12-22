@@ -17,6 +17,7 @@ class BlurLayer(BaseLayer):
     blur_opacity: float = 1.0
     pixelate: bool = False
     pixelate_size: int = 12
+    delogo: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         base = super().to_dict()
@@ -29,6 +30,7 @@ class BlurLayer(BaseLayer):
             "blur_opacity": self.blur_opacity,
             "pixelate": self.pixelate,
             "pixelate_size": self.pixelate_size,
+            "delogo": self.delogo,
         })
         return base
 
@@ -50,4 +52,5 @@ class BlurLayer(BaseLayer):
             blur_opacity=float(data.get("blur_opacity", 1.0)),
             pixelate=bool(data.get("pixelate", False)),
             pixelate_size=int(data.get("pixelate_size", 12)),
+            delogo=bool(data.get("delogo", False)),
         )

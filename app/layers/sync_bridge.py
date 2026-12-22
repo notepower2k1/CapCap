@@ -368,9 +368,22 @@ def sync_blur_regions_to_layers(
     # Keep B1 rows the same compact height as M1/L1 in the editor.
     blur_track = find_or_create_track(timeline, "B1", LayerType.BLUR, 60)
     blur_track.height = 60
+    existing_ids = [
+        str(getattr(existing, "id", "") or "")
+        for existing in blur_track.layers
+    ]
+    used_ids: set[str] = set()
     blur_track.layers.clear()
 
     for i, br in enumerate(blur_regions):
+        layer_kwargs: dict[str, Any] = {}
+        explicit_id = str(br.get("id") or "")
+        if explicit_id and explicit_id not in used_ids:
+            layer_kwargs["id"] = explicit_id
+            used_ids.add(explicit_id)
+        elif i < len(existing_ids) and existing_ids[i] and existing_ids[i] not in used_ids:
+            layer_kwargs["id"] = existing_ids[i]
+            used_ids.add(existing_ids[i])
         layer = BlurLayer(
             name=f"Blur {i + 1}",
             start=float(br.get("start", 0)),
@@ -383,6 +396,8 @@ def sync_blur_regions_to_layers(
             blur_opacity=float(br.get("blur_opacity", 1.0)),
             pixelate=bool(br.get("pixelate", False)),
             pixelate_size=int(br.get("pixelate_size", 12)),
+            delogo=bool(br.get("delogo", False)),
+            **layer_kwargs,
         )
         layer.z_index = i
         if br.get("follow_subtitles"):

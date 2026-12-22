@@ -28,6 +28,83 @@ class BackgroundableProgressDialog(QProgressDialog):
             return
         super().closeEvent(event)
 
+
+class ExportProgressDialog(QDialog):
+    """Export progress dialog with side-by-side Cancel and Run in background buttons."""
+
+    canceled = Signal()
+
+    def __init__(self, label_text: str, background_button_text: str, minimum: int = 0, maximum: int = 100, parent=None):
+        super().__init__(parent)
+        self._background_only = True
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+
+        self._label = QLabel(label_text, self)
+        self._label.setWordWrap(True)
+        layout.addWidget(self._label)
+
+        self._progress_bar = QProgressBar(self)
+        self._progress_bar.setRange(minimum, maximum)
+        self._progress_bar.setValue(minimum)
+        layout.addWidget(self._progress_bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        self.cancel_button = QPushButton(t("Cancel export"), self)
+        self.cancel_button.setObjectName("exportCancelBtn")
+        btn_row.addWidget(self.cancel_button)
+
+        self.background_button = QPushButton(background_button_text, self)
+        self.background_button.setObjectName("exportBackgroundBtn")
+        self.background_button.clicked.connect(self.canceled.emit)
+        btn_row.addWidget(self.background_button)
+
+        layout.addLayout(btn_row)
+
+    def set_background_only(self, enabled: bool):
+        self._background_only = bool(enabled)
+
+    def setLabelText(self, text: str):
+        self._label.setText(text)
+
+    def labelText(self) -> str:
+        return self._label.text()
+
+    def setValue(self, value: int):
+        self._progress_bar.setValue(value)
+
+    def value(self) -> int:
+        return self._progress_bar.value()
+
+    def setRange(self, minimum: int, maximum: int):
+        self._progress_bar.setRange(minimum, maximum)
+
+    def maximum(self) -> int:
+        return self._progress_bar.maximum()
+
+    def setCancelButtonText(self, text: str):
+        self.background_button.setText(text)
+
+    def setMinimumDuration(self, _ms: int):
+        return None
+
+    def setAutoReset(self, _enabled: bool):
+        return None
+
+    def setAutoClose(self, _enabled: bool):
+        return None
+
+    def closeEvent(self, event):
+        if self._background_only:
+            self.hide()
+            event.ignore()
+            return
+        super().closeEvent(event)
+
 class StepWidget(QFrame):
     def __init__(self, name, parent=None):
         super().__init__(parent)

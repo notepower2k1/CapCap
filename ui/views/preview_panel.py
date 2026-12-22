@@ -2345,20 +2345,26 @@ def build_preview_panel(gui):
     )
     blur_layout.addWidget(gui.blur_inspector_opacity_slider)
 
-    # --- Pixelate toggle ---
-    pixelate_row = QHBoxLayout()
-    pixelate_row.setSpacing(10)
-    pixelate_label = QLabel("Pixelate")
-    pixelate_label.setObjectName("sectionTitle")
-    pixelate_row.addWidget(pixelate_label)
+    # --- Blur mode selector ---
+    blur_mode_row = QHBoxLayout()
+    blur_mode_row.setSpacing(10)
+    blur_mode_label = QLabel(t("Blur mode"))
+    blur_mode_label.setObjectName("sectionTitle")
+    blur_mode_row.addWidget(blur_mode_label)
+    gui.blur_inspector_mode_combo = QComboBox()
+    gui.blur_inspector_mode_combo.addItem(t("Smooth Blur (Gaussian + Feather)"), "blur")
+    gui.blur_inspector_mode_combo.addItem(t("Mosaic (Pixelate)"), "pixelate")
+    gui.blur_inspector_mode_combo.addItem(t("Blend Background (Delogo)"), "delogo")
+    gui.blur_inspector_mode_combo.setToolTip(
+        t("Choose between soft Gaussian blur, mosaic pixelation, or border interpolation (delogo).")
+    )
+    blur_mode_row.addWidget(gui.blur_inspector_mode_combo, 1)
+    blur_layout.addLayout(blur_mode_row)
+
+    # Kept hidden for legacy callers; synced with blur_inspector_mode_combo.
     gui.blur_inspector_pixelate_cb = QCheckBox("Enable pixelate (mosaic)")
     gui.blur_inspector_pixelate_cb.setChecked(False)
-    gui.blur_inspector_pixelate_cb.setToolTip(
-        "Replace the blur with a mosaic / pixelate effect over the region."
-    )
-    pixelate_row.addWidget(gui.blur_inspector_pixelate_cb)
-    pixelate_row.addStretch(1)
-    blur_layout.addLayout(pixelate_row)
+    gui.blur_inspector_pixelate_cb.hide()
 
     # --- Pixelate size ---
     pixel_size_header = QHBoxLayout()

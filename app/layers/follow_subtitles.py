@@ -76,6 +76,7 @@ def build_follow_layers(template: BlurLayer, windows: Iterable[tuple[float, floa
             blur_opacity=template.blur_opacity,
             pixelate=template.pixelate,
             pixelate_size=template.pixelate_size,
+            delogo=bool(getattr(template, "delogo", False)),
         ))
     return layers
 
@@ -129,6 +130,7 @@ def propagate_group_style(track, source_layer) -> bool:
         member.blur_opacity = source_layer.blur_opacity
         member.pixelate = source_layer.pixelate
         member.pixelate_size = source_layer.pixelate_size
+        member.delogo = bool(getattr(source_layer, "delogo", False))
         changed = True
     return changed
 

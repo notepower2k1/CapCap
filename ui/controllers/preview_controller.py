@@ -284,6 +284,7 @@ class PreviewController:
                         "blur_opacity": float(getattr(layer, "blur_opacity", 1.0) or 1.0),
                         "pixelate": bool(getattr(layer, "pixelate", False)),
                         "pixelate_size": int(getattr(layer, "pixelate_size", 12) or 12),
+                        "delogo": bool(getattr(layer, "delogo", False)),
                         "start": overlap_start - clip_start,
                         "end": overlap_end - clip_start,
                     })
