@@ -2,24 +2,24 @@
 
 EDITOR_STYLESHEET = """
             QMainWindow {
-                background-color: #101826;
+                background-color: #0b0f17;
             }
             QWidget {
-                color: #dbe5f3;
+                color: #dde6f4;
                 font-family: 'Segoe UI', Arial, sans-serif;
             }
             #centralWidget {
-                background-color: #101826;
+                background-color: #0b0f17;
             }
             #leftPanelArea {
-                background-color: #121b2b;
-                border-right: 1px solid #223248;
+                background-color: #0f1520;
+                border-right: 1px solid #202c3f;
             }
             #leftPanelContainer {
-                background-color: #121b2b;
+                background-color: #0f1520;
             }
             #rightPanel {
-                background-color: #101826;
+                background-color: #0b0f17;
             }
             QGroupBox {
                 border: none;
@@ -36,13 +36,13 @@ EDITOR_STYLESHEET = """
                 color: #8ad7ff;
             }
             QFrame#heroCard, QFrame#statusCard, QFrame#sideInfoCard {
-                background-color: #0d1624;
-                border: 1px solid #24384f;
-                border-radius: 14px;
+                background-color: #131b29;
+                border: 1px solid #243247;
+                border-radius: 12px;
             }
             QFrame#audioSourcePanel {
-                background-color: #101d2d;
-                border: 1px solid #2a455f;
+                background-color: #101a28;
+                border: 1px solid #293d56;
                 border-radius: 10px;
             }
             QLabel#audioSourceTitle {
@@ -177,17 +177,17 @@ EDITOR_STYLESHEET = """
                 border: 1px solid #2e4764;
             }
             QPushButton {
-                background-color: #213248;
-                color: #ffffff;
-                border: 1px solid #304b69;
-                border-radius: 10px;
+                background-color: #1a2536;
+                color: #eef4fc;
+                border: 1px solid #2c3e57;
+                border-radius: 9px;
                 padding: 8px 14px;
-                font-weight: bold;
+                font-weight: 600;
                 font-size: 11px;
             }
             QPushButton:hover {
-                background-color: #2d4665;
-                border-color: #4575a8;
+                background-color: #24354d;
+                border-color: #466e99;
             }
             QPushButton#mainActionBtn, QToolButton#mainActionBtn {
                 background-color: #4ed0b3;
@@ -260,31 +260,58 @@ EDITOR_STYLESHEET = """
                 margin: 6px 8px;
             }
             QPushButton#workflowTabBtn {
-                background-color: #162638;
+                background-color: #141e2e;
                 color: #9fb3ca;
-                border: 1px solid #2b425c;
-                border-radius: 10px;
-                padding: 5px 9px;
+                border: 1px solid #233248;
+                border-radius: 9px;
+                padding: 5px 8px;
                 font-size: 10px;
                 font-weight: 700;
+                text-align: left;
             }
             QPushButton#workflowTabBtn:hover {
-                background-color: #1c3047;
-                border-color: #44698f;
+                background-color: #1b2a40;
+                border-color: #3a5778;
+                color: #e6effb;
             }
             QPushButton#workflowTabBtn:checked {
-                background-color: #24425f;
+                background-color: #1d2f47;
                 color: #f8fbff;
                 border-color: #5fb9ff;
+            }
+            QPushButton#workflowTabBtn[tab_group="media"]:checked {
+                border-color: #3b6ea5;
+                border-left: 3px solid #60a5fa;
+                background-color: #162840;
+            }
+            QPushButton#workflowTabBtn[tab_group="localize"]:checked {
+                border-color: #2a7e6e;
+                border-left: 3px solid #4ed0b3;
+                background-color: #122d2d;
+            }
+            QPushButton#workflowTabBtn[tab_group="style"]:checked {
+                border-color: #6550a8;
+                border-left: 3px solid #a78bfa;
+                background-color: #211c3a;
+            }
+            QPushButton#workflowTabBtn[tab_group="review"]:checked {
+                border-color: #9a6e1f;
+                border-left: 3px solid #fbbf24;
+                background-color: #2d2312;
+            }
+            QPushButton#workflowTabBtn[tab_group="system"]:checked {
+                border-color: #526680;
+                border-left: 3px solid #94a3b8;
+                background-color: #1c2635;
             }
             QStackedWidget#leftPanelStack {
                 background: transparent;
             }
             QLineEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-                background-color: #111927;
-                border: 1px solid #31445d;
-                border-radius: 10px;
-                color: #ffffff;
+                background-color: #0c121c;
+                border: 1px solid #28384e;
+                border-radius: 9px;
+                color: #eef4fc;
                 padding: 8px;
             }
             QScrollArea#segmentEditorScroll {
@@ -295,9 +322,19 @@ EDITOR_STYLESHEET = """
                 background-color: transparent;
             }
             QFrame#segmentInspectorCard {
-                background-color: #0d1624;
-                border: 1px solid #24384f;
+                background-color: #121a28;
+                border: 1px solid #243247;
+                border-left: 3px solid #4ed0b3;
                 border-radius: 0px;
+            }
+            QPushButton#subtitleLockCueBtn:checked {
+                background-color: #2f2412;
+                color: #fcd34d;
+                border: 1px solid #b47b1e;
+            }
+            QPushButton#subtitleLockCueBtn:checked:hover {
+                background-color: #3a2c15;
+                border-color: #f59e0b;
             }
             QTextEdit#segmentInspectorEditor {
                 background-color: #111b2b;
@@ -346,7 +383,7 @@ EDITOR_STYLESHEET = """
             }
             QScrollArea {
                 border: none;
-                background-color: #121b2b;
+                background-color: #0f1520;
             }
             QScrollBar:vertical {
                 border: none;

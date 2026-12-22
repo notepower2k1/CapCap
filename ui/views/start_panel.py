@@ -1,6 +1,6 @@
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -360,6 +360,11 @@ def build_start_group(gui, left_layout):
     _add_tab(t("Result assessment"), 9, "review")
     _add_tab("Advanced", 10, "advanced")
     _add_tab(t("Help"), 11, "help")
+    try:
+        from ui.utils.workflow_icons import apply_workflow_tab_icons
+    except ImportError:
+        from utils.workflow_icons import apply_workflow_tab_icons
+    apply_workflow_tab_icons(gui.workflow_tab_buttons)
     for page_key, tab_btn in gui.workflow_tab_buttons.items():
         if page_key != "help":
             bind_help(tab_btn, f"editor.tab_{page_key}")
@@ -1172,6 +1177,12 @@ def build_start_group(gui, left_layout):
     )
     gui.shortcuts_help_btn = QPushButton(t("View Keyboard Shortcuts"))
     try:
+        from ui.utils.workflow_icons import make_action_icon
+    except ImportError:
+        from utils.workflow_icons import make_action_icon
+    gui.shortcuts_help_btn.setIcon(make_action_icon("shortcuts"))
+    gui.shortcuts_help_btn.setIconSize(QSize(14, 14))
+    try:
         from ui.views.shortcuts_dialog import show_shortcuts_dialog
     except ImportError:
         from views.shortcuts_dialog import show_shortcuts_dialog
@@ -1193,6 +1204,8 @@ def build_start_group(gui, left_layout):
         )
     )
     gui.help_normalizer_dict_btn = QPushButton(t("Open Normalizer Dictionary"))
+    gui.help_normalizer_dict_btn.setIcon(make_action_icon("dictionary"))
+    gui.help_normalizer_dict_btn.setIconSize(QSize(14, 14))
     if hasattr(gui, "open_normalizer_dict_dialog"):
         gui.help_normalizer_dict_btn.clicked.connect(gui.open_normalizer_dict_dialog)
     dict_card_layout.addWidget(gui.help_normalizer_dict_btn)
@@ -1212,6 +1225,8 @@ def build_start_group(gui, left_layout):
         )
     )
     gui.system_doctor_btn = QPushButton(t("Run System Doctor"))
+    gui.system_doctor_btn.setIcon(make_action_icon("doctor"))
+    gui.system_doctor_btn.setIconSize(QSize(14, 14))
     try:
         from ui.views.system_doctor_dialog import show_system_doctor_dialog
     except ImportError:
@@ -1236,6 +1251,8 @@ def build_start_group(gui, left_layout):
         )
     )
     gui.cache_cleanup_btn = QPushButton(t("Open Cache Cleanup"))
+    gui.cache_cleanup_btn.setIcon(make_action_icon("cache"))
+    gui.cache_cleanup_btn.setIconSize(QSize(14, 14))
     try:
         from ui.views.cache_cleanup_dialog import show_cache_cleanup_dialog
     except ImportError:

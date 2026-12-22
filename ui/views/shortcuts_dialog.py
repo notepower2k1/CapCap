@@ -42,11 +42,11 @@ def build_shortcuts_dialog(parent=None) -> QDialog:
     dialog.setMinimumSize(580, 440)
     dialog.resize(680, 520)
     dialog.setStyleSheet(
-        "QDialog { background: #0f1927; color: #dbe5f3; }"
-        "QLabel#shortcutsTitle { font-size: 16px; font-weight: 700; color: #e6f0ff; }"
+        "QDialog { background: #0b0f17; color: #dde6f4; }"
+        "QLabel#shortcutsTitle { font-size: 16px; font-weight: 700; color: #f1f5fb; }"
         "QLabel#shortcutsHint { color: #9bb1cb; font-size: 12px; }"
-        "QTableWidget { background: #142030; color: #dbe5f3; border: 1px solid #29405d; border-radius: 6px; gridline-color: #203249; font-size: 13px; }"
-        "QHeaderView::section { background: #1b2c42; color: #b7c9e0; padding: 8px 12px; border: none; border-bottom: 1px solid #29405d; font-weight: 600; font-size: 13px; }"
+        "QTableWidget { background: #131b29; color: #dde6f4; border: 1px solid #243247; border-radius: 6px; gridline-color: #1d293b; font-size: 13px; }"
+        "QHeaderView::section { background: #182233; color: #b7c9e0; padding: 8px 12px; border: none; border-bottom: 1px solid #243247; font-weight: 600; font-size: 13px; }"
         "QTableWidget::item { padding: 8px 12px; }"
     )
 

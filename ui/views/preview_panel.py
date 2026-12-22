@@ -1817,16 +1817,16 @@ def build_preview_panel(gui):
     gui.subtitle_inspector_tabs.setStyleSheet(
         """
         QTabWidget#subtitleInspectorTabs::pane {
-            border: 1px solid #243850;
+            border: 1px solid #243247;
             border-radius: 10px;
-            background: #0d1624;
+            background: #101724;
             top: -1px;
         }
         QTabWidget#subtitleInspectorTabs QTabBar::tab {
-            background: #172537;
-            color: #9bb1cb;
+            background: #141e2e;
+            color: #9fb3ca;
             padding: 6px 12px;
-            border: 1px solid #243850;
+            border: 1px solid #243247;
             border-bottom: none;
             border-top-left-radius: 8px;
             border-top-right-radius: 8px;
@@ -1836,13 +1836,13 @@ def build_preview_panel(gui):
             margin-right: 2px;
         }
         QTabWidget#subtitleInspectorTabs QTabBar::tab:selected {
-            background: #0d1624;
-            color: #4ecdc4;
-            border-color: #35506f;
+            background: #101724;
+            color: #4ed0b3;
+            border-color: #2e4563;
         }
         QTabWidget#subtitleInspectorTabs QTabBar::tab:hover:!selected {
-            background: #1d3047;
-            color: #dbeafe;
+            background: #1b293e;
+            color: #e6effb;
         }
         """
     )
@@ -1983,7 +1983,14 @@ def build_preview_panel(gui):
     gui.audio_inspector_regenerate_voice_btn.setEnabled(False)
     gui.audio_inspector_regenerate_voice_btn.setVisible(True)
     gui.subtitle_lock_cue_btn = QPushButton(t("Lock Cue"), edit_page_content)
+    gui.subtitle_lock_cue_btn.setObjectName("subtitleLockCueBtn")
     gui.subtitle_lock_cue_btn.setCheckable(True)
+    try:
+        from ui.utils.workflow_icons import make_lock_toggle_icon
+    except ImportError:
+        from utils.workflow_icons import make_lock_toggle_icon
+    gui.subtitle_lock_cue_btn.setIcon(make_lock_toggle_icon())
+    gui.subtitle_lock_cue_btn.setIconSize(QSize(14, 14))
     gui.subtitle_lock_cue_btn.setToolTip(t("Lock Cue"))
     gui.subtitle_lock_cue_btn.setEnabled(False)
     if hasattr(gui, "toggle_selected_subtitle_lock"):

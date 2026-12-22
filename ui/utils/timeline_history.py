@@ -77,11 +77,11 @@ def build_history_menu(gui, parent=None) -> QMenu:
     """Build a QMenu showing Undo (past/current) and Redo (future) edit steps."""
     menu = QMenu(parent)
     menu.setStyleSheet(
-        "QMenu { background: #142030; color: #dbe5f3; border: 1px solid #2f4868; padding: 5px; }"
+        "QMenu { background: #131b29; color: #dde6f4; border: 1px solid #243247; padding: 5px; }"
         "QMenu::item { padding: 6px 18px 6px 12px; border-radius: 4px; }"
-        "QMenu::item:selected { background: #203a56; color: #ffffff; }"
-        "QMenu::item:disabled { color: #71839a; }"
-        "QMenu::separator { height: 1px; background: #29405d; margin: 4px 6px; }"
+        "QMenu::item:selected { background: #1d2f47; color: #ffffff; }"
+        "QMenu::item:disabled { color: #6e8096; }"
+        "QMenu::separator { height: 1px; background: #243247; margin: 4px 6px; }"
     )
     undo_stack = list(getattr(gui, "_timeline_timing_undo_stack", []) or [])
     redo_stack = list(getattr(gui, "_timeline_timing_redo_stack", []) or [])

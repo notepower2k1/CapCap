@@ -44,12 +44,12 @@ def build_cache_cleanup_dialog(workspace_root: str, *, active_project_id: str = 
     dialog.setMinimumSize(620, 480)
     dialog.resize(700, 520)
     dialog.setStyleSheet(
-        "QDialog { background: #0f1927; color: #dbe5f3; }"
-        "QLabel#cacheTitle { font-size: 16px; font-weight: 700; color: #e6f0ff; }"
-        "QLabel#cacheSection { font-size: 13px; font-weight: 600; color: #dbe5f3; }"
+        "QDialog { background: #0b0f17; color: #dde6f4; }"
+        "QLabel#cacheTitle { font-size: 16px; font-weight: 700; color: #f1f5fb; }"
+        "QLabel#cacheSection { font-size: 13px; font-weight: 600; color: #dde6f4; }"
         "QLabel#cacheInfo { color: #9bb1cb; font-size: 12px; }"
-        "QTableWidget { background: #142030; color: #dbe5f3; border: 1px solid #29405d; border-radius: 6px; gridline-color: #203249; font-size: 12px; }"
-        "QHeaderView::section { background: #1b2c42; color: #b7c9e0; padding: 6px 8px; border: none; border-bottom: 1px solid #29405d; font-weight: 600; }"
+        "QTableWidget { background: #131b29; color: #dde6f4; border: 1px solid #243247; border-radius: 6px; gridline-color: #1d293b; font-size: 12px; }"
+        "QHeaderView::section { background: #182233; color: #b7c9e0; padding: 6px 8px; border: none; border-bottom: 1px solid #243247; font-weight: 600; }"
         "QTableWidget::item { padding: 5px 8px; }"
     )
 
