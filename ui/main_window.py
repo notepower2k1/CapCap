@@ -2223,13 +2223,20 @@ class VideoTranslatorGUI(QMainWindow):
         assignments = self._speaker_voice_assignments()
         if not assignments:
             return [dict(segment) for segment in segments or []]
+        from services.voice_speed_sync import clamp_base_speed
         resolved = []
         for segment in segments or []:
             item = dict(segment)
             speaker = str(item.get("speaker", "") or "").strip()
-            voice = str((assignments.get(speaker, {}) or {}).get("voice", "") or "").strip()
+            entry = assignments.get(speaker, {}) or {}
+            voice = str(entry.get("voice", "") or "").strip()
             if voice:
                 item["voice_name"] = voice
+            base_speed = clamp_base_speed(entry.get("base_speed", 1.0))
+            if abs(base_speed - 1.0) >= 0.005:
+                item["speaker_base_speed"] = base_speed
+            else:
+                item.pop("speaker_base_speed", None)
             resolved.append(item)
         return resolved
 
@@ -17314,6 +17321,13 @@ class VideoTranslatorGUI(QMainWindow):
             voice_speed = float(seg.get("voice_speed") or (row.get("voice_speed") if row else None) or self._parse_voice_speed_value() or 1.0)
         except (TypeError, ValueError):
             voice_speed = 1.0
+        try:
+            base_speed = float((assignments.get(speaker, {}) or {}).get("base_speed", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            base_speed = 1.0
+        base_speed = max(0.5, min(2.0, base_speed))
+        if abs(base_speed - 1.0) >= 0.005:
+            voice_speed = max(0.5, min(2.0, voice_speed * base_speed))
         normalizer_dictionary = self._effective_normalizer_dictionary()
         # The per-segment "Regenerate voice" button was moved to the
         # A2 Dub Track Inspector. Disable that one instead.

@@ -1,19 +1,29 @@
 from collections import defaultdict, deque
 from copy import deepcopy
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, QUrl
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QThread, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QFormLayout, QHBoxLayout, QInputDialog,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
-    QPushButton, QScrollArea, QSplitter, QTabWidget, QTableView, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QTabWidget, QTableView,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from i18n import t, qt_label
 from services.character_workspace import speaker_of, with_speakers, source_signature
+from services.voice_speed_sync import (
+    AUTO_MAX_MULTIPLIER,
+    MAX_BASE_SPEED,
+    MIN_BASE_SPEED,
+    clamp_base_speed,
+    compute_speed_multipliers,
+    get_cached_voice_speed,
+    is_paid_remote_voice,
+    measure_voices_speed,
+)
 from ui.help import bind_help, create_help_button
 from ui.views.editor.timeline_palette import UNASSIGNED_SUBTITLE_FILL, speaker_timeline_color_hex
 from utils.capcut_notice import watch_capcut_selection
@@ -121,6 +131,263 @@ class CueFilter(QSortFilterProxyModel):
         cue = model.cues[row]
         matches_speaker = self.speaker is None or speaker_of(cue) == self.speaker
         return matches_speaker and any(self.query in text for text in model.search_texts[row])
+
+
+class _VoiceSpeedMeasureWorker(QThread):
+    progress = Signal(str, int, int)
+    completed = Signal(dict, str)
+
+    def __init__(self, voices, target_language="vi", normalizer_dictionary=None, force_refresh=False, parent=None):
+        super().__init__(parent)
+        self.voices = list(voices or [])
+        self.target_language = str(target_language or "vi")
+        self.normalizer_dictionary = dict(normalizer_dictionary or {})
+        self.force_refresh = bool(force_refresh)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        try:
+            results = measure_voices_speed(
+                self.voices,
+                target_language=self.target_language,
+                normalizer_dictionary=self.normalizer_dictionary,
+                force_refresh=self.force_refresh,
+                on_progress=lambda voice, done, total: self.progress.emit(str(voice), int(done), int(total)),
+                is_cancelled=lambda: self._cancelled,
+            )
+            self.completed.emit(results, "")
+        except Exception as exc:
+            self.completed.emit({}, str(exc))
+
+
+class VoiceSpeedSyncDialog(QDialog):
+    """Compare speaking rates across assigned speaker voices and sync base speeds."""
+
+    def __init__(self, editor: "CharacterEditor"):
+        super().__init__(editor)
+        self.editor = editor
+        self.gui = editor.gui
+        self.worker = None
+        self.target_language = str(
+            self.gui.get_target_language_code() if hasattr(self.gui, "get_target_language_code") else "vi"
+        )
+        self.default_voice = str(
+            self.gui.get_active_voice_name() if hasattr(self.gui, "get_active_voice_name") else ""
+        ).strip()
+        self.entries = []
+        for speaker, profile in editor.workspace.get("profiles", {}).items():
+            assign = editor.assignments.get(speaker, {}) or {}
+            voice = str(assign.get("voice") or self.default_voice).strip()
+            self.entries.append({
+                "speaker": speaker,
+                "name": str(profile.get("name") or speaker),
+                "voice": voice,
+                "current_base": clamp_base_speed(assign.get("base_speed", 1.0)),
+                "rate": None,
+                "proposed_base": clamp_base_speed(assign.get("base_speed", 1.0)),
+                "skipped_paid": is_paid_remote_voice(voice),
+            })
+        self.setWindowTitle(t("Sync voice speeds"))
+        self.setMinimumSize(720, 420)
+        self.setStyleSheet(editor.styleSheet())
+        layout = QVBoxLayout(self)
+
+        hint = QLabel(t(
+            "Measures each assigned voice on a shared calibration sentence (cached globally) "
+            "and increases only slower voices up to the target speed (capped at 1.30x)."
+        ))
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel(t("Baseline mode")))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem(t("Auto (fastest for 2, P75 for 3+)"), ("auto", ""))
+        self.mode_combo.addItem(t("Match fastest voice"), ("fastest", ""))
+        self.mode_combo.addItem(t("Match median speed"), ("median", ""))
+        for item in self.entries:
+            if item["voice"] and not item["skipped_paid"]:
+                self.mode_combo.addItem(
+                    t("Match: {name}", name=item["name"]),
+                    ("reference", item["speaker"]),
+                )
+        self.mode_combo.currentIndexChanged.connect(self.recompute_proposed)
+        controls.addWidget(self.mode_combo, 1)
+        self.force_cb = QCheckBox(t("Re-measure cached voices"))
+        controls.addWidget(self.force_cb)
+        layout.addLayout(controls)
+
+        self.table = QTableWidget(len(self.entries), 5)
+        self.table.setHorizontalHeaderLabels([
+            t("Character"), t("Voice"), t("Measured speed"), t("Current base"), t("Synced base"),
+        ])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        layout.addWidget(self.table, 1)
+
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        buttons = QHBoxLayout()
+        self.measure_btn = QPushButton(t("Measure voices"))
+        self.measure_btn.clicked.connect(self.start_measure)
+        buttons.addWidget(self.measure_btn)
+        buttons.addStretch(1)
+        self.apply_btn = QPushButton(t("Apply synced speeds"))
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self.apply_and_close)
+        buttons.addWidget(self.apply_btn)
+        close_btn = QPushButton(t("Cancel"))
+        close_btn.clicked.connect(self.reject)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+        # Pre-populate any already cached measurements instantly.
+        for item in self.entries:
+            if item["voice"] and not item["skipped_paid"]:
+                cached = get_cached_voice_speed(item["voice"], target_language=self.target_language)
+                if cached:
+                    item["rate"] = float(cached.get("units_per_sec", 0.0) or 0.0) or None
+        self.recompute_proposed()
+        self.refresh_table()
+
+    def _voice_label(self, voice_id: str) -> str:
+        if not voice_id:
+            return t("Unassigned")
+        catalog = getattr(self.gui, "voice_catalog_map", {}) or {}
+        meta = catalog.get(voice_id)
+        if isinstance(meta, dict) and meta.get("name"):
+            return str(meta["name"])
+        return voice_id
+
+    def recompute_proposed(self, *_):
+        mode, ref_speaker = self.mode_combo.currentData() or ("auto", "")
+        rates = {
+            item["speaker"]: item["rate"]
+            for item in self.entries
+            if item["rate"] and item["rate"] > 0.0
+        }
+        if len(rates) >= 2:
+            multipliers = compute_speed_multipliers(
+                rates,
+                mode=mode,
+                reference_key=ref_speaker,
+                max_multiplier=AUTO_MAX_MULTIPLIER,
+            )
+            for item in self.entries:
+                if item["speaker"] in multipliers:
+                    item["proposed_base"] = multipliers[item["speaker"]]
+            self.apply_btn.setEnabled(True)
+            self.status_label.setText(t(
+                "Ready to sync {count} voice(s). Click Apply to update base speeds.",
+                count=len(rates),
+            ))
+        else:
+            self.apply_btn.setEnabled(False)
+            if any(item["skipped_paid"] for item in self.entries):
+                self.status_label.setText(t(
+                    "Paid remote voices (ElevenLabs) are skipped automatically. Click Measure voices for local voices."
+                ))
+            else:
+                self.status_label.setText(t(
+                    "Assign at least 2 voices and click Measure voices to compare speaking speeds."
+                ))
+        self.refresh_table()
+
+    def refresh_table(self):
+        self.table.setRowCount(len(self.entries))
+        for row, item in enumerate(self.entries):
+            self.table.setItem(row, 0, QTableWidgetItem(item["name"]))
+            self.table.setItem(row, 1, QTableWidgetItem(self._voice_label(item["voice"])))
+            if item["skipped_paid"]:
+                rate_text = t("Skipped (paid API)")
+            elif item["rate"]:
+                rate_text = t("{rate:.2f} words/s", rate=item["rate"])
+            else:
+                rate_text = t("Not measured")
+            self.table.setItem(row, 2, QTableWidgetItem(rate_text))
+            self.table.setItem(row, 3, QTableWidgetItem(f"{item['current_base']:.2f}x"))
+            self.table.setItem(row, 4, QTableWidgetItem(f"{item['proposed_base']:.2f}x"))
+        self.table.resizeColumnsToContents()
+
+    def start_measure(self):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        voices = [
+            item["voice"]
+            for item in self.entries
+            if item["voice"] and not item["skipped_paid"]
+        ]
+        if len(set(voices)) < 2:
+            QMessageBox.information(
+                self,
+                t("Sync voice speeds"),
+                t("Assign at least 2 different local voices before syncing."),
+            )
+            return
+        normalizer_dict = {}
+        if hasattr(self.gui, "_effective_normalizer_dictionary"):
+            try:
+                normalizer_dict = self.gui._effective_normalizer_dictionary()
+            except Exception:
+                normalizer_dict = {}
+        self.measure_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        self.status_label.setText(t("Measuring voice speeds..."))
+        self.worker = _VoiceSpeedMeasureWorker(
+            voices,
+            target_language=self.target_language,
+            normalizer_dictionary=normalizer_dict,
+            force_refresh=self.force_cb.isChecked(),
+            parent=self,
+        )
+        self.worker.progress.connect(
+            lambda voice, done, total: self.status_label.setText(
+                t("Measuring {done}/{total}: {voice}", done=done, total=total, voice=self._voice_label(voice))
+            )
+        )
+        self.worker.completed.connect(self.on_measure_finished)
+        self.worker.start()
+
+    def on_measure_finished(self, results: dict, error: str):
+        self.measure_btn.setEnabled(True)
+        if error:
+            self.status_label.setText(t("Failed to measure voice speeds: {error}", error=error))
+            return
+        for item in self.entries:
+            metric = results.get(item["voice"])
+            if isinstance(metric, dict) and float(metric.get("units_per_sec", 0.0) or 0.0) > 0.0:
+                item["rate"] = float(metric["units_per_sec"])
+        self.recompute_proposed()
+
+    def apply_and_close(self):
+        for item in self.entries:
+            if not item["rate"]:
+                continue
+            speaker = item["speaker"]
+            entry = self.editor.assignments.setdefault(speaker, {})
+            value = clamp_base_speed(item["proposed_base"])
+            if abs(value - 1.0) < 0.005:
+                entry.pop("base_speed", None)
+            else:
+                entry["base_speed"] = value
+            self.editor.model.pending.update(
+                i for i, cue in enumerate(self.editor.cues) if speaker_of(cue) == speaker
+            )
+        self.editor.model.refresh_labels()
+        self.editor.refresh_base_speed_controls()
+        self.editor.changed()
+        self.accept()
+
+    def reject(self):
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(1000)
+        super().reject()
 
 
 class CharacterEditor(QDialog):
@@ -284,6 +551,31 @@ class CharacterEditor(QDialog):
         form.addRow(t("Engine"), self.engine)
         form.addRow(t("Voice type"), self.gender)
         form.addRow(t("Voice"), self.voice)
+        base_speed_row = QHBoxLayout()
+        base_speed_row.setSpacing(6)
+        self.base_speed = QDoubleSpinBox()
+        self.base_speed.setRange(MIN_BASE_SPEED, MAX_BASE_SPEED)
+        self.base_speed.setSingleStep(0.05)
+        self.base_speed.setDecimals(2)
+        self.base_speed.setSuffix("x")
+        self.base_speed.setValue(1.0)
+        self.base_speed.setToolTip(t(
+            "Base speaking speed for this character's voice (applied before global voice speed and Fit Voice)."
+        ))
+        self.base_speed.valueChanged.connect(self.base_speed_changed)
+        base_speed_row.addWidget(self.base_speed)
+        self.base_speed_reset_btn = QPushButton(t("Reset"))
+        self.base_speed_reset_btn.clicked.connect(lambda _=False: self.base_speed.setValue(1.0))
+        base_speed_row.addWidget(self.base_speed_reset_btn)
+        self.base_speed_hint = QLabel("")
+        base_speed_row.addWidget(self.base_speed_hint, 1)
+        form.addRow(t("Base speed"), base_speed_row)
+        self.sync_speeds_btn = QPushButton(t("Sync voice speeds"))
+        self.sync_speeds_btn.setToolTip(t(
+            "Compare speaking speeds across assigned voices and auto-adjust slower voices to match."
+        ))
+        self.sync_speeds_btn.clicked.connect(self.open_speed_sync_dialog)
+        form.addRow("", self.sync_speeds_btn)
         self.relations = QTableWidget(0, 4)
         self.relations.setMinimumWidth(0)
         self.relations.setMinimumHeight(180)
@@ -433,6 +725,7 @@ class CharacterEditor(QDialog):
         self.gender.setCurrentIndex(max(0, self.gender.findData(str(entry.get("voice_gender_filter", "any")).lower())))
         self.loading = False
         self.refresh_voices(save_filters=False)
+        self.refresh_base_speed_controls()
         self.loading = True
         others = [s for s in self.workspace["profiles"] if self.selected and s != self.selected]
         self.relations.setRowCount(len(others))
@@ -508,7 +801,48 @@ class CharacterEditor(QDialog):
         self.assignments.setdefault(self.selected, {})["voice"] = self.voice.currentData() or ""
         self.model.pending.update(i for i, cue in enumerate(self.cues) if speaker_of(cue) == self.selected)
         self.model.refresh_labels()
+        self.refresh_base_speed_controls()
         self.changed()
+
+    def refresh_base_speed_controls(self):
+        has_speaker = self.selected is not None
+        entry = self.assignments.get(self.selected, {}) if has_speaker else {}
+        speed_val = clamp_base_speed(entry.get("base_speed", 1.0))
+        self.base_speed.blockSignals(True)
+        self.base_speed.setValue(speed_val)
+        self.base_speed.setEnabled(has_speaker)
+        self.base_speed.blockSignals(False)
+        self.base_speed_reset_btn.setEnabled(has_speaker)
+        hint = ""
+        if has_speaker:
+            default_voice = str(
+                self.gui.get_active_voice_name() if hasattr(self.gui, "get_active_voice_name") else ""
+            ).strip()
+            voice_id = str(entry.get("voice") or default_voice).strip()
+            target_lang = str(
+                self.gui.get_target_language_code() if hasattr(self.gui, "get_target_language_code") else "vi"
+            )
+            cached = get_cached_voice_speed(voice_id, target_language=target_lang) if voice_id else None
+            if cached:
+                hint = t("{rate:.2f} words/s", rate=float(cached.get("units_per_sec", 0.0)))
+        self.base_speed_hint.setText(hint)
+
+    def base_speed_changed(self, value: float):
+        if self.loading or not self.selected:
+            return
+        entry = self.assignments.setdefault(self.selected, {})
+        speed_val = clamp_base_speed(value)
+        if abs(speed_val - 1.0) < 0.005:
+            entry.pop("base_speed", None)
+        else:
+            entry["base_speed"] = speed_val
+        self.model.pending.update(i for i, cue in enumerate(self.cues) if speaker_of(cue) == self.selected)
+        self.model.refresh_labels()
+        self.changed()
+
+    def open_speed_sync_dialog(self):
+        dialog = VoiceSpeedSyncDialog(self)
+        dialog.exec()
 
     def filter_text(self, text):
         self.proxy.query = text.strip().casefold()

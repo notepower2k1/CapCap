@@ -1089,6 +1089,23 @@ class VoiceWorkflow:
                 metrics["boundary_trim_version"] = BOUNDARY_TRIM_VERSION
                 metrics["boundary_trim_saved_seconds"] = round(max(0., original_duration - self._probe_wav_duration_seconds(wav_path)), 3)
                 seg["_tts_metrics"] = metrics
+            # Apply per-speaker base speed multiplier (from voice speed sync or manual
+            # tuning) BEFORE measuring fit ratios, global speed, or Fit Voice.
+            try:
+                speaker_base_speed = float(seg.get("speaker_base_speed", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                speaker_base_speed = 1.0
+            speaker_base_speed = max(0.5, min(2.0, speaker_base_speed))
+            if abs(speaker_base_speed - 1.0) >= 0.01:
+                base_speed_path = os.path.join(
+                    tmp_dir,
+                    f"seg_{idx:04d}_base_speed_{int(round(speaker_base_speed * 100)):03d}.wav",
+                )
+                polished_wavs[idx] = wav_path = self.engine_runtime.change_wav_speed(
+                    input_wav_path=wav_path,
+                    output_wav_path=base_speed_path,
+                    speed_ratio=speaker_base_speed,
+                )
             try:
                 manual_speed = float(seg.get("voice_speed", 1.0) or 1.0)
             except (TypeError, ValueError):
