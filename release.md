@@ -1,3 +1,49 @@
+# RELEASE NOTES — V10.0.0
+
+Ngày cập nhật 23/12/2026
+
+Bản cập nhật lớn tập trung vào trải nghiệm dựng video mượt hơn, âm thanh đồng đều hơn và thao tác nhanh gọn hơn sau V9.4.2.
+
+## 1. Tính năng mới
+
+- **Cắt, xóa và gộp video/âm thanh ngay trên timeline:** Có thể cắt đoạn video và âm thanh gốc tại vị trí con trỏ hoặc theo vùng chọn, xóa giữ khoảng trống, gộp lại các đoạn lỡ cắt liền nhau, chọn nhiều lớp để xóa cùng lúc và mở **Lịch sử chỉnh sửa** để hoàn tác nhanh.
+- **Đẩy đoạn thông minh (Ripple Move):** Nút bật/tắt đẩy dồn theo từng track — khi kéo clip đụng clip phía sau, các clip sẽ tự xếp sát hoặc đẩy ra sau thay vì báo lỗi vướng vị trí.
+- **Cắt khung (Crop), Zoom & Xoay video:** Kéo khung cắt trực tiếp trên màn hình xem trước, phóng to/thu nhỏ và dịch chuyển khung hình, xoay nhanh 90°, lật dọc và xoay nghiêng tự do `-45° → +45°` (có tùy chọn **tự zoom lấp kín 4 góc đen**). Phụ đề, chữ và logo vẫn giữ nguyên kích thước chuẩn theo khung hình xuất.
+- **3 kiểu làm mờ (Blur):** Chọn linh hoạt giữa **Mờ mượt (viền mềm)**, **Ô vuông (Mosaic)** và **Hòa nền (Delogo)** cho vùng cần che; chỉnh được độ mạnh, độ mờ và xuất video nhanh hơn rõ rệt.
+- **Đồng bộ tốc độ giữa các giọng đọc:** Khi một video có nhiều nhân vật dùng các giọng clone nhanh chậm khác nhau, bạn có thể bấm **Đồng bộ tốc độ giọng** trong **Nhân vật & ngữ cảnh** để tự tăng nhẹ giọng chậm cho đều nhau, hoặc tự chỉnh **Tốc độ nền** riêng cho từng nhân vật.
+- **Âm thanh đều và dễ nghe hơn:** Thêm **cân bằng âm lượng TTS** để các câu không bị câu to câu nhỏ, tùy chọn **chuẩn hóa âm lượng đầu ra** (`-14 / -16 / -18 LUFS`), và **tự hạ nhạc nền** khi có lời thoại.
+- **Mở đầu, Trailer, Ảnh bìa & Chuyển cảnh:** Hỗ trợ ghép video mở đầu, trailer (kể cả file trailer ngoài kèm hiển thị thời lượng), ảnh bìa và hiệu ứng chuyển cảnh cho cả bản xuất lẫn video recap.
+- **Đánh giá phụ đề bằng AI & phân biệt người nói tốt hơn:** Bổ sung kiểm tra chất lượng phụ đề bằng AI, 3 chế độ tách người nói kèm màu nhân vật đồng nhất và tự nhận diện giới tính nam/nữ để hỗ trợ xưng hô chuẩn hơn. Có thể quét tài khoản/model **Gemini Web** và xử lý song song nhanh hơn.
+- **Chuyển động watermark cho Logo & Chữ:** Thêm các kiểu di chuyển liên tục (lướt qua mép tự nhiên, không bị méo hình) và nảy kiểu DVD, lưu sẵn theo mẫu bố cục và giữ được hiệu ứng khi xuất sang **CapCut**.
+- **Chỉnh sửa nhanh và an toàn hơn:**
+  - Bộ phím tắt duyệt sửa nhanh (`F2` sửa câu, `Alt+Trái/Phải` chuyển câu, `Ctrl+B`, `Alt+M`, `Alt+R`, `Alt+H`, `Delete`, `F1`, `Shift+F1`) và bảng phím tắt rộng rãi dễ đọc hơn.
+  - **Khóa câu phụ đề** để tránh bị ghi đè khi dịch lại, sửa hàng loạt hoặc chạy AI.
+  - **Sao chép/dán kiểu dáng & áp dụng hàng loạt** cho nhiều lớp cùng loại.
+  - **Xuất kịch bản song ngữ** (`.txt`, `.csv`, `.md`) kèm tên nhân vật.
+  - Đọc tiếng Việt tự nhiên hơn với số liệu, đơn vị, tiền tệ (`$`, VND, USD, đ), giờ và chữ viết tắt phổ biến.
+- **Tab Trợ giúp & kiểm tra hệ thống:** Tích hợp nút xem nhanh phím tắt, từ điển phát âm, **Kiểm tra hệ thống (System Doctor)** để phát hiện thiếu FFmpeg/GPU/RapidOCR/extension, và bảng **phân tích & dọn bộ nhớ tạm** xem thư mục nào đang chiếm nhiều dung lượng.
+- **Mở nhanh gán giọng theo nhân vật:** Thêm nút đi thẳng sang bảng gán giọng từng speaker ngay từ tab Giọng đọc.
+- **Trải nghiệm mở app lần đầu:** Màn hình chào có hiệu ứng, hướng dẫn từng bước trên video mẫu kèm bản dịch sẵn và hiển thị rõ tài nguyên nào đã cài hoặc chưa tải.
+
+## 2. Cải tiến giao diện & hiệu năng
+
+- **Bảng điều khiển chia tab gọn gàng:** Các mục nhiều tùy chọn như **Phụ đề**, **Video**, **Blur** và **Text** đều được chia tab rõ ràng (vd Video chia *Bố cục / Cắt & xoay / Màu sắc*), đỡ phải cuộn dài.
+- **Giao diện tối dễ nhìn hơn:** Bổ sung icon cho các tab quy trình, làm nổi bật khung các bước xử lý, đồng bộ màu sắc các hộp thoại phụ và nút khóa câu có trạng thái bật/tắt rõ ràng.
+- **Xem trước mượt hơn:** Giảm giật/nháy khi kéo vùng làm mờ, logo, chữ hoặc chuyển đổi giữa phát và tạm dừng.
+
+## 3. Sửa lỗi
+
+- Sửa lỗi không chuyển lại được kiểu làm mờ khác sau khi đổi sang **Hòa nền (Delogo)** rồi kéo/chỉnh kích thước vùng mờ.
+- Sửa lỗi 2 nút **Hủy xuất** và **Chạy nền** trên popup tiến trình xuất video bị tách ra hai góc khác nhau.
+- Sửa lỗi logo chuyển động bị bóp méo khi chạm mép khung hình.
+- Sửa lỗi câu dịch cuối thỉnh thoảng bị dính đoạn chữ hướng dẫn (vd `(zh-Hans) -> Vietnamese`) và ổn định hơn khi dịch qua trình duyệt Gemini.
+- Sửa lỗi đọc phản hồi AI khi câu thoại có dấu ngoặc kép, sửa phân loại cảnh báo kiểm tra phụ đề và bỏ cảnh báo sai khi máy đã có GPU/RapidOCR.
+- Sửa lỗi kiểu làm mờ ô vuông, độ mạnh và độ mờ vùng blur chưa được áp đúng khi xuất video, cũng như vị trí logo sau khi cắt/xoay video.
+
+Sau khi cập nhật lên **V10.0.0**, hãy mở `chrome://extensions` hoặc `edge://extensions` và bấm **Reload** cho extension CapCap nếu sử dụng dịch AI qua trình duyệt.
+
+---
+
 # RELEASE NOTES — V9.4.2
 
 Ngày cập nhật 16/12/2026

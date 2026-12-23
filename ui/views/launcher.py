@@ -928,7 +928,7 @@ class LauncherWindow(QDialog):
         self.quick_start_btn.clicked.connect(self.open_onboarding_welcome)
         footer_row.addWidget(self.quick_start_btn)
         footer_row.addStretch()
-        self._footer_version_label = QLabel("Version 9.4.2")
+        self._footer_version_label = QLabel("Version 10.0.0")
         self._footer_version_label.setStyleSheet("color: #4a6382; font-size: 11px; font-weight: 600;")
         footer_row.addWidget(self._footer_version_label)
         root.addLayout(footer_row)
