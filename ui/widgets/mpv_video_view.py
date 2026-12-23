@@ -1854,6 +1854,53 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
                 cy = visible_rect.top() + 0.5 * visible_rect.height()
                 painter.drawLine(QPointF(visible_rect.left(), cy), QPointF(visible_rect.right(), cy))
             painter.restore()
+class _CropRegionOverlayWindow(_BlurRegionOverlayWindow):
+    """Interactive crop box with dimmed outer scrim and rule-of-thirds guides."""
+
+    BADGE_LABEL = "Crop"
+    BLUR_COLOR = QColor(125, 211, 252)
+
+    def paintEvent(self, event):
+        if not self.isVisible() or not self._regions:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if getattr(self, "_offset_x", 0.0) != 0.0 or getattr(self, "_offset_y", 0.0) != 0.0:
+            painter.translate(self._offset_x, self._offset_y)
+        canvas = self._target_view.get_preview_canvas_rect() if self._target_view is not None else QRectF(self.rect())
+        if self._target_view is not None:
+            painter.setClipRect(canvas)
+        if self.parentWidget() is None:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        rect = self.region_rect(0)
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        from PySide6.QtGui import QPainterPath
+        scrim = QPainterPath()
+        scrim.setFillRule(Qt.OddEvenFill)
+        scrim.addRect(QRectF(canvas))
+        scrim.addRect(rect)
+        painter.fillPath(scrim, QColor(0, 0, 0, 145))
+        # Rule-of-thirds grid inside active crop rect.
+        painter.setPen(QPen(QColor(255, 255, 255, 75), 1))
+        for k in (1, 2):
+            gx = rect.left() + rect.width() * (k / 3.0)
+            gy = rect.top() + rect.height() * (k / 3.0)
+            painter.drawLine(QPointF(gx, rect.top()), QPointF(gx, rect.bottom()))
+            painter.drawLine(QPointF(rect.left(), gy), QPointF(rect.right(), gy))
+        color = self.BLUR_COLOR
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(color, 2))
+        painter.drawRect(rect)
+        _draw_layer_badge(painter, rect, self.BADGE_LABEL, color, active=True)
+        painter.setBrush(QColor(255, 255, 255, 240))
+        painter.setPen(QPen(QColor(12, 24, 38, 220), 1))
+        for handle_rect in self._handle_rects(rect).values():
+            painter.drawEllipse(handle_rect)
+
+
 class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
     """Mask overlay that reuses the blur overlay's full structure.
 
@@ -2486,6 +2533,8 @@ class MpvVideoView(QWidget):
     maskDeleted = Signal()
     maskEditStarted = Signal()
     maskEditFinished = Signal()
+    cropRegionChanged = Signal()
+    cropEditFinished = Signal()
     textLayerSelected = Signal(str)
     textLayerMoved = Signal(str, float, float)
 
@@ -2559,6 +2608,14 @@ class MpvVideoView(QWidget):
         # maskDeleted signal is emitted but nothing listens, so the
         # layer is never removed from the timeline.
         self.mask_overlay.maskDeleted.connect(self.maskDeleted.emit)
+        self.crop_overlay = _CropRegionOverlayWindow(
+            on_region_changed=self.cropRegionChanged.emit,
+            on_edit_finished=self.cropEditFinished.emit,
+            parent=self._overlay_host,
+        )
+        self.crop_overlay.set_logical_visible(False)
+        self.crop_overlay.set_editable(False)
+        self._overlay_host.attach_child(self.crop_overlay)
         self._blur_overlay = self.blur_overlay
         self._mask_overlay = self.mask_overlay
         self._logo_overlay = getattr(self, "logo_overlay", None)
@@ -2585,6 +2642,8 @@ class MpvVideoView(QWidget):
             self.blur_overlay.sync_to_view()
         if hasattr(self, "mask_overlay") and self.mask_overlay is not None:
             self.mask_overlay.sync_to_view()
+        if hasattr(self, "crop_overlay") and self.crop_overlay is not None:
+            self.crop_overlay.sync_to_view()
         if getattr(self, "logo_overlay", None) is not None:
             self.logo_overlay.sync_to_view()
         if getattr(self, "text_overlay", None) is not None:
@@ -3323,6 +3382,30 @@ class MpvVideoView(QWidget):
     def set_blur_active_index(self, index: int):
         """Choose the sole editable B1 region; all others remain visible."""
         self.blur_overlay.set_active_index(index)
+
+    def set_crop_edit_enabled(self, enabled: bool, rect: dict | None = None):
+        self.crop_overlay.attach_to_view(self)
+        if enabled:
+            r = rect if isinstance(rect, dict) else {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0}
+            self.crop_overlay.set_regions([r])
+            self.crop_overlay.set_active_index(0)
+        self.crop_overlay.set_logical_visible(bool(enabled))
+        self.crop_overlay.set_editable(bool(enabled))
+        self.crop_overlay.sync_to_view()
+        self._sync_overlay_stack_order()
+
+    def get_crop_region_normalized(self) -> dict | None:
+        overlay = getattr(self, "crop_overlay", None)
+        regions = getattr(overlay, "_regions", None) if overlay is not None else None
+        if not regions:
+            return None
+        rect = regions[0]
+        return {
+            "x": float(rect.x()),
+            "y": float(rect.y()),
+            "width": float(rect.width()),
+            "height": float(rect.height()),
+        }
 
     def set_blur_track_visible(self, visible: bool):
         self.blur_overlay.set_logical_visible(bool(visible))

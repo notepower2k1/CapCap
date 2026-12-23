@@ -1538,13 +1538,28 @@ class MpvMediaPlayerBackend(QObject):
         mask_body = self._build_mask_body(
             input_label=("b_last" if blur_body else ("color_main" if color_body else None))
         )
+        transform_body = ""
+        tx_w = int(self.video_view.video_source_width or 0)
+        tx_h = int(self.video_view.video_source_height or 0)
+        raw_transform = self._color_filter_state.get("transform") if isinstance(self._color_filter_state, dict) else None
+        if isinstance(raw_transform, dict) and tx_w > 0 and tx_h > 0:
+            from app.video_transform import build_transform_filter
+            effective_transform = dict(raw_transform)
+            if self._color_filter_state.get("suspend_crop_for_edit"):
+                effective_transform["crop_x"] = 0.0
+                effective_transform["crop_y"] = 0.0
+                effective_transform["crop_w"] = 1.0
+                effective_transform["crop_h"] = 1.0
+            transform_body, tx_w, tx_h = build_transform_filter(effective_transform, tx_w, tx_h)
         layout = self._color_filter_state.get("video_layout")
         if layout:
             from app.video_layout import layout_is_passthrough
+            layout_src_w = tx_w or layout["_source_width"]
+            layout_src_h = tx_h or layout["_source_height"]
             if layout_is_passthrough(layout, layout["_canvas_width"], layout["_canvas_height"],
-                                     layout["_source_width"], layout["_source_height"]):
+                                     layout_src_w, layout_src_h):
                 layout = None
-        if not color_body and not blur_body and not mask_body and not layout:
+        if not color_body and not blur_body and not mask_body and not transform_body and not layout:
             if getattr(self, "_last_applied_vf_combined", None) == "":
                 return
             self._last_applied_vf_combined = ""
@@ -1569,12 +1584,24 @@ class MpvMediaPlayerBackend(QObject):
             combined = mask_body
         if color_body:
             combined = f"{color_body};{combined}" if combined else color_body
+        if transform_body:
+            tx_out = "[tx_main]" if layout else ""
+            if combined:
+                if mask_body:
+                    combined += "," + transform_body
+                else:
+                    src_lbl = "[b_last]" if blur_body else "[color_main]"
+                    combined += ";" + src_lbl + transform_body + tx_out
+            else:
+                combined = transform_body + tx_out
         if layout:
             from app.video_layout import filter_chain
             body = filter_chain(layout, layout["_canvas_width"], layout["_canvas_height"],
-                layout["_source_width"], layout["_source_height"], layout["_mode"], layout["_focus"])
+                tx_w or layout["_source_width"], tx_h or layout["_source_height"], layout["_mode"], layout["_focus"])
             if combined:
-                if mask_body:
+                if transform_body and not mask_body:
+                    combined += ";[tx_main]" + body
+                elif mask_body:
                     combined += "," + body
                 else:
                     combined += ";" + ("[b_last]" if blur_body else "[color_main]") + body

@@ -1809,20 +1809,14 @@ def build_preview_panel(gui):
     inspector_layout.setContentsMargins(8, 6, 8, 6)
     inspector_layout.setSpacing(6)
 
-    gui.subtitle_inspector_tabs = QTabWidget(inspector_card)
-    gui.subtitle_inspector_tabs.setObjectName("subtitleInspectorTabs")
-    gui.subtitle_inspector_tabs.setDocumentMode(True)
-    gui.subtitle_inspector_tabs.setUsesScrollButtons(False)
-    gui.subtitle_inspector_tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-    gui.subtitle_inspector_tabs.setStyleSheet(
-        """
-        QTabWidget#subtitleInspectorTabs::pane {
+    inspector_tabs_qss = """
+        QTabWidget#%(name)s::pane {
             border: 1px solid #243247;
             border-radius: 10px;
             background: #101724;
             top: -1px;
         }
-        QTabWidget#subtitleInspectorTabs QTabBar::tab {
+        QTabWidget#%(name)s QTabBar::tab {
             background: #141e2e;
             color: #9fb3ca;
             padding: 6px 12px;
@@ -1835,17 +1829,34 @@ def build_preview_panel(gui):
             font-weight: 600;
             margin-right: 2px;
         }
-        QTabWidget#subtitleInspectorTabs QTabBar::tab:selected {
+        QTabWidget#%(name)s QTabBar::tab:selected {
             background: #101724;
             color: #4ed0b3;
             border-color: #2e4563;
         }
-        QTabWidget#subtitleInspectorTabs QTabBar::tab:hover:!selected {
+        QTabWidget#%(name)s QTabBar::tab:hover:!selected {
             background: #1b293e;
             color: #e6effb;
         }
-        """
-    )
+    """
+
+    def _new_inspector_tabs(parent, name: str):
+        tabs = QTabWidget(parent)
+        tabs.setObjectName(name)
+        tabs.setDocumentMode(True)
+        tabs.setUsesScrollButtons(False)
+        tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        tabs.setStyleSheet(inspector_tabs_qss % {"name": name})
+        return tabs
+
+    def _new_tab_page(tabs):
+        page = QWidget(tabs)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(10, 10, 10, 10)
+        page_layout.setSpacing(8)
+        return page, page_layout
+
+    gui.subtitle_inspector_tabs = _new_inspector_tabs(inspector_card, "subtitleInspectorTabs")
 
     # --- Tab 0: List ---
     list_tab = QWidget(gui.subtitle_inspector_tabs)
@@ -2281,69 +2292,34 @@ def build_preview_panel(gui):
     gui.blur_inspector_layer_count_label.setObjectName("helperLabel")
     gui.blur_inspector_layer_count_label.setVisible(False)
     blur_layout.addWidget(gui.blur_inspector_layer_count_label)
+
+    gui.blur_inspector_tabs = _new_inspector_tabs(blur_inspector_card, "blurInspectorTabs")
+    blur_effect_page, blur_effect_layout = _new_tab_page(gui.blur_inspector_tabs)
+    blur_region_page, blur_region_layout = _new_tab_page(gui.blur_inspector_tabs)
+
     gui.blur_inspector_summary_label = QLabel(
         "Blur regions in this track. Use the B1 layer visibility control "
         "in the timeline to show or hide the effect."
     )
     gui.blur_inspector_summary_label.setObjectName("helperLabel")
     gui.blur_inspector_summary_label.setWordWrap(True)
-    blur_layout.addWidget(gui.blur_inspector_summary_label)
+    blur_region_layout.addWidget(gui.blur_inspector_summary_label)
     gui.blur_find_btn = QPushButton(t("Find subtitle region"))
-    blur_layout.addWidget(gui.blur_find_btn)
+    blur_region_layout.addWidget(gui.blur_find_btn)
     gui.blur_follow_subtitles_btn = QPushButton(t("Blur follows subtitles"))
     gui.blur_follow_subtitles_btn.setToolTip(t("Create blur layers only while the main subtitle is visible"))
-    blur_layout.addWidget(gui.blur_follow_subtitles_btn)
+    blur_region_layout.addWidget(gui.blur_follow_subtitles_btn)
     gui.blur_restore_original_btn = QPushButton(t("Restore original blur"))
-    blur_layout.addWidget(gui.blur_restore_original_btn)
+    blur_region_layout.addWidget(gui.blur_restore_original_btn)
     from controllers.subtitle_region_controller import SubtitleRegionController
     try:
         from ui.utils.layer_style_clipboard import attach_layer_style_actions
     except ImportError:
         from utils.layer_style_clipboard import attach_layer_style_actions
     gui.subtitle_region_controller = SubtitleRegionController(gui)
-    _add_layer_timing_controls(blur_layout, "blur")
-    attach_layer_style_actions(gui, blur_layout, "blur")
-
-    # --- Blur Radius ---
-    radius_header = QHBoxLayout()
-    radius_label = QLabel("Blur radius")
-    radius_label.setObjectName("sectionTitle")
-    radius_header.addWidget(radius_label)
-    radius_header.addStretch(1)
-    gui.blur_inspector_radius_value_label = QLabel("20")
-    gui.blur_inspector_radius_value_label.setMinimumWidth(40)
-    gui.blur_inspector_radius_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    radius_header.addWidget(gui.blur_inspector_radius_value_label)
-    blur_layout.addLayout(radius_header)
-
-    gui.blur_inspector_radius_slider = QSlider(Qt.Horizontal)
-    gui.blur_inspector_radius_slider.setRange(1, 20)
-    gui.blur_inspector_radius_slider.setValue(20)
-    gui.blur_inspector_radius_slider.setToolTip(
-        "How strong the blur is (1 = light, 20 = heavy)."
-    )
-    blur_layout.addWidget(gui.blur_inspector_radius_slider)
-
-    # --- Blur Opacity ---
-    blur_opacity_header = QHBoxLayout()
-    blur_opacity_label = QLabel("Opacity")
-    blur_opacity_label.setObjectName("sectionTitle")
-    blur_opacity_header.addWidget(blur_opacity_label)
-    blur_opacity_header.addStretch(1)
-    gui.blur_inspector_opacity_value_label = QLabel("100%")
-    gui.blur_inspector_opacity_value_label.setMinimumWidth(44)
-    gui.blur_inspector_opacity_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    blur_opacity_header.addWidget(gui.blur_inspector_opacity_value_label)
-    blur_layout.addLayout(blur_opacity_header)
-
-    gui.blur_inspector_opacity_slider = QSlider(Qt.Horizontal)
-    gui.blur_inspector_opacity_slider.setRange(0, 100)
-    gui.blur_inspector_opacity_slider.setValue(100)
-    gui.blur_inspector_opacity_slider.setToolTip(
-        "Transparency of the blurred region (0% fully transparent, "
-        "100% fully visible)."
-    )
-    blur_layout.addWidget(gui.blur_inspector_opacity_slider)
+    _add_layer_timing_controls(blur_region_layout, "blur")
+    attach_layer_style_actions(gui, blur_region_layout, "blur")
+    blur_region_layout.addStretch(1)
 
     # --- Blur mode selector ---
     blur_mode_row = QHBoxLayout()
@@ -2359,12 +2335,53 @@ def build_preview_panel(gui):
         t("Choose between soft Gaussian blur, mosaic pixelation, or border interpolation (delogo).")
     )
     blur_mode_row.addWidget(gui.blur_inspector_mode_combo, 1)
-    blur_layout.addLayout(blur_mode_row)
+    blur_effect_layout.addLayout(blur_mode_row)
 
     # Kept hidden for legacy callers; synced with blur_inspector_mode_combo.
     gui.blur_inspector_pixelate_cb = QCheckBox("Enable pixelate (mosaic)")
     gui.blur_inspector_pixelate_cb.setChecked(False)
     gui.blur_inspector_pixelate_cb.hide()
+
+    # --- Blur Radius ---
+    radius_header = QHBoxLayout()
+    radius_label = QLabel("Blur radius")
+    radius_label.setObjectName("sectionTitle")
+    radius_header.addWidget(radius_label)
+    radius_header.addStretch(1)
+    gui.blur_inspector_radius_value_label = QLabel("20")
+    gui.blur_inspector_radius_value_label.setMinimumWidth(40)
+    gui.blur_inspector_radius_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    radius_header.addWidget(gui.blur_inspector_radius_value_label)
+    blur_effect_layout.addLayout(radius_header)
+
+    gui.blur_inspector_radius_slider = QSlider(Qt.Horizontal)
+    gui.blur_inspector_radius_slider.setRange(1, 20)
+    gui.blur_inspector_radius_slider.setValue(20)
+    gui.blur_inspector_radius_slider.setToolTip(
+        "How strong the blur is (1 = light, 20 = heavy)."
+    )
+    blur_effect_layout.addWidget(gui.blur_inspector_radius_slider)
+
+    # --- Blur Opacity ---
+    blur_opacity_header = QHBoxLayout()
+    blur_opacity_label = QLabel("Opacity")
+    blur_opacity_label.setObjectName("sectionTitle")
+    blur_opacity_header.addWidget(blur_opacity_label)
+    blur_opacity_header.addStretch(1)
+    gui.blur_inspector_opacity_value_label = QLabel("100%")
+    gui.blur_inspector_opacity_value_label.setMinimumWidth(44)
+    gui.blur_inspector_opacity_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    blur_opacity_header.addWidget(gui.blur_inspector_opacity_value_label)
+    blur_effect_layout.addLayout(blur_opacity_header)
+
+    gui.blur_inspector_opacity_slider = QSlider(Qt.Horizontal)
+    gui.blur_inspector_opacity_slider.setRange(0, 100)
+    gui.blur_inspector_opacity_slider.setValue(100)
+    gui.blur_inspector_opacity_slider.setToolTip(
+        "Transparency of the blurred region (0% fully transparent, "
+        "100% fully visible)."
+    )
+    blur_effect_layout.addWidget(gui.blur_inspector_opacity_slider)
 
     # --- Pixelate size ---
     pixel_size_header = QHBoxLayout()
@@ -2376,7 +2393,7 @@ def build_preview_panel(gui):
     gui.blur_inspector_pixel_size_value_label.setMinimumWidth(40)
     gui.blur_inspector_pixel_size_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
     pixel_size_header.addWidget(gui.blur_inspector_pixel_size_value_label)
-    blur_layout.addLayout(pixel_size_header)
+    blur_effect_layout.addLayout(pixel_size_header)
 
     gui.blur_inspector_pixel_size_slider = QSlider(Qt.Horizontal)
     gui.blur_inspector_pixel_size_slider.setRange(2, 60)
@@ -2384,7 +2401,7 @@ def build_preview_panel(gui):
     gui.blur_inspector_pixel_size_slider.setToolTip(
         "Mosaic cell size in pixels (larger = chunkier pixels)."
     )
-    blur_layout.addWidget(gui.blur_inspector_pixel_size_slider)
+    blur_effect_layout.addWidget(gui.blur_inspector_pixel_size_slider)
 
     gui.blur_inspector_tip_label = QLabel(
         "Each click of the 'Blur' button adds a new blur region to this "
@@ -2393,8 +2410,12 @@ def build_preview_panel(gui):
     )
     gui.blur_inspector_tip_label.setObjectName("helperLabel")
     gui.blur_inspector_tip_label.setWordWrap(True)
-    blur_layout.addWidget(gui.blur_inspector_tip_label)
-    blur_layout.addStretch(1)
+    blur_effect_layout.addWidget(gui.blur_inspector_tip_label)
+    blur_effect_layout.addStretch(1)
+
+    gui.blur_inspector_tabs.addTab(blur_effect_page, t("Effect"))
+    gui.blur_inspector_tabs.addTab(blur_region_page, t("Region & Timing"))
+    blur_layout.addWidget(gui.blur_inspector_tabs, 1)
 
     # --- Logo Track Inspector ---
     logo_inspector_card = QFrame()
@@ -2604,32 +2625,34 @@ def build_preview_panel(gui):
     text_layout = QVBoxLayout(text_inspector_card)
     text_layout.setContentsMargins(12, 10, 12, 10)
     text_layout.setSpacing(8)
-    _add_layer_timing_controls(text_layout, "text")
-    attach_layer_style_actions(gui, text_layout, "text")
+    gui.text_inspector_tabs = _new_inspector_tabs(text_inspector_card, "textInspectorTabs")
+    text_style_page, text_style_layout = _new_tab_page(gui.text_inspector_tabs)
+    text_motion_page, text_motion_layout = _new_tab_page(gui.text_inspector_tabs)
+
     gui.text_inspector_content = QTextEdit()
     gui.text_inspector_content.setPlaceholderText("Enter text")
     gui.text_inspector_content.setFixedHeight(82)
-    text_layout.addWidget(gui.text_inspector_content)
+    text_style_layout.addWidget(gui.text_inspector_content)
     font_row = QHBoxLayout()
     font_row.addWidget(QLabel("Font"))
     gui.text_inspector_font_combo = QComboBox()
     gui.text_inspector_font_combo.setEditable(True)
     gui.text_inspector_font_combo.addItems(["Montserrat", "Roboto", "Inter", "Poppins", "Arial", "Segoe UI", "Tahoma", "Verdana", "Times New Roman"])
     font_row.addWidget(gui.text_inspector_font_combo, 1)
-    text_layout.addLayout(font_row)
+    text_style_layout.addLayout(font_row)
     size_row = QHBoxLayout()
     size_row.addWidget(QLabel("Font size"))
     from widgets.font_controls import font_scale_input
     gui.text_inspector_size_spin = font_scale_input()
     size_row.addWidget(gui.text_inspector_size_spin, 1)
-    text_layout.addLayout(size_row)
+    text_style_layout.addLayout(size_row)
     color_row = QHBoxLayout()
     color_row.addWidget(QLabel("Text color"))
     gui.text_inspector_color_btn = QPushButton("#FFFFFF")
     gui.text_inspector_color_btn.setFixedWidth(110)
     color_row.addWidget(gui.text_inspector_color_btn)
     color_row.addStretch(1)
-    text_layout.addLayout(color_row)
+    text_style_layout.addLayout(color_row)
     opacity_row = QHBoxLayout()
     opacity_row.addWidget(QLabel("Opacity"))
     gui.text_inspector_opacity_slider = QSlider(Qt.Horizontal)
@@ -2640,14 +2663,14 @@ def build_preview_panel(gui):
     gui.text_inspector_opacity_value.setMinimumWidth(42)
     gui.text_inspector_opacity_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
     opacity_row.addWidget(gui.text_inspector_opacity_value)
-    text_layout.addLayout(opacity_row)
+    text_style_layout.addLayout(opacity_row)
     background_row = QHBoxLayout()
     background_row.addWidget(QLabel("Background"))
     gui.text_inspector_background_btn = QPushButton("None")
     gui.text_inspector_background_btn.setFixedWidth(110)
     background_row.addWidget(gui.text_inspector_background_btn)
     background_row.addStretch(1)
-    text_layout.addLayout(background_row)
+    text_style_layout.addLayout(background_row)
     background_opacity_row = QHBoxLayout()
     background_opacity_row.addWidget(QLabel("Background opacity"))
     gui.text_inspector_background_opacity_slider = QSlider(Qt.Horizontal)
@@ -2659,7 +2682,11 @@ def build_preview_panel(gui):
     gui.text_inspector_background_opacity_value.setMinimumWidth(42)
     gui.text_inspector_background_opacity_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
     background_opacity_row.addWidget(gui.text_inspector_background_opacity_value)
-    text_layout.addLayout(background_opacity_row)
+    text_style_layout.addLayout(background_opacity_row)
+    text_style_layout.addStretch(1)
+
+    _add_layer_timing_controls(text_motion_layout, "text")
+    attach_layer_style_actions(gui, text_motion_layout, "text")
     motion_row = QHBoxLayout()
     motion_label = QLabel(t("Motion"))
     motion_label.setObjectName("sectionTitle")
@@ -2671,7 +2698,7 @@ def build_preview_panel(gui):
         t("Choose a continuous watermark motion direction for the text.")
     )
     motion_row.addWidget(gui.text_inspector_motion_combo, 1)
-    text_layout.addLayout(motion_row)
+    text_motion_layout.addLayout(motion_row)
     motion_speed_header = QHBoxLayout()
     motion_speed_label = QLabel(t("Motion speed"))
     motion_speed_label.setObjectName("sectionTitle")
@@ -2681,7 +2708,7 @@ def build_preview_panel(gui):
     gui.text_inspector_motion_speed_value_label.setMinimumWidth(44)
     gui.text_inspector_motion_speed_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
     motion_speed_header.addWidget(gui.text_inspector_motion_speed_value_label)
-    text_layout.addLayout(motion_speed_header)
+    text_motion_layout.addLayout(motion_speed_header)
     gui.text_inspector_motion_speed_slider = QSlider(Qt.Horizontal)
     gui.text_inspector_motion_speed_slider.setRange(5, 100)
     gui.text_inspector_motion_speed_slider.setValue(15)
@@ -2689,12 +2716,16 @@ def build_preview_panel(gui):
     gui.text_inspector_motion_speed_slider.setToolTip(
         t("Movement speed across the video frame (% of frame per second).")
     )
-    text_layout.addWidget(gui.text_inspector_motion_speed_slider)
+    text_motion_layout.addWidget(gui.text_inspector_motion_speed_slider)
     gui.text_inspector_summary_label = QLabel("Click or drag the selected text on the video preview to position it.")
     gui.text_inspector_summary_label.setObjectName("helperLabel")
     gui.text_inspector_summary_label.setWordWrap(True)
-    text_layout.addWidget(gui.text_inspector_summary_label)
-    text_layout.addStretch(1)
+    text_motion_layout.addWidget(gui.text_inspector_summary_label)
+    text_motion_layout.addStretch(1)
+
+    gui.text_inspector_tabs.addTab(text_style_page, t("Text & Style"))
+    gui.text_inspector_tabs.addTab(text_motion_page, t("Motion & Timing"))
+    text_layout.addWidget(gui.text_inspector_tabs, 1)
 
     # --- Default / empty inspector ---
     default_inspector_card = QFrame()
@@ -2720,23 +2751,115 @@ def build_preview_panel(gui):
     video_inspector_card.setMaximumWidth(560)
     gui.video_inspector_card = video_inspector_card
     video_layout = QVBoxLayout(video_inspector_card)
-    video_layout.setContentsMargins(14, 14, 14, 14)
-    video_layout.setSpacing(10)
+    video_layout.setContentsMargins(12, 10, 12, 10)
+    video_layout.setSpacing(8)
+    gui.video_inspector_tabs = _new_inspector_tabs(video_inspector_card, "videoInspectorTabs")
+    video_layout_page, video_frame_layout = _new_tab_page(gui.video_inspector_tabs)
+    video_transform_page, video_transform_layout = _new_tab_page(gui.video_inspector_tabs)
+    video_color_page, video_color_layout = _new_tab_page(gui.video_inspector_tabs)
+
     gui.video_inspector_summary_label = QLabel(
         "Adjust the look of the original video. The filter is applied to the "
         "export and the live preview."
     )
     gui.video_inspector_summary_label.setObjectName("helperLabel")
     gui.video_inspector_summary_label.setWordWrap(True)
-    video_layout.addWidget(gui.video_inspector_summary_label)
-    gui.video_layout_controller.build_video_inspector(video_layout)
+    video_frame_layout.addWidget(gui.video_inspector_summary_label)
+    gui.video_layout_controller.build_video_inspector(video_frame_layout)
+    video_frame_layout.addStretch(1)
 
     gui.video_inspector_mirror_cb = QCheckBox("Mirror horizontally")
     gui.video_inspector_mirror_cb.setObjectName("videoInspectorMirrorCheckBox")
     gui.video_inspector_mirror_cb.setToolTip(
         "Flip the source video left to right. Added subtitles, text and logos keep their direction."
     )
-    video_layout.addWidget(gui.video_inspector_mirror_cb)
+    video_transform_layout.addWidget(gui.video_inspector_mirror_cb)
+
+    # --- Crop, Zoom & Rotate (Framing) ---
+    transform_box = QFrame()
+    transform_box.setObjectName("statusCard")
+    transform_layout = QVBoxLayout(transform_box)
+    transform_layout.setContentsMargins(10, 8, 10, 8)
+    transform_layout.setSpacing(6)
+
+    tx_title = QLabel(t("Crop & framing"))
+    tx_title.setObjectName("sectionTitle")
+    transform_layout.addWidget(tx_title)
+
+    tx_crop_row = QHBoxLayout()
+    tx_crop_row.setSpacing(6)
+    gui.video_transform_crop_btn = QPushButton(t("Crop frame"))
+    gui.video_transform_crop_btn.setCheckable(True)
+    gui.video_transform_crop_btn.setToolTip(t("Drag the crop box on the video preview. Uncheck to apply the crop."))
+    tx_crop_row.addWidget(gui.video_transform_crop_btn, 1)
+    gui.video_transform_reset_crop_btn = QPushButton(t("Reset crop"))
+    tx_crop_row.addWidget(gui.video_transform_reset_crop_btn)
+    transform_layout.addLayout(tx_crop_row)
+
+    tx_rotate_row = QHBoxLayout()
+    tx_rotate_row.setSpacing(6)
+    gui.video_transform_rotate90_btn = QPushButton(t("Rotate 90°"))
+    tx_rotate_row.addWidget(gui.video_transform_rotate90_btn)
+    gui.video_transform_rotate_label = QLabel("0°")
+    gui.video_transform_rotate_label.setMinimumWidth(34)
+    tx_rotate_row.addWidget(gui.video_transform_rotate_label)
+    gui.video_transform_flip_v_cb = QCheckBox(t("Flip vertically"))
+    tx_rotate_row.addWidget(gui.video_transform_flip_v_cb, 1)
+    transform_layout.addLayout(tx_rotate_row)
+
+    tx_tilt_header = QHBoxLayout()
+    tx_tilt_header.addWidget(QLabel(t("Tilt angle")))
+    tx_tilt_header.addStretch(1)
+    gui.video_transform_tilt_value_label = QLabel("0.0°")
+    tx_tilt_header.addWidget(gui.video_transform_tilt_value_label)
+    transform_layout.addLayout(tx_tilt_header)
+    gui.video_transform_tilt_slider = QSlider(Qt.Horizontal)
+    gui.video_transform_tilt_slider.setRange(-90, 90)  # steps of 0.5 deg
+    gui.video_transform_tilt_slider.setValue(0)
+    transform_layout.addWidget(gui.video_transform_tilt_slider)
+    gui.video_transform_auto_zoom_tilt_cb = QCheckBox(t("Auto-fill corners"))
+    gui.video_transform_auto_zoom_tilt_cb.setChecked(True)
+    transform_layout.addWidget(gui.video_transform_auto_zoom_tilt_cb)
+
+    tx_zoom_header = QHBoxLayout()
+    tx_zoom_header.addWidget(QLabel(t("Zoom")))
+    tx_zoom_header.addStretch(1)
+    gui.video_transform_zoom_value_label = QLabel("1.00x")
+    tx_zoom_header.addWidget(gui.video_transform_zoom_value_label)
+    transform_layout.addLayout(tx_zoom_header)
+    gui.video_transform_zoom_slider = QSlider(Qt.Horizontal)
+    gui.video_transform_zoom_slider.setRange(100, 300)
+    gui.video_transform_zoom_slider.setValue(100)
+    transform_layout.addWidget(gui.video_transform_zoom_slider)
+
+    tx_panx_header = QHBoxLayout()
+    tx_panx_header.addWidget(QLabel(t("Pan X")))
+    tx_panx_header.addStretch(1)
+    gui.video_transform_panx_value_label = QLabel("0%")
+    tx_panx_header.addWidget(gui.video_transform_panx_value_label)
+    transform_layout.addLayout(tx_panx_header)
+    gui.video_transform_panx_slider = QSlider(Qt.Horizontal)
+    gui.video_transform_panx_slider.setRange(-100, 100)
+    gui.video_transform_panx_slider.setValue(0)
+    gui.video_transform_panx_slider.setEnabled(False)
+    transform_layout.addWidget(gui.video_transform_panx_slider)
+
+    tx_pany_header = QHBoxLayout()
+    tx_pany_header.addWidget(QLabel(t("Pan Y")))
+    tx_pany_header.addStretch(1)
+    gui.video_transform_pany_value_label = QLabel("0%")
+    tx_pany_header.addWidget(gui.video_transform_pany_value_label)
+    transform_layout.addLayout(tx_pany_header)
+    gui.video_transform_pany_slider = QSlider(Qt.Horizontal)
+    gui.video_transform_pany_slider.setRange(-100, 100)
+    gui.video_transform_pany_slider.setValue(0)
+    gui.video_transform_pany_slider.setEnabled(False)
+    transform_layout.addWidget(gui.video_transform_pany_slider)
+
+    gui.video_transform_reset_btn = QPushButton(t("Reset framing"))
+    transform_layout.addWidget(gui.video_transform_reset_btn)
+    video_transform_layout.addWidget(transform_box)
+    video_transform_layout.addStretch(1)
 
     # --- Preset ---
     preset_row = QHBoxLayout()
@@ -2746,7 +2869,7 @@ def build_preview_panel(gui):
     gui.video_inspector_preset_combo = QComboBox()
     gui.video_inspector_preset_combo.setToolTip("Choose a video filter preset.")
     preset_row.addWidget(gui.video_inspector_preset_combo, 1)
-    video_layout.addLayout(preset_row)
+    video_color_layout.addLayout(preset_row)
 
     # --- Intensity ---
     intensity_row = QHBoxLayout()
@@ -2762,7 +2885,7 @@ def build_preview_panel(gui):
     gui.video_inspector_intensity_value_label = QLabel("0")
     gui.video_inspector_intensity_value_label.setFixedWidth(28)
     intensity_row.addWidget(gui.video_inspector_intensity_value_label)
-    video_layout.addLayout(intensity_row)
+    video_color_layout.addLayout(intensity_row)
 
     # --- Adjust sliders (brightness/contrast/saturation/...) ---
     gui.video_inspector_adjust_sliders = {}
@@ -2788,20 +2911,25 @@ def build_preview_panel(gui):
         value_lbl.setFixedWidth(28)
         row.addWidget(value_lbl)
         gui.video_inspector_adjust_sliders[field_key] = (slider, value_lbl)
-        video_layout.addLayout(row)
+        video_color_layout.addLayout(row)
 
     # --- Status + Reset ---
     gui.video_inspector_status_label = QLabel("")
     gui.video_inspector_status_label.setObjectName("helperLabel")
     gui.video_inspector_status_label.setWordWrap(True)
-    video_layout.addWidget(gui.video_inspector_status_label)
+    video_color_layout.addWidget(gui.video_inspector_status_label)
     action_row = QHBoxLayout()
     gui.video_inspector_reset_btn = QPushButton("Reset")
     gui.video_inspector_reset_btn.setToolTip("Reset all video filters to their defaults.")
     action_row.addWidget(gui.video_inspector_reset_btn)
     action_row.addStretch(1)
-    video_layout.addLayout(action_row)
-    video_layout.addStretch(1)
+    video_color_layout.addLayout(action_row)
+    video_color_layout.addStretch(1)
+
+    gui.video_inspector_tabs.addTab(video_layout_page, t("Layout"))
+    gui.video_inspector_tabs.addTab(video_transform_page, t("Crop & Rotate"))
+    gui.video_inspector_tabs.addTab(video_color_page, t("Color"))
+    video_layout.addWidget(gui.video_inspector_tabs, 1)
 
     # Wire the stack. Each card is wrapped in a QScrollArea so tall
     # content (audio sliders, blur settings, etc.) can scroll instead

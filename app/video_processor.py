@@ -2026,9 +2026,12 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
         canvas_w, canvas_h = source_w, source_h
 
     from app.video_layout import filter_chain, render_layout
+    from app.video_transform import build_transform_filter
+    raw_transform = (video_filter_state or {}).get("transform") if isinstance(video_filter_state, dict) else None
+    transform_chain, tx_w, tx_h = build_transform_filter(raw_transform, source_w, source_h)
     layout = render_layout(video_filter_state)
     if layout:
-        scale_chain = filter_chain(layout, canvas_w, canvas_h, source_w, source_h,
+        scale_chain = filter_chain(layout, canvas_w, canvas_h, tx_w, tx_h,
                                    output_scale_mode, (output_fill_focus_x, output_fill_focus_y))
 
     print(
@@ -2120,6 +2123,9 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
                 matches = re.findall(r'\[m\d+\]', mask_chain)
                 if matches:
                     current_label = matches[-1]
+        if transform_chain:
+            filter_parts.append(f"{current_label}{transform_chain}[transformed]")
+            current_label = "[transformed]"
         lut_chain = _build_video_lut_chain(video_filter_state)
         if lut_chain:
             filter_parts.append(f"{current_label}{lut_chain}[lut_filtered]")
@@ -2368,6 +2374,13 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
             main_label = matches[-1].strip("[]")
         else:
             main_label = "masked"
+
+    from app.video_transform import build_transform_filter as _build_tx
+    _tx_raw = (video_filter_state or {}).get("transform") if isinstance(video_filter_state, dict) else None
+    _tx_chain, _, _ = _build_tx(_tx_raw, source_width or video_w, source_height or video_h)
+    if _tx_chain:
+        filter_parts.append(f"[{main_label}]{_tx_chain}[transformed]")
+        main_label = "transformed"
 
     lut_chain = _build_video_lut_chain(video_filter_state)
     if lut_chain:

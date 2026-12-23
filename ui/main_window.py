@@ -397,6 +397,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._video_filter_ui_sync = False
         self._video_filter_preset_key = "original"
         self._video_mirror_horizontal = False
+        self._video_transform = {}
+        self._crop_edit_active = False
         self._video_filter_intensity = 75
         self._video_filter_adjust_overrides = {
             "brightness": 0,
@@ -6391,6 +6393,10 @@ class VideoTranslatorGUI(QMainWindow):
 
     def reset_video_filters(self):
         self._video_mirror_horizontal = False
+        self._video_transform = {}
+        self._crop_edit_active = False
+        if hasattr(self, "video_view") and hasattr(self.video_view, "set_crop_edit_enabled"):
+            self.video_view.set_crop_edit_enabled(False)
         self._persist_video_mirror_state()
         self.set_video_filter_state(
             "original",
@@ -6432,12 +6438,17 @@ class VideoTranslatorGUI(QMainWindow):
         layout = None
         if layout_controller:
             layout = layout_controller.export_layout() if for_export else layout_controller.current()
+        from app.video_transform import is_identity_transform, normalize_transform
+        transform = normalize_transform(getattr(self, "_video_transform", None))
+        has_transform = not is_identity_transform(transform)
         mirror = getattr(self, "_video_mirror_horizontal", False) is True
-        active = mirror or any(abs(int(value)) > 0 for value in effective_values.values()) or bool(
+        active = mirror or has_transform or any(abs(int(value)) > 0 for value in effective_values.values()) or bool(
             lut_path and lut_strength > 0.001
         )
         return {
             "mirror_horizontal": mirror,
+            "transform": transform if has_transform else {},
+            "suspend_crop_for_edit": bool(getattr(self, "_crop_edit_active", False)) and not for_export,
             "preset": preset_key,
             "intensity": int(self._video_filter_intensity),
             "base": base_values,
@@ -10568,6 +10579,36 @@ class VideoTranslatorGUI(QMainWindow):
         # Reset
         if hasattr(self, "video_inspector_mirror_cb"):
             self.video_inspector_mirror_cb.toggled.connect(self._on_video_inspector_mirror_toggled)
+        if hasattr(self, "video_transform_crop_btn"):
+            self.video_transform_crop_btn.toggled.connect(self._on_video_transform_crop_toggled)
+        if hasattr(self, "video_transform_reset_crop_btn"):
+            self.video_transform_reset_crop_btn.clicked.connect(self._on_video_transform_reset_crop)
+        if hasattr(self, "video_transform_rotate90_btn"):
+            self.video_transform_rotate90_btn.clicked.connect(self._on_video_transform_rotate90)
+        if hasattr(self, "video_transform_flip_v_cb"):
+            self.video_transform_flip_v_cb.toggled.connect(lambda c: self._update_video_transform(flip_v=bool(c)))
+        if hasattr(self, "video_transform_tilt_slider"):
+            self.video_transform_tilt_slider.valueChanged.connect(
+                lambda v: self._update_video_transform(tilt_deg=float(v) * 0.5)
+            )
+        if hasattr(self, "video_transform_auto_zoom_tilt_cb"):
+            self.video_transform_auto_zoom_tilt_cb.toggled.connect(
+                lambda c: self._update_video_transform(auto_zoom_tilt=bool(c))
+            )
+        if hasattr(self, "video_transform_zoom_slider"):
+            self.video_transform_zoom_slider.valueChanged.connect(
+                lambda v: self._update_video_transform(zoom=float(v) / 100.0)
+            )
+        if hasattr(self, "video_transform_panx_slider"):
+            self.video_transform_panx_slider.valueChanged.connect(
+                lambda v: self._update_video_transform(pan_x=float(v) / 100.0)
+            )
+        if hasattr(self, "video_transform_pany_slider"):
+            self.video_transform_pany_slider.valueChanged.connect(
+                lambda v: self._update_video_transform(pan_y=float(v) / 100.0)
+            )
+        if hasattr(self, "video_transform_reset_btn"):
+            self.video_transform_reset_btn.clicked.connect(self._on_video_transform_reset)
         if hasattr(self, "video_inspector_reset_btn"):
             self.video_inspector_reset_btn.clicked.connect(self._on_video_inspector_reset)
         self._video_inspector_wired = True
@@ -10580,6 +10621,7 @@ class VideoTranslatorGUI(QMainWindow):
             blocked = checkbox.blockSignals(True)
             checkbox.setChecked(getattr(self, "_video_mirror_horizontal", False) is True)
             checkbox.blockSignals(blocked)
+        self._sync_video_transform_ui()
         if hasattr(self, "video_inspector_preset_combo"):
             try:
                 key = self._normalize_video_filter_preset_key(
@@ -10713,7 +10755,15 @@ class VideoTranslatorGUI(QMainWindow):
         self._refresh_video_inspector_status()
 
     def _restore_video_mirror_state(self, state):
-        self._video_mirror_horizontal = getattr(state, "settings", {}).get("video_mirror_horizontal", False) is True
+        settings = getattr(state, "settings", {}) or {}
+        self._video_mirror_horizontal = settings.get("video_mirror_horizontal", False) is True
+        from app.video_transform import is_identity_transform, normalize_transform
+        raw_tx = settings.get("video_transform")
+        norm_tx = normalize_transform(raw_tx) if isinstance(raw_tx, dict) else {}
+        self._video_transform = norm_tx if norm_tx and not is_identity_transform(norm_tx) else {}
+        self._crop_edit_active = False
+        if hasattr(self, "video_view") and hasattr(self.video_view, "set_crop_edit_enabled"):
+            self.video_view.set_crop_edit_enabled(False)
         self._sync_video_inspector_ui()
         backend = getattr(self, "media_player", None)
         if getattr(backend, "backend_name", "") == "libmpv":
@@ -10723,7 +10773,122 @@ class VideoTranslatorGUI(QMainWindow):
         state = getattr(self, "current_project_state", None)
         if state is not None:
             state.set_setting("video_mirror_horizontal", bool(self._video_mirror_horizontal))
+            state.set_setting("video_transform", dict(getattr(self, "_video_transform", {}) or {}))
             self.project_service.save_project(state)
+
+    def _sync_video_transform_ui(self):
+        from app.video_transform import normalize_transform
+        tx = normalize_transform(getattr(self, "_video_transform", None))
+        if hasattr(self, "video_transform_crop_btn"):
+            self.video_transform_crop_btn.blockSignals(True)
+            self.video_transform_crop_btn.setChecked(bool(getattr(self, "_crop_edit_active", False)))
+            self.video_transform_crop_btn.blockSignals(False)
+        if hasattr(self, "video_transform_rotate_label"):
+            self.video_transform_rotate_label.setText(f"{tx['rotate_quad']}°")
+        if hasattr(self, "video_transform_flip_v_cb"):
+            self.video_transform_flip_v_cb.blockSignals(True)
+            self.video_transform_flip_v_cb.setChecked(bool(tx["flip_v"]))
+            self.video_transform_flip_v_cb.blockSignals(False)
+        if hasattr(self, "video_transform_tilt_slider"):
+            self.video_transform_tilt_slider.blockSignals(True)
+            self.video_transform_tilt_slider.setValue(int(round(tx["tilt_deg"] * 2.0)))
+            self.video_transform_tilt_slider.blockSignals(False)
+        if hasattr(self, "video_transform_tilt_value_label"):
+            self.video_transform_tilt_value_label.setText(f"{tx['tilt_deg']:.1f}°")
+        if hasattr(self, "video_transform_auto_zoom_tilt_cb"):
+            self.video_transform_auto_zoom_tilt_cb.blockSignals(True)
+            self.video_transform_auto_zoom_tilt_cb.setChecked(bool(tx["auto_zoom_tilt"]))
+            self.video_transform_auto_zoom_tilt_cb.blockSignals(False)
+        zoom_pct = int(round(tx["zoom"] * 100.0))
+        if hasattr(self, "video_transform_zoom_slider"):
+            self.video_transform_zoom_slider.blockSignals(True)
+            self.video_transform_zoom_slider.setValue(zoom_pct)
+            self.video_transform_zoom_slider.blockSignals(False)
+        if hasattr(self, "video_transform_zoom_value_label"):
+            self.video_transform_zoom_value_label.setText(f"{tx['zoom']:.2f}x")
+        can_pan = tx["zoom"] > 1.001
+        for slider_name, label_name, val in (
+            ("video_transform_panx_slider", "video_transform_panx_value_label", tx["pan_x"]),
+            ("video_transform_pany_slider", "video_transform_pany_value_label", tx["pan_y"]),
+        ):
+            slider = getattr(self, slider_name, None)
+            if slider is not None:
+                slider.blockSignals(True)
+                slider.setValue(int(round(val * 100.0)))
+                slider.setEnabled(can_pan)
+                slider.blockSignals(False)
+            lbl = getattr(self, label_name, None)
+            if lbl is not None:
+                lbl.setText(f"{int(round(val * 100.0))}%")
+
+    def _update_video_transform(self, **updates):
+        from app.video_transform import is_identity_transform, normalize_transform
+        merged = normalize_transform(getattr(self, "_video_transform", None))
+        merged.update(updates)
+        norm = normalize_transform(merged)
+        self._video_transform = {} if is_identity_transform(norm) else norm
+        self._sync_video_transform_ui()
+        self._persist_video_mirror_state()
+        backend = getattr(self, "media_player", None)
+        if getattr(backend, "backend_name", "") == "libmpv":
+            backend.set_color_filter_state(self.get_video_filter_state())
+        self._refresh_video_inspector_status()
+
+    def _on_video_transform_crop_toggled(self, checked):
+        from app.video_transform import normalize_transform
+        checked = bool(checked)
+        if checked:
+            self._crop_edit_active = True
+            tx = normalize_transform(getattr(self, "_video_transform", None))
+            if hasattr(self, "video_view") and hasattr(self.video_view, "set_crop_edit_enabled"):
+                self.video_view.set_crop_edit_enabled(True, {
+                    "x": tx["crop_x"], "y": tx["crop_y"],
+                    "width": tx["crop_w"], "height": tx["crop_h"],
+                })
+            backend = getattr(self, "media_player", None)
+            if getattr(backend, "backend_name", "") == "libmpv":
+                backend.set_color_filter_state(self.get_video_filter_state())
+        else:
+            rect = None
+            if hasattr(self, "video_view") and hasattr(self.video_view, "get_crop_region_normalized"):
+                rect = self.video_view.get_crop_region_normalized()
+            self._crop_edit_active = False
+            if hasattr(self, "video_view") and hasattr(self.video_view, "set_crop_edit_enabled"):
+                self.video_view.set_crop_edit_enabled(False)
+            if isinstance(rect, dict):
+                self._update_video_transform(
+                    crop_x=rect.get("x", 0.0),
+                    crop_y=rect.get("y", 0.0),
+                    crop_w=rect.get("width", 1.0),
+                    crop_h=rect.get("height", 1.0),
+                )
+            else:
+                backend = getattr(self, "media_player", None)
+                if getattr(backend, "backend_name", "") == "libmpv":
+                    backend.set_color_filter_state(self.get_video_filter_state())
+
+    def _on_video_transform_reset_crop(self):
+        self._crop_edit_active = False
+        if hasattr(self, "video_view") and hasattr(self.video_view, "set_crop_edit_enabled"):
+            self.video_view.set_crop_edit_enabled(False)
+        self._update_video_transform(crop_x=0.0, crop_y=0.0, crop_w=1.0, crop_h=1.0)
+
+    def _on_video_transform_rotate90(self):
+        from app.video_transform import normalize_transform
+        tx = normalize_transform(getattr(self, "_video_transform", None))
+        self._update_video_transform(rotate_quad=(tx["rotate_quad"] + 90) % 360)
+
+    def _on_video_transform_reset(self):
+        self._crop_edit_active = False
+        if hasattr(self, "video_view") and hasattr(self.video_view, "set_crop_edit_enabled"):
+            self.video_view.set_crop_edit_enabled(False)
+        self._video_transform = {}
+        self._sync_video_transform_ui()
+        self._persist_video_mirror_state()
+        backend = getattr(self, "media_player", None)
+        if getattr(backend, "backend_name", "") == "libmpv":
+            backend.set_color_filter_state(self.get_video_filter_state())
+        self._refresh_video_inspector_status()
 
     def _on_video_inspector_mirror_toggled(self, checked):
         self._video_mirror_horizontal = bool(checked)
