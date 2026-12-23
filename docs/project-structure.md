@@ -30,13 +30,17 @@ CapCap/
 │   │   └── providers/         # Google AI Studio, OpenAI, Ollama, Google Translate, Bing Web
 │   ├── engines/               # Whisper, OCR, TTS, FFmpeg adapters
 │   ├── services/              # Project, resource, ASR, diarization services (model_utils.py)
+│   │   ├── cache_cleanup.py   # Storage breakdown & size/age cache cleanup
 │   │   ├── processing_queue.py # Persistent jobs, processing ownership, export readiness
 │   │   ├── project_work_mode.py # Persistent Quality/Performance launcher ownership
+│   │   ├── system_doctor.py   # Environment diagnostics (FFmpeg/libmpv/CUDA/RapidOCR)
 │   │   ├── video_data_cleanup.py # Generated-data cleanup and surviving project entries
-│   │   └── voice_edit_service.py # Shared grouped TTS and per-cue metadata merging
+│   │   ├── voice_edit_service.py # Shared grouped TTS and per-cue metadata merging
+│   │   └── voice_speed_sync.py # Shared calibration & per-speaker base-speed sync
 │   ├── queue_worker.py        # Isolated process/full/export entrypoint; no editor/player
 │   ├── layers/                # Timeline track and layer domain models
 │   │   └── logo_motion.py     # Shared preview/FFmpeg logo watermark motion math
+│   ├── video_transform.py     # Shared crop, zoom/pan, rotate/tilt filter builder
 │   ├── vieneu_tts.py          # VieNeu TTS and voice cloning integration
 │   ├── ocr_processor.py       # OCR subtitle extraction
 │   ├── whisper_processor.py   # Faster-Whisper integration

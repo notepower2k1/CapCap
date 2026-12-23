@@ -30,3 +30,13 @@ Track **Nền** là nền toàn video; chọn layer để mở inspector nền. 
 Bố cục đã áp dụng được lưu theo project và đưa vào cấu hình hàng đợi. Fast Preview và export dùng chung cách dựng FFmpeg. Preview tĩnh trong Performance dùng bản gần đúng nhẹ cho độ mờ/đổ bóng; dùng Fast Preview để kiểm tra kết quả render.
 
 Khi xuất dự án CapCut, nền, bo góc và đổ bóng được dựng vào video nền. Chữ, phụ đề, logo và âm thanh vẫn là các track riêng để chỉnh tiếp. Bước dựng video nền làm tăng thời gian xuất dự án CapCut. Khi chia sẻ project bằng gói tài nguyên, chọn cả dữ liệu editor, timeline và ảnh nền.
+
+## Cắt khung, Zoom/Pan và Xoay (V1 Inspector)
+
+Trong **Video Inspector → tab Cắt & xoay**, các biến đổi khung hình được áp dụng cho toàn video V1 và dùng chung chuỗi filter (`app/video_transform.py`) cho cả **libmpv preview** lẫn **FFmpeg export**:
+
+- **Cắt khung trên preview:** bật nút **Cắt khung trên preview** để kéo 4 cạnh trực tiếp trên khung gốc (vùng ngoài làm tối kèm lưới 1/3); bỏ chọn nút để áp dụng vùng cắt. Nhấn **Bỏ cắt** để trả về toàn khung.
+- **Xoay & lật:** xoay nhanh từng bước **90°**, **lật dọc** (`vflip`), **lật ngang** (`hflip`), và thanh **Góc nghiêng** (`-45° → +45°`, bước `0.5°`) kèm tùy chọn **Tự zoom lấp góc đen** để tránh lộ 4 tam giác đen.
+- **Zoom & Pan:** phóng to `1.00x–3.00x` và dịch ngang/dọc `-100%..+100%` (thanh dịch tự mở khi `zoom > 1.00x`).
+- **Thứ tự render thống nhất:** `Màu/lật ngang → Blur/Delogo/Mask → Crop/Xoay/Zoom → Layout/Canvas → Subtitle/Text/Logo`. Phụ đề, chữ và logo giữ nguyên kích thước theo canvas xuất; tọa độ logo khi export được quy đổi theo kích thước video sau transform `(tx_w, tx_h)`.
+- **Lưu trữ:** lưu trong `project.json` tại `settings.video_transform` và tự khôi phục khi mở lại dự án.
