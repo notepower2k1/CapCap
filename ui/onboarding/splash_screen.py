@@ -288,7 +288,7 @@ class StartupSplashWindow(QWidget):
         self.logo_widget = _AnimatedLogoWidget(self)
         layout.addWidget(self.logo_widget, 0, Qt.AlignHCenter)
 
-        self.title_label = QLabel("CapCap V9", self)
+        self.title_label = QLabel("CapCap", self)
         self.title_label.setAlignment(Qt.AlignCenter)
         self.title_label.setStyleSheet(
             "font-size: 22px; font-weight: 800; color: #ffffff; background: transparent;"
@@ -301,6 +301,17 @@ class StartupSplashWindow(QWidget):
             "font-size: 12px; color: #8ad7ff; font-weight: 600; background: transparent;"
         )
         layout.addWidget(self.subtitle_label)
+
+        try:
+            from app.services.usage_telemetry import APP_VERSION
+        except ImportError:
+            from services.usage_telemetry import APP_VERSION
+        self.version_label = QLabel(f"Version {APP_VERSION}", self)
+        self.version_label.setAlignment(Qt.AlignCenter)
+        self.version_label.setStyleSheet(
+            "font-size: 10px; color: #5b7696; font-weight: 600; background: transparent;"
+        )
+        layout.addWidget(self.version_label)
 
         layout.addSpacing(10)
 

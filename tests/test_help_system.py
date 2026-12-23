@@ -160,7 +160,7 @@ class HelpSystemTests(unittest.TestCase):
             for rid in step.related_ids:
                 self.assertIn(rid, HELP_CATALOG)
 
-        self.assertEqual(len(HELP_SCENARIOS), 25)
+        self.assertEqual(len(HELP_SCENARIOS), 31)
         for sid, scenario in HELP_SCENARIOS.items():
             self.assertIn(scenario.category, SCENARIO_CATEGORY_ORDER)
             for lang_code in ("en", "vi"):
@@ -524,7 +524,7 @@ class HelpSystemTests(unittest.TestCase):
                 self.assertEqual(payload[0], "scenario")
                 self.assertIn(payload[1], HELP_SCENARIOS)
                 scenario_payloads.append(payload)
-        self.assertEqual(len(scenario_payloads), 25)
+        self.assertEqual(len(scenario_payloads), len(HELP_SCENARIOS))
 
         self.assertIn("scenario.remove_original_voice", [s.id for s in search_scenarios("xóa giọng gốc", "vi")])
         self.assertIn("scenario.video_filter_framing", [s.id for s in search_scenarios("filter", "vi")])
@@ -539,6 +539,12 @@ class HelpSystemTests(unittest.TestCase):
         self.assertIn("scenario.blur_follow_subtitles", [s.id for s in search_scenarios("blur theo phụ đề", "vi")])
         self.assertIn("scenario.preview_review_capcut", [s.id for s in search_scenarios("metadata", "vi")])
         self.assertIn("scenario.troubleshooting_logs", [s.id for s in search_scenarios("github", "vi")])
+        self.assertIn("scenario.v1_a1_editing_ripple_history", [s.id for s in search_scenarios("ripple", "vi")])
+        self.assertIn("scenario.crop_zoom_rotate_video", [s.id for s in search_scenarios("cắt khung", "vi")])
+        self.assertIn("scenario.blur_modes_delogo", [s.id for s in search_scenarios("delogo", "vi")])
+        self.assertIn("scenario.voice_base_speed_sync", [s.id for s in search_scenarios("tốc độ nền", "vi")])
+        self.assertIn("scenario.tts_loudness_lufs_ducking", [s.id for s in search_scenarios("lufs", "vi")])
+        self.assertIn("scenario.phase1_ux_and_help_diagnostics", [s.id for s in search_scenarios("system doctor", "vi")])
 
         dialog.search_input.setText("supporter")
         self.app.processEvents()
@@ -560,7 +566,7 @@ class HelpSystemTests(unittest.TestCase):
             dialog.nav_tree.topLevelItem(i).childCount()
             for i in range(dialog.nav_tree.topLevelItemCount())
         )
-        self.assertEqual(restored_count, 25)
+        self.assertEqual(restored_count, len(HELP_SCENARIOS))
 
         dialog.show_scenario("scenario.supporter_updates")
         self.app.processEvents()

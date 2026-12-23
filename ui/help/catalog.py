@@ -3635,6 +3635,214 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
         keywords_en=("media tools", "split", "trim", "merge", "separate", "mux", "audio", "ffmpeg"),
         keywords_vi=("công cụ media", "cắt video", "chia video", "ghép video", "tách âm thanh", "mux", "ffmpeg"),
     ),
+    HelpScenario(
+        id="scenario.v1_a1_editing_ripple_history",
+        category="visuals_layout",
+        en=LocalizedScenario(
+            title="Split, merge, Ripple Move, and browse edit history on V1/A1",
+            symptom=(
+                "You want to cut out a section of the original video/audio without re-encoding, "
+                "rejoin clips you accidentally split, push following clips together cleanly, or jump back several edits."
+            ),
+            solutions=(
+                "Select a V1 Video or A1 Audio clip on the timeline and use Split at the playhead or selection bounds; deleting keeps a gap while preserving other tracks.",
+                "Select adjacent pieces from the same source and click Merge to rejoin them cleanly.",
+                "Toggle Ripple Move on a track when you want dragging a clip to push or sit flush against neighboring clips instead of colliding.",
+                "Open the Edit History popup next to Undo/Redo to inspect recent timeline actions and jump back to an earlier step.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Cắt, gộp đoạn, đẩy đoạn (Ripple Move) và xem Lịch sử chỉnh sửa",
+            symptom=(
+                "Bạn muốn cắt bỏ đoạn video/âm thanh gốc ngay trên timeline mà không cần xuất lại, "
+                "gộp lại các đoạn lỡ cắt liền nhau, kéo dồn các đoạn sau hoặc quay lại nhanh nhiều bước chỉnh sửa."
+            ),
+            solutions=(
+                "Chọn clip trên track V1 Video hoặc A1 Audio rồi nhấn Tách tại đầu phát hoặc hai biên vùng chọn; xóa clip sẽ giữ khoảng trống và không làm lệch các track khác.",
+                "Chọn các đoạn liền kề cùng nguồn và nhấn Gộp để nối lại thành một đoạn duy nhất.",
+                "Bật/tắt nút Đẩy sau (Ripple Move) trên từng track khi muốn kéo clip tự xếp sát hoặc đẩy các clip phía sau thay vì báo lỗi trùng vị trí.",
+                "Mở popup Lịch sử chỉnh sửa cạnh nút Hoàn tác/Làm lại để xem danh sách thao tác và quay lại nhanh.",
+            ),
+        ),
+        locate_ids=("editor.timeline",),
+        related_scenario_ids=("scenario.timeline_layers",),
+        keywords_en=("split", "merge", "ripple move", "undo", "redo", "edit history", "v1", "a1"),
+        keywords_vi=("tách đoạn", "cắt video", "gộp đoạn", "đẩy sau", "ripple", "lịch sử chỉnh sửa", "hoàn tác"),
+    ),
+    HelpScenario(
+        id="scenario.crop_zoom_rotate_video",
+        category="visuals_layout",
+        en=LocalizedScenario(
+            title="Crop, zoom/pan, flip, or straighten the source video",
+            symptom=(
+                "You want to trim unwanted borders, zoom into the main subject, rotate sideways footage, "
+                "or slightly tilt a crooked shot without distorting subtitles, text, or logos."
+            ),
+            solutions=(
+                "Select the V1 Video track to open the tabbed Video Inspector (Layout / Crop & Rotate / Color) and switch to Crop & Rotate.",
+                "Toggle Crop frame to drag the 4-corner crop box directly over the dimmed preview (rule-of-thirds grid included), then toggle it off to apply.",
+                "Use Rotate 90°, Flip vertically, or the Tilt angle slider (-45° to +45°). Keep Auto-fill corners enabled to zoom slightly and avoid black corner triangles.",
+                "Raise Zoom (1.00x–3.00x) to unlock Pan X and Pan Y sliders. Subtitles, text, and logos remain anchored to the output canvas.",
+            ),
+            notes=(
+                "Position Blur or Delogo regions before cropping or zooming so the interactive drag box lines up with the uncropped source frame.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Cắt khung (Crop), Zoom/Pan, lật hoặc xoay nghiêng video",
+            symptom=(
+                "Bạn muốn cắt bỏ viền thừa, phóng to vào nhân vật chính, xoay video bị quay ngang "
+                "hoặc căn thẳng góc quay hơi nghiêng mà không làm méo phụ đề, chữ hay logo."
+            ),
+            solutions=(
+                "Chọn track V1 Video để mở Video Inspector chia 3 tab (Bố cục / Cắt & xoay / Màu sắc) rồi chuyển sang tab Cắt & xoay.",
+                "Bật nút Cắt khung trên preview để kéo khung 4 cạnh trực tiếp (có làm tối vùng ngoài và lưới 1/3), sau đó bỏ chọn nút để áp dụng.",
+                "Dùng Xoay 90°, Lật dọc hoặc thanh Góc nghiêng (-45° → +45°). Giữ bật Tự zoom lấp góc đen để không bị hở 4 góc.",
+                "Tăng Zoom (1.00x–3.00x) để mở thanh Dịch ngang và Dịch dọc. Phụ đề, chữ và logo vẫn giữ nguyên kích thước chuẩn trên khung xuất.",
+            ),
+            notes=(
+                "Nên đặt/kéo vùng Blur hoặc Delogo trước khi cắt hoặc zoom để khung kéo trên preview khớp đúng hình gốc.",
+            ),
+        ),
+        locate_ids=("editor.timeline", "editor.inspector"),
+        related_scenario_ids=("scenario.video_filter_framing", "scenario.video_ratio"),
+        keywords_en=("crop", "zoom", "pan", "rotate", "tilt", "straighten", "flip", "framing"),
+        keywords_vi=("cắt khung", "crop", "zoom", "dịch khung", "xoay", "lật dọc", "góc nghiêng"),
+    ),
+    HelpScenario(
+        id="scenario.blur_modes_delogo",
+        category="visuals_layout",
+        en=LocalizedScenario(
+            title="Choose between Smooth Blur, Mosaic, and Blend Background (Delogo)",
+            symptom=(
+                "A standard rectangular blur looks harsh over hardcoded subtitles or a corner watermark, "
+                "or you want a cleaner blend or pixelated mosaic effect that matches between preview and export."
+            ),
+            solutions=(
+                "Select a region on track B1 to open the tabbed Blur Inspector (Effect / Region & Timing).",
+                "Under Effect, pick Smooth Blur (Gaussian + feathered edge), Mosaic (Pixelate), or Blend Background (Delogo) to interpolate from surrounding pixels.",
+                "Adjust Blur radius, Opacity, or Pixel size as needed; preview and FFmpeg export now apply the same mode, strength, and opacity.",
+                "Switch to Region & Timing to find subtitle regions, follow subtitles automatically, edit Start/End times, or copy/paste style.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Chọn 3 kiểu làm mờ: Mờ mượt, Ô vuông (Mosaic) hoặc Hòa nền (Delogo)",
+            symptom=(
+                "Vùng làm mờ hình chữ nhật thông thường trông bị cứng trên phụ đề gốc hoặc logo góc màn hình, "
+                "hoặc bạn muốn kiểu che hòa nền tự nhiên / ô vuông mosaic giống hệt giữa xem trước và khi xuất."
+            ),
+            solutions=(
+                "Chọn một vùng trên track B1 để mở Blur Inspector chia 2 tab (Hiệu ứng / Vùng & thời gian).",
+                "Ở tab Hiệu ứng, chọn Mờ mượt (Gaussian + làm mềm viền), Ô vuông (Mosaic), hoặc Hòa nền (Delogo) để nội suy từ nền xung quanh.",
+                "Điều chỉnh bán kính, độ mờ hoặc kích thước ô pixel; bản xem trước và video xuất ra dùng cùng kiểu mờ, độ mạnh và độ mờ.",
+                "Chuyển sang tab Vùng & thời gian để tự tìm vùng phụ đề, làm mờ theo phụ đề, chỉnh thời gian Start/End hoặc sao chép/dán kiểu.",
+            ),
+        ),
+        locate_ids=("editor.timeline", "editor.inspector"),
+        related_scenario_ids=("scenario.blur_follow_subtitles", "scenario.crop_zoom_rotate_video"),
+        keywords_en=("blur", "delogo", "mosaic", "pixelate", "feather", "watermark", "opacity"),
+        keywords_vi=("làm mờ", "hòa nền", "delogo", "mosaic", "ô vuông", "viền mềm", "mờ mượt"),
+    ),
+    HelpScenario(
+        id="scenario.voice_base_speed_sync",
+        category="voice_audio",
+        en=LocalizedScenario(
+            title="Match speaking speed across multiple cloned voices",
+            symptom=(
+                "Different cloned voices in the same video naturally speak at different speeds at 1.0x "
+                "because each reference clip has its own pacing."
+            ),
+            solutions=(
+                "From the Voice tab, click Assign voices per speaker (or open Characters & context directly).",
+                "Click Sync voice speeds, pick a baseline mode (Auto: fastest for 2 voices / P75 for 3+, Fastest, Median, or a specific character), and click Measure voices.",
+                "Each local voice is measured once on a shared sentence and cached globally (paid API voices are skipped automatically). Click Apply synced speeds to raise only slower voices (capped at 1.30x).",
+                "You can also fine-tune or reset Base speed (0.50x–2.00x) per character manually; it applies before global voice speed and Fit Voice.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Đồng bộ tốc độ đọc giữa nhiều giọng clone",
+            symptom=(
+                "Các giọng clone khác nhau trong cùng một video có tốc độ đọc mặc định (1.0x) nhanh chậm lệch nhau "
+                "vì phụ thuộc vào tốc độ của từng đoạn audio mẫu."
+            ),
+            solutions=(
+                "Từ tab Giọng đọc, bấm Gán giọng theo từng speaker (hoặc mở trực tiếp Nhân vật & ngữ cảnh).",
+                "Bấm Đồng bộ tốc độ giọng, chọn mốc chuẩn (Tự động: 2 giọng lấy giọng nhanh nhất, ≥3 giọng lấy P75; hoặc nhanh nhất / trung vị / theo 1 nhân vật) rồi nhấn Đo tốc độ.",
+                "Mỗi giọng cục bộ chỉ đo 1 lần bằng câu chuẩn và lưu cache dùng chung (tự bỏ qua giọng API trả phí). Nhấn Áp dụng đồng bộ để chỉ tăng nhẹ các giọng chậm (giới hạn 1.30x).",
+                "Bạn vẫn có thể chỉnh tay hoặc đặt lại Tốc độ nền (0.50x–2.00x) cho từng nhân vật; mức này áp dụng trước tốc độ chung và Fit Voice.",
+            ),
+        ),
+        locate_ids=("editor.tab_voice", "editor.tab_characters", "character_editor.dialog"),
+        related_scenario_ids=("scenario.voice_clone", "scenario.tts_loudness_lufs_ducking"),
+        keywords_en=("base speed", "sync voice speeds", "speaking rate", "voice clone", "pacing"),
+        keywords_vi=("tốc độ nền", "đồng bộ tốc độ giọng", "giọng clone", "nhanh chậm"),
+    ),
+    HelpScenario(
+        id="scenario.tts_loudness_lufs_ducking",
+        category="voice_audio",
+        en=LocalizedScenario(
+            title="Balance TTS loudness, normalize export LUFS, and duck background music",
+            symptom=(
+                "Some dubbed lines sound noticeably louder or softer than others, the final MP4 volume feels uneven, "
+                "or background music competes with dialogue."
+            ),
+            solutions=(
+                "Enable TTS loudness balancing in Voice settings so each generated clip is leveled evenly before mixing.",
+                "Keep Audio Ducking enabled so background music lowers automatically while characters are speaking.",
+                "In Export settings, pick a target loudness preset (-14, -16, or -18 LUFS) or leave it Off to skip normalization.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Cân bằng âm lượng TTS, chuẩn hóa LUFS đầu ra và tự hạ nhạc nền",
+            symptom=(
+                "Một số câu lồng tiếng bị to nhỏ không đều nhau, âm lượng video xuất cuối hơi nhỏ hoặc quá lớn, "
+                "hoặc nhạc nền lấn át lời thoại."
+            ),
+            solutions=(
+                "Bật tùy chọn cân bằng âm lượng TTS ở phần Giọng đọc để các câu thoại được đưa về mức âm lượng đồng đều.",
+                "Dùng Audio Ducking để nhạc nền tự động hạ nhỏ mỗi khi có lời thoại và tăng lại khi hết thoại.",
+                "Khi xuất video, chọn mức chuẩn hóa âm lượng đầu ra (-14, -16 hoặc -18 LUFS) hoặc để Tắt nếu muốn giữ nguyên.",
+            ),
+        ),
+        locate_ids=("editor.tab_voice", "editor.export"),
+        related_scenario_ids=("scenario.voice_base_speed_sync", "scenario.tts_quality"),
+        keywords_en=("loudness", "lufs", "balance", "ducking", "volume", "normalize"),
+        keywords_vi=("cân bằng âm lượng", "lufs", "chuẩn hóa âm lượng", "hạ nhạc nền", "ducking"),
+    ),
+    HelpScenario(
+        id="scenario.phase1_ux_and_help_diagnostics",
+        category="workflow_support",
+        en=LocalizedScenario(
+            title="Use quick shortcuts, locked cues, batch styles, System Doctor, and cache cleanup",
+            symptom=(
+                "You want to review subtitles faster with the keyboard, protect approved lines from accidental overwrites, "
+                "reuse layer styling across tracks, export a bilingual script, or check disk space and missing tools."
+            ),
+            solutions=(
+                "Open the left-hand Help tab for quick access to the Shortcuts dialog (F2 edits text, Alt+Left/Right jumps cues, Ctrl+B splits, Alt+M merges, Alt+R/H toggles), Normalizer Dictionary, System Doctor, and Cache Cleanup.",
+                "Lock finished subtitle cues so translation refreshes, batch edits, AI QA, and SRT imports leave them untouched.",
+                "Copy style from one layer (Text, Blur, Mask, or Logo) and paste or apply it to selected compatible layers across tracks with per-track Undo.",
+                "Run System Doctor to check FFmpeg, FFprobe, libmpv, GPU/CUDA, RapidOCR, extension status, and free disk space; use Cache Cleanup to inspect project sizes and reclaim old temporary files safely.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Phím tắt nhanh, khóa câu, áp dụng style hàng loạt, System Doctor & dọn cache",
+            symptom=(
+                "Bạn muốn duyệt phụ đề nhanh bằng bàn phím, bảo vệ các câu đã sửa chuẩn khỏi bị ghi đè, "
+                "dùng lại kiểu dáng cho nhiều layer, xuất kịch bản song ngữ hoặc kiểm tra lỗi môi trường và dung lượng ổ đĩa."
+            ),
+            solutions=(
+                "Mở tab Trợ giúp bên trái để truy cập nhanh Bảng phím tắt (F2 sửa câu, Alt+Trái/Phải chuyển câu, Ctrl+B tách, Alt+M gộp...), Từ điển chuẩn hóa, System Doctor và Dọn cache.",
+                "Bấm khóa các câu phụ đề đã duyệt để khi dịch lại, sửa hàng loạt, chạy AI QA hoặc nhập SRT không bị ghi đè.",
+                "Sao chép style từ một layer (Text, Blur, Mask hoặc Logo) và dán/áp dụng hàng loạt sang các layer tương thích (có Undo riêng từng track).",
+                "Chạy System Doctor để kiểm tra FFmpeg, libmpv, GPU/CUDA, RapidOCR, extension và dung lượng đĩa; dùng Dọn cache để xem dung lượng từng project và dọn file tạm an toàn.",
+            ),
+        ),
+        locate_ids=("editor.export", "editor.subtitle_inspector_tabs", "editor.timeline"),
+        related_scenario_ids=("scenario.troubleshooting_logs", "scenario.edit_single_cue"),
+        keywords_en=("shortcuts", "lock cue", "copy style", "batch apply", "bilingual script", "system doctor", "cache cleanup"),
+        keywords_vi=("phím tắt", "khóa câu", "sao chép style", "hàng loạt", "kịch bản song ngữ", "system doctor", "dọn cache"),
+    ),
 )
 
 HELP_SCENARIOS: dict[str, HelpScenario] = {s.id: s for s in SCENARIO_LIST}
