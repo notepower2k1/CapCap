@@ -178,3 +178,44 @@ def test_blur_mode_switch_survives_preview_region_resync():
     backend._blur_region = applied[-1]
     assert "gblur=" in backend._build_blur_body()
     assert "delogo=" not in backend._build_blur_body()
+
+
+def test_export_blur_supports_pixelate_opacity_and_strength():
+    import shutil
+    import subprocess
+    # Pixelate mode uses nearest-neighbor down/upscale and respects opacity.
+    pix_chain = vp._build_blur_filter_chain(
+        [dict(_r(start=1, end=2), pixelate=True, pixelate_size=10, blur_opacity=0.6)],
+        1280, 720,
+    )
+    assert "flags=neighbor" in pix_chain
+    assert "colorchannelmixer=aa=0.600" in pix_chain
+    assert "gblur=" not in pix_chain
+
+    # Gaussian blur honors explicit blur_strength and applies opacity after alphamerge.
+    gblur_chain = vp._build_blur_filter_chain(
+        [dict(_r(start=1, end=2), blur_strength=10, blur_opacity=0.5)],
+        1280, 720,
+    )
+    assert "gblur=sigma=9.0" in gblur_chain
+    assert "alphamerge,colorchannelmixer=aa=0.500" in gblur_chain
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        for extra in (
+            {"pixelate": True, "pixelate_size": 12, "blur_opacity": 0.7},
+            {"blur_strength": 10, "blur_opacity": 0.5},
+        ):
+            chain = vp._build_blur_filter_chain(
+                [dict(x=0.2, y=0.2, width=0.3, height=0.3, start=0, end=2, **extra)],
+                640, 360,
+            )
+            subprocess.run(
+                [
+                    ffmpeg, "-v", "error", "-f", "lavfi",
+                    "-i", "color=c=gray:s=640x360:r=1",
+                    "-filter_complex", f"[0:v]{chain}[out]",
+                    "-map", "[out]", "-frames:v", "1", "-f", "null", "-",
+                ],
+                capture_output=True, check=True, timeout=15,
+            )

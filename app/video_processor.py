@@ -587,20 +587,39 @@ def _build_blur_filter_chain(blur_region, video_width, video_height):
         w = max(2, (w // 2) * 2)
         h = max(2, (h // 2) * 2)
         min_dimension = min(w, h)
-        luma_radius = max(1, min(20, int(min_dimension // 2)))
-        chroma_radius = max(0, min(20, int(min_dimension // 4)))
+        try:
+            strength_raw = region.get("blur_strength", region.get("strength"))
+            if strength_raw is None:
+                luma_radius = max(1, min(20, int(min_dimension // 2)))
+            else:
+                luma_radius = max(1, min(20, int(round(float(strength_raw)))))
+        except (TypeError, ValueError):
+            luma_radius = max(1, min(20, int(min_dimension // 2)))
+        chroma_radius = max(0, min(20, luma_radius // 2))
+        try:
+            opacity = float(region.get("blur_opacity", region.get("opacity", 1.0)))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        opacity = max(0.0, min(1.0, opacity))
+        is_pixelate = bool(region.get("pixelate", False))
+        try:
+            pixel_size = int(region.get("pixelate_size", 12))
+        except (TypeError, ValueError):
+            pixel_size = 12
+        pixel_size = max(2, min(60, pixel_size))
+        is_delogo = bool(region.get("delogo", False))
         try:
             start = max(0.0, float(region.get("start", 0.0) or 0.0))
             end = float(region.get("end", 0.0) or 0.0)
         except (TypeError, ValueError):
             start, end = 0.0, 0.0
-        regions.append((x, y, w, h, luma_radius, chroma_radius, start, end, bool(region.get("delogo", False))))
+        regions.append((x, y, w, h, luma_radius, chroma_radius, opacity, is_pixelate, pixel_size, start, end, is_delogo))
     if not regions:
         return ""
 
     delogo_groups = {}
     groups = {}
-    for x, y, w, h, luma_radius, chroma_radius, start, end, is_delogo in regions:
+    for x, y, w, h, luma_radius, chroma_radius, opacity, is_pixelate, pixel_size, start, end, is_delogo in regions:
         if is_delogo:
             # FFmpeg delogo requires at least a 1px border inside the frame.
             dx = max(1, min(video_width - 3, x))
@@ -609,7 +628,7 @@ def _build_blur_filter_chain(blur_region, video_width, video_height):
             dh = max(2, min(video_height - 1 - dy, h))
             delogo_groups.setdefault((dx, dy, dw, dh), []).append((start, end))
         else:
-            key = (x, y, w, h, luma_radius, chroma_radius)
+            key = (x, y, w, h, luma_radius, chroma_radius, round(opacity, 3), is_pixelate, pixel_size)
             groups.setdefault(key, []).append((start, end))
 
     def _window_timing(windows):
@@ -635,16 +654,28 @@ def _build_blur_filter_chain(blur_region, video_width, video_height):
     overlay_parts = []
     group_count = len(groups)
     mask_parts = []
-    for index, ((x, y, w, h, luma_radius, chroma_radius), windows) in enumerate(groups.items()):
+    for index, ((x, y, w, h, luma_radius, chroma_radius, opacity, is_pixelate, pixel_size), windows) in enumerate(groups.items()):
         base_label = "main" if index == 0 else f"b{index - 1}"
         output_label = "" if index == group_count - 1 else f"[b{index}]"
         timing = _window_timing(windows)
+        if is_pixelate:
+            cell_w = max(1, w // pixel_size)
+            cell_h = max(1, h // pixel_size)
+            effect = f"scale={cell_w}:{cell_h}:flags=neighbor,scale={w}:{h}:flags=neighbor"
+            if opacity < 0.999:
+                effect = f"format=yuva420p,{effect},colorchannelmixer=aa={opacity:.3f}"
+            crop_parts.append(
+                f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},{effect}[blur{index}]"
+            )
+            overlay_parts.append(f"[{base_label}][blur{index}]overlay={x}:{y}{timing}{output_label}")
+            continue
         sigma = max(1.0, round(luma_radius * 0.9, 1))
         feather = min(int(min(w, h) // 4), 16)
         inner_w = w - 2 * feather
         inner_h = h - 2 * feather
         if feather >= 2 and inner_w >= 2 and inner_h >= 2:
             mask_blur = max(1, min(feather // 2, min(w, h) // 2 - 1))
+            alpha_tail = f",colorchannelmixer=aa={opacity:.3f}" if opacity < 0.999 else ""
             crop_parts.append(
                 f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},gblur=sigma={sigma}{timing},format=yuv420p[bl{index}]"
             )
@@ -652,12 +683,14 @@ def _build_blur_filter_chain(blur_region, video_width, video_height):
                 f"color=c=white:s={inner_w}x{inner_h}:r=30,format=gray,"
                 f"pad={w}:{h}:{feather}:{feather}:black,boxblur={mask_blur}:2,"
                 f"trim=end_frame=1,loop=-1:size=1:start=0[mk{index}];"
-                f"[bl{index}][mk{index}]alphamerge[blur{index}]"
+                f"[bl{index}][mk{index}]alphamerge{alpha_tail}[blur{index}]"
             )
             overlay_parts.append(f"[{base_label}][blur{index}]overlay={x}:{y}:shortest=1{timing}{output_label}")
         else:
+            alpha_prefix = "format=yuva420p," if opacity < 0.999 else ""
+            alpha_tail = f",colorchannelmixer=aa={opacity:.3f}" if opacity < 0.999 else ""
             crop_parts.append(
-                f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},gblur=sigma={sigma}{timing}[blur{index}]"
+                f"[tmp{index}]crop=w={w}:h={h}:x={x}:y={y},{alpha_prefix}gblur=sigma={sigma}{timing}{alpha_tail}[blur{index}]"
             )
             overlay_parts.append(f"[{base_label}][blur{index}]overlay={x}:{y}{timing}{output_label}")
     split_outputs = "[main]" + "".join(f"[tmp{i}]" for i in range(group_count))
@@ -2042,9 +2075,10 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
     )
 
     # Logos are composited after the canvas transform, so convert their
-    # source-normalized rectangles into output-canvas coordinates first.
+    # source-normalized rectangles into output-canvas coordinates using the
+    # post-transform video dimensions (tx_w, tx_h).
     logo_layers_for_canvas = _map_normalized_overlays_to_canvas(
-        logo_layers, source_w, source_h, canvas_w, canvas_h,
+        logo_layers, tx_w, tx_h, canvas_w, canvas_h,
         output_scale_mode, output_fill_focus_x, output_fill_focus_y, layout,
     ) if (target_width and target_height) or layout else logo_layers
 
@@ -2056,7 +2090,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
     if order:
         overlays = [region for region in (mask_regions or []) if region.get("mode", "solid") in {"image", "solid"}]
         mask_regions = [region for region in (mask_regions or []) if region.get("mode", "solid") not in {"image", "solid"}]
-        mapped = _map_normalized_overlays_to_canvas(overlays, source_w, source_h, canvas_w, canvas_h,
+        mapped = _map_normalized_overlays_to_canvas(overlays, tx_w, tx_h, canvas_w, canvas_h,
             output_scale_mode, output_fill_focus_x, output_fill_focus_y, layout, clip_to_video_slot=True)
         ordered_mask_chain = _build_mask_filter_chain(mapped, canvas_w, canvas_h, canvas_overlay=True)
         # Source masks use the same filter builder and must have distinct pads.
