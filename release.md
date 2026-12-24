@@ -1,6 +1,6 @@
 # RELEASE NOTES — V10.0.0
 
-Ngày cập nhật 23/12/2026
+Ngày cập nhật 24/12/2026
 
 Bản cập nhật lớn tập trung vào trải nghiệm dựng video mượt hơn, âm thanh đồng đều hơn và thao tác nhanh gọn hơn sau V9.4.2.
 
@@ -21,7 +21,7 @@ Bản cập nhật lớn tập trung vào trải nghiệm dựng video mượt h
   - **Sao chép/dán kiểu dáng & áp dụng hàng loạt** cho nhiều lớp cùng loại.
   - **Xuất kịch bản song ngữ** (`.txt`, `.csv`, `.md`) kèm tên nhân vật.
   - Đọc tiếng Việt tự nhiên hơn với số liệu, đơn vị, tiền tệ (`$`, VND, USD, đ), giờ và chữ viết tắt phổ biến.
-- **Tab Trợ giúp & kiểm tra hệ thống:** Tích hợp nút xem nhanh phím tắt, từ điển phát âm, **Kiểm tra hệ thống (System Doctor)** để phát hiện thiếu FFmpeg/GPU/RapidOCR/extension, và bảng **phân tích & dọn bộ nhớ tạm** xem thư mục nào đang chiếm nhiều dung lượng.
+- **Tab Trợ giúp & kiểm tra hệ thống:** Tích hợp nút xem nhanh phím tắt, từ điển phát âm, **Kiểm tra hệ thống (System Doctor)** để phát hiện thiếu FFmpeg/GPU/RapidOCR/extension, và bảng **phân tích & dọn bộ nhớ tạm** xem thư mục nào đang chiếm nhiều dung lượng. Bổ sung 6 kịch bản hướng dẫn tương tác từng bước cho các tính năng mới của V10 (cắt/xoay video, đồng bộ tốc độ giọng, chỉnh sửa timeline, 3 kiểu làm mờ, kiểm tra phụ đề bằng AI, kiểm tra hệ thống & dọn bộ nhớ tạm).
 - **Mở nhanh gán giọng theo nhân vật:** Thêm nút đi thẳng sang bảng gán giọng từng speaker ngay từ tab Giọng đọc.
 - **Trải nghiệm mở app lần đầu:** Màn hình chào có hiệu ứng, hướng dẫn từng bước trên video mẫu kèm bản dịch sẵn và hiển thị rõ tài nguyên nào đã cài hoặc chưa tải.
 
@@ -33,6 +33,8 @@ Bản cập nhật lớn tập trung vào trải nghiệm dựng video mượt h
 
 ## 3. Sửa lỗi
 
+- Sửa lỗi âm thanh bị rè hoặc vỡ tiếng ngay khi nghe thử sau khi tạo voice (thêm giới hạn đỉnh mượt khi trộn nhiều track, sửa lệch vị trí đọc audio giọng đọc và nâng chất lượng trộn xem trước video).
+- Cải thiện độ ổn định khi xuất video có cắt/xoay kèm lớp phủ, cân bằng âm lượng giọng đọc và kiểm tra môi trường FFmpeg.
 - Sửa lỗi không chuyển lại được kiểu làm mờ khác sau khi đổi sang **Hòa nền (Delogo)** rồi kéo/chỉnh kích thước vùng mờ.
 - Sửa lỗi 2 nút **Hủy xuất** và **Chạy nền** trên popup tiến trình xuất video bị tách ra hai góc khác nhau.
 - Sửa lỗi logo chuyển động bị bóp méo khi chạm mép khung hình.
