@@ -11,7 +11,7 @@ from video_filter_chain import build_video_filter_chain, normalize_video_filter_
 from h264_encoding import (
     ENCODER_CACHE as _FFMPEG_ENCODER_CACHE, supports_encoder as _ffmpeg_supports_encoder,
     quality_levels as _resolve_quality_levels, preferred_args, cpu_fallback_command,
-    strip_hwaccel_args,
+    strip_hwaccel_args, record_last_used_encoder,
 )
 
 CHUNKED_TIMEWARP_PARTS_THRESHOLD = 24
@@ -51,13 +51,14 @@ def _run_ffmpeg_with_h264_fallback(
 
     levels = _resolve_quality_levels(video_quality)
     encoder_args = _preferred_h264_encoder_args(ffmpeg, fast=fast, video_quality=video_quality)
+    encoder_name = encoder_args[1] if len(encoder_args) > 1 else ""
     cmd = [*base_cmd, *encoder_args, output_path]
     raise_if_encoding_canceled()
     try:
         _run_ffmpeg_command_with_progress(cmd, total_duration=total_duration, on_progress=on_progress)
+        record_last_used_encoder(encoder_name)
     except subprocess.CalledProcessError as exc:
         raise_if_encoding_canceled()
-        encoder_name = encoder_args[1] if len(encoder_args) > 1 else ""
         has_hwaccel = "-hwaccel" in base_cmd
         if encoder_name == "libx264" and not has_hwaccel:
             raise RuntimeError(exc.stderr or exc.output or error_message) from exc
@@ -80,6 +81,7 @@ def _run_ffmpeg_with_h264_fallback(
         try:
             raise_if_encoding_canceled()
             _run_ffmpeg_command_with_progress(fallback_cmd, total_duration=total_duration, on_progress=on_progress)
+            record_last_used_encoder("libx264")
         except subprocess.CalledProcessError as fallback_exc:
             raise_if_encoding_canceled()
             raise RuntimeError(fallback_exc.stderr or fallback_exc.output or error_message) from fallback_exc

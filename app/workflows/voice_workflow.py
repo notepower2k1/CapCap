@@ -2130,6 +2130,33 @@ class VoiceWorkflow:
         mix_elapsed = 0.0
         print(f"[Voice Workflow] Voice track created at {voice_track}. Mixed audio will be generated at export time.")
 
+        try:
+            providers = set()
+            if voice_provider:
+                providers.add(str(voice_provider).strip().lower())
+            for segment in (segments or []):
+                if isinstance(segment, dict):
+                    segment_voice_name = str(segment.get("voice_name") or "").strip()
+                    if segment_voice_name:
+                        provider = self._voice_provider(segment_voice_name)
+                        if provider:
+                            providers.add(str(provider).strip().lower())
+            for provider in sorted(providers):
+                if not provider:
+                    continue
+                try:
+                    from services.usage_telemetry import record_usage
+                    record_usage(
+                        "engine",
+                        str(getattr(state, "input_video", "") or project_state_path or output_dir),
+                        engine_stage="tts",
+                        engine_name=provider,
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
         self._mark_completed(
             state,
             voice_track=voice_track,

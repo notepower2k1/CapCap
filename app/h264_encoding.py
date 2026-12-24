@@ -1,12 +1,39 @@
 """Shared H.264 hardware selection for export and fast preview."""
 import os
 import subprocess
+import threading
 
 from runtime_paths import subprocess_text_kwargs
 
 ENCODER_CACHE = {}
 HARDWARE_ENCODERS = ("h264_nvenc", "h264_qsv", "h264_amf")
 _HWACCEL_VALUE_FLAGS = {"-hwaccel", "-hwaccel_output_format", "-hwaccel_device"}
+_LAST_ENCODER = threading.local()
+
+
+def normalize_encoder_tag(name: str) -> str:
+    key = str(name or "").strip().lower()
+    if key in ("h264_nvenc", "nvenc"):
+        return "nvenc"
+    if key in ("h264_qsv", "qsv"):
+        return "qsv"
+    if key in ("h264_amf", "amf"):
+        return "amf"
+    if key == "libx264":
+        return "libx264"
+    return ""
+
+
+def reset_last_used_encoder() -> None:
+    _LAST_ENCODER.tag = ""
+
+
+def record_last_used_encoder(name: str) -> None:
+    _LAST_ENCODER.tag = normalize_encoder_tag(name)
+
+
+def get_last_used_encoder() -> str:
+    return getattr(_LAST_ENCODER, "tag", "")
 
 
 def strip_hwaccel_args(command):

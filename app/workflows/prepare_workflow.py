@@ -470,6 +470,7 @@ class PrepareWorkflow:
         streamed_translation_enabled = False
         translation_fallback_notice = ""
         translation_active = False
+        last_translation_provider = ""
 
         def _save_dialogue_context(context: str) -> bool:
             return ProjectService.save_dialogue_context(project_state.project_root, context)
@@ -498,7 +499,9 @@ class PrepareWorkflow:
             return prepare_guidance(project_state.project_root, raw_segments, source_language, target_language)
 
         def _on_translate_status(provider, message):
-            nonlocal translation_fallback_notice
+            nonlocal translation_fallback_notice, last_translation_provider
+            if provider:
+                last_translation_provider = str(provider).strip().lower()
             if message:
                 translation_fallback_notice = str(message)
                 project_state.set_setting("translation_fallback_notice", translation_fallback_notice)
@@ -1369,4 +1372,12 @@ class PrepareWorkflow:
         print(f"\nCOMPLETED! Project saved at: {project_state.project_root}")
         from services.usage_telemetry import record_usage
         record_usage("project", video_path)
+        record_usage("engine", video_path, engine_stage="asr", engine_name=str(transcription_engine or "faster_whisper"))
+        if segment_models:
+            record_usage(
+                "engine",
+                video_path,
+                engine_stage="translate",
+                engine_name=last_translation_provider or ("google" if not translator_ai else (os.getenv("AI_PROVIDER") or "ai")),
+            )
         return project_state

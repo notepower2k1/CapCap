@@ -926,6 +926,12 @@ class SubtitleController:
         self.gui.current_segments = segments
         from services.usage_telemetry import record_usage
         record_usage("project", self.gui.video_path_edit.text())
+        record_usage(
+            "engine",
+            self.gui.video_path_edit.text(),
+            engine_stage="asr",
+            engine_name=self.gui.get_transcription_engine(),
+        )
         self.gui.current_translated_segments = []
         self.gui.progress_bar.setValue(60)
         self.gui.apply_segments_to_timeline()
@@ -1387,6 +1393,12 @@ class SubtitleController:
             notice = fallback_notice.removeprefix("BING_FALLBACK\n")
             fallback_text = f"{fallback_text}\n{t(notice)}"
 
+        record_usage(
+            "engine",
+            self.gui.video_path_edit.text(),
+            engine_stage="translate",
+            engine_name=actual_provider or "unknown",
+        )
         state = getattr(self.gui, "current_project_state", None)
         if state is not None:
             state.set_setting("character_translation_dirty_cues", [])

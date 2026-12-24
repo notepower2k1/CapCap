@@ -1,5 +1,7 @@
+import math
 import os
 import re
+import subprocess
 import sys
 from functools import wraps
 from tempfile import TemporaryDirectory
@@ -7,6 +9,38 @@ import time
 
 from app.layers.logo_motion import normalize_logo_motion
 from services import EngineRuntime, ProjectService
+
+
+def _classify_export_error(exc) -> str:
+    msg = str(exc or "").lower()
+    if (
+        getattr(exc, "errno", None) == 28
+        or isinstance(exc, PermissionError)
+        or "no space" in msg
+        or "disk full" in msg
+    ):
+        return "disk"
+    if isinstance(exc, subprocess.CalledProcessError) or "ffmpeg" in msg:
+        return "ffmpeg"
+    if "audio" in msg or "wav" in msg or "loudnorm" in msg:
+        return "audio"
+    return "other"
+
+
+def _last_used_encoder() -> str:
+    try:
+        from h264_encoding import get_last_used_encoder
+        return get_last_used_encoder()
+    except Exception:
+        return ""
+
+
+def _reset_encoder_tracking() -> None:
+    try:
+        from h264_encoding import reset_last_used_encoder
+        reset_last_used_encoder()
+    except Exception:
+        pass
 
 
 def _release_gpu_models_for_export() -> None:
@@ -136,6 +170,18 @@ class ExportWorkflow:
         try:
             from video_processor import get_video_duration
             return float(get_video_duration(video_path) or 0.0)
+        except Exception:
+            return 0.0
+
+    def _safe_duration(self, video_path: str) -> float:
+        try:
+            raw = self._get_video_duration(video_path)
+            if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return 0.0
+            value = float(raw)
+            if not math.isfinite(value):
+                return 0.0
+            return max(0.0, value)
         except Exception:
             return 0.0
 
@@ -637,8 +683,15 @@ class ExportWorkflow:
         is_canceled=None,
         trailer_dub_path: str = "",
     ) -> str:
+        export_started = time.perf_counter()
+        _reset_encoder_tracking()
         if is_canceled and is_canceled():
             raise InterruptedError("Export canceled")
+        source_duration_sec = 0.0
+        try:
+            source_duration_sec = self._safe_duration(video_path)
+        except Exception:
+            source_duration_sec = 0.0
         subtitle_style = subtitle_style or {}
         from app.subtitle_presentation import KEY, config
         state = self._load_state(project_state_path)
@@ -728,6 +781,8 @@ class ExportWorkflow:
         tmp_mux_path = ""
         tmp_warped_video = ""
         sequence_dir = None
+        warps = []
+        target_lufs = "off"
         try:
             from app.video_sequence import active_parts
             parts = active_parts(state.settings if state else {})
@@ -771,7 +826,7 @@ class ExportWorkflow:
                     self._emit_progress(final_progress, max(5, int(pct * .75)), msg)
             if is_canceled and is_canceled():
                 raise InterruptedError("Export canceled")
-            warps = (subtitle_style or {}).get("video_time_warps")
+            warps = (subtitle_style or {}).get("video_time_warps") or []
             source_plan = subtitle_style.get("source_edits") or {}
             if source_plan:
                 from app.services.source_render import prepared_source, video_gaps
@@ -1000,8 +1055,63 @@ class ExportWorkflow:
             self._mark_completed(state, output_path)
             from services.usage_telemetry import record_usage
             if os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+                export_features = []
+                try:
+                    if blur_regions:
+                        export_features.append("blur")
+                except Exception:
+                    pass
+                try:
+                    delogo = False
+                    for region in (blur_regions or []):
+                        if isinstance(region, dict) and str(region.get("mode") or "").strip().lower() == "delogo":
+                            delogo = True
+                            break
+                    if not delogo and state is not None:
+                        settings_map = getattr(state, "settings", None)
+                        if isinstance(settings_map, dict):
+                            blur_state = settings_map.get("blur_state")
+                            if isinstance(blur_state, dict) and str(blur_state.get("mode") or "").strip().lower() == "delogo":
+                                delogo = True
+                    if delogo:
+                        export_features.append("delogo")
+                except Exception:
+                    pass
+                try:
+                    if isinstance(video_filter_state, dict):
+                        from app.video_transform import is_identity_transform
+                        if not is_identity_transform(video_filter_state.get("transform")):
+                            export_features.append("transform")
+                except Exception:
+                    pass
+                try:
+                    from app.video_layout import render_layout
+                    if render_layout(video_filter_state):
+                        export_features.append("layout")
+                except Exception:
+                    pass
+                try:
+                    if warps:
+                        export_features.append("time_warp")
+                except Exception:
+                    pass
+                try:
+                    if target_lufs != "off":
+                        export_features.append("lufs")
+                except Exception:
+                    pass
+                out_duration_sec = self._safe_duration(output_path) or source_duration_sec
+                elapsed_sec = max(1, int(round(time.perf_counter() - export_started)))
                 record_usage("project", video_path)
-                record_usage("export", video_path)
+                record_usage(
+                    "export",
+                    video_path,
+                    video_duration_seconds=int(round(out_duration_sec)),
+                    export_elapsed_seconds=elapsed_sec,
+                    export_mode=mode,
+                    export_encoder=_last_used_encoder(),
+                    export_features=export_features,
+                )
             self._emit_progress(on_progress, 100, "Export completed.")
             return output_path
         except Exception as exc:
@@ -1014,9 +1124,35 @@ class ExportWorkflow:
                         else:
                             latest.set_step_status("export", previous_step)
                         self.project_service.save_project(latest)
+                if not preview_only:
+                    try:
+                        from services.usage_telemetry import record_usage
+                        record_usage(
+                            "export_canceled",
+                            video_path,
+                            video_duration_seconds=int(round(source_duration_sec)),
+                            export_elapsed_seconds=max(0, int(round(time.perf_counter() - export_started))),
+                            export_mode=mode,
+                            export_encoder=_last_used_encoder(),
+                        )
+                    except Exception:
+                        pass
                 raise InterruptedError("Export canceled") from exc
             if not preview_only:
                 self._mark_failed(state)
+                try:
+                    from services.usage_telemetry import record_usage
+                    record_usage(
+                        "export_failed",
+                        video_path,
+                        video_duration_seconds=int(round(source_duration_sec)),
+                        export_elapsed_seconds=max(0, int(round(time.perf_counter() - export_started))),
+                        export_mode=mode,
+                        export_encoder=_last_used_encoder(),
+                        export_error=_classify_export_error(exc),
+                    )
+                except Exception:
+                    pass
             raise
         finally:
             if sequence_dir:

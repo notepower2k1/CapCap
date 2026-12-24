@@ -200,7 +200,7 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
 from h264_encoding import (
     ENCODER_CACHE as _FFMPEG_ENCODER_CACHE, supports_encoder as _ffmpeg_supports_encoder,
     quality_levels as _resolve_quality_levels, preferred_args, cpu_fallback_command,
-    strip_hwaccel_args,
+    strip_hwaccel_args, record_last_used_encoder,
 )
 
 _LAST_EMBED_ERROR = threading.local()
@@ -2244,6 +2244,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
         else:
             print("[Subtitle Font] libass did not report a selected face; check FFmpeg/libass build diagnostics.")
         print(f"ASS subtitles embedded successfully using {encoder_name}.")
+        record_last_used_encoder(encoder_name)
         return True
     except subprocess.CalledProcessError as e:
         raise_if_encoding_canceled()
@@ -2260,6 +2261,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
                 if font_selects:
                     print(f"[Subtitle Font] libass selected: {font_selects[-1].strip()}")
                 print("ASS subtitles embedded successfully using libx264 fallback.")
+                record_last_used_encoder("libx264")
                 return True
             except subprocess.CalledProcessError as fallback_error:
                 raise_if_encoding_canceled()

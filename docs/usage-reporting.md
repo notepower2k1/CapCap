@@ -20,6 +20,10 @@ API dùng bảng tổng hợp theo bản cài/ngày và bộ đếm toàn thời
 
 Thiết lập và queue nằm ở `%LOCALAPPDATA%/CapCap/usage`. Có thể tắt bằng `"enabled": false` trong `settings.json` rồi khởi động lại app; địa chỉ server lưu ở trường `endpoint`. Không đóng gói thư mục này hoặc copy credential sang máy khác.
 
+## Chỉ số xuất video và engine ẩn danh
+
+Sự kiện `export` thành công gửi thêm thời lượng video đã làm tròn (0–86400 giây), thời gian xuất, chế độ xuất (`subtitle`/`voice`/`both`), bộ mã hóa (`nvenc`/`qsv`/`amf`/`libx264`) và danh sách tính năng đã dùng (`blur`, `delogo`, `transform`, `layout`, `time_warp`, `lufs`). Lần xuất lỗi/hủy gửi `export_failed`/`export_canceled` với phân loại lỗi ngắn (`ffmpeg`/`disk`/`audio`/`other`), không gửi thông báo lỗi gốc hay tên/đường dẫn tệp. Sự kiện `engine` ghi nhận tên engine ẩn danh cho từng giai đoạn `asr`/`translate`/`tts`, chống trùng theo ngày cho cùng dự án; không gửi tên tệp, đường dẫn hay nội dung. Các trường mới là tùy chọn nên vẫn tương thích với client cũ.
+
 ## Test
 
 Trong `D:/CodingTime/CapCapLandingPage` chạy `npm run test:desktop`, mở `http://127.0.0.1:4175/vi/admin/`. Đây là server loopback dùng API thật và SQLite, có admin local để test; không thay đổi đăng nhập production.

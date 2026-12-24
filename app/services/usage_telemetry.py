@@ -22,6 +22,26 @@ DEFAULT_ENDPOINT = "https://capcap-3al.pages.dev"
 SEND_INTERVAL_SECONDS = 300  # Retry guard for explicitly requested flushes.
 _log = logging.getLogger(__name__)
 
+_EXPORT_MODES = ("subtitle", "voice", "both")
+_EXPORT_ENCODERS = ("nvenc", "qsv", "amf", "libx264")
+_EXPORT_ERRORS = ("ffmpeg", "disk", "audio", "other")
+_EXPORT_FEATURES = ("blur", "delogo", "transform", "layout", "time_warp", "lufs")
+_ENGINE_STAGES = ("asr", "translate", "tts")
+_ENGINE_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
+
+
+def _clamp_seconds(value) -> int:
+    try:
+        return min(86400, max(0, int(round(float(value or 0)))))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _normalize_engine_name(value) -> str:
+    text = str(value or "").strip().lower().replace(" ", "_").replace("/", "_")
+    text = "".join(ch for ch in text if ch in _ENGINE_NAME_CHARS)[:32]
+    return text if text and all(ch in _ENGINE_NAME_CHARS for ch in text) else ""
+
 
 def _folder():
     return Path(os.environ.get("CAPCAP_USAGE_DIR") or (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "CapCap" / "usage"))
@@ -74,24 +94,85 @@ class UsageClient:
         db.commit()
         return db
 
-    def record(self, kind, project="", *, active_seconds=0, processing_seconds=0):
+    def record(
+        self,
+        kind,
+        project="",
+        *,
+        active_seconds=0,
+        processing_seconds=0,
+        video_duration_seconds=0,
+        export_elapsed_seconds=0,
+        export_mode="",
+        export_encoder="",
+        export_error="",
+        export_features=None,
+        engine_stage="",
+        engine_name="",
+    ):
         config = settings()
         if not config["enabled"]:
             return
         try:
-            if kind not in ("heartbeat", "project", "export", "open", "close"):
+            if kind not in ("heartbeat", "project", "export", "export_failed", "export_canceled", "engine", "open", "close"):
                 return
+            stage = ""
+            name = ""
+            if kind == "engine":
+                stage = str(engine_stage or "").strip().lower()
+                name = _normalize_engine_name(engine_name)
+                if stage not in _ENGINE_STAGES or not name:
+                    return
             with closing(self._db(config["endpoint"])) as db, db:
                 identity = db.execute("SELECT value FROM identity WHERE key='id'").fetchone()[0]
                 key = hashlib.sha256((identity + ":" + str(project)).encode("utf-8")).hexdigest() if kind != "heartbeat" else ""
                 stamp = datetime.now(timezone.utc)
-                # One processed project per installation/day; repeated exports are distinct.
-                event_id = str(uuid.uuid5(uuid.UUID(identity), key + (stamp + timedelta(hours=7)).strftime("%Y-%m-%d"))) if kind == "project" else str(uuid.uuid4())
-                if kind in ("open", "close"):
+                vn_day = (stamp + timedelta(hours=7)).strftime("%Y-%m-%d")
+                # One processed project/engine per installation/day; repeated exports are distinct.
+                if kind == "project":
+                    event_id = str(uuid.uuid5(uuid.UUID(identity), key + vn_day))
+                elif kind == "engine":
+                    event_id = str(uuid.uuid5(uuid.UUID(identity), f"engine:{stage}:{name}:{key}:{vn_day}"))
+                elif kind in ("open", "close"):
                     event_id = str(uuid.uuid5(uuid.UUID(identity), kind + ":" + key))
+                else:
+                    event_id = str(uuid.uuid4())
                 event = {"id": event_id, "kind": kind, "project_key": key, "created_at": stamp.isoformat(), "active_seconds": min(60, max(0, int(active_seconds))) if kind == "heartbeat" else 0, "processing_seconds": min(60, max(0, int(processing_seconds))) if kind == "heartbeat" else 0}
                 if kind == "heartbeat":
                     event["_mergeable"] = True
+                if kind == "engine":
+                    event["engine_stage"] = stage
+                    event["engine_name"] = name
+                if kind in ("export", "export_failed", "export_canceled"):
+                    vid_dur = _clamp_seconds(video_duration_seconds)
+                    if vid_dur > 0:
+                        event["video_duration_seconds"] = vid_dur
+                    elapsed = _clamp_seconds(export_elapsed_seconds)
+                    if elapsed > 0:
+                        event["export_elapsed_seconds"] = elapsed
+                    mode = str(export_mode or "").strip().lower()
+                    if mode in _EXPORT_MODES:
+                        event["export_mode"] = mode
+                    enc = str(export_encoder or "").strip().lower()
+                    if enc == "h264_nvenc":
+                        enc = "nvenc"
+                    elif enc == "h264_qsv":
+                        enc = "qsv"
+                    elif enc == "h264_amf":
+                        enc = "amf"
+                    if enc in _EXPORT_ENCODERS:
+                        event["export_encoder"] = enc
+                    if kind == "export_failed":
+                        err = str(export_error or "").strip().lower()
+                        if err in _EXPORT_ERRORS:
+                            event["export_error"] = err
+                    if kind == "export" and export_features:
+                        feats = sorted({
+                            str(item).strip().lower() for item in export_features
+                            if str(item).strip().lower() in _EXPORT_FEATURES
+                        })
+                        if feats:
+                            event["export_features"] = feats
                 db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?)", (event_id, json.dumps(event), time.time()))
                 db.execute("DELETE FROM events WHERE created<?", (time.time() - 6 * 86400,))
                 # Bounded queue even if offline for a long period.
@@ -247,9 +328,9 @@ class UsageClient:
 client = UsageClient()
 
 
-def record_usage(kind, project=""):
+def record_usage(kind, project="", **kwargs):
     # Telemetry must never change a workflow's result.
     try:
-        client.record(kind, project)
+        client.record(kind, project, **kwargs)
     except Exception:
         _log.warning("[Usage] Optional reporting failed", exc_info=True)
