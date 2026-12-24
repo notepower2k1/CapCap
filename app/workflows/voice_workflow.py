@@ -1995,6 +1995,7 @@ class VoiceWorkflow:
         is_cancelled: callable = None,
         elevenlabs_model_id: str | None = None,
         target_language: str | None = None,
+        balance_loudness: bool | None = None,
     ):
         workflow_started = time.perf_counter()
         effective_model_id = self._effective_elevenlabs_model_id(elevenlabs_model_id)
@@ -2002,6 +2003,13 @@ class VoiceWorkflow:
         if self._cancelled or (is_cancelled and is_cancelled()):
             return {"voice_track": "", "mixed_path": "", "segments": []}
         state = self._load_state(project_state_path)
+        if balance_loudness is None:
+            if state is not None and isinstance(getattr(state, "settings", None), dict):
+                effective_balance_loudness = bool(state.settings.get("tts_loudness_balance", True))
+            else:
+                effective_balance_loudness = True
+        else:
+            effective_balance_loudness = bool(balance_loudness)
         effective_target_language = target_language
         if effective_target_language is None and state is not None:
             effective_target_language = getattr(state, "target_language", None)
@@ -2113,6 +2121,7 @@ class VoiceWorkflow:
             tts_wav_paths=wavs,
             output_wav_path=voice_track,
             gain_db=0.0,
+            balance_loudness=effective_balance_loudness,
         )
         build_elapsed = time.perf_counter() - build_started
 

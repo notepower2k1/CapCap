@@ -29,7 +29,7 @@ class ReadingRhythmFit:
     def added_seconds(self):
         return sum(delta for _, delta in self.shifts)
 
-    def rebuild_voice(self, path):
+    def rebuild_voice(self, path, *, balance_loudness: bool = True):
         if not self.shifts:
             return path
         from app.audio_mixer import build_voice_track_from_srt_segments
@@ -43,6 +43,7 @@ class ReadingRhythmFit:
             segments=self.voice_segments,
             tts_wav_paths=paths,
             output_wav_path=str(output),
+            balance_loudness=bool(balance_loudness),
         )
 
 

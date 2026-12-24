@@ -5267,6 +5267,7 @@ class VideoTranslatorGUI(QMainWindow):
             normalizer_signature=normalizer_signature,
             model_id=effective_model_id,
             language_code=effective_language_code,
+            balance_loudness=self._tts_loudness_balance_enabled() if hasattr(self, "_tts_loudness_balance_enabled") else True,
         )
 
     def persist_current_timeline_project_data(self, *, include_segments=True, sync_music=False):
@@ -6681,6 +6682,7 @@ class VideoTranslatorGUI(QMainWindow):
         state = getattr(self, "current_project_state", None)
         if state is not None:
             state.set_setting("tts_loudness_balance", self._tts_loudness_balance_enabled())
+            self._voiceover_force_refresh = True
             self.project_service.save_project(state)
 
     def get_audio_handling_mode(self):
@@ -10589,7 +10591,12 @@ class VideoTranslatorGUI(QMainWindow):
             self.video_transform_flip_v_cb.toggled.connect(lambda c: self._update_video_transform(flip_v=bool(c)))
         if hasattr(self, "video_transform_tilt_slider"):
             self.video_transform_tilt_slider.valueChanged.connect(
-                lambda v: self._update_video_transform(tilt_deg=float(v) * 0.5)
+                lambda v: self._update_video_transform(
+                    tilt_deg=float(v) * 0.5, persist=False, immediate_preview=False
+                )
+            )
+            self.video_transform_tilt_slider.sliderReleased.connect(
+                self._commit_video_transform_slider
             )
         if hasattr(self, "video_transform_auto_zoom_tilt_cb"):
             self.video_transform_auto_zoom_tilt_cb.toggled.connect(
@@ -10597,15 +10604,30 @@ class VideoTranslatorGUI(QMainWindow):
             )
         if hasattr(self, "video_transform_zoom_slider"):
             self.video_transform_zoom_slider.valueChanged.connect(
-                lambda v: self._update_video_transform(zoom=float(v) / 100.0)
+                lambda v: self._update_video_transform(
+                    zoom=float(v) / 100.0, persist=False, immediate_preview=False
+                )
+            )
+            self.video_transform_zoom_slider.sliderReleased.connect(
+                self._commit_video_transform_slider
             )
         if hasattr(self, "video_transform_panx_slider"):
             self.video_transform_panx_slider.valueChanged.connect(
-                lambda v: self._update_video_transform(pan_x=float(v) / 100.0)
+                lambda v: self._update_video_transform(
+                    pan_x=float(v) / 100.0, persist=False, immediate_preview=False
+                )
+            )
+            self.video_transform_panx_slider.sliderReleased.connect(
+                self._commit_video_transform_slider
             )
         if hasattr(self, "video_transform_pany_slider"):
             self.video_transform_pany_slider.valueChanged.connect(
-                lambda v: self._update_video_transform(pan_y=float(v) / 100.0)
+                lambda v: self._update_video_transform(
+                    pan_y=float(v) / 100.0, persist=False, immediate_preview=False
+                )
+            )
+            self.video_transform_pany_slider.sliderReleased.connect(
+                self._commit_video_transform_slider
             )
         if hasattr(self, "video_transform_reset_btn"):
             self.video_transform_reset_btn.clicked.connect(self._on_video_transform_reset)
@@ -10821,18 +10843,65 @@ class VideoTranslatorGUI(QMainWindow):
             if lbl is not None:
                 lbl.setText(f"{int(round(val * 100.0))}%")
 
-    def _update_video_transform(self, **updates):
+    def _flush_video_transform_preview(self):
+        timer = getattr(self, "_video_transform_preview_timer", None)
+        if timer is not None:
+            try:
+                if timer.isActive():
+                    timer.stop()
+            except Exception:
+                pass
+        backend = getattr(self, "media_player", None)
+        if getattr(backend, "backend_name", "") == "libmpv":
+            backend.set_color_filter_state(self.get_video_filter_state())
+
+    def _update_video_transform(self, *, persist: bool = True, immediate_preview: bool = True, **updates):
         from app.video_transform import is_identity_transform, normalize_transform
         merged = normalize_transform(getattr(self, "_video_transform", None))
         merged.update(updates)
         norm = normalize_transform(merged)
         self._video_transform = {} if is_identity_transform(norm) else norm
         self._sync_video_transform_ui()
-        self._persist_video_mirror_state()
-        backend = getattr(self, "media_player", None)
-        if getattr(backend, "backend_name", "") == "libmpv":
-            backend.set_color_filter_state(self.get_video_filter_state())
+        if persist:
+            self._persist_video_mirror_state()
+        if immediate_preview:
+            self._flush_video_transform_preview()
+        else:
+            timer = getattr(self, "_video_transform_preview_timer", None)
+            if timer is None:
+                try:
+                    timer = QTimer(self)
+                    timer.setSingleShot(True)
+                    timer.setInterval(40)
+                    timer.timeout.connect(self._flush_video_transform_preview)
+                    self._video_transform_preview_timer = timer
+                except Exception:
+                    timer = None
+            if timer is not None:
+                try:
+                    timer.start(40)
+                except Exception:
+                    timer = None
+            if timer is None or not timer.isActive():
+                self._flush_video_transform_preview()
         self._refresh_video_inspector_status()
+
+    def _commit_video_transform_slider(self):
+        self._persist_video_mirror_state()
+        self._flush_video_transform_preview()
+
+    def _cancel_crop_edit_if_active(self):
+        if not getattr(self, "_crop_edit_active", False):
+            return
+        self._crop_edit_active = False
+        if hasattr(self, "video_view") and hasattr(self.video_view, "set_crop_edit_enabled"):
+            self.video_view.set_crop_edit_enabled(False)
+        btn = getattr(self, "video_transform_crop_btn", None)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(False)
+            btn.blockSignals(False)
+        self._flush_video_transform_preview()
 
     def _on_video_transform_crop_toggled(self, checked):
         from app.video_transform import normalize_transform
@@ -10951,6 +11020,8 @@ class VideoTranslatorGUI(QMainWindow):
             )
 
     def _switch_inspector(self, kind: str):
+        if kind != "video" and hasattr(self, "_cancel_crop_edit_if_active"):
+            self._cancel_crop_edit_if_active()
         if not hasattr(self, "inspector_stack"):
             return
         idx_map = {
@@ -19846,6 +19917,7 @@ class VideoTranslatorGUI(QMainWindow):
             self.get_ai_dubbing_style_instruction(),
             self.get_source_language_code(),
             target_language=self.get_target_language_code(),
+            balance_loudness=self._tts_loudness_balance_enabled() if hasattr(self, "_tts_loudness_balance_enabled") else True,
         )
         from services.reading_rhythm import prefers_reading_rhythm
         if prefers_reading_rhythm(timing_sync_mode):
@@ -21021,6 +21093,8 @@ class VideoTranslatorGUI(QMainWindow):
                 app_instance.quit()
 
     def toggle_play(self):
+        if hasattr(self, "_cancel_crop_edit_if_active"):
+            self._cancel_crop_edit_if_active()
         if hasattr(self, "sequence_controller") and self.sequence_controller.toggle_play():
             return
         toggle_play_impl(self)

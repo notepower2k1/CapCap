@@ -36,7 +36,8 @@ META_KEYS = {"_seg_index", "_audio_end", "_wav_path", "_tts_dirty", "speaker", "
              "_auto_fit_applied", "words", "manual_highlights", "auto_highlights", "extended_duration", "time_warp_id", "layout_role"}
 TRACK_META = {"_volume", "_gain_db", "_fade_in", "_fade_out", "_pan", "_muted", "_solo", "_audio_role", "layout_owned"}
 SETTINGS_KEYS = {"video_time_warps", "subtitle_style_controls", "preview_track_visibility", "video_mirror_horizontal",
-                 "audio_handling_mode", "speaker_voice_assignments", "transcript_imported", "transcription_engine", "blur_state", "package_output_controls", "video_layout", "video_layout_original_styles"}
+                 "audio_handling_mode", "speaker_voice_assignments", "transcript_imported", "transcription_engine", "blur_state", "package_output_controls", "video_layout", "video_layout_original_styles",
+                 "video_transform", "export_target_lufs", "tts_loudness_balance"}
 
 
 def _windows_lock_error(exc):

@@ -668,14 +668,19 @@ class ExportWorkflow:
         # Export subtitles on the final canvas so they can occupy the layout
         # background as well as the video slot.
         source_w, source_h = self.engine_runtime.get_video_dimensions(video_path)
+        from app.video_transform import transform_output_size
+        tx_w, tx_h = transform_output_size(
+            (video_filter_state or {}).get("transform") if isinstance(video_filter_state, dict) else None,
+            source_w, source_h,
+        )
         ass_style = dict(subtitle_style)
         from app.subtitle_presentation import subtitle_to_canvas, secondary_style, style_from_controls
-        canvas_size = (target_w or source_w, target_h or source_h)
+        canvas_size = (target_w or tx_w, target_h or tx_h)
         if presentation["mode"] == "bilingual":
             secondary = presentation.get("secondary_render_style") or style_from_controls(presentation["styles"].get("secondary", {}), secondary_style(subtitle_style))
-            presentation["secondary_render_style"] = subtitle_to_canvas(secondary, (source_w, source_h), canvas_size,
+            presentation["secondary_render_style"] = subtitle_to_canvas(secondary, (tx_w, tx_h), canvas_size,
                 output_scale_mode, (output_fill_focus_x, output_fill_focus_y))
-        ass_style = subtitle_to_canvas(ass_style, (source_w, source_h), canvas_size,
+        ass_style = subtitle_to_canvas(ass_style, (tx_w, tx_h), canvas_size,
             output_scale_mode, (output_fill_focus_x, output_fill_focus_y))
         supplied_ass = ass_path
         ass_path = self._ensure_subtitle_ass(
@@ -706,13 +711,13 @@ class ExportWorkflow:
         mask_regions, logo_layers, text_layers, blur_regions = self._extract_overlay_layers(state)
         render_w, render_h = target_w, target_h
         if not render_w or not render_h:
-            render_w, render_h = self.engine_runtime.get_video_dimensions(video_path)
+            render_w, render_h = tx_w, tx_h
         # Text layers are rendered to target-canvas PNGs.  Their stored
         # normalized positions are source-video coordinates, so use the same
         # Fit/Fill transform as the preview before Qt renders the bitmap.
         if text_layers and ((target_w and target_h) or (video_filter_state or {}).get('video_layout')):
             from app.output_geometry import source_point_to_canvas
-            source_size = self.engine_runtime.get_video_dimensions(video_path)
+            source_size = (tx_w, tx_h)
             for layer in text_layers:
                 layer["x"], layer["y"] = source_point_to_canvas(
                     layer.get("x", .5), layer.get("y", .5), source_size, canvas_size,

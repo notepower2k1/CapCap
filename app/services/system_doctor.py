@@ -6,6 +6,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from typing import Iterable
 
@@ -28,6 +29,15 @@ def _check_binary(key: str, label: str, getter_name: str, fallback_cmd: str, hin
             path = str(getter() or "")
     except Exception:
         path = ""
+    if not path or not os.path.isfile(path):
+        path = ""
+        try:
+            from app.runtime_paths import bin_path
+            candidate = str(bin_path("ffmpeg", f"{fallback_cmd}.exe") or "")
+            if candidate and os.path.isfile(candidate):
+                path = candidate
+        except Exception:
+            path = ""
     if not path or not os.path.isfile(path):
         path = shutil.which(fallback_cmd) or ""
     if path and os.path.isfile(path):
@@ -110,11 +120,20 @@ def _check_rapidocr() -> DoctorCheck:
 
 
 def _check_browser_extension(root: Path) -> DoctorCheck:
-    ext_dir = root / "browser_extension"
-    manifest = ext_dir / "manifest.json"
-    content = ext_dir / "content.js"
-    if manifest.is_file() and content.is_file():
-        return DoctorCheck("extension", "Browser Extension", "ok", str(ext_dir), "")
+    candidates = [root / "browser_extension"]
+    if getattr(sys, "frozen", False):
+        try:
+            from app.utils.browser_extension_utils import get_browser_extension_dir
+            bundled = get_browser_extension_dir()
+            if bundled:
+                candidates.append(Path(bundled))
+        except Exception:
+            pass
+    for ext_dir in candidates:
+        manifest = ext_dir / "manifest.json"
+        content = ext_dir / "content.js"
+        if manifest.is_file() and content.is_file():
+            return DoctorCheck("extension", "Browser Extension", "ok", str(ext_dir), "")
     return DoctorCheck(
         "extension",
         "Browser Extension",
@@ -178,11 +197,11 @@ def run_system_doctor(workspace_root: str | Path) -> list[DoctorCheck]:
     root = Path(workspace_root).resolve()
     return [
         _check_binary(
-            "ffmpeg", "FFmpeg", "get_ffmpeg_exe", "ffmpeg",
+            "ffmpeg", "FFmpeg", "_ffmpeg_path", "ffmpeg",
             "Install FFmpeg or place ffmpeg.exe in the tools/ folder.",
         ),
         _check_binary(
-            "ffprobe", "FFprobe", "get_ffprobe_exe", "ffprobe",
+            "ffprobe", "FFprobe", "_ffprobe_path", "ffprobe",
             "Install FFprobe alongside FFmpeg.",
         ),
         _check_mpv(),

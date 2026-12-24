@@ -31,7 +31,7 @@ def _is_own_overlay_window(target_view, widget) -> bool:
         return False
     if getattr(widget, "_target_view", None) is target_view:
         return True
-    for attr in ("_overlay_host", "subtitle_item", "blur_overlay", "mask_overlay", "logo_overlay", "text_overlay"):
+    for attr in ("_overlay_host", "subtitle_item", "blur_overlay", "mask_overlay", "logo_overlay", "text_overlay", "crop_overlay"):
         if getattr(target_view, attr, None) is widget:
             return True
     return False
@@ -2930,7 +2930,7 @@ class MpvVideoView(QWidget):
             host._suppressed = False
             host.sync_to_view()
 
-        for attr in ("blur_overlay", "mask_overlay", "logo_overlay"):
+        for attr in ("blur_overlay", "mask_overlay", "logo_overlay", "crop_overlay"):
             ov = getattr(self, attr, None)
             if ov is not None and _is_valid_qobject(ov):
                 ov._suspended = False
@@ -2996,7 +2996,7 @@ class MpvVideoView(QWidget):
                 host.hide()
             except Exception:
                 pass
-        for attr in ("subtitle_item", "blur_overlay", "mask_overlay", "logo_overlay", "text_overlay"):
+        for attr in ("subtitle_item", "blur_overlay", "mask_overlay", "logo_overlay", "text_overlay", "crop_overlay"):
             overlay = getattr(self, attr, None)
             if overlay is not None and _is_valid_qobject(overlay):
                 try:
@@ -3016,6 +3016,8 @@ class MpvVideoView(QWidget):
             self.logo_overlay.sync_to_view()
         if self.text_overlay is not None:
             self.text_overlay.sync_to_view()
+        if getattr(self, "crop_overlay", None) is not None:
+            self.crop_overlay.sync_to_view()
         self.update()
 
     def set_preview_scale_mode(self, scale_mode: str):
@@ -3036,6 +3038,8 @@ class MpvVideoView(QWidget):
         self.mask_overlay.sync_to_view()
         if self.text_overlay is not None:
             self.text_overlay.sync_to_view()
+        if getattr(self, "crop_overlay", None) is not None:
+            self.crop_overlay.sync_to_view()
         self.update()
 
     def set_preview_fill_focus(self, focus_x: float, focus_y: float):
@@ -3414,7 +3418,7 @@ class MpvVideoView(QWidget):
         self.mask_overlay.set_logical_visible(bool(visible))
 
     def set_overlays_review_mode(self, in_review: bool):
-        for attr in ("blur_overlay", "mask_overlay", "logo_overlay", "text_overlay"):
+        for attr in ("blur_overlay", "mask_overlay", "logo_overlay", "text_overlay", "crop_overlay"):
             ov = getattr(self, attr, None)
             if ov is not None and hasattr(ov, "set_review_mode"):
                 ov.set_review_mode(bool(in_review))

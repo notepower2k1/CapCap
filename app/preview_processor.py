@@ -85,12 +85,21 @@ def _run_ffmpeg_with_h264_fallback(
             raise RuntimeError(fallback_exc.stderr or fallback_exc.output or error_message) from fallback_exc
 
 
-def _build_canvas_vf(target_width=None, target_height=None, scale_mode: str = "fit", focus_x: float = 0.5, focus_y: float = 0.5, video_filter_state=None, video_path=None) -> str:
+def _build_canvas_vf(target_width=None, target_height=None, scale_mode: str = "fit", focus_x: float = 0.5, focus_y: float = 0.5, video_filter_state=None, video_path=None, source_size: tuple[int, int] | None = None) -> str:
     from app.video_layout import filter_chain, render_layout
     layout = render_layout(video_filter_state)
     if layout:
-        from video_processor import get_video_dimensions
-        sw, sh = get_video_dimensions(video_path)
+        sw = sh = None
+        if isinstance(source_size, (tuple, list)) and len(source_size) == 2:
+            try:
+                cand_w, cand_h = int(source_size[0]), int(source_size[1])
+                if cand_w > 0 and cand_h > 0:
+                    sw, sh = cand_w, cand_h
+            except (TypeError, ValueError):
+                sw = sh = None
+        if sw is None or sh is None:
+            from video_processor import get_video_dimensions
+            sw, sh = get_video_dimensions(video_path)
         return filter_chain(layout, target_width or sw, target_height or sh, sw, sh, scale_mode, (focus_x, focus_y))
     try:
         if target_width and target_height:
@@ -125,8 +134,25 @@ def _merge_video_filter_chain(*parts) -> str:
 
 
 def _canvas_and_color_vf(video_path, width, height, mode, fx, fy, state):
-    canvas = _build_canvas_vf(width, height, mode, fx, fy, state, video_path)
+    tx_chain = ""
+    tx_size = None
+    if isinstance(state, dict) and state.get("transform") and video_path:
+        try:
+            from app.video_transform import build_transform_filter
+            from video_processor import get_video_dimensions
+            sw, sh = get_video_dimensions(video_path)
+            tx_chain, tx_w, tx_h = build_transform_filter(state.get("transform"), sw, sh)
+            tx_size = (tx_w, tx_h)
+        except Exception:
+            tx_chain = ""
+            tx_size = None
+    canvas = _build_canvas_vf(width, height, mode, fx, fy, state, video_path, source_size=tx_size)
     color = _build_video_filter_vf(state)
+    if tx_chain:
+        from video_filter_chain import build_video_color_chain, build_video_lut_chain
+        color = build_video_color_chain(state)
+        lut = build_video_lut_chain(state)
+        return _merge_video_filter_chain(color, tx_chain, lut, canvas)
     # Layout backgrounds should not inherit source colour adjustments. This
     # matches native preview and the final export's source -> layout ordering.
     return _merge_video_filter_chain(color, canvas) if (state or {}).get('video_layout') else _merge_video_filter_chain(canvas, color)

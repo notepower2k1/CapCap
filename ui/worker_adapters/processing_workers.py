@@ -1371,7 +1371,7 @@ class VoiceOverWorker(QThread):
     finished = Signal(str, str, object, str)
     progress = Signal(str)  # New signal for progress messages
 
-    def __init__(self, workspace_root, segments, output_dir, background_path, audio_handling_mode, voice_name, voice_speed, timing_sync_mode, original_volume, dub_volume, project_state_path="", project_temp_dir="", ai_rewrite_dubbing=False, dubbing_style_instruction="", source_language="auto", elevenlabs_model_id=None, target_language=None):
+    def __init__(self, workspace_root, segments, output_dir, background_path, audio_handling_mode, voice_name, voice_speed, timing_sync_mode, original_volume, dub_volume, project_state_path="", project_temp_dir="", ai_rewrite_dubbing=False, dubbing_style_instruction="", source_language="auto", elevenlabs_model_id=None, target_language=None, balance_loudness=True):
         super().__init__()
         self.workspace_root = workspace_root
         self.segments = segments
@@ -1390,6 +1390,7 @@ class VoiceOverWorker(QThread):
         self.source_language = source_language
         self.target_language = target_language
         self.elevenlabs_model_id = elevenlabs_model_id
+        self.balance_loudness = bool(balance_loudness)
         self.reading_rhythm_options = None
         self.reading_rhythm_fit = None
         self._is_cancelled = False
@@ -1442,6 +1443,7 @@ class VoiceOverWorker(QThread):
                     "ai_rewrite_dubbing": self.ai_rewrite_dubbing,
                     "dubbing_style_instruction": self.dubbing_style_instruction,
                     "source_language": self.source_language,
+                    "balance_loudness": self.balance_loudness,
                 }
                 if uses_elevenlabs:
                     voice_payload["elevenlabs_model_id"] = self.elevenlabs_model_id
@@ -1473,6 +1475,7 @@ class VoiceOverWorker(QThread):
                     ai_rewrite_dubbing=self.ai_rewrite_dubbing,
                     dubbing_style_instruction=self.dubbing_style_instruction,
                     source_language=self.source_language,
+                    balance_loudness=self.balance_loudness,
                     on_progress=self.progress.emit,
                     is_cancelled=lambda: getattr(self, "_is_cancelled", False),
                 )
@@ -1507,7 +1510,7 @@ class VoiceOverWorker(QThread):
         rows = options["subtitles"]
         merge_generated_voice_segments(rows, voices)
         fit = fit_reading_rhythm(rows, voices, duration, options["warps"], auto_extend=options["auto_extend"])
-        voice_track = fit.rebuild_voice(voice_track)
+        voice_track = fit.rebuild_voice(voice_track, balance_loudness=self.balance_loudness)
         self.reading_rhythm_fit = fit
         return voice_track
 

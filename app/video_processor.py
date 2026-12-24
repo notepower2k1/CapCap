@@ -2047,8 +2047,13 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
     source_w, source_h = get_video_dimensions(video_path)
     video_w, video_h = source_w, source_h
 
+    from app.video_layout import filter_chain, render_layout
+    from app.video_transform import build_transform_filter
+    raw_transform = (video_filter_state or {}).get("transform") if isinstance(video_filter_state, dict) else None
+    transform_chain, tx_w, tx_h = build_transform_filter(raw_transform, source_w, source_h)
+
     scale_chain = _build_canvas_filter_chain(target_width, target_height, output_scale_mode, output_fill_focus_x, output_fill_focus_y)
-    canvas_w, canvas_h = source_w, source_h
+    canvas_w, canvas_h = tx_w, tx_h
     try:
         if target_width and target_height:
             tw = int(target_width)
@@ -2056,12 +2061,8 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
             if tw > 0 and th > 0:
                 canvas_w, canvas_h = tw, th
     except Exception:
-        canvas_w, canvas_h = source_w, source_h
+        canvas_w, canvas_h = tx_w, tx_h
 
-    from app.video_layout import filter_chain, render_layout
-    from app.video_transform import build_transform_filter
-    raw_transform = (video_filter_state or {}).get("transform") if isinstance(video_filter_state, dict) else None
-    transform_chain, tx_w, tx_h = build_transform_filter(raw_transform, source_w, source_h)
     layout = render_layout(video_filter_state)
     if layout:
         scale_chain = filter_chain(layout, canvas_w, canvas_h, tx_w, tx_h,
@@ -2174,7 +2175,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
             filter_parts.append(f"[{current_label}]{_ass_filter_expression(text_ass_path)}[text_ass]")
             current_label = "text_ass"
         current_label = _append_text_image_filter_parts(
-            filter_parts, current_label, text_image_layers, 1, video_w, video_h
+            filter_parts, current_label, text_image_layers, 1, canvas_w, canvas_h
         )
         filter_parts.append(f"[{current_label}]null[out]")
         filter_complex = ";".join(part for part in filter_parts if part)

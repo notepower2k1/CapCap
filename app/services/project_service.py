@@ -261,6 +261,7 @@ class ProjectService:
         normalizer_signature: str = "",
         model_id: str | None = None,
         language_code: str | None = None,
+        balance_loudness: bool = True,
     ) -> str:
         from app.tts_audio_policy import BOUNDARY_TRIM_VERSION
         safe_voice_speed = max(0.5, min(2.0, float(voice_speed or 1.0)))
@@ -273,6 +274,30 @@ class ProjectService:
                 if edited_text:
                     return edited_text
             return subtitle_text
+        segments_payload = []
+        for seg in segments:
+            current_seg = seg or {}
+            segment_payload = {
+                "start": round(float(current_seg.get("start", 0.0) or 0.0), 3),
+                "end": round(float(current_seg.get("end", 0.0) or 0.0), 3),
+                "text": _segment_voice_text(current_seg),
+                "group_id": str(current_seg.get("tts_group_id") or "").strip(),
+                # Per-speaker selections are resolved onto the segment by
+                # the editor.  They must participate in this signature so
+                # an assignment change cannot reuse an old voice track.
+                "voice_name": str(current_seg.get("voice_name") or "").strip(),
+                "voice_speed": 1.0 if current_seg.get("_auto_fit_applied") else round(
+                    float(current_seg.get("voice_speed", 1.0) or 1.0), 3
+                ),
+            }
+            try:
+                base_spd = float(current_seg.get("speaker_base_speed", 1.0))
+            except (TypeError, ValueError):
+                base_spd = 1.0
+            base_spd = max(0.5, min(2.0, base_spd))
+            if abs(base_spd - 1.0) >= 0.005:
+                segment_payload["speaker_base_speed"] = round(base_spd, 3)
+            segments_payload.append(segment_payload)
         payload = {
             "audio_handling_mode": str(audio_handling_mode or "fast").strip().lower(),
             "tts_boundary_trim_version": BOUNDARY_TRIM_VERSION,
@@ -289,23 +314,10 @@ class ProjectService:
             # changing the subtitle text.  Include its fingerprint so a
             # project edit invalidates the existing voice-track cache.
             "normalizer_signature": str(normalizer_signature or "").strip(),
-            "segments": [
-                {
-                    "start": round(float((seg or {}).get("start", 0.0) or 0.0), 3),
-                    "end": round(float((seg or {}).get("end", 0.0) or 0.0), 3),
-                    "text": _segment_voice_text(seg),
-                    "group_id": str((seg or {}).get("tts_group_id") or "").strip(),
-                    # Per-speaker selections are resolved onto the segment by
-                    # the editor.  They must participate in this signature so
-                    # an assignment change cannot reuse an old voice track.
-                    "voice_name": str((seg or {}).get("voice_name") or "").strip(),
-                    "voice_speed": 1.0 if (seg or {}).get("_auto_fit_applied") else round(
-                        float((seg or {}).get("voice_speed", 1.0) or 1.0), 3
-                    ),
-                }
-                for seg in segments
-            ],
+            "segments": segments_payload,
         }
+        if not bool(balance_loudness):
+            payload["tts_loudness_balance"] = False
         voice_names = list(dict.fromkeys(
             [str(voice_name or "").strip()]
             + [str((seg or {}).get("voice_name") or "").strip() for seg in segments]

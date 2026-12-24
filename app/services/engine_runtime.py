@@ -253,12 +253,13 @@ class EngineRuntime:
             model_id=model_id,
         )
 
-    def build_voice_track(self, *, segments, tts_wav_paths, output_wav_path: str, gain_db: float = 0.0) -> str:
+    def build_voice_track(self, *, segments, tts_wav_paths, output_wav_path: str, gain_db: float = 0.0, balance_loudness: bool = True) -> str:
         return self.audio_mix.build_voice_track(
             segments=segments,
             tts_wav_paths=tts_wav_paths,
             output_wav_path=output_wav_path,
             gain_db=gain_db,
+            balance_loudness=balance_loudness,
         )
 
     def fit_wav_to_duration(

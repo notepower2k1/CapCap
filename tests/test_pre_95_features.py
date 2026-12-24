@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -149,6 +150,122 @@ class Pre95FeaturesTests(unittest.TestCase):
                 self.addCleanup(dialog.deleteLater)
                 table = dialog.findChild(QTableWidget, "doctorTable")
                 self.assertEqual(table.rowCount(), len(checks))
+
+    def test_normalize_video_audio_lufs_uses_bundled_ffmpeg_path(self):
+        import app.video_processor as app_video_processor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ffmpeg = os.path.join(tmp, "ffmpeg.exe")
+            Path(fake_ffmpeg).write_bytes(b"fake-ffmpeg")
+            video_path = os.path.join(tmp, "sample.mp4")
+            Path(video_path).write_bytes(b"fake-video")
+            calls = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd)
+                Path(cmd[-1]).write_bytes(b"normalized")
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(app_video_processor, "_ffmpeg_path", return_value=fake_ffmpeg), \
+                 patch.object(app_video_processor, "_has_audio_stream", return_value=True), \
+                 patch("app.audio_output.shutil.which", return_value=None), \
+                 patch("app.audio_output.subprocess.run", side_effect=fake_run):
+                self.assertTrue(normalize_video_audio_lufs(video_path, "-14"))
+            self.assertEqual(calls[0][0], fake_ffmpeg)
+            self.assertTrue(os.path.isfile(video_path))
+
+    def test_system_doctor_resolves_ffmpeg_and_ffprobe_via_runtime_getters(self):
+        import video_processor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            fake_ffmpeg = root / "ffmpeg.exe"
+            fake_ffprobe = root / "ffprobe.exe"
+            fake_ffmpeg.write_bytes(b"fake-ffmpeg")
+            fake_ffprobe.write_bytes(b"fake-ffprobe")
+            with patch.object(video_processor, "_ffmpeg_path", return_value=str(fake_ffmpeg)), \
+                 patch.object(video_processor, "_ffprobe_path", return_value=str(fake_ffprobe)), \
+                 patch("app.services.system_doctor.shutil.which", return_value=None):
+                by_key = {c.key: c for c in run_system_doctor(root)}
+            self.assertEqual(by_key["ffmpeg"].status, "ok")
+            self.assertEqual(by_key["ffmpeg"].detail, str(fake_ffmpeg))
+            self.assertEqual(by_key["ffprobe"].status, "ok")
+            self.assertEqual(by_key["ffprobe"].detail, str(fake_ffprobe))
+
+    def test_system_doctor_browser_extension_bundled_fallback_only_when_frozen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            ext_dir = Path(tmp) / "bundled_extension"
+            ext_dir.mkdir()
+            (ext_dir / "manifest.json").write_text("{}", encoding="utf-8")
+            (ext_dir / "content.js").write_text("//", encoding="utf-8")
+            with patch("app.utils.browser_extension_utils.get_browser_extension_dir", return_value=str(ext_dir)):
+                with patch.object(sys, "frozen", True, create=True):
+                    frozen = {c.key: c for c in run_system_doctor(root)}
+                normal = {c.key: c for c in run_system_doctor(root)}
+            self.assertEqual(frozen["extension"].status, "ok")
+            self.assertEqual(frozen["extension"].detail, str(ext_dir))
+            self.assertEqual(normal["extension"].status, "warn")
+
+    def test_voice_workflow_forwards_balance_loudness_from_settings(self):
+        from app.workflows.voice_workflow import VoiceWorkflow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wf = VoiceWorkflow.__new__(VoiceWorkflow)
+            wf._cancelled = False
+            state = SimpleNamespace(settings={"tts_loudness_balance": False})
+            wf._load_state = lambda project_state_path="": state
+            wf._mark_started = lambda *args, **kwargs: None
+            wf._mark_completed = lambda *args, **kwargs: None
+            wf._normalizer_dictionary_from_state = lambda _state: {}
+            wf._normalizer_signature = lambda _dictionary: ""
+            wf._clamp_requested_speed = lambda speed: float(speed)
+            wf._voice_provider = lambda _voice_name: "piper"
+            wf._prepare_segments_for_tts = lambda segments, **kwargs: [dict(s) for s in segments]
+            wf._provider_native_speed = lambda *, provider, requested_speed: float(requested_speed)
+            wf._synthesize_segment_wavs = lambda **kwargs: [
+                os.path.join(tmp, "seg.wav") for _ in kwargs.get("segments", [])
+            ]
+            wf._update_manifest_entries = lambda **kwargs: None
+            wf._save_pre_speed_ratios = lambda **kwargs: None
+            wf._apply_safe_timing_polish = lambda *, segments, wavs, **kwargs: list(wavs)
+            wf._log_segment_fit_metrics = lambda **kwargs: None
+            wf._apply_deficit_timing_polish = lambda *, segments, wavs, **kwargs: (list(segments), list(wavs))
+            wf._extend_segment_ends_to_audio = lambda **kwargs: None
+            recorded = {}
+
+            class FakeRuntime:
+                def build_voice_track(self, **kwargs):
+                    recorded.update(kwargs)
+                    return kwargs["output_wav_path"]
+
+            wf.engine_runtime = FakeRuntime()
+            result = wf.run(
+                segments=[{"start": 0.0, "end": 1.0, "text": "xin chào"}],
+                output_dir=tmp,
+                voice_name="ngochuyen",
+            )
+            self.assertTrue(result["voice_track"])
+            self.assertIs(recorded.get("balance_loudness"), False)
+
+    def test_voice_signature_tracks_balance_loudness_and_speaker_base_speed(self):
+        from app.services.project_service import ProjectService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ProjectService(tmp)
+            seg = {"start": 0.0, "end": 1.0, "text": "hello"}
+            sig_default = service.build_voice_signature([dict(seg)])
+            sig_true = service.build_voice_signature([dict(seg)], balance_loudness=True)
+            sig_false = service.build_voice_signature([dict(seg)], balance_loudness=False)
+            self.assertEqual(sig_default, sig_true)
+            self.assertNotEqual(sig_default, sig_false)
+
+            sig_speed_one = service.build_voice_signature([dict(seg, speaker_base_speed=1.0)])
+            sig_speed_115 = service.build_voice_signature([dict(seg, speaker_base_speed=1.15)])
+            self.assertEqual(sig_default, sig_speed_one)
+            self.assertNotEqual(sig_default, sig_speed_115)
 
     def test_cache_cleanup_protects_active_project_and_logs(self):
         with tempfile.TemporaryDirectory() as tmp:

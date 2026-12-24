@@ -65,14 +65,27 @@ def normalize_video_audio_lufs(
     filt = loudnorm_filter(target_lufs)
     if not filt or not video_path or not os.path.isfile(video_path):
         return False
-    ffmpeg = ffmpeg_path or shutil.which("ffmpeg")
+    ffmpeg = str(ffmpeg_path or "").strip()
     if not ffmpeg:
+        candidates = []
         try:
-            from app.video_processor import get_ffmpeg_exe
-            ffmpeg = get_ffmpeg_exe()
+            from app.video_processor import _ffmpeg_path
+            candidates.append(_ffmpeg_path())
         except Exception:
-            ffmpeg = ""
-    if not ffmpeg or not os.path.exists(ffmpeg):
+            pass
+        try:
+            from app.runtime_paths import bin_path
+            candidates.append(bin_path("ffmpeg", "ffmpeg.exe"))
+        except Exception:
+            pass
+        for candidate in candidates:
+            candidate = str(candidate or "").strip()
+            if candidate and os.path.isfile(candidate):
+                ffmpeg = candidate
+                break
+        if not ffmpeg:
+            ffmpeg = shutil.which("ffmpeg") or ""
+    if not ffmpeg or not os.path.isfile(ffmpeg):
         return False
     try:
         from app.video_processor import _has_audio_stream
