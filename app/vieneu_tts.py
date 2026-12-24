@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import shutil
@@ -576,6 +577,10 @@ def vieneu_synthesize_wav_16k_mono(
 
         part_path = f"{wav_path}.{uuid4().hex[:8]}.part.wav"
         try:
+            if mono.size > 0:
+                peak = float(np.max(np.abs(mono)))
+                if math.isfinite(peak) and peak > 0.99:
+                    mono = mono * (0.99 / peak)
             sf.write(part_path, mono, sample_rate, format="WAV", subtype="PCM_16")
             info = sf.info(part_path)
             if info.frames <= 0:

@@ -178,11 +178,11 @@ class _PreviewAudioWorker(QObject):
 
             self._output_format = fmt
             self._sink = QAudioSink(device, fmt, self)
-            # Use ~80ms output buffer: enough headroom against Windows WASAPI jitter
+            # Use ~120ms output buffer: enough headroom against Windows WASAPI jitter
             # while cutting play-start latency and playhead lag.
             bytes_per_sample = 4 if self._sink_is_float else 2
             bytes_per_frame = bytes_per_sample * self._sink_channels
-            buffer_target = int(self._sink_sr * bytes_per_frame * 0.08)
+            buffer_target = int(self._sink_sr * bytes_per_frame * 0.12)
             self._sink.setBufferSize(max(buffer_target, 8192))
 
             # Match internal processing sample rate to sink native rate to avoid lossy downsampling/upsampling
@@ -458,6 +458,14 @@ class _PreviewAudioWorker(QObject):
                     last = min(last, end_ms * self.internal_sr // 1000)
                 if first >= last or reader.total_samples <= 0:
                     continue
+            elif not is_source_edit and not track["is_original_video"]:
+                start_sample = int(round(start_ms * self.internal_sr / 1000.0))
+                end_sample = int(round(end_ms * self.internal_sr / 1000.0)) if end_ms > start_ms else None
+                block_end = cur_sample + self.block_size
+                ov_start = max(cur_sample, start_sample)
+                ov_end = min(block_end, end_sample) if end_sample is not None else block_end
+                if ov_start >= ov_end:
+                    continue
             elif not is_source_edit and (
                 cur_timeline_pos_ms < start_ms
                 or (end_ms > start_ms and cur_timeline_pos_ms >= end_ms)
@@ -560,15 +568,22 @@ class _PreviewAudioWorker(QObject):
                 block = np.zeros(self.block_size, dtype=np.float32)
                 block[first - cur_sample:last - cur_sample] = samples
             else:
-                offset_ms = cur_timeline_pos_ms - start_ms + track["source_start_ms"]
-                track_sample = int(offset_ms * self.internal_sr / 1000.0)
-
-                # Check LRU cache
-                cache_key = (track["path"], track_sample, self.block_size, self._generation_id)
-                block = self._pcm_cache.get(cache_key)
-                if block is None:
-                    block = reader.read(track_sample, self.block_size)
-                    self._pcm_cache.put(cache_key, block)
+                source_start_sample = int(round(track["source_start_ms"] * self.internal_sr / 1000.0))
+                track_sample = source_start_sample + (ov_start - start_sample)
+                ov_len = ov_end - ov_start
+                cache_key = (track["path"], track_sample, ov_len, self._generation_id)
+                piece = self._pcm_cache.get(cache_key)
+                if piece is None:
+                    piece = reader.read(track_sample, ov_len)
+                    self._pcm_cache.put(cache_key, piece)
+                if ov_start == cur_sample and ov_len == self.block_size and len(piece) == self.block_size:
+                    block = piece
+                else:
+                    block = np.zeros(self.block_size, dtype=np.float32)
+                    copy_len = min(len(piece), ov_len)
+                    if copy_len > 0:
+                        dst_off = ov_start - cur_sample
+                        block[dst_off:dst_off + copy_len] = piece[:copy_len]
 
             # Apply smooth 5ms ramp toward target gain
             ramp_len = min(max(1, int(round(self.internal_sr * 0.005))), self.block_size)
@@ -589,7 +604,7 @@ class _PreviewAudioWorker(QObject):
             blocks.append(block)
 
         if blocks:
-            return mix_pcm_block(blocks, gains)
+            return mix_pcm_block(blocks, gains, soft_limit=True)
         return np.zeros(self.block_size, dtype=np.float32)
 
     def _on_timer_tick(self) -> None:
@@ -624,12 +639,19 @@ class _PreviewAudioWorker(QObject):
 
         # 1. Flush any pending leftover bytes from previous tick first
         if self._pending_write_bytes:
+            write_buf = self._pending_write_bytes
+            if isinstance(self._sink, QAudioSink) and len(write_buf) % bytes_per_frame == 0:
+                aligned_free = (self._sink.bytesFree() // bytes_per_frame) * bytes_per_frame
+                if aligned_free < bytes_per_frame:
+                    return
+                if aligned_free < len(write_buf):
+                    write_buf = write_buf[:aligned_free]
             try:
-                bytes_written = self._io_device.write(self._pending_write_bytes)
+                bytes_written = self._io_device.write(write_buf)
             except Exception:
                 try:
                     self._io_device = self._sink.start()
-                    bytes_written = self._io_device.write(self._pending_write_bytes) if self._io_device else 0
+                    bytes_written = self._io_device.write(write_buf) if self._io_device else 0
                 except Exception:
                     bytes_written = 0
             if bytes_written > 0:
@@ -650,7 +672,7 @@ class _PreviewAudioWorker(QObject):
         out_bytes_per_block = out_samples_per_block * bytes_per_frame
 
         is_real_sink = isinstance(self._sink, QAudioSink)
-        target_buffer_bytes = int(self._sink_sr * bytes_per_frame * 0.08) if is_real_sink else 0
+        target_buffer_bytes = int(self._sink_sr * bytes_per_frame * 0.12) if is_real_sink else 0
         max_blocks_per_tick = 8 if is_real_sink else 1
 
         blocks_written = 0
@@ -757,12 +779,19 @@ class _PreviewAudioWorker(QObject):
                 data_bytes = (out_audio * 32767.0).clip(-32768.0, 32767.0).astype(np.int16).tobytes()
 
             # 6. Push to sink and advance clock only by actual written bytes
+            write_buf = data_bytes
+            if is_real_sink:
+                aligned_free = (free_bytes // bytes_per_frame) * bytes_per_frame
+                if aligned_free < bytes_per_frame:
+                    break
+                if 0 < aligned_free < len(data_bytes):
+                    write_buf = data_bytes[:aligned_free]
             try:
-                bytes_written = self._io_device.write(data_bytes)
+                bytes_written = self._io_device.write(write_buf)
             except Exception:
                 try:
                     self._io_device = self._sink.start()
-                    bytes_written = self._io_device.write(data_bytes) if self._io_device else 0
+                    bytes_written = self._io_device.write(write_buf) if self._io_device else 0
                 except Exception:
                     bytes_written = 0
             if bytes_written > 0:
@@ -771,6 +800,8 @@ class _PreviewAudioWorker(QObject):
                 self._timeline_pos_exact_ms += ms_written * self._playback_rate
                 if max_end_ms > 0 and self._timeline_pos_exact_ms >= max_end_ms:
                     self._timeline_pos_exact_ms = float(max_end_ms)
+                    if bytes_written < len(data_bytes):
+                        self._pending_write_bytes = data_bytes[bytes_written:]
                     break
                 if bytes_written < len(data_bytes):
                     self._pending_write_bytes = data_bytes[bytes_written:]

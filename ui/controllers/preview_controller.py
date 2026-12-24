@@ -1740,7 +1740,7 @@ class PreviewController:
         audio_path = ""
         if mode in ("voice", "both"):
             try:
-                audio_path = self._regenerate_mixed_audio_with_current_volumes()
+                audio_path = self._regenerate_mixed_audio_with_current_volumes(self._export_audio_quality())
             except (OSError, ValueError, RuntimeError) as exc:
                 QMessageBox.warning(self.gui, t("Error"), str(exc))
                 return

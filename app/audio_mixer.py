@@ -49,6 +49,15 @@ def _atomic_write_wav(output_wav_path: str, data: np.ndarray, sample_rate: int =
     os.makedirs(os.path.dirname(os.path.abspath(output_wav_path)) or ".", exist_ok=True)
     part_path = f"{output_wav_path}.{uuid.uuid4().hex[:8]}.part.wav"
     try:
+        if (
+            subtype == "PCM_16"
+            and isinstance(data, np.ndarray)
+            and data.size > 0
+            and np.issubdtype(data.dtype, np.floating)
+        ):
+            peak = float(np.max(np.abs(data)))
+            if math.isfinite(peak) and peak > 0.999:
+                data = data * (0.999 / peak)
         sf.write(part_path, data, sample_rate, format="WAV", subtype=subtype)
         info = sf.info(part_path)
         if info.frames < 0:
@@ -1103,7 +1112,7 @@ def mix_audio_tracks(
     total_duration_ms: int | None = None,
     sample_rate: int = 16000,
     channels: int = 1,
-    prevent_clipping: bool = False,
+    prevent_clipping: bool = True,
     ducking_segments=None,
     ducking_amount_db: float = 0.0,
     ducking_attack_s: float = 0.15,
@@ -1270,10 +1279,12 @@ def mix_audio_tracks(
     return _atomic_write_wav(output_wav_path, base_buffer, sample_rate)
 
 
-def mix_pcm_block(blocks: list[np.ndarray], gains: list[float]) -> np.ndarray:
+def mix_pcm_block(blocks: list[np.ndarray], gains: list[float], *, soft_limit: bool = False) -> np.ndarray:
     """Mix multiple 1D float32 PCM audio blocks using linear gains and output clipping [-1.0, 1.0].
 
     All input blocks must have the same length. Input blocks are never mutated in-place.
+    When ``soft_limit`` is True, peaks above 0.85 are smoothly limited with tanh headroom
+    instead of hard clipping.
     """
     if not blocks:
         return np.empty(0, dtype=np.float32)
@@ -1294,6 +1305,14 @@ def mix_pcm_block(blocks: list[np.ndarray], gains: list[float]) -> np.ndarray:
         clean_block = np.nan_to_num(block, copy=True, nan=0.0, posinf=1.0, neginf=-1.0)
         out += clean_block * g
 
+    if soft_limit:
+        knee = 0.85
+        headroom = 0.14
+        abs_out = np.abs(out)
+        mask = abs_out > knee
+        if np.any(mask):
+            out = out.copy()
+            out[mask] = np.sign(out[mask]) * (knee + headroom * np.tanh((abs_out[mask] - knee) / headroom))
     np.clip(out, -1.0, 1.0, out=out)
     return out
 

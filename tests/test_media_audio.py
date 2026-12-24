@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -420,6 +421,57 @@ class TestAudioMixerPCM(unittest.TestCase):
             # 2 blocks but only 1 gain
             mix_pcm_block([b1, b2], [1.0])
 
+    def test_mix_pcm_block_soft_limit_prevents_hard_clipping(self):
+        """Ensure soft_limit tames peaks smoothly while the default still hard-clips."""
+        from app.audio_mixer import mix_pcm_block
+
+        a = np.array([0.9, 0.9, -0.9, 0.2], dtype=np.float32)
+        b = np.array([0.7, 0.5, -0.7, 0.2], dtype=np.float32)
+        gains = [0.6, 0.85]
+
+        hard = mix_pcm_block([a, b], gains)
+        soft = mix_pcm_block([a, b], gains, soft_limit=True)
+
+        # Default behavior remains hard clipping at the rails.
+        self.assertAlmostEqual(float(np.max(np.abs(hard))), 1.0, places=6)
+        self.assertAlmostEqual(float(hard[0]), 1.0, places=6)
+        self.assertAlmostEqual(float(hard[2]), -1.0, places=6)
+
+        # Soft limiting stays strictly below 1.0, preserves sign/order and shape.
+        self.assertLess(float(np.max(np.abs(soft))), 1.0)
+        self.assertGreater(float(soft[0]), float(soft[1]))
+        self.assertGreater(float(soft[1]), float(soft[3]))
+        self.assertAlmostEqual(float(soft[2]), -float(soft[0]), places=6)
+        self.assertAlmostEqual(float(soft[3]), float(hard[3]), places=6)
+        self.assertFalse(np.allclose(soft, hard))
+
+    def test_atomic_write_wav_prevents_pcm16_peak_clipping(self):
+        """Ensure _atomic_write_wav scales floating PCM16 peaks above 0.999 without mutating input."""
+        from app.audio_mixer import _atomic_write_wav
+
+        sr = 48000
+        t = np.linspace(0.0, 0.05, int(sr * 0.05), endpoint=False, dtype=np.float32)
+        data = (1.4 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        original = data.copy()
+        input_peak = float(np.max(np.abs(data)))
+        expected = data * (0.999 / input_peak)
+
+        with tempfile.TemporaryDirectory() as temp:
+            output = os.path.join(temp, "atomic_pcm16_peak.wav")
+            _atomic_write_wav(output, data, sr, subtype="PCM_16")
+
+            written, written_sr = sf.read(output, dtype="float32")
+            self.assertEqual(written_sr, sr)
+            peak = float(np.max(np.abs(written)))
+            self.assertLessEqual(peak, 0.9995)
+            self.assertGreater(peak, 0.995)
+            # Waveform is proportionally scaled, not flat-topped at 1.0.
+            np.testing.assert_allclose(written, expected, atol=2e-4)
+            self.assertGreater(float(np.corrcoef(written, data)[0, 1]), 0.999)
+
+        # Caller array must remain untouched.
+        np.testing.assert_array_equal(data, original)
+
 
 class TestPreviewAudioEngine(unittest.TestCase):
     """Test PreviewAudioEngine lifecycle and asynchronous controls."""
@@ -470,6 +522,70 @@ class TestPreviewAudioEngine(unittest.TestCase):
             finally:
                 worker.close()
 
+    def test_preview_audio_worker_ts1_exact_sample_alignment_no_jumps(self):
+        """Ensure non-looping TS1 tracks read exact contiguous samples at any offset."""
+        from ui.utils.preview_audio import _PreviewAudioWorker
+
+        sr = 48000
+        block_size = 480
+        ts1_path = os.path.join(self.temp_dir, "test_ts1_ramp_48k.wav")
+        ramp = np.linspace(-0.8, 0.8, sr, endpoint=False).astype(np.float32)
+        sf.write(ts1_path, ramp, sr, format="WAV", subtype="FLOAT")
+
+        worker = _PreviewAudioWorker(sample_rate=sr, block_size=block_size)
+        try:
+            base_track = {
+                "id": "TS1",
+                "path": ts1_path,
+                "start": 0.0,
+                "end": 1.0,
+                "source_start": 0.0,
+                "volume": 100.0,
+                "muted": False,
+                "loop": False,
+                "is_original_video": False,
+            }
+            worker.set_tracks([dict(base_track)])
+
+            cur_sample = 448  # Non-10ms-aligned sample offset
+            b1 = worker._read_mixed_block(cur_sample)
+            b2 = worker._read_mixed_block(cur_sample + block_size)
+            np.testing.assert_allclose(b1, ramp[cur_sample:cur_sample + block_size], atol=1e-6)
+            np.testing.assert_allclose(
+                b2,
+                ramp[cur_sample + block_size:cur_sample + 2 * block_size],
+                atol=1e-6,
+            )
+            np.testing.assert_allclose(
+                np.concatenate([b1, b2]),
+                ramp[cur_sample:cur_sample + 2 * block_size],
+                atol=1e-6,
+            )
+
+            # Partial entry/exit blocks when start_ms falls mid-block (3ms -> 144 samples).
+            partial_track = dict(base_track)
+            partial_track["start"] = 0.003
+            partial_track["end"] = 0.012  # 576 samples
+            worker.set_tracks([partial_track])
+
+            entry = worker._read_mixed_block(0)
+            np.testing.assert_allclose(entry[:144], 0.0, atol=1e-7)
+            np.testing.assert_allclose(entry[144:], ramp[:336], atol=1e-6)
+
+            exit_block = worker._read_mixed_block(480)
+            np.testing.assert_allclose(exit_block[:96], ramp[336:432], atol=1e-6)
+            np.testing.assert_allclose(exit_block[96:], 0.0, atol=1e-7)
+
+            after = worker._read_mixed_block(960)
+            np.testing.assert_allclose(after, 0.0, atol=1e-7)
+        finally:
+            worker.close()
+            if os.path.exists(ts1_path):
+                try:
+                    os.remove(ts1_path)
+                except OSError:
+                    pass
+
     def test_engine_lifecycle(self):
         """Ensure PreviewAudioEngine initializes, sets tracks, seeks, and closes cleanly."""
         from ui.utils.preview_audio import PreviewAudioEngine
@@ -506,7 +622,7 @@ class TestPreviewAudioEngine(unittest.TestCase):
         from unittest.mock import MagicMock
 
         ramp_wav = os.path.join(self.temp_dir, "test_ramp.wav")
-        ramp_samples = (np.linspace(0.0, 1.0, 1000, endpoint=False)).astype(np.float32)
+        ramp_samples = (np.linspace(0.0, 0.8, 1000, endpoint=False)).astype(np.float32)
         sf.write(ramp_wav, ramp_samples, 16000, format="WAV", subtype="FLOAT")
 
         worker = _PreviewAudioWorker()

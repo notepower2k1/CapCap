@@ -3050,7 +3050,9 @@ class VideoTranslatorGUI(QMainWindow):
         ducking_amount_db = float(self._audio_ducking_db()) if ducking_enabled else 0.0
         ducking_segments = self._audio_ducking_segments() if ducking_enabled else []
         signature_payload = {
-            "kind": "tts-plus-music-v2",
+            "kind": "tts-plus-music-v3",
+            "sample_rate": 48000,
+            "prevent_clipping": True,
             "voice": os.path.abspath(voice_only) if voice_only else "",
             "voice_size": int(voice_stat.st_size) if voice_stat is not None else 0,
             "voice_mtime_ns": int(getattr(voice_stat, "st_mtime_ns", int(voice_stat.st_mtime * 1_000_000_000))) if voice_stat is not None else 0,
@@ -3104,6 +3106,8 @@ class VideoTranslatorGUI(QMainWindow):
                 "tracks": tracks,
                 "output_wav_path": output_path,
                 "total_duration_ms": self._audio_total_duration_ms(),
+                "sample_rate": 48000,
+                "prevent_clipping": True,
             }
             if ducking_enabled and ducking_segments and ducking_amount_db < -0.1:
                 mix_kwargs["ducking_segments"] = ducking_segments
