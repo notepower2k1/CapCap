@@ -66,6 +66,31 @@ _OUTPUT_CONTRACT_RE = re.compile(
 )
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _ECHOED_SPEAKER_RE = re.compile(r"^\[[^\]]+\]\s*:?\s*")
+_STRUCTURED_RELATION_RE = re.compile(
+    r"^\s*\[([^\]]+)\]\s*(?:→|->)\s*\[[^\]]+\][^:\n]*:\s*(.+)$"
+)
+_STRUCTURED_PROFILE_RE = re.compile(
+    r"^\s*\[([^\]]+)\]\s+(.+?)\s*(?:[—–]|(?<=\s)-|-(?=\s))\s*([^\.\n;]*)"
+)
+_FREEFORM_SPEAKER_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\[([^\]]+)\]|(SPEAKER_[A-Za-z0-9_]+))\s*(?:\bis\b|:|—|–|-)\s*(.+)$",
+    re.IGNORECASE,
+)
+_SELF_PRONOUN_RE = re.compile(r"\bself\s*=\s*([^,.;\n]+)", re.IGNORECASE)
+_ADDR_PRONOUN_RE = re.compile(r"\baddress\s*=\s*([^,.;\n]+)", re.IGNORECASE)
+_FREEFORM_PRONOUN_RE = re.compile(
+    r"\brefers\s+to\b.*?\bas\s+['\"]([^'\"]+)['\"].*?\baddresses\b.*?\bas\s+['\"]([^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+_GENDER_CUT_RE = re.compile(r"\b(?:addresses|addressing|calls|calling)\b", re.IGNORECASE)
+_GENDER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:nữ|bạn gái|vợ)\b", re.IGNORECASE), "Nữ"),
+    (re.compile(r"\bfemale\b", re.IGNORECASE), "Female"),
+    (re.compile(r"\b(?:nam|bạn trai|chồng)\b", re.IGNORECASE), "Nam"),
+    (re.compile(r"\bmale\b", re.IGNORECASE), "Male"),
+    (re.compile(r"\b(?:girlfriend|wife|woman)\b", re.IGNORECASE), "Female"),
+    (re.compile(r"\b(?:boyfriend|husband|man)\b", re.IGNORECASE), "Male"),
+)
 
 _vram_cache_lock = threading.Lock()
 _vram_cache_value: int | None = None
@@ -116,6 +141,125 @@ def _strip_think_tags(text: str) -> str:
     return cleaned.strip()
 
 
+def _clean_tag_part(value: str) -> str:
+    cleaned = re.sub(r"[\[\]]+", "", str(value or ""))
+    return " ".join(cleaned.split()).strip(" ,.;:")
+
+
+def _format_speaker_label(parts: list[str], max_len: int = 40) -> str:
+    cleaned_parts = [p for p in (_clean_tag_part(part) for part in parts) if p]
+    if not cleaned_parts:
+        return ""
+    label = ", ".join(cleaned_parts)
+    if len(label) > max_len:
+        label = label[:max_len].rstrip(" ,;/")
+    return label
+
+
+def _extract_self_address_pair(text: str) -> tuple[str, str] | None:
+    self_m = _SELF_PRONOUN_RE.search(text)
+    addr_m = _ADDR_PRONOUN_RE.search(text)
+    if self_m and addr_m:
+        self_p = _clean_tag_part(self_m.group(1)).strip("'\"")
+        addr_p = _clean_tag_part(addr_m.group(1)).strip("'\"")
+        if self_p and addr_p:
+            return (self_p, addr_p)
+    free_m = _FREEFORM_PRONOUN_RE.search(text)
+    if free_m:
+        self_p = _clean_tag_part(free_m.group(1))
+        addr_p = _clean_tag_part(free_m.group(2))
+        if self_p and addr_p:
+            return (self_p, addr_p)
+    return None
+
+
+def _extract_speaker_labels(context_guidance: str) -> dict[str, str]:
+    raw = str(context_guidance or "").strip()
+    if not raw or raw == "__SKIP__":
+        return {}
+
+    profiles: dict[str, tuple[str, str]] = {}
+    relation_pairs: dict[str, set[tuple[str, str]]] = {}
+    structured_speakers: set[str] = set()
+    lines = raw.splitlines()
+
+    for line in lines:
+        rel_match = _STRUCTURED_RELATION_RE.match(line)
+        if rel_match:
+            spk = _clean_tag_part(rel_match.group(1))
+            if not spk:
+                continue
+            pair = _extract_self_address_pair(rel_match.group(2))
+            if pair is not None:
+                relation_pairs.setdefault(spk, set()).add(pair)
+                structured_speakers.add(spk)
+            continue
+
+        if "→" in line or "->" in line:
+            continue
+
+        prof_match = _STRUCTURED_PROFILE_RE.match(line)
+        if prof_match:
+            spk = _clean_tag_part(prof_match.group(1))
+            if not spk:
+                continue
+            name = _clean_tag_part(prof_match.group(2))
+            if re.match(r"^(?:is|are|was)\b", name, re.IGNORECASE):
+                continue
+            if name.lower() == spk.lower():
+                name = ""
+            gender = _clean_tag_part(prof_match.group(3))
+            if name or gender:
+                profiles[spk] = (name, gender)
+                structured_speakers.add(spk)
+
+    freeform_genders: dict[str, str] = {}
+    freeform_pairs: dict[str, set[tuple[str, str]]] = {}
+    for line in lines:
+        if "→" in line or "->" in line:
+            continue
+        ff_match = _FREEFORM_SPEAKER_RE.match(line)
+        if not ff_match:
+            continue
+        spk = _clean_tag_part(ff_match.group(1) or ff_match.group(2))
+        if not spk or spk in structured_speakers:
+            continue
+        body = ff_match.group(3)
+        if spk not in freeform_genders:
+            gender_text = _GENDER_CUT_RE.split(body, maxsplit=1)[0]
+            for pattern, label in _GENDER_PATTERNS:
+                if pattern.search(gender_text):
+                    freeform_genders[spk] = label
+                    break
+        pair = _extract_self_address_pair(body)
+        if pair is not None:
+            freeform_pairs.setdefault(spk, set()).add(pair)
+
+    labels: dict[str, str] = {}
+    for spk in structured_speakers:
+        name, gender = profiles.get(spk, ("", ""))
+        parts = [name, gender]
+        pairs = relation_pairs.get(spk, set())
+        if len(pairs) == 1:
+            self_p, addr_p = next(iter(pairs))
+            parts.append(f"{self_p}/{addr_p}")
+        formatted = _format_speaker_label(parts)
+        if formatted:
+            labels[spk] = formatted
+
+    for spk in set(freeform_genders) | set(freeform_pairs):
+        parts = [freeform_genders.get(spk, "")]
+        pairs = freeform_pairs.get(spk, set())
+        if len(pairs) == 1:
+            self_p, addr_p = next(iter(pairs))
+            parts.append(f"{self_p}/{addr_p}")
+        formatted = _format_speaker_label(parts)
+        if formatted:
+            labels[spk] = formatted
+
+    return labels
+
+
 def _build_inst_trans_prompt(
     *,
     source_texts: list[str],
@@ -140,8 +284,8 @@ def _build_inst_trans_prompt(
     has_speaker_tags = any(str(spk or "").strip() for spk in speakers[:count])
     if has_speaker_tags:
         requirements.append(
-            "- Lines may include a leading [SPEAKER_XX] tag for speaker identity only. "
-            "Use it for tone and pronouns, and do NOT echo the [SPEAKER_XX] tag in the output."
+            "- Lines include a leading [...] speaker tag for speaker identity and pronouns only. "
+            "Use it for accurate pronouns and tone, and do NOT echo any [...] speaker tag in the output."
         )
 
     sanitized_custom = _sanitize_prompt_text(custom_system_prompt)
@@ -149,8 +293,10 @@ def _build_inst_trans_prompt(
         requirements.append(sanitized_custom)
 
     raw_context = str(context_guidance or "").strip()
+    speaker_labels: dict[str, str] = {}
     if raw_context and raw_context != "__SKIP__":
         requirements.append(raw_context)
+        speaker_labels = _extract_speaker_labels(raw_context)
 
     sanitized_style = _sanitize_prompt_text(style_instruction)
     if sanitized_style:
@@ -166,7 +312,8 @@ def _build_inst_trans_prompt(
         line_text = " ".join(str(text or "").splitlines()).strip()
         spk = str(speakers[idx] or "").strip() if idx < len(speakers) else ""
         if spk:
-            source_lines.append(f"{idx + 1}. [{spk}] {line_text}")
+            display_spk = speaker_labels.get(spk, spk)
+            source_lines.append(f"{idx + 1}. [{display_spk}] {line_text}")
         else:
             source_lines.append(f"{idx + 1}. {line_text}")
 

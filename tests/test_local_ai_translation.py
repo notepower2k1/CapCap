@@ -22,6 +22,7 @@ from app.translation.providers.local_ai import (
     LocalAIRuntime,
     LocalAITranslationProvider,
     _build_inst_trans_prompt,
+    _extract_speaker_labels,
 )
 
 
@@ -77,6 +78,64 @@ class LocalAIPromptAndPayloadTest(unittest.TestCase):
         self.assertNotIn("Do NOT think, explain, or comment.", prompt)
         self.assertIn("1. [SPEAKER_01] 你好", prompt)
         self.assertIn("2. [SPEAKER_02] 再见", prompt)
+        self.assertIn(
+            "- Lines include a leading [...] speaker tag for speaker identity and pronouns only. "
+            "Use it for accurate pronouns and tone, and do NOT echo any [...] speaker tag in the output.",
+            prompt,
+        )
+
+    def test_build_inst_trans_prompt_maps_structured_character_guidance(self):
+        guidance = (
+            "[SPEAKER_00] Tiểu Mỹ — Nữ. Bạn gái.\n"
+            "[SPEAKER_00] → [SPEAKER_01] Minh: self=em, address=anh.\n"
+            "[SPEAKER_01] Minh — Nam. Bạn trai.\n"
+            "[SPEAKER_01] → [SPEAKER_00] Tiểu Mỹ: self=anh, address=em."
+        )
+        prompt = _build_inst_trans_prompt(
+            source_texts=["你怎么迟到了？", "对不起，堵车了。"],
+            source_speakers=["SPEAKER_00", "SPEAKER_01"],
+            src_lang="zh-Hans",
+            target_lang="vi",
+            context_guidance=guidance,
+        )
+        self.assertIn("1. [Tiểu Mỹ, Nữ, em/anh] 你怎么迟到了？", prompt)
+        self.assertIn("2. [Minh, Nam, anh/em] 对不起，堵车了。", prompt)
+        self.assertIn("do NOT echo any [...] speaker tag in the output.", prompt)
+
+    def test_extract_speaker_labels_omits_conflicting_pronouns(self):
+        guidance = (
+            "[SPEAKER_00] Tiểu Mỹ — Nữ. Bạn gái.\n"
+            "[SPEAKER_00] → [SPEAKER_01] Minh: self=em, address=anh.\n"
+            "[SPEAKER_00] → [SPEAKER_02] Ông Ba: self=tôi, address=ông."
+        )
+        labels = _extract_speaker_labels(guidance)
+        self.assertEqual(labels, {"SPEAKER_00": "Tiểu Mỹ, Nữ"})
+
+    def test_extract_speaker_labels_freeform_couple_guidance(self):
+        guidance = (
+            "SPEAKER_00 is the girlfriend (female): refers to herself as 'em' and addresses SPEAKER_01 as 'anh'.\n"
+            "- SPEAKER_01 is the boyfriend (male): refers to himself as \"anh\" and addresses SPEAKER_00 as \"em\"."
+        )
+        labels = _extract_speaker_labels(guidance)
+        self.assertEqual(
+            labels,
+            {
+                "SPEAKER_00": "Female, em/anh",
+                "SPEAKER_01": "Male, anh/em",
+            },
+        )
+        self.assertNotIn("Male", labels["SPEAKER_00"])
+
+    def test_build_inst_trans_prompt_keeps_raw_speaker_without_metadata(self):
+        for guidance in ("", "__SKIP__", "Casual modern dialogue with natural tone."):
+            prompt = _build_inst_trans_prompt(
+                source_texts=["你好"],
+                source_speakers=["SPEAKER_00"],
+                src_lang="zh-Hans",
+                target_lang="vi",
+                context_guidance=guidance,
+            )
+            self.assertIn("1. [SPEAKER_00] 你好", prompt)
 
     def test_build_inst_trans_prompt_omits_skip_context_and_speaker_lines(self):
         prompt = _build_inst_trans_prompt(
@@ -137,6 +196,18 @@ class LocalAIResponseParsingAndRetryTest(unittest.TestCase):
             source_speakers=["SPEAKER_01", "SPEAKER_02"],
         )
         self.assertEqual(lines, ["Xin chào mọi người", "[cười] Đi thôi"])
+
+    def test_parse_response_strips_echoed_mapped_semantic_speaker_tags(self):
+        raw = (
+            "1. [Tiểu Mỹ, Nữ, em/anh] Sao anh đến muộn?\n"
+            "2. [Minh, Nam, anh/em]: Xin lỗi, kẹt xe quá."
+        )
+        lines = LocalAITranslationProvider._parse_response(
+            raw,
+            expected_count=2,
+            source_speakers=["SPEAKER_00", "SPEAKER_01"],
+        )
+        self.assertEqual(lines, ["Sao anh đến muộn?", "Xin lỗi, kẹt xe quá."])
 
     def test_parse_response_keeps_bracketed_dialogue_when_no_speakers_sent(self):
         raw = "<think>ok</think>\n1. [tiếng cười] Hay lắm\n2. [nhạc nền] Kết thúc"
