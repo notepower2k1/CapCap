@@ -28,7 +28,9 @@ from .providers import (
     BingWebTranslatorProvider,
     BrowserBridgePolisherProvider,
     GoogleWebTranslatorProvider,
+    LocalAITranslationProvider,
     OpenAICompatiblePolisherProvider,
+    SupporterTranslationProvider,
 )
 from .srt_utils import clone_with_texts, parse_srt, split_text_batches, to_srt, validate_texts
 
@@ -89,6 +91,14 @@ class TranslationOrchestrator:
             normalized_src = self._normalize_source_language(src_lang)
             warnings = []
             optimize_subtitles = False
+            configured_provider = (
+                override_provider
+                or os.getenv("OPENAI_PROVIDER")
+                or os.getenv("AI_POLISHER_PROVIDER")
+                or "gemini"
+            ).strip().lower()
+            supporter_selected = configured_provider == "supporter_ai"
+            local_ai_selected = configured_provider == "local_ai"
 
             if is_onboarding_sample_project(project_root):
                 sample_lines = resolve_sample_translations(source_texts, target_lang)
@@ -113,13 +123,14 @@ class TranslationOrchestrator:
                         stage="sample_bundle",
                         primary_provider="sample_bundle",
                     )
-                if not override_provider or str(override_provider).strip().lower() in (
+                if (not override_provider and not supporter_selected and not local_ai_selected) or str(override_provider).strip().lower() in (
                     "browser_ai",
                     "gemini_web",
                     "chatgpt_web",
                     "google_ai_studio",
                     "openai",
                     "ollama",
+                    "local_ai",
                 ):
                     override_provider = "google"
                     enable_polish = False
@@ -127,9 +138,13 @@ class TranslationOrchestrator:
             if override_provider == "google":
                 enable_polish = False
                 ms_batch_size = polish_batch_size or ms_batch_size
+            if str(override_provider or "").strip().lower() in ("supporter_ai", "local_ai"):
+                enable_polish = True
 
             if enable_polish:
                 provider_type, polisher = self._resolve_ai_provider(override_provider=override_provider)
+                supporter_mode = (provider_type or "").strip().lower() == "supporter_ai"
+                local_ai_mode = (provider_type or "").strip().lower() == "local_ai"
                 if polisher.is_configured():
                     if status_callback:
                         try:
@@ -192,7 +207,18 @@ class TranslationOrchestrator:
                             )
                         else:
                             print("[AI Translation] Speaker Diarization: DISABLED (No speaker tags found in transcript cues)")
-                        print(f"[AI Translation] Auto Dialogue Context: {'ENABLED (Pass 1 active)' if auto_context_enabled else 'DISABLED'}")
+                        auto_context_label = (
+                            "ENABLED (Pass 1 active)" if auto_context_enabled else "DISABLED"
+                        )
+                        if supporter_mode and auto_context_enabled:
+                            auto_context_label = (
+                                "DISABLED (CapCap AI (Supporter): saved context only, no chat requests)"
+                            )
+                        elif local_ai_mode and auto_context_enabled:
+                            auto_context_label = (
+                                "DISABLED (Local AI (Index-Translate-2B): saved context only)"
+                            )
+                        print(f"[AI Translation] Auto Dialogue Context: {auto_context_label}")
                         print("=" * 60)
                         if (provider_type or "").strip().lower() == "ollama":
                             print(
@@ -208,11 +234,23 @@ class TranslationOrchestrator:
                         elif auto_context_enabled:
                             if is_canceled and is_canceled():
                                 raise InterruptedError("Translation canceled by user.")
-                            print("[AI Translation] Learning dialogue context & address rules from transcript...")
                             context_guidance = batch_cache.load_context() if batch_cache else None
                             if context_guidance:
                                 print("[Translation Cache] Reusing saved dialogue context.", flush=True)
+                            elif supporter_mode:
+                                context_guidance = ""
+                                print(
+                                    "[AI Translation] Automatic dialogue context learning is not available "
+                                    "for CapCap AI (Supporter); no chat requests are sent."
+                                )
+                            elif local_ai_mode:
+                                context_guidance = ""
+                                print(
+                                    "[AI Translation] Automatic dialogue context learning is skipped "
+                                    "for Local AI (Index-Translate-2B); using saved context only."
+                                )
                             else:
+                                print("[AI Translation] Learning dialogue context & address rules from transcript...")
                                 context_guidance = learn_dialogue_context(
                                     source_segments=segments,
                                     polisher=polisher,
@@ -276,6 +314,35 @@ class TranslationOrchestrator:
                     except InterruptedError:
                         raise
                     except Exception as exc:
+                        if supporter_mode:
+                            from .providers.supporter_ai import format_supporter_error
+                            msg = format_supporter_error(exc)
+                            print(
+                                f"[AI Translation] CapCap AI (Supporter) failed: {msg} "
+                                f"(error_type={type(exc).__name__}, {exc})",
+                                flush=True,
+                            )
+                            return TranslationResult(
+                                success=False,
+                                errors=[msg],
+                                warnings=warnings,
+                                stage="ai_direct",
+                                primary_provider="supporter_ai",
+                            )
+                        if local_ai_mode:
+                            msg = str(exc).strip() or translation_failure_reason(exc)
+                            print(
+                                f"[AI Translation] Local AI failed: {msg} "
+                                f"(error_type={type(exc).__name__})",
+                                flush=True,
+                            )
+                            return TranslationResult(
+                                success=False,
+                                errors=[msg],
+                                warnings=warnings,
+                                stage="ai_direct",
+                                primary_provider="local_ai",
+                            )
                         if isinstance(exc, AIBatchTranslationError):
                             msg = "AI batch translation failed. Falling back to Google Translate."
                         else:
@@ -302,6 +369,35 @@ class TranslationOrchestrator:
                                 is_canceled=is_canceled,
                             )
                 else:
+                    if supporter_mode:
+                        return TranslationResult(
+                            success=False,
+                            errors=["CapCap AI (Supporter): Supporter activation is required (SUPPORTER_REQUIRED)."],
+                            warnings=warnings,
+                            stage="ai_direct",
+                            primary_provider="supporter_ai",
+                        )
+                    if local_ai_mode:
+                        try:
+                            try:
+                                from services import local_translate_resources
+                            except ModuleNotFoundError:
+                                from app.services import local_translate_resources
+                            from runtime_paths import workspace_root
+                            detail = local_translate_resources.local_ai_status(
+                                workspace_root(),
+                                variant=os.getenv("CAPCAP_LOCAL_AI_MODEL_VARIANT", "auto"),
+                                device=os.getenv("CAPCAP_LOCAL_AI_DEVICE", "auto"),
+                            ).get("summary", "")
+                        except Exception:
+                            detail = ""
+                        return TranslationResult(
+                            success=False,
+                            errors=[detail or "Local AI (Index-Translate-2B) is not installed or ready. Download the model and runtime in Manage Resources."],
+                            warnings=warnings,
+                            stage="ai_direct",
+                            primary_provider="local_ai",
+                        )
                     selected_provider = str(os.getenv("OPENAI_PROVIDER") or "google").strip().lower()
                     if selected_provider not in ("google", "bing"):
                         msg = "AI API key or model is not configured.\nAI Provider is unavailable. Falling back to Google Translate..."
@@ -573,6 +669,18 @@ class TranslationOrchestrator:
             )
 
         provider_type, polisher = self._resolve_ai_provider()
+        if provider_type == "supporter_ai":
+            return TranslationResult(
+                success=False,
+                errors=["CapCap AI (Supporter) only supports subtitle translation, not rewriting."],
+                stage="rewrite",
+            )
+        if provider_type == "local_ai":
+            return TranslationResult(
+                success=False,
+                errors=["Local AI (Index-Translate-2B) only supports subtitle translation."],
+                stage="rewrite",
+            )
         if not polisher.is_configured():
             return TranslationResult(
                 success=False,
@@ -687,6 +795,14 @@ class TranslationOrchestrator:
         if override_provider in {"google", "bing"}:
             raise TranslationConfigError("Select an AI provider in Settings.")
         provider_type, provider = self._resolve_ai_provider(override_provider)
+        if provider_type == "supporter_ai":
+            raise TranslationConfigError(
+                "CapCap AI (Supporter) only supports subtitle translation."
+            )
+        if provider_type == "local_ai":
+            raise TranslationConfigError(
+                "Local AI (Index-Translate-2B) only supports subtitle translation."
+            )
         if not provider.is_configured():
             raise TranslationConfigError(f"AI provider '{provider_type}' is not configured. Check Settings.")
         if isinstance(provider, BrowserBridgePolisherProvider):
@@ -709,6 +825,14 @@ class TranslationOrchestrator:
         if not segments:
             return ""
         provider_type, polisher = self._resolve_ai_provider(override_provider)
+        if provider_type == "supporter_ai":
+            raise TranslationConfigError(
+                "CapCap AI (Supporter) only supports subtitle translation; dialogue context extraction is unavailable."
+            )
+        if provider_type == "local_ai":
+            raise TranslationConfigError(
+                "Local AI (Index-Translate-2B) only supports subtitle translation."
+            )
         if not polisher or not getattr(polisher, "is_configured", lambda: False)():
             raise TranslationConfigError(
                 f"AI Provider '{provider_type}' is not configured. Please set API key or check Settings."
@@ -755,6 +879,10 @@ class TranslationOrchestrator:
             else:
                 platform = os.getenv("CAPCAP_BROWSER_AI_PLATFORM", "gemini").strip().lower()
             return "browser_ai", BrowserBridgePolisherProvider(provider_id="browser_ai", platform=platform)
+        if provider_type == "supporter_ai":
+            return "supporter_ai", SupporterTranslationProvider()
+        if provider_type == "local_ai":
+            return "local_ai", LocalAITranslationProvider()
 
         if provider_type == "gemini":  # backward compatibility for saved settings
             provider_type = "google_ai_studio"
@@ -782,8 +910,15 @@ class TranslationOrchestrator:
             "openai": "OpenAI",
             "ollama": "Ollama",
             "browser_ai": "Web Browser AI",
+            "supporter_ai": "CapCap AI (Supporter)",
+            "local_ai": "Local AI",
         }
-        return f"{names.get(provider_type, 'AI')} ({getattr(self._resolve_ai_provider(provider_type)[1], 'model_name', '')})"
+        name = names.get(provider_type, "AI")
+        try:
+            model = getattr(self._resolve_ai_provider(provider_type)[1], "model_name", "")
+        except Exception:
+            model = ""
+        return f"{name} ({model})" if model else name
 
     def _run_ai_batches(
         self,
@@ -806,19 +941,26 @@ class TranslationOrchestrator:
     ) -> tuple[list[str], list[str], list[str]]:
         warnings = []
         providers_used = set()
+        is_supporter = (provider_type or "").strip().lower() == "supporter_ai"
+        is_local_ai = (provider_type or "").strip().lower() == "local_ai"
 
         # Modern cloud models benefit from enough neighbouring subtitle cues
         # to keep terminology, names, and tone consistent.  Do not rely only
         # on a cue count though: long subtitle files can still exceed a
         # provider's practical context/output budget.  The same boundaries
         # are used for source and draft text, preventing misaligned rewrites.
+        force_ordered = (
+            is_supporter
+            or is_local_ai
+            or bool(batch_cache and batch_cache.uses_ordered_plan(polish_batch_size))
+        )
         batches, full_context_request = self._build_ai_batches(
             source_texts=source_texts,
             translated_texts=translated_texts,
             source_speakers=source_speakers,
             requested_max_segments=polish_batch_size,
             provider_type=provider_type,
-            **({"force_ordered": True} if batch_cache and batch_cache.uses_ordered_plan(polish_batch_size) else {}),
+            **({"force_ordered": True} if force_ordered else {}),
         )
         if not full_context_request:
             print(
@@ -828,7 +970,12 @@ class TranslationOrchestrator:
             )
         use_parallel = os.getenv("CAPCAP_TRANSLATION_PARALLEL_BATCHES", "0").strip().lower() in ("1", "true", "yes")
         worker_limit = 4
-        if (provider_type or "").strip().lower() in ("browser_ai", "gemini_web", "chatgpt_web"):
+        if is_supporter:
+            use_parallel = False
+        elif is_local_ai:
+            worker_limit = polisher.effective_slots()
+            use_parallel = worker_limit > 1
+        elif (provider_type or "").strip().lower() in ("browser_ai", "gemini_web", "chatgpt_web"):
             browser_workers = os.getenv("CAPCAP_BROWSER_AI_WORKERS", "1").strip()
             worker_limit = int(browser_workers) if browser_workers in ("1", "2", "3", "4") else 1
             use_parallel = worker_limit > 1
@@ -875,7 +1022,8 @@ class TranslationOrchestrator:
         except InterruptedError:
             raise
         except TranslationValidationError as exc:
-            if not full_context_request or (provider_type or "").strip().lower() in ("browser_ai", "gemini_web", "chatgpt_web"):
+            if (not full_context_request or is_supporter
+                    or (provider_type or "").strip().lower() in ("browser_ai", "gemini_web", "chatgpt_web")):
                 raise
             print("[AI Translation] Full-context response incomplete. Retrying with ordered batches.")
             if batch_cache:
@@ -963,10 +1111,16 @@ class TranslationOrchestrator:
             polisher.begin_batch_requests()
 
         is_ollama = (provider_type or "").strip().lower() == "ollama"
+        is_local_ai = (provider_type or "").strip().lower() == "local_ai"
         try:
-            batch_timeout = int(os.getenv("CAPCAP_OLLAMA_TIMEOUT") or "3600") if is_ollama else int(os.getenv("CAPCAP_AI_TIMEOUT") or "300")
+            if is_ollama:
+                batch_timeout = int(os.getenv("CAPCAP_OLLAMA_TIMEOUT") or "3600")
+            elif is_local_ai:
+                batch_timeout = int(os.getenv("CAPCAP_LOCAL_AI_TIMEOUT") or "600")
+            else:
+                batch_timeout = int(os.getenv("CAPCAP_AI_TIMEOUT") or "300")
         except (ValueError, TypeError):
-            batch_timeout = 3600 if is_ollama else 300
+            batch_timeout = 3600 if is_ollama else (600 if is_local_ai else 300)
 
         ledger = RollingContextLedger(base_context=context_guidance)
 
@@ -1133,10 +1287,16 @@ class TranslationOrchestrator:
         translated_texts_map = {}
         committed_context_batches = set()
         is_ollama = (provider_type or "").strip().lower() == "ollama"
+        is_local_ai = (provider_type or "").strip().lower() == "local_ai"
         try:
-            batch_timeout = int(os.getenv("CAPCAP_OLLAMA_TIMEOUT") or "3600") if is_ollama else int(os.getenv("CAPCAP_AI_TIMEOUT") or "300")
+            if is_ollama:
+                batch_timeout = int(os.getenv("CAPCAP_OLLAMA_TIMEOUT") or "3600")
+            elif is_local_ai:
+                batch_timeout = int(os.getenv("CAPCAP_LOCAL_AI_TIMEOUT") or "600")
+            else:
+                batch_timeout = int(os.getenv("CAPCAP_AI_TIMEOUT") or "300")
         except (ValueError, TypeError):
-            batch_timeout = 3600 if is_ollama else 300
+            batch_timeout = 3600 if is_ollama else (600 if is_local_ai else 300)
         total_cues = sum(len(b[0]) for b in batches)
         if hasattr(polisher, "begin_batch_requests"):
             polisher.begin_batch_requests()
@@ -1266,6 +1426,97 @@ class TranslationOrchestrator:
         """
         if translated_texts is not None and len(source_texts) != len(translated_texts):
             raise TranslationValidationError("Source and draft subtitle counts do not match.")
+
+        is_supporter = (provider_type or "").strip().lower() == "supporter_ai"
+        is_local_ai = (provider_type or "").strip().lower() == "local_ai"
+        if is_local_ai:
+            max_cues = (
+                requested_max_segments
+                if 5 <= requested_max_segments <= 40
+                else LocalAITranslationProvider.configured_batch_size()
+            )
+            max_chars = 3500
+            batches = []
+            current_source = []
+            current_drafts = [] if translated_texts is not None else None
+            current_speakers = [] if source_speakers is not None else None
+            current_chars = 0
+            for index, raw_source in enumerate(source_texts):
+                source = str(raw_source or "")
+                if current_source and (
+                    len(current_source) >= max_cues
+                    or current_chars + len(source) > max_chars
+                ):
+                    batches.append((current_source, current_drafts, 2048, current_speakers))
+                    current_source = []
+                    current_drafts = [] if translated_texts is not None else None
+                    current_speakers = [] if source_speakers is not None else None
+                    current_chars = 0
+                current_source.append(source)
+                if current_drafts is not None:
+                    current_drafts.append(str(translated_texts[index] or ""))
+                if current_speakers is not None:
+                    current_speakers.append(
+                        source_speakers[index] if index < len(source_speakers) else ""
+                    )
+                current_chars += len(source)
+            if current_source:
+                batches.append((current_source, current_drafts, 2048, current_speakers))
+            print(
+                "[AI Translation] Local AI (Index-Translate-2B) batching: "
+                f"segments={len(source_texts)}, requests={len(batches)}, "
+                f"max_segments={max((len(batch[0]) for batch in batches), default=0)}, "
+                f"max_chars_per_request={max_chars}"
+            )
+            return batches, False
+        if is_supporter:
+            # The Supporter translation API accepts at most 40 non-blank cues
+            # and 6000 Unicode code points per request, and returns one
+            # translation per source cue in order.
+            cleaned_sources = []
+            for text in source_texts:
+                value = str(text or "")
+                if not value.strip():
+                    raise TranslationValidationError(
+                        "CapCap AI (Supporter) requires non-blank subtitle texts."
+                    )
+                if len(value) > 6000:
+                    raise TranslationValidationError(
+                        "CapCap AI (Supporter) source text exceeds the 6000 character limit."
+                    )
+                cleaned_sources.append(value)
+            batches = []
+            current_source = []
+            current_drafts = [] if translated_texts is not None else None
+            current_speakers = [] if source_speakers is not None else None
+            current_chars = 0
+            for index, source in enumerate(cleaned_sources):
+                if current_source and (
+                    len(current_source) >= 40
+                    or current_chars + len(source) > 6000
+                ):
+                    batches.append((current_source, current_drafts, 4096, current_speakers))
+                    current_source = []
+                    current_drafts = [] if translated_texts is not None else None
+                    current_speakers = [] if source_speakers is not None else None
+                    current_chars = 0
+                current_source.append(source)
+                if current_drafts is not None:
+                    current_drafts.append(str(translated_texts[index] or ""))
+                if current_speakers is not None:
+                    current_speakers.append(
+                        source_speakers[index] if index < len(source_speakers) else ""
+                    )
+                current_chars += len(source)
+            if current_source:
+                batches.append((current_source, current_drafts, 4096, current_speakers))
+            print(
+                "[AI Translation] CapCap AI (Supporter) batching: "
+                f"segments={len(cleaned_sources)}, requests={len(batches)}, "
+                f"max_segments={max((len(batch[0]) for batch in batches), default=0)}, "
+                "max_chars_per_request=6000"
+            )
+            return batches, False
 
         def _env_int(name: str, default: int) -> int:
             try:

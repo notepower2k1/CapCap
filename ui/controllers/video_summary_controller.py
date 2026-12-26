@@ -247,7 +247,7 @@ class VideoSummaryController(QObject):
             return
         provider = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER")
                     or str(self.gui.settings.value("translation_provider", "google_ai_studio"))).strip().lower()
-        if provider in {"google", "bing"}:
+        if provider in {"google", "bing", "supporter_ai"}:
             self.message = t({
                 "summary": "Select an AI provider in Settings to summarize this video.",
                 "hooks": "Select an AI provider in Settings to generate hooks.",

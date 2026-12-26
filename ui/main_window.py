@@ -883,9 +883,26 @@ class VideoTranslatorGUI(QMainWindow):
         preview_button = getattr(self, "preview_5s_btn", None)
         if preview_button is not None:
             preview_button.setVisible(not compact_width)
+        run_all_button = getattr(self, "run_all_btn", None)
+        if run_all_button is not None:
+            run_all_button.setMinimumWidth(160 if compact_width else 240)
+        export_button = getattr(self, "export_btn", None)
+        if export_button is not None:
+            export_button.setMinimumWidth(84 if compact_width else 180)
         more_button = getattr(self, "more_actions_btn", None)
         if more_button is not None:
             more_button.setMinimumWidth(84 if compact_width else 180)
+        header_actions_scroll = getattr(self, "header_actions_scroll", None)
+        if header_actions_scroll is not None:
+            header_actions_scroll.content_layout.setSpacing(6 if compact_width else 12)
+        for strip_name in (
+            "header_actions_scroll",
+            "preview_transport_scroll",
+            "timeline_toolbar_scroll",
+        ):
+            strip = getattr(self, strip_name, None)
+            if strip is not None and hasattr(strip, "sync_height"):
+                strip.sync_height()
         logo = getattr(self, "header_logo_label", None)
         if logo is not None:
             logo.setVisible(not compact_width)
@@ -4680,6 +4697,16 @@ class VideoTranslatorGUI(QMainWindow):
 
     def load_user_settings(self):
         load_user_settings_impl(self)
+        for _s_key, _env_key, _default in (
+            ("local_ai_model", "CAPCAP_LOCAL_AI_MODEL_VARIANT", "auto"),
+            ("local_ai_device", "CAPCAP_LOCAL_AI_DEVICE", "auto"),
+            ("local_ai_batch_size", "CAPCAP_LOCAL_AI_BATCH_SIZE", "20"),
+            ("local_ai_slots", "CAPCAP_LOCAL_AI_SLOTS", "auto"),
+        ):
+            if not os.getenv(_env_key):
+                _val = str(self.settings.value(_s_key, _default) or _default).strip()
+                if _val:
+                    os.environ[_env_key] = _val
         presentation = getattr(self, "subtitle_presentation_controller", None)
         if presentation is not None:
             presentation.initialize()
@@ -6747,7 +6774,7 @@ class VideoTranslatorGUI(QMainWindow):
         # bypasses the AI branch.  Keeping the legacy checkbox fallback makes
         # older embedded UI layouts harmless.
         provider = str(os.getenv("OPENAI_PROVIDER") or "google").strip().lower()
-        if provider in {"gemini", "google_ai_studio", "openai", "ollama", "browser_ai", "gemini_web", "chatgpt_web"}:
+        if provider in {"gemini", "google_ai_studio", "openai", "ollama", "browser_ai", "gemini_web", "chatgpt_web", "supporter_ai", "local_ai"}:
             return True
         legacy_checkbox = getattr(self, "translator_ai_cb", None)
         return bool(legacy_checkbox and legacy_checkbox.isChecked())
@@ -7146,6 +7173,8 @@ class VideoTranslatorGUI(QMainWindow):
             "google_ai_studio": "Google AI Studio",
             "openai": "OpenAI",
             "ollama": "Ollama",
+            "supporter_ai": "CapCap AI (Supporter)",
+            "local_ai": "Local AI (Index-Translate-2B)",
         }
         return names.get(provider, provider.replace("-", " ").replace("_", " ").title() if provider else "Google Translate")
 
@@ -21000,6 +21029,14 @@ class VideoTranslatorGUI(QMainWindow):
             unload_omnivoice()
             from vieneu_tts import unload_vieneu_model
             unload_vieneu_model()
+        except Exception:
+            pass
+        try:
+            try:
+                from translation.providers.local_ai import unload_local_ai
+            except ImportError:
+                from app.translation.providers.local_ai import unload_local_ai
+            unload_local_ai()
         except Exception:
             pass
         if close_media and hasattr(self, "media_player") and self.media_player is not None:

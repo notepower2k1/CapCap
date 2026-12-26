@@ -362,6 +362,12 @@ class TrailerEditor(QWidget):
             return
         provider = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER")
                     or str(self.gui.settings.value("translation_provider", "google_ai_studio"))).strip().lower()
+        if provider == "supporter_ai":
+            self.status.setText(_label(
+                "CapCap AI (Supporter) only translates subtitles. Select another AI provider in Settings.",
+                "CapCap AI (Supporter) chỉ dịch phụ đề. Hãy chọn nhà cung cấp AI khác trong Cài đặt.",
+            ))
+            return
         overview = _summary_overview(getattr(self.gui, "video_summary_controller", None), digest)
         question = _label(f"Send timed dialogue and any available summary to {provider}?",
                           f"Gửi lời thoại có mốc thời gian và tóm tắt nếu có đến {provider}?")

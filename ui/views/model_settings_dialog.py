@@ -944,6 +944,61 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         os.environ["CAPCAP_BROWSER_AI_GEMINI_ACCOUNT"] = new_browser_gemini_account
         os.environ["CAPCAP_BROWSER_AI_GEMINI_MODEL"] = new_browser_gemini_model
         os.environ["CAPCAP_BROWSER_AI_CHATGPT_MODEL"] = new_browser_chatgpt_model
+
+        prev_local_ai_model = str(
+            os.getenv("CAPCAP_LOCAL_AI_MODEL_VARIANT") or gui.settings.value("local_ai_model", "auto") or "auto"
+        ).strip().lower()
+        prev_local_ai_device = str(
+            os.getenv("CAPCAP_LOCAL_AI_DEVICE") or gui.settings.value("local_ai_device", "auto") or "auto"
+        ).strip().lower()
+        prev_local_ai_slots = str(
+            os.getenv("CAPCAP_LOCAL_AI_SLOTS") or gui.settings.value("local_ai_slots", "auto") or "auto"
+        ).strip().lower()
+
+        new_local_ai_model = (
+            str(translation_fields.local_ai_model.currentData() or "auto").strip().lower()
+            if translation_fields.local_ai_model is not None
+            else prev_local_ai_model
+        )
+        new_local_ai_device = (
+            str(translation_fields.local_ai_device.currentData() or "auto").strip().lower()
+            if translation_fields.local_ai_device is not None
+            else prev_local_ai_device
+        )
+        new_local_ai_batch_size = (
+            str(max(5, min(40, int(translation_fields.local_ai_batch_size.value()))))
+            if translation_fields.local_ai_batch_size is not None
+            else str(os.getenv("CAPCAP_LOCAL_AI_BATCH_SIZE") or gui.settings.value("local_ai_batch_size", "20") or "20").strip()
+        )
+        new_local_ai_slots = (
+            str(translation_fields.local_ai_slots.currentData() or "auto").strip().lower()
+            if translation_fields.local_ai_slots is not None
+            else prev_local_ai_slots
+        )
+
+        gui.settings.setValue("local_ai_model", new_local_ai_model)
+        gui.settings.setValue("local_ai_device", new_local_ai_device)
+        gui.settings.setValue("local_ai_batch_size", new_local_ai_batch_size)
+        gui.settings.setValue("local_ai_slots", new_local_ai_slots)
+        os.environ["CAPCAP_LOCAL_AI_MODEL_VARIANT"] = new_local_ai_model
+        os.environ["CAPCAP_LOCAL_AI_DEVICE"] = new_local_ai_device
+        os.environ["CAPCAP_LOCAL_AI_BATCH_SIZE"] = new_local_ai_batch_size
+        os.environ["CAPCAP_LOCAL_AI_SLOTS"] = new_local_ai_slots
+
+        if (
+            prev_local_ai_model != new_local_ai_model
+            or prev_local_ai_device != new_local_ai_device
+            or prev_local_ai_slots != new_local_ai_slots
+        ):
+            try:
+                try:
+                    from translation.providers.local_ai import unload_local_ai
+                except ImportError:
+                    from app.translation.providers.local_ai import unload_local_ai
+                unload_local_ai()
+            except Exception:
+                pass
+
         gui.settings.setValue("translation_provider", new_provider)
         gui.settings.setValue("translation_preset_id", new_preset)
         os.environ["OPENAI_PROVIDER"] = new_provider
@@ -965,6 +1020,22 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 "CAPCAP_BROWSER_AI_GEMINI_MODEL": new_browser_gemini_model,
                 "CAPCAP_BROWSER_AI_CHATGPT_MODEL": new_browser_chatgpt_model,
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
+            }
+        elif new_provider == "supporter_ai":
+            updates = {
+                "AI_POLISHER_PROVIDER": "supporter_ai",
+                "OPENAI_PROVIDER": "supporter_ai",
+                "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
+            }
+        elif new_provider == "local_ai":
+            updates = {
+                "AI_POLISHER_PROVIDER": "local_ai",
+                "OPENAI_PROVIDER": "local_ai",
+                "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
+                "CAPCAP_LOCAL_AI_MODEL_VARIANT": new_local_ai_model,
+                "CAPCAP_LOCAL_AI_DEVICE": new_local_ai_device,
+                "CAPCAP_LOCAL_AI_BATCH_SIZE": new_local_ai_batch_size,
+                "CAPCAP_LOCAL_AI_SLOTS": new_local_ai_slots,
             }
         elif new_provider == "google_ai_studio":
             gui.settings.setValue("google_ai_studio_api_key", new_key)

@@ -476,24 +476,53 @@ class PrepareWorkflow:
             return ProjectService.save_dialogue_context(project_state.project_root, context)
 
         def _character_translation_context():
-            from services.character_workspace import load_workspace
+            from services.character_workspace import guidance, load_workspace, source_signature
             from services.series_memory import applied_guidance
-            saved_guidance = applied_guidance(load_workspace(project_state.project_root), raw_segments,
-                                              source_language, target_language)
+            workspace = load_workspace(project_state.project_root)
+            saved_guidance = applied_guidance(workspace, raw_segments, source_language, target_language)
             if saved_guidance:
                 return saved_guidance
+            provider = str(
+                os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or ""
+            ).strip().lower()
+            supporter_selected = provider == "supporter_ai"
+
+            def saved_workspace_guidance(*, allow_missing_signature):
+                if workspace.get("stale"):
+                    return ""
+                workspace_signature = workspace.get("source_signature")
+                if not workspace_signature:
+                    if not allow_missing_signature:
+                        return ""
+                elif workspace_signature != source_signature(
+                    raw_segments, source_language, target_language
+                ):
+                    return ""
+                return guidance(workspace)
+
             if reuse_saved_analysis:
-                from services.character_workspace import guidance, source_signature
-                workspace = load_workspace(project_state.project_root)
-                if (not workspace.get("stale") and workspace.get("source_signature")
-                        == source_signature(raw_segments, source_language, target_language)):
-                    return guidance(workspace) or "__SKIP__"
+                workspace_context = saved_workspace_guidance(
+                    allow_missing_signature=supporter_selected
+                )
+                if workspace_context:
+                    return workspace_context
                 print("[Characters] No matching saved context. Analyze in the Context tab when needed.")
                 return "__SKIP__"
             if analyze_dialogue_context is None:
-                return ""
+                if not supporter_selected:
+                    return ""
+                return saved_workspace_guidance(allow_missing_signature=True)
             if not analyze_dialogue_context:
                 return "__SKIP__"
+            if supporter_selected:
+                workspace_context = saved_workspace_guidance(allow_missing_signature=True)
+                if workspace_context:
+                    return workspace_context
+                print(
+                    "[Characters] CapCap AI (Supporter) does not run AI character analysis; "
+                    "using saved context only."
+                )
+                return ""
             from services.character_workspace import prepare_guidance
             _report_step("translation", "Preparing characters and context...", 0)
             return prepare_guidance(project_state.project_root, raw_segments, source_language, target_language)

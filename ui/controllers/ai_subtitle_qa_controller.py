@@ -256,7 +256,7 @@ class AiSubtitleQaController(QObject):
             self.dialog.status.setText(
                 t("Pause playback and wait for the current workflow to finish before running AI content check."))
             return
-        if self.provider in {"google", "bing"}:
+        if self.provider in {"google", "bing", "supporter_ai"}:
             self.dialog.status.setText(t("Select an AI provider in Settings to run AI content check."))
             return
         check_translation = self.dialog.check_translation_cb.isChecked()

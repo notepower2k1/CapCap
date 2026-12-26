@@ -528,14 +528,22 @@ class CharacterController(QObject):
         if self.processing_running():
             QMessageBox.information(self.gui, t("Characters & context"), t("Wait for the current workflow to finish."))
             return
+        provider = str(getattr(self.gui, "_last_translation_provider", "") or "").strip().lower()
+        configured_provider = str(os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "").strip().lower()
+        if provider == "supporter_ai" or (not provider and configured_provider == "supporter_ai"):
+            QMessageBox.information(
+                self.gui,
+                t("Characters & context"),
+                t("CapCap AI (Supporter) only translates subtitles. Select another AI provider in Settings."),
+            )
+            return
         self.busy = True
         self.refresh()
         progress = TranslationProgressDialog(self.gui, video_task="characters")
         progress.canceled.connect(self.cancel)
         progress.show()
         self.dialog = progress
-        provider = str(getattr(self.gui, "_last_translation_provider", "") or "")
-        if provider in ("google", "bing"):
+        if provider in ("google", "bing", "supporter_ai"):
             provider = ""
         worker = CharacterAnalysisWorker(
             cues, self.gui.video_path_edit.text().strip(), audio, speakers, context,

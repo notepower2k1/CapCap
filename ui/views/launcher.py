@@ -32,9 +32,9 @@ from PySide6.QtWidgets import (
 from runtime_paths import asset_path, subprocess_hidden_kwargs, subprocess_text_kwargs, workspace_root
 
 try:
-    from i18n import get_language, language_items, localize_widget_tree, set_language, t
+    from i18n import get_language, language_items, localize_widget_tree, restore_language, set_language, t
 except ImportError:
-    from ui.i18n import get_language, language_items, localize_widget_tree, set_language, t
+    from ui.i18n import get_language, language_items, localize_widget_tree, restore_language, set_language, t
 
 from ui.help import bind_help, create_help_button, open_help
 
@@ -558,7 +558,7 @@ class VisualCacheWorker(QThread):
 class LauncherWindow(QDialog):
     def __init__(self):
         super().__init__()
-        set_language(get_language())
+        restore_language()
         self.selected_video = ""
         self.selected_device = "cuda"
         self._welcome_checked = False
@@ -731,8 +731,15 @@ class LauncherWindow(QDialog):
         header_text.addLayout(device_row)
         header.addLayout(header_text, 1)
 
-        action_rows = QVBoxLayout()
-        action_rows.setSpacing(6)
+        from ui.widgets.horizontal_scroll_strip import HorizontalScrollStrip
+
+        self.header_actions_scroll = HorizontalScrollStrip(
+            self,
+            orientation="vertical",
+            min_viewport_width=240,
+            spacing=6,
+        )
+        action_rows = self.header_actions_scroll.content_layout
         action_row_one = QHBoxLayout()
         action_row_one.setSpacing(6)
         action_row_two = QHBoxLayout()
@@ -879,7 +886,8 @@ class LauncherWindow(QDialog):
         action_rows.addLayout(action_row_one)
         action_rows.addLayout(utility_row)
         action_rows.addLayout(action_row_two)
-        header.addLayout(action_rows)
+        self.header_actions_scroll.sync_height()
+        header.addWidget(self.header_actions_scroll, 0)
         root.addLayout(header)
 
         self.onboarding_tour = OnboardingTourOverlay(self)

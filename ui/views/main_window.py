@@ -5,6 +5,7 @@ from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from .advanced_tabs import build_advanced_group
+from .assistant_dialog import AssistantButton, assistant_text, can_use_assistant
 from .preview_panel import build_preview_panel
 from .start_panel import build_start_group
 from ui.help import bind_help, create_help_button, open_help, start_inspect_mode
@@ -78,8 +79,10 @@ def _build_header_bar(gui):
     gui.header_layout = layout
     from ui.controllers.supporter_controller import application_supporter_controller
     from ui.views.notification_center import NotificationBell
-    gui.notification_bell = NotificationBell(application_supporter_controller(), header)
+    supporter_controller = application_supporter_controller()
+    gui.notification_bell = NotificationBell(supporter_controller, header)
     bind_help(gui.notification_bell, "launcher.notifications")
+    gui.assistant_btn = AssistantButton(supporter_controller, gui, header)
 
     logo_label = QLabel()
     logo_label.setFixedSize(34, 34)
@@ -103,18 +106,30 @@ def _build_header_bar(gui):
 
     gui.project_title_label = QLabel("Project: No video selected")
     gui.project_title_label.setObjectName("statusHeadline")
+    gui.project_title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
     layout.addWidget(gui.project_title_label, 1)
+    layout.addWidget(gui.assistant_btn)
     layout.addWidget(gui.notification_bell)
+
+    from ui.widgets.horizontal_scroll_strip import HorizontalScrollStrip
+
+    gui.header_actions_scroll = HorizontalScrollStrip(
+        header,
+        align_right=True,
+        min_viewport_width=140,
+        spacing=8,
+    )
+    actions_layout = gui.header_actions_scroll.content_layout
     gui.run_all_btn.setMinimumHeight(42)
-    layout.addWidget(gui.run_all_btn)
+    actions_layout.addWidget(gui.run_all_btn)
     gui.export_btn.setObjectName("secondaryActionBtn")
     gui.export_btn.setMinimumHeight(42)
-    layout.addWidget(gui.export_btn)
+    actions_layout.addWidget(gui.export_btn)
     gui.preview_5s_btn.setObjectName("secondaryActionBtn")
     gui.preview_5s_btn.setMinimumHeight(42)
     gui.preview_5s_btn.setMinimumWidth(140)
     gui.preview_5s_btn.setToolTip("Render five seconds with final export subtitle styling")
-    layout.addWidget(gui.preview_5s_btn)
+    actions_layout.addWidget(gui.preview_5s_btn)
 
     gui.toggle_panel_btn = QPushButton("Control")
     gui.toggle_panel_btn.setObjectName("secondaryActionBtn")
@@ -125,7 +140,7 @@ def _build_header_bar(gui):
     gui.toggle_panel_btn.clicked.connect(gui.toggle_controls_panel)
     # Hide the toggle button - the workflow panel is always visible.
     gui.toggle_panel_btn.setVisible(False)
-    layout.addWidget(gui.toggle_panel_btn)
+    actions_layout.addWidget(gui.toggle_panel_btn)
 
     gui.more_actions_btn = QPushButton("More")
     gui.more_actions_btn.setObjectName("secondaryActionBtn")
@@ -161,6 +176,12 @@ def _build_header_bar(gui):
     gui.feedback_action = more_menu.addAction("Feedback")
     gui.feedback_action.triggered.connect(gui.open_feedback_dialog)
     more_menu.addSeparator()
+    gui.assistant_action = more_menu.addAction(
+        assistant_text("Ask CapCap Assistant", "Hỏi trợ lý CapCap")
+    )
+    gui.assistant_action.triggered.connect(
+        lambda _checked=False: gui.assistant_btn.open_panel()
+    )
     gui.help_guide_action = more_menu.addAction(t("Help Guide (F1)"))
     gui.help_guide_action.triggered.connect(lambda: open_help(None, context_widget=gui))
     gui.inspect_ui_action = more_menu.addAction(t("Inspect UI (Shift+F1)"))
@@ -168,10 +189,32 @@ def _build_header_bar(gui):
     gui.quick_start_guide_action = more_menu.addAction(t("Quick Start Guide"))
     gui.quick_start_guide_action.triggered.connect(lambda _checked=False: gui.start_editor_onboarding())
     gui.more_actions_btn.setMenu(more_menu)
-    layout.addWidget(gui.more_actions_btn)
+
+    def _sync_assistant_action(status):
+        allowed = can_use_assistant(status)
+        # Always available: ineligible users get the Supporter benefit/activation gate.
+        gui.assistant_action.setVisible(True)
+        gui.assistant_action.setEnabled(True)
+        if allowed:
+            tip = assistant_text(
+                "Open the CapCap Assistant chat panel.",
+                "Mở khung trò chuyện Trợ lý CapCap.",
+            )
+        else:
+            tip = assistant_text(
+                "Open CapCap Assistant (verified, active Supporter key required).",
+                "Mở Trợ lý CapCap (cần key Supporter đã xác minh và còn hiệu lực).",
+            )
+        gui.assistant_action.setToolTip(tip)
+
+    supporter_controller.changed.connect(_sync_assistant_action)
+    _sync_assistant_action(supporter_controller.status)
+    actions_layout.addWidget(gui.more_actions_btn)
     gui.help_btn = create_help_button(header, "editor.window", compact=False)
     gui.help_btn.setFixedSize(42, 42)
-    layout.addWidget(gui.help_btn)
+    actions_layout.addWidget(gui.help_btn)
+    gui.header_actions_scroll.sync_height()
+    layout.addWidget(gui.header_actions_scroll, 0)
     bind_help(gui.run_all_btn, "editor.run_all")
     bind_help(gui.export_btn, "editor.export")
     bind_help(gui.preview_5s_btn, "editor.preview_5s")

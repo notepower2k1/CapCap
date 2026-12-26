@@ -23,6 +23,7 @@ def translation_settings():
         "GOOGLE_AI_STUDIO_MODEL", "GOOGLE_AI_STUDIO_BASE_URL", "OLLAMA_MODEL",
         "CAPCAP_BROWSER_AI_PLATFORM", "CAPCAP_BROWSER_AI_TEMP_CHAT",
         "CAPCAP_BROWSER_AI_GEMINI_ACCOUNT", "CAPCAP_BROWSER_AI_GEMINI_MODEL", "CAPCAP_BROWSER_AI_CHATGPT_MODEL",
+        "CAPCAP_LOCAL_AI_MODEL_VARIANT", "CAPCAP_LOCAL_AI_DEVICE",
         "CAPCAP_AUTO_TRANSLATION_CONTEXT",
     )
     directory = prompt_directory()
@@ -41,6 +42,9 @@ class TranslationBatchCache:
             "style": style_instruction, "custom_prompt": custom_system_prompt, "context": context_guidance,
             "context_updates": getattr(polisher, "supports_context_updates", False) is True,
         }
+        if provider_type == "supporter_ai":
+            # Earlier versions could drop instructions before sending the same cached inputs.
+            identity["prompt_format"] = "full-context-v1"
         for name in ("provider_id", "platform", "model_name", "base_url", "temporary_chat"):
             value = getattr(polisher, name, None)
             if isinstance(value, (str, bool, int)):
@@ -91,7 +95,8 @@ class TranslationBatchCache:
     def _plan_signature(batch_size):
         keys = ("CAPCAP_AI_TRANSLATION_CONTEXT_TOKENS", "CAPCAP_AI_TRANSLATION_MAX_OUTPUT_TOKENS",
                 "CAPCAP_AI_TRANSLATION_BATCH_TOKENS", "CAPCAP_AI_TRANSLATION_MAX_CHARS",
-                "CAPCAP_AI_TRANSLATION_MAX_SEGMENTS", "CAPCAP_OLLAMA_MAX_SEGMENTS")
+                "CAPCAP_AI_TRANSLATION_MAX_SEGMENTS", "CAPCAP_OLLAMA_MAX_SEGMENTS",
+                "CAPCAP_LOCAL_AI_BATCH_SIZE")
         return digest([batch_size, {key: os.getenv(key, "") for key in keys}])
 
     def uses_ordered_plan(self, batch_size):

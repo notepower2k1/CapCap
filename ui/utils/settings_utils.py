@@ -155,7 +155,7 @@ def save_user_settings(gui):
         s.setValue("ai_dubbing_rewrite", gui.ai_dubbing_rewrite_cb.isChecked())
     if hasattr(gui, "toggle_advanced_btn"):
         s.setValue("advanced_section_open", gui.toggle_advanced_btn.isChecked())
-    s.setValue("translation_provider", os.getenv("OPENAI_PROVIDER", "google"))
+    s.setValue("translation_provider", os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "google")
     env_batch = str(os.getenv("CAPCAP_AI_TRANSLATION_MAX_SEGMENTS", "")).strip()
     if env_batch.isdigit() and int(env_batch) > 0:
         s.setValue("translation_batch_size", int(env_batch))
@@ -245,6 +245,7 @@ def load_user_settings(gui):
     if active_provider == "gemini":
         active_provider = "google_ai_studio"
     os.environ["OPENAI_PROVIDER"] = active_provider
+    os.environ["AI_POLISHER_PROVIDER"] = active_provider
     s.setValue("translation_provider", active_provider)
     try:
         from translation.providers.browser_bridge_provider import ensure_bridge_server_running

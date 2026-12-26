@@ -84,6 +84,12 @@ class ResourceDownloadService:
         "voice:omnivoice-runtime-cpu",
         "voice:omnivoice-runtime-vulkan",
         "voice:omnivoice-runtime-cuda",
+        "translate:index-translate-2b-q6_k",
+        "translate:index-translate-2b-q8_0",
+        "translate:index-translate-2b-q4_k_m",
+        "translate:llama-runtime-cuda",
+        "translate:llama-runtime-vulkan",
+        "translate:llama-runtime-cpu",
     }
 
     def __init__(self, workspace_root: str):
@@ -929,12 +935,23 @@ class ResourceDownloadService:
         )
         from services.omnivoice_resources import entries
         resources.extend(entries(self.workspace_root))
+        try:
+            from services import local_translate_resources
+        except ModuleNotFoundError:
+            from app.services import local_translate_resources
+        resources.extend(local_translate_resources.entries(self.workspace_root))
         return resources
 
     def is_resource_installed(self, resource_id: str) -> bool:
         from services.omnivoice_resources import IDS, installed
         if resource_id in IDS:
             return installed(self.workspace_root, resource_id)
+        try:
+            from services import local_translate_resources
+        except ModuleNotFoundError:
+            from app.services import local_translate_resources
+        if resource_id in local_translate_resources.IDS:
+            return local_translate_resources.installed(self.workspace_root, resource_id)
         if resource_id in ("voice:capcut", "voice:elevenlabs") or resource_id.startswith(("voice:capcut:", "voice:elevenlabs:")):
             return True
         if resource_id == "voice:vieneu":
@@ -1341,6 +1358,12 @@ class ResourceDownloadService:
         from services.omnivoice_resources import IDS, download
         if resource_id in IDS:
             return download(self, resource_id, progress_cb)
+        try:
+            from services import local_translate_resources
+        except ModuleNotFoundError:
+            from app.services import local_translate_resources
+        if resource_id in local_translate_resources.IDS:
+            return local_translate_resources.download(self, resource_id, progress_cb)
         if resource_id.startswith("whisper:"):
             model_name = resource_id.split(":", 1)[1].strip().lower()
             zip_name = self.WHISPER_ZIP_FILES.get(model_name)

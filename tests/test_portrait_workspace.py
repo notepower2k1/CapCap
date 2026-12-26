@@ -134,7 +134,7 @@ class TestPortraitWorkspace(unittest.TestCase):
         self.gui.sync_live_subtitle_preview = MagicMock()
         self.gui.refresh_timed_layer_preview = MagicMock()
         callbacks = []
-        with patch("ui.main_window.QTimer.singleShot", side_effect=lambda ms, cb: callbacks.append((ms, cb))):
+        with patch("ui.main_window.QTimer.singleShot", side_effect=lambda ms, *args: callbacks.append((ms, args[-1]))):
             self.gui.workspace_layout_toggle_action.trigger()
             self.assertTrue(self.gui._loading_overlay.isVisible())
             self.assertTrue(self.gui._project_loading_in_progress)
@@ -183,7 +183,7 @@ class TestPortraitWorkspace(unittest.TestCase):
         self.gui._freeze_start_mono = 95.0
         self.gui._freeze_anchor_ms = 2000
         callbacks = []
-        with patch("ui.main_window.QTimer.singleShot", side_effect=lambda ms, cb: callbacks.append((ms, cb))), \
+        with patch("ui.main_window.QTimer.singleShot", side_effect=lambda ms, *args: callbacks.append((ms, args[-1]))), \
                 patch("ui.main_window.time.monotonic", return_value=100.0) as clock:
             self.gui.workspace_layout_toggle_action.trigger()
             self.assertFalse(timer.isActive())
@@ -206,7 +206,7 @@ class TestPortraitWorkspace(unittest.TestCase):
 
     def test_deferred_preview_restore_does_not_reveal_a_new_project_while_loading(self):
         callbacks = []
-        with patch("ui.main_window.QTimer.singleShot", side_effect=lambda ms, cb: callbacks.append((ms, cb))):
+        with patch("ui.main_window.QTimer.singleShot", side_effect=lambda ms, *args: callbacks.append((ms, args[-1]))):
             self.gui.workspace_layout_toggle_action.trigger()
             next(cb for ms, cb in callbacks if ms == 50)()
             self.gui._loading_overlay._anim.stop()
@@ -219,21 +219,27 @@ class TestPortraitWorkspace(unittest.TestCase):
             self.assertFalse(self.gui.video_view.video_surface.isVisible())
 
     def test_video_inspector_stays_selected_when_backend_is_not_ready(self):
-        track = SimpleNamespace(name="V1 Video")
+        track = SimpleNamespace(name="V1 Video", locked=False)
         self.gui.inspector_stack.setCurrentIndex(0)
         with patch.object(self.gui, "_video_filter_inspector_available", return_value=False):
             self.gui._show_video_inspector_for_track(track)
         self.assertEqual(self.gui.inspector_stack.currentIndex(), 3)
-        self.assertFalse(self.gui.video_inspector_card.isEnabled())
+        # Framing and mirroring remain available without the GPU color backend.
+        self.assertTrue(self.gui.video_inspector_card.isEnabled())
+        self.assertFalse(self.gui.video_inspector_preset_combo.isEnabled())
+        self.assertFalse(self.gui.video_inspector_intensity_slider.isEnabled())
         with patch.object(self.gui, "_video_filter_inspector_available", return_value=True):
             self.gui._show_video_inspector_for_track(track)
         self.assertEqual(self.gui.inspector_stack.currentIndex(), 3)
         self.assertTrue(self.gui.video_inspector_card.isEnabled())
+        self.assertTrue(self.gui.video_inspector_preset_combo.isEnabled())
+        self.assertTrue(self.gui.video_inspector_intensity_slider.isEnabled())
 
 
 class TestDefaultVideoInspector(unittest.TestCase):
     def test_loading_video_selects_video_inspector_after_media_is_ready(self):
         gui = MagicMock(spec=VideoTranslatorGUI)
+        gui.ensure_current_project.return_value.settings = {}
         for name in ("video_path_edit", "transcript_text", "translated_text", "timeline", "media_player", "video_view"):
             setattr(gui, name, MagicMock())
         gui._media_backend_ready = True
@@ -247,7 +253,7 @@ class TestDefaultVideoInspector(unittest.TestCase):
         )
         gui._set_default_preview_timeline_sizes = MagicMock()
         callbacks = []
-        with patch("ui.main_window.QTimer.singleShot", side_effect=lambda ms, cb: callbacks.append(cb)), \
+        with patch("ui.main_window.QTimer.singleShot", side_effect=lambda ms, *args: callbacks.append(args[-1])), \
                 patch("views.launcher.LauncherWindow.add_recent"), \
                 patch("views.launcher._get_video_duration", return_value=10.0):
             VideoTranslatorGUI.load_video_project(gui, "video.mp4")

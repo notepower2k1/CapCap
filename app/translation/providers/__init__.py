@@ -7,6 +7,8 @@ __all__ = [
     "BrowserBridgePolisherProvider",
     "BrowserBridgeServer",
     "RemoteBridgeClient",
+    "SupporterTranslationProvider",
+    "LocalAITranslationProvider",
 ]
 
 _MODULE_MAP = {
@@ -16,6 +18,8 @@ _MODULE_MAP = {
     "BrowserBridgePolisherProvider": ".browser_bridge_provider",
     "BrowserBridgeServer": ".browser_bridge_provider",
     "RemoteBridgeClient": ".browser_bridge_provider",
+    "SupporterTranslationProvider": ".supporter_ai",
+    "LocalAITranslationProvider": ".local_ai",
 }
 
 

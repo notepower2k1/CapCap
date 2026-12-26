@@ -1399,7 +1399,9 @@ def build_preview_panel(gui):
     play_group.addWidget(gui.preview_btn)
 
     gui.preview_blur_group_widget = QWidget()
+    gui.preview_blur_group_widget.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
     blur_group = QHBoxLayout(gui.preview_blur_group_widget)
+    blur_group.setSizeConstraint(QHBoxLayout.SetMinimumSize)
     blur_group.setContentsMargins(0, 0, 0, 0)
     blur_group.setSpacing(6)
     # The blur ON/OFF toggle is controlled by clicking the B1
@@ -1512,16 +1514,23 @@ def build_preview_panel(gui):
     transport_sep2 = _make_sep()
     gui.preview_transport_blur_sep = transport_sep2
 
-    transport_row = QHBoxLayout()
-    transport_row.setContentsMargins(0, 0, 0, 0)
-    transport_row.setSpacing(10)
+    from ui.widgets.horizontal_scroll_strip import HorizontalScrollStrip
+
+    gui.preview_transport_scroll = HorizontalScrollStrip(
+        preview_card,
+        min_viewport_width=120,
+        spacing=10,
+    )
+    gui.preview_transport_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    transport_row = gui.preview_transport_scroll.content_layout
     transport_row.addLayout(play_group)
     transport_row.addWidget(transport_sep1)
     transport_row.addWidget(gui.preview_blur_group_widget)
     transport_row.addWidget(transport_sep2)
     transport_row.addLayout(speed_group, 1)
     transport_row.addWidget(gui.time_label)
-    preview_card_layout.addLayout(transport_row)
+    gui.preview_transport_scroll.sync_height()
+    preview_card_layout.addWidget(gui.preview_transport_scroll)
     gui.frame_preview_badge_label.setParent(preview_card)
     gui.frame_preview_badge_label.raise_()
 
@@ -1676,8 +1685,13 @@ def build_preview_panel(gui):
     gui.timeline_zoom_in_btn.clicked.connect(gui.timeline.zoom_in)
     gui.timeline_zoom_reset_btn.clicked.connect(gui.timeline.toggle_fit_or_reset_zoom)
 
-    edit_group = QHBoxLayout()
-    edit_group.setSpacing(4)
+    gui.timeline_toolbar_scroll = HorizontalScrollStrip(
+        timeline_card,
+        align_right=True,
+        min_viewport_width=120,
+        spacing=4,
+    )
+    edit_group = gui.timeline_toolbar_scroll.content_layout
     edit_group.addWidget(gui.timeline_undo_btn)
     edit_group.addWidget(gui.timeline_redo_btn)
     edit_group.addWidget(gui.timeline_history_btn)
@@ -1717,7 +1731,8 @@ def build_preview_panel(gui):
     edit_group.addWidget(gui.timeline_zoom_reset_btn)
     apply_timeline_toolbar_icons(gui, t)
 
-    timeline_header_layout.addLayout(edit_group)
+    gui.timeline_toolbar_scroll.sync_height()
+    timeline_header_layout.addWidget(gui.timeline_toolbar_scroll, 0)
     timeline_layout.addLayout(timeline_header_layout)
 
     timeline_body_layout = QHBoxLayout()

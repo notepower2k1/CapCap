@@ -14,6 +14,8 @@ def provider_label(provider):
         "bing": "Bing Translator", "bing-web": "Bing Translator",
         "browser_ai": "ChatGPT Web" if os.getenv("CAPCAP_BROWSER_AI_PLATFORM", "gemini").lower() == "chatgpt" else "Gemini Web",
         "gemini_web": "Gemini Web", "chatgpt_web": "ChatGPT Web",
+        "supporter_ai": "CapCap AI (Supporter)",
+        "local_ai": "Local AI (Index-Translate-2B)",
     }.get(provider, provider)
 
 

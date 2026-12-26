@@ -172,7 +172,7 @@ class SubtitleShorteningController(QObject):
         if self.workflow_busy() or not self.unchanged():
             self.dialog.status.setText(t("Subtitles or context changed. Close this window and select the cues again."))
             return
-        if self.provider in {"google", "bing"}:
+        if self.provider in {"google", "bing", "supporter_ai"}:
             self.dialog.status.setText(t("Select an AI provider in Settings to shorten subtitles."))
             return
         pending = [cue for cue in self.cues if cue["id"] not in self.dialog.model.proposals]

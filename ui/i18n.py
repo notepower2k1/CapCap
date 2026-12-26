@@ -2274,6 +2274,8 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Use saved characters & context": "Dùng nhân vật & ngữ cảnh đã lưu",
     "Review & edit characters": "Xem & chỉnh sửa nhân vật",
     "Using saved characters & context": "Đã có nhân vật & ngữ cảnh được lưu",
+    "Not using saved characters & context": "Không dùng nhân vật & ngữ cảnh đã lưu",
+    "No saved context yet. CapCap AI only uses saved context.": "Chưa có ngữ cảnh. CapCap AI chỉ dùng ngữ cảnh đã lưu.",
     "No character analysis yet.": "Chưa phân tích nhân vật & ngữ cảnh.",
     "{count} characters": "{count} nhân vật",
     "Context has not been analyzed.": "Chưa phân tích ngữ cảnh.",
@@ -2916,6 +2918,51 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Merge with next": "Gộp với câu kế",
     "Merge selected subtitle with the next cue": "Gộp câu phụ đề đang chọn với câu kế tiếp",
     "Merge this subtitle with the next cue": "Gộp câu phụ đề này với câu kế tiếp",
+    "CapCap AI (Supporter) translates subtitles only using your active Supporter key. No API key needed.": "CapCap AI (Supporter) chỉ dịch phụ đề bằng key Supporter đang hiệu lực. Không cần API key.",
+    "Checking Supporter translation quota…": "Đang kiểm tra hạn mức dịch Supporter…",
+    "Remaining: {remaining} / {limit} characters": "Còn lại: {remaining} / {limit} ký tự",
+    "Remaining: {remaining} characters": "Còn lại: {remaining} ký tự",
+    "Next reset: {time} (UTC+7)": "Đặt lại tiếp theo: {time} (UTC+7)",
+    "CapCap AI subtitle translation is currently disabled. Select another provider or try again later.": "Dịch phụ đề CapCap AI đang tắt. Hãy chọn nhà cung cấp khác hoặc thử lại sau.",
+    "Your Supporter key is inactive or could not be verified. Open Supporter to activate or refresh your key.": "Key Supporter chưa kích hoạt hoặc chưa được xác minh. Mở Supporter để kích hoạt hoặc làm mới key.",
+    "Cannot check the Supporter translation quota. Check your internet connection and try again.": "Không kiểm tra được hạn mức dịch Supporter. Kiểm tra kết nối mạng và thử lại.",
+    "The weekly CapCap AI translation limit has been reached. Wait for the next reset or choose another provider.": "Đã hết hạn mức dịch CapCap AI trong tuần. Chờ lần đặt lại tiếp theo hoặc chọn nhà cung cấp khác.",
+    "CapCap AI translation is busy right now. Please try again in a moment.": "Dịch CapCap AI đang bận. Vui lòng thử lại sau ít phút.",
+    "CapCap AI translation is unavailable right now. Please try again later.": "Dịch CapCap AI tạm thời không khả dụng. Vui lòng thử lại sau.",
+    "CapCap AI (Supporter) only translates subtitles. Select another AI provider in Settings.": "CapCap AI (Supporter) chỉ dịch phụ đề. Hãy chọn nhà cung cấp AI khác trong Cài đặt.",
+    "Local AI Translation": "Dịch AI Cục Bộ",
+    "Local AI Translation (Index-Translate-2B): what to download": "Dịch AI Cục Bộ (Index-Translate-2B): cần tải những gì?",
+    "Choose 1 model quality (Balanced Q6_K recommended for most GPUs; Light Q4_K_M for low RAM/VRAM; High Quality Q8_0 for best accuracy) and 1 llama.cpp runtime matching your hardware.": "Chọn 1 phiên bản mô hình (khuyên dùng Cân bằng Q6_K cho đa số GPU; Nhẹ Q4_K_M cho RAM/VRAM thấp; Chất lượng cao Q8_0 để dịch chính xác nhất) và 1 bộ chạy llama.cpp phù hợp phần cứng.",
+    "For NVIDIA GPU: download CUDA runtime (existing GPU Acceleration Pack libraries are reused). Use Vulkan for AMD/Intel GPU or CPU runtime for machines without a GPU.": "Với GPU NVIDIA: tải bộ chạy CUDA (tái sử dụng thư viện Gói Tăng Tốc GPU đã cài). Dùng Vulkan cho GPU AMD/Intel hoặc bộ chạy CPU cho máy không có GPU.",
+    "Download Model": "Tải mô hình",
+    "Download Runtime": "Tải bộ chạy",
+    "GPU mode ready: GPU Acceleration Pack (CUDA 12.8) is installed for NVIDIA GPU acceleration (Whisper, OmniVoice & Local AI).": "Chế độ GPU sẵn sàng: Gói Tăng Tốc GPU (CUDA 12.8) đã được cài đặt để tăng tốc GPU NVIDIA (Whisper, OmniVoice & Local AI).",
+    "NVIDIA GPU note: to enable GPU mode for faster Whisper, OmniVoice & Local AI, download the GPU Acceleration Pack (CUDA 12.8, ~1.6 GB) below.": "Lưu ý GPU NVIDIA: để bật chế độ GPU tăng tốc Whisper, OmniVoice & Local AI, hãy tải Gói Tăng Tốc GPU (CUDA 12.8, ~1,6 GB) bên dưới.",
+    "Local AI (Index-Translate-2B, Offline)": "AI Cục Bộ (Index-Translate-2B, Ngoại tuyến)",
+    "Model Version:": "Phiên bản mô hình:",
+    "Auto (Best installed)": "Tự động (bản tốt nhất đã cài)",
+    "Balanced — Q6_K (1.50 GB, Recommended)": "Cân bằng — Q6_K (1,50 GB, khuyên dùng)",
+    "High Quality — Q8_0 (1.93 GB)": "Chất lượng cao — Q8_0 (1,93 GB)",
+    "Light — Q4_K_M (1.22 GB)": "Nhẹ — Q4_K_M (1,22 GB)",
+    "Device:": "Thiết bị:",
+    "GPU (CUDA / Vulkan)": "GPU (CUDA / Vulkan)",
+    "Lines per batch:": "Số dòng mỗi lượt:",
+    "15–25 lines per request is optimal for Index-Translate-2B accuracy and numbering stability.": "15–25 dòng mỗi lượt là tối ưu cho độ chính xác và độ ổn định đánh số của Index-Translate-2B.",
+    "Parallel slots:": "Luồng xử lý song song:",
+    "Auto (Recommended)": "Tự động (khuyên dùng)",
+    "1 (Low memory / CPU)": "1 (ít bộ nhớ / CPU)",
+    "2 (6 GB GPU)": "2 (GPU 6 GB)",
+    "4 (8+ GB GPU)": "4 (GPU 8+ GB)",
+    "Download / Manage Local AI...": "Tải / Quản lý AI Cục Bộ...",
+    "Local AI is ready.": "AI Cục Bộ đã sẵn sàng.",
+    "Local AI model or runtime is missing.": "Thiếu mô hình hoặc bộ chạy AI Cục Bộ.",
+    "Could not check Local AI status: {error}": "Không kiểm tra được trạng thái AI Cục Bộ: {error}",
+    "Offline AI subtitle translation via Index-Translate-2B and llama.cpp. Supports 150 languages with zero API cost. Flash Attention and prompt caching are enabled automatically.": "Dịch phụ đề AI ngoại tuyến bằng Index-Translate-2B và llama.cpp. Hỗ trợ 150 ngôn ngữ, không tốn phí API. Flash Attention và cache prompt được bật tự động.",
+    "No saved context yet. Local AI uses saved context when available.": "Chưa có ngữ cảnh đã lưu. AI Cục Bộ sẽ dùng ngữ cảnh đã lưu khi có sẵn.",
+    "Open Manage Resources (Local AI Translation tab) to download.": "Mở Quản lý tài nguyên (tab Dịch AI Cục Bộ) để tải xuống.",
+    "⚠ Could not verify Local AI status: {error}": "⚠ Không xác minh được trạng thái AI Cục Bộ: {error}",
+    "Local AI Not Ready": "AI Cục Bộ chưa sẵn sàng",
+    "Local AI Translation cannot start because required files are missing.\n\n{summary}": "Không thể bắt đầu Dịch AI Cục Bộ vì thiếu tệp cần thiết.\n\n{summary}",
 }
 
 
@@ -3083,12 +3130,22 @@ def get_language(settings=None) -> str:
 
 
 def set_language(value: Any, settings=None) -> str:
-    global _current_language
-
     language = normalize_language(value)
-    _current_language = language
     store = settings if settings is not None else _settings()
     store.setValue(SETTINGS_KEY, language)
+    if hasattr(store, "sync"):
+        store.sync()
+    return _apply_language(language)
+
+
+def restore_language() -> str:
+    """Apply the saved preference without writing the startup fallback back."""
+    return _apply_language(get_language())
+
+
+def _apply_language(language: str) -> str:
+    global _current_language
+    _current_language = language
     try:
         from PySide6.QtWidgets import QApplication
 

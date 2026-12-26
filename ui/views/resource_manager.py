@@ -97,7 +97,7 @@ def _open_folder_dialog(gui_parent, path: str) -> None:
 
 
 def open_resource_manager(workspace_root: str = None, parent=None,
-                          on_finished=None):
+                          on_finished=None, initial_tab: str | None = None):
     if workspace_root is None:
         workspace_root = default_workspace_root()
 
@@ -235,7 +235,7 @@ def open_resource_manager(workspace_root: str = None, parent=None,
     notes_layout.addWidget(cpu_note_label)
 
     gpu_note_label = QLabel(
-        t("NVIDIA GPU note: to enable GPU mode for faster Whisper / OmniVoice, download the GPU Acceleration Pack (CUDA 12.8, ~1.6 GB) below."),
+        t("NVIDIA GPU note: to enable GPU mode for faster Whisper, OmniVoice & Local AI, download the GPU Acceleration Pack (CUDA 12.8, ~1.6 GB) below."),
         notes_card,
     )
     gpu_note_label.setWordWrap(True)
@@ -278,9 +278,20 @@ def open_resource_manager(workspace_root: str = None, parent=None,
     omni_scroll.setWidget(omni_content)
     tabs.addTab(omni_scroll, "OmniVoice")
 
+    local_ai_scroll = QScrollArea(tabs)
+    local_ai_scroll.setWidgetResizable(True)
+    local_ai_scroll.setFrameShape(QFrame.NoFrame)
+    local_ai_content = QWidget()
+    local_ai_content.setObjectName("resourceContent")
+    local_ai_layout = QVBoxLayout(local_ai_content)
+    local_ai_layout.setContentsMargins(0, 0, 0, 0)
+    local_ai_layout.setSpacing(10)
+    local_ai_scroll.setWidget(local_ai_content)
+    tabs.addTab(local_ai_scroll, t("Local AI Translation"))
+
     dialog._resource_rows = {}
     dialog._resource_sections = []
-    empty_labels = {"main": None, "omni": None}
+    empty_labels = {"main": None, "omni": None, "local_ai": None}
     filter_state = {"was_filtered": False}
     download_worker = [None]
     active_resource_id = [""]
@@ -459,20 +470,25 @@ def open_resource_manager(workspace_root: str = None, parent=None,
             and service.supports_auto_download(resource_id)
         )
         resource_download_btn = None
-        download_label = {
-            "whisper:base": "Download Whisper",
-            "whisper:small": "Download Whisper",
-            "whisper:medium": "Download Whisper",
-            "whisper:turbo": "Download Whisper",
-            "whisper:large-v3": "Download Whisper",
-            "cuda:whisper": "Download GPU Pack",
-            "sensevoice:model": "Download SenseVoice",
-            "ocr:engine": "Download Rapid OCR",
-            "diarization:model": "Download Speaker Model",
-            "voice:pack": "Download Voices",
-            "voice:pack-en": "Download Voices",
-            "voice:vieneu": "Download VieNeu Models",
-        }.get(resource_id, "Download")
+        if resource_id.startswith("translate:index-translate-2b-"):
+            download_label = "Download Model"
+        elif resource_id.startswith("translate:llama-runtime-"):
+            download_label = "Download Runtime"
+        else:
+            download_label = {
+                "whisper:base": "Download Whisper",
+                "whisper:small": "Download Whisper",
+                "whisper:medium": "Download Whisper",
+                "whisper:turbo": "Download Whisper",
+                "whisper:large-v3": "Download Whisper",
+                "cuda:whisper": "Download GPU Pack",
+                "sensevoice:model": "Download SenseVoice",
+                "ocr:engine": "Download Rapid OCR",
+                "diarization:model": "Download Speaker Model",
+                "voice:pack": "Download Voices",
+                "voice:pack-en": "Download Voices",
+                "voice:vieneu": "Download VieNeu Models",
+            }.get(resource_id, "Download")
 
         # 1. One-click download button (primary when missing, subtle when already installed)
         is_installed = item.get("status") == "installed"
@@ -592,7 +608,7 @@ def open_resource_manager(workspace_root: str = None, parent=None,
             target_btn.setChecked(True)
 
         visible_by_id = {}
-        tab_any_visible = {"main": False, "omni": False}
+        tab_any_visible = {"main": False, "omni": False, "local_ai": False}
         for resource_id, row in dialog._resource_rows.items():
             status = str(row.get("item", {}).get("status", "missing")).strip().lower()
             visible = (
@@ -669,12 +685,12 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         if cuda_installed:
             gpu_note_label.setStyleSheet("color: #9bf0c0; font-size: 12px; font-weight: 600;")
             gpu_note_label.setText(
-                t("GPU mode ready: GPU Acceleration Pack (CUDA 12.8) is installed for NVIDIA GPU acceleration (Whisper & OmniVoice).")
+                t("GPU mode ready: GPU Acceleration Pack (CUDA 12.8) is installed for NVIDIA GPU acceleration (Whisper, OmniVoice & Local AI).")
             )
         else:
             gpu_note_label.setStyleSheet("color: #ffd08a; font-size: 12px; font-weight: 600;")
             gpu_note_label.setText(
-                t("NVIDIA GPU note: to enable GPU mode for faster Whisper / OmniVoice, download the GPU Acceleration Pack (CUDA 12.8, ~1.6 GB) below.")
+                t("NVIDIA GPU note: to enable GPU mode for faster Whisper, OmniVoice & Local AI, download the GPU Acceleration Pack (CUDA 12.8, ~1.6 GB) below.")
             )
         _apply_filter()
 
@@ -701,7 +717,7 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         _update_summary_and_notes(merged_resources)
 
     def _populate():
-        for target in (content_layout, omni_layout):
+        for target in (content_layout, omni_layout, local_ai_layout):
             for i in reversed(range(target.count())):
                 it = target.takeAt(i)
                 widget = it.widget() if it is not None else None
@@ -712,7 +728,8 @@ def open_resource_manager(workspace_root: str = None, parent=None,
 
         all_resources = service.list_resources()
         omni_items = [r for r in all_resources if str(r.get("id", "")).startswith("voice:omnivoice")]
-        resources = [r for r in all_resources if not str(r.get("id", "")).startswith("voice:omnivoice")]
+        local_ai_items = [r for r in all_resources if str(r.get("id", "")).startswith("translate:")]
+        resources = [r for r in all_resources if not str(r.get("id", "")).startswith(("voice:omnivoice", "translate:"))]
         omni_title = QLabel(t("OmniVoice: what to download"))
         omni_title.setObjectName("resourceTitle")
         omni_layout.addWidget(omni_title)
@@ -733,6 +750,27 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         omni_layout.addWidget(omni_empty_label)
         empty_labels["omni"] = omni_empty_label
         omni_layout.addStretch()
+
+        local_ai_title = QLabel(t("Local AI Translation (Index-Translate-2B): what to download"))
+        local_ai_title.setObjectName("resourceTitle")
+        local_ai_layout.addWidget(local_ai_title)
+        for text in (
+            "Choose 1 model quality (Balanced Q6_K recommended for most GPUs; Light Q4_K_M for low RAM/VRAM; High Quality Q8_0 for best accuracy) and 1 llama.cpp runtime matching your hardware.",
+            "For NVIDIA GPU: download CUDA runtime (existing GPU Acceleration Pack libraries are reused). Use Vulkan for AMD/Intel GPU or CPU runtime for machines without a GPU.",
+        ):
+            note = QLabel(t(text))
+            note.setObjectName("resourceHint")
+            note.setWordWrap(True)
+            local_ai_layout.addWidget(note)
+        for item in local_ai_items:
+            _add_card(item, local_ai_layout, tab="local_ai")
+        local_ai_empty_label = QLabel(t("No resources match this filter."), local_ai_content)
+        local_ai_empty_label.setObjectName("resourceHint")
+        local_ai_empty_label.setWordWrap(True)
+        local_ai_empty_label.hide()
+        local_ai_layout.addWidget(local_ai_empty_label)
+        empty_labels["local_ai"] = local_ai_empty_label
+        local_ai_layout.addStretch()
         cpu_items = [r for r in resources if r.get("kind") in {"sensevoice", "whisper_cpu", "ocr"}]
         gpu_kinds = {"ai", "whisper", "cuda"}
         gpu_items = [r for r in resources if r.get("kind") in gpu_kinds]
@@ -782,6 +820,12 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         _update_summary_and_notes(all_resources)
 
     _populate()
+
+    _target_tab = str(initial_tab or "").strip().lower()
+    if _target_tab == "local_ai":
+        tabs.setCurrentIndex(2)
+    elif _target_tab == "omni":
+        tabs.setCurrentIndex(1)
 
     footer_row = QHBoxLayout()
     footer_row.setSpacing(8)
