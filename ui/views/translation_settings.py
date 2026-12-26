@@ -95,6 +95,7 @@ class TranslationSettingsFields:
     local_ai_batch_size: QSpinBox | None = None
     local_ai_slots: QComboBox | None = None
     local_ai_status: QLabel | None = None
+    fallback_mode: QComboBox | None = None
 
 
 def _normalize_ui_account_index(value) -> str:
@@ -1014,6 +1015,30 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
     preset_layout.addWidget(preset_desc_label)
     layout.addLayout(preset_layout)
 
+    fallback_widget = QWidget(content)
+    fallback_widget.setObjectName("translationFallbackWidget")
+    fallback_layout = QHBoxLayout(fallback_widget)
+    fallback_layout.setContentsMargins(0, 0, 0, 0)
+    fallback_label = QLabel(t("On AI translation error (Fallback):"), fallback_widget)
+    fallback_combo = QComboBox(fallback_widget)
+    fallback_combo.setObjectName("translationFallbackCombo")
+    fallback_combo.addItem(t("Google Translate"), "google")
+    fallback_combo.addItem(t("Bing Translator"), "bing")
+    fallback_combo.addItem(t("Keep original text"), "keep_original")
+    fallback_combo.addItem(t("Stop and show error"), "stop")
+    raw_fallback = str(
+        os.getenv("CAPCAP_TRANSLATION_FALLBACK") or settings.value("translation_fallback", "") or ""
+    ).strip().lower()
+    if raw_fallback in ("google", "bing", "keep_original", "stop"):
+        initial_fallback = raw_fallback
+    else:
+        initial_fallback = "stop" if current_provider == "local_ai" else "google"
+    idx_fb = fallback_combo.findData(initial_fallback)
+    fallback_combo.setCurrentIndex(idx_fb if idx_fb >= 0 else 0)
+    fallback_layout.addWidget(fallback_label)
+    fallback_layout.addWidget(fallback_combo, 1)
+    layout.addWidget(fallback_widget)
+
     provider_hint = QLabel("Get an API key at https://aistudio.google.com/apikey", content)
     provider_hint.setObjectName("helperLabel")
     provider_hint.setWordWrap(True)
@@ -1076,6 +1101,7 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
         preset_label.setVisible(is_ai)
         translation_preset_combo.setVisible(is_ai)
         preset_desc_label.setVisible(is_ai)
+        fallback_widget.setVisible(is_ai and not is_supporter_ai)
         test_btn.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
         test_status.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
         model_label.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
@@ -1159,4 +1185,5 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
         local_ai_batch_size=local_ai_batch_spin,
         local_ai_slots=local_ai_slots_combo,
         local_ai_status=local_ai_status_label,
+        fallback_mode=fallback_combo,
     )

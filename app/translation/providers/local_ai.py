@@ -28,6 +28,8 @@ except ModuleNotFoundError:  # pragma: no cover - package import fallback
     from app.services import local_translate_resources as resources
 
 from ..errors import TranslationProviderError, TranslationValidationError
+from ..prompt_context import active_translation_preset
+from ..prompt_loader import render_preset_prompt
 from ..srt_utils import parse_numbered_line_items, validate_texts
 
 PROVIDER_ID = "local_ai"
@@ -135,6 +137,23 @@ def _sanitize_prompt_text(text: str) -> str:
     ).strip()
 
 
+def _resolve_prompt_guidance(custom_system_prompt: str, src_lang: str, target_lang: str) -> str:
+    if str(custom_system_prompt or "").strip():
+        return _sanitize_prompt_text(custom_system_prompt)
+    preset_id = active_translation_preset() or "general_default"
+    try:
+        rendered = render_preset_prompt(
+            preset_id,
+            source_lang=src_lang,
+            target_lang=target_lang,
+            style_clause="",
+            context_guidance="",
+        )
+    except Exception:
+        return ""
+    return _sanitize_prompt_text(rendered)
+
+
 def _strip_think_tags(text: str) -> str:
     cleaned = _THINK_BLOCK_RE.sub("", str(text or ""))
     cleaned = re.sub(r"</?think>", "", cleaned, flags=re.IGNORECASE)
@@ -171,6 +190,10 @@ def _extract_self_address_pair(text: str) -> tuple[str, str] | None:
         if self_p and addr_p:
             return (self_p, addr_p)
     return None
+
+
+def _is_concise_pronoun_pair(self_p: str, addr_p: str) -> bool:
+    return ("/" not in self_p) and ("/" not in addr_p) and len(self_p) <= 12 and len(addr_p) <= 12
 
 
 def _extract_speaker_labels(context_guidance: str) -> dict[str, str]:
@@ -242,7 +265,8 @@ def _extract_speaker_labels(context_guidance: str) -> dict[str, str]:
         pairs = relation_pairs.get(spk, set())
         if len(pairs) == 1:
             self_p, addr_p = next(iter(pairs))
-            parts.append(f"{self_p}/{addr_p}")
+            if _is_concise_pronoun_pair(self_p, addr_p):
+                parts.append(f"{self_p}/{addr_p}")
         formatted = _format_speaker_label(parts)
         if formatted:
             labels[spk] = formatted
@@ -252,7 +276,8 @@ def _extract_speaker_labels(context_guidance: str) -> dict[str, str]:
         pairs = freeform_pairs.get(spk, set())
         if len(pairs) == 1:
             self_p, addr_p = next(iter(pairs))
-            parts.append(f"{self_p}/{addr_p}")
+            if _is_concise_pronoun_pair(self_p, addr_p):
+                parts.append(f"{self_p}/{addr_p}")
         formatted = _format_speaker_label(parts)
         if formatted:
             labels[spk] = formatted
@@ -288,19 +313,19 @@ def _build_inst_trans_prompt(
             "Use it for accurate pronouns and tone, and do NOT echo any [...] speaker tag in the output."
         )
 
-    sanitized_custom = _sanitize_prompt_text(custom_system_prompt)
-    if sanitized_custom:
-        requirements.append(sanitized_custom)
+    prompt_guidance = _resolve_prompt_guidance(custom_system_prompt, src_lang, target_lang)
+    if prompt_guidance:
+        requirements.append(prompt_guidance)
+
+    sanitized_style = _sanitize_prompt_text(style_instruction)
+    if sanitized_style:
+        requirements.append(sanitized_style)
 
     raw_context = str(context_guidance or "").strip()
     speaker_labels: dict[str, str] = {}
     if raw_context and raw_context != "__SKIP__":
         requirements.append(raw_context)
         speaker_labels = _extract_speaker_labels(raw_context)
-
-    sanitized_style = _sanitize_prompt_text(style_instruction)
-    if sanitized_style:
-        requirements.append(sanitized_style)
 
     if retry_reminder:
         requirements.append(
@@ -652,20 +677,41 @@ class LocalAITranslationProvider:
         _runtime.cancel_pending()
 
     @staticmethod
-    def _parse_response(raw_content: str, *, expected_count: int, source_speakers: list[str] | None) -> list[str]:
+    def _parse_response(
+        raw_content: str,
+        *,
+        expected_count: int,
+        source_speakers: list[str] | None,
+        source_texts: list[str] | None = None,
+    ) -> list[str]:
         cleaned = _strip_think_tags(raw_content)
         numbered_items = parse_numbered_line_items(cleaned)
         expected_ids = list(range(1, expected_count + 1))
         actual_ids = [number for number, _line in numbered_items]
+        speakers = list(source_speakers or [])
+        has_batch_speakers = any(str(s or "").strip() for s in speakers[:expected_count])
         if actual_ids != expected_ids:
+            if expected_count == 1:
+                single_line = " ".join(ln.strip() for ln in cleaned.splitlines() if ln.strip())
+                single_line = re.sub(r"^\s*1[.)]\s*", "", single_line).strip()
+                src0 = source_texts[0] if source_texts is not None and len(source_texts) > 0 else None
+                if single_line and has_batch_speakers and (src0 is None or not str(src0 or "").lstrip().startswith("[")):
+                    stripped = _ECHOED_SPEAKER_RE.sub("", single_line).strip()
+                    if stripped:
+                        single_line = stripped
+                if single_line:
+                    return [single_line]
             raise TranslationValidationError(
                 f"Local AI returned incomplete or misaligned lines: expected IDs 1..{expected_count}, got {actual_ids[:8]}..."
             )
         lines: list[str] = []
-        speakers = list(source_speakers or [])
         for idx, (_number, text) in enumerate(numbered_items):
             value = text.strip()
-            if idx < len(speakers) and str(speakers[idx] or "").strip():
+            src_text = source_texts[idx] if source_texts is not None and idx < len(source_texts) else None
+            has_cue_speaker = idx < len(speakers) and bool(str(speakers[idx] or "").strip())
+            if has_cue_speaker or (
+                has_batch_speakers and (src_text is None or not str(src_text or "").lstrip().startswith("["))
+            ):
                 stripped = _ECHOED_SPEAKER_RE.sub("", value).strip()
                 if stripped:
                     value = stripped
@@ -765,6 +811,7 @@ class LocalAITranslationProvider:
                     content,
                     expected_count=len(sources),
                     source_speakers=source_speakers,
+                    source_texts=sources,
                 )
                 return lines, warnings, self.provider_id
             except TranslationValidationError as exc:
@@ -777,4 +824,61 @@ class LocalAITranslationProvider:
                     )
                     continue
         assert last_validation_error is not None
-        raise last_validation_error
+        if len(sources) > 1:
+            mid = len(sources) // 2
+            print(
+                f"[LocalAI] Splitting failed batch of {len(sources)} cues into {mid} + {len(sources) - mid} for recovery...",
+                flush=True,
+            )
+            speakers_list = list(source_speakers) if source_speakers is not None else None
+            if is_canceled and is_canceled():
+                raise InterruptedError("Translation canceled by user.")
+            left_lines, left_warnings, _ = self.polish_batch(
+                source_texts=sources[:mid],
+                source_speakers=speakers_list[:mid] if speakers_list is not None else None,
+                src_lang=src_lang,
+                target_lang=target_lang,
+                style_instruction=style_instruction,
+                custom_system_prompt=custom_system_prompt,
+                context_guidance=context_guidance,
+                timeout=timeout,
+                max_tokens=max_tokens,
+                is_canceled=is_canceled,
+                batch_number=batch_number,
+                total_batches=total_batches,
+                start_offset=start_offset,
+                total_cues=total_cues,
+            )
+            if is_canceled and is_canceled():
+                raise InterruptedError("Translation canceled by user.")
+            right_lines, right_warnings, _ = self.polish_batch(
+                source_texts=sources[mid:],
+                source_speakers=speakers_list[mid:] if speakers_list is not None else None,
+                src_lang=src_lang,
+                target_lang=target_lang,
+                style_instruction=style_instruction,
+                custom_system_prompt=custom_system_prompt,
+                context_guidance=context_guidance,
+                timeout=timeout,
+                max_tokens=max_tokens,
+                is_canceled=is_canceled,
+                batch_number=batch_number,
+                total_batches=total_batches,
+                start_offset=start_offset + mid,
+                total_cues=total_cues,
+            )
+            return left_lines + right_lines, warnings + left_warnings + right_warnings, self.provider_id
+        cue_num = start_offset + 1
+        warning = f"Local AI could not translate cue {cue_num}; kept original text."
+        print(f"[LocalAI] {warning} ({last_validation_error})", flush=True)
+        warnings.append(warning)
+        return [sources[0]], warnings, self.provider_id
+
+    def finish_session(self) -> None:
+        """Unload llama-server when a translation run ends.
+
+        ``TranslationOrchestrator._run_ai_batches`` calls this in ``finally:``
+        so all batches in one run share the warm server while VRAM/RAM is freed
+        immediately after the run finishes, fails, or is canceled.
+        """
+        unload_local_ai()

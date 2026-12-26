@@ -4707,6 +4707,10 @@ class VideoTranslatorGUI(QMainWindow):
                 _val = str(self.settings.value(_s_key, _default) or _default).strip()
                 if _val:
                     os.environ[_env_key] = _val
+        if not os.getenv("CAPCAP_TRANSLATION_FALLBACK"):
+            _fb_val = str(self.settings.value("translation_fallback", "") or "").strip().lower()
+            if _fb_val in ("google", "bing", "keep_original", "stop"):
+                os.environ["CAPCAP_TRANSLATION_FALLBACK"] = _fb_val
         presentation = getattr(self, "subtitle_presentation_controller", None)
         if presentation is not None:
             presentation.initialize()

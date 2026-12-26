@@ -1520,17 +1520,23 @@ class SubtitleController:
 
         fallback_text = ""
         actual_provider = getattr(self.gui, "_last_translation_provider", "")
+        clean_notice = ""
         if fallback_notice:
             if "BING_FALLBACK" in fallback_notice:
                 actual_provider = "bing"
                 self.gui._last_translation_provider = "bing"
+                clean_notice = fallback_notice.removeprefix("BING_FALLBACK\n").removeprefix("BING_FALLBACK").strip()
                 fallback_text = t("Translation completed using Bing Translator (AI Provider unavailable).")
+            elif "KEEP_ORIGINAL_FALLBACK" in fallback_notice:
+                clean_notice = fallback_notice.removeprefix("KEEP_ORIGINAL_FALLBACK\n").removeprefix("KEEP_ORIGINAL_FALLBACK").strip()
+                fallback_text = t("Translation completed (untranslated lines kept original text).")
             else:
                 actual_provider = "google"
                 self.gui._last_translation_provider = "google"
+                clean_notice = fallback_notice.strip()
                 fallback_text = t("Translation completed using Google Translate (AI Provider unavailable).")
-            notice = fallback_notice.removeprefix("BING_FALLBACK\n")
-            fallback_text = f"{fallback_text}\n{t(notice)}"
+            if clean_notice:
+                fallback_text = f"{fallback_text}\n{t(clean_notice)}"
 
         record_usage(
             "engine",
@@ -1541,7 +1547,7 @@ class SubtitleController:
         state = getattr(self.gui, "current_project_state", None)
         if state is not None:
             state.set_setting("character_translation_dirty_cues", [])
-            state.set_setting("translation_fallback_notice", fallback_notice.removeprefix("BING_FALLBACK\n"))
+            state.set_setting("translation_fallback_notice", clean_notice)
         self.gui.apply_edited_translation(show_message=False, force_apply=True, provider=actual_provider)
         final_srt = translated_srt
         if any(bool(seg.get("locked", False)) for seg in (self.gui.current_translated_segments or [])):

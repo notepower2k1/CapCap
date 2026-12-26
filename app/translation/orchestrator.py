@@ -44,6 +44,16 @@ class TranslationOrchestrator:
         self.google_web = GoogleWebTranslatorProvider()
         self.bing_web = BingWebTranslatorProvider()
 
+    @staticmethod
+    def _resolve_fallback_policy(provider_type: str) -> str:
+        ptype = (provider_type or "").strip().lower()
+        if ptype == "supporter_ai":
+            return "stop"
+        raw = os.getenv("CAPCAP_TRANSLATION_FALLBACK", "").strip().lower()
+        if raw in {"google", "bing", "keep_original", "stop"}:
+            return raw
+        return "stop" if ptype == "local_ai" else "google"
+
     def translate_segments(
         self,
         *,
@@ -329,29 +339,84 @@ class TranslationOrchestrator:
                                 stage="ai_direct",
                                 primary_provider="supporter_ai",
                             )
-                        if local_ai_mode:
-                            msg = str(exc).strip() or translation_failure_reason(exc)
+                        fallback_policy = self._resolve_fallback_policy(provider_type)
+                        reason = (str(exc).strip() or translation_failure_reason(exc)) if local_ai_mode else translation_failure_reason(exc)
+                        if fallback_policy == "stop":
+                            label = "Local AI" if local_ai_mode else (provider_type or "AI")
                             print(
-                                f"[AI Translation] Local AI failed: {msg} "
+                                f"[AI Translation] {label} failed: {reason} "
                                 f"(error_type={type(exc).__name__})",
                                 flush=True,
                             )
                             return TranslationResult(
                                 success=False,
-                                errors=[msg],
+                                errors=[reason],
                                 warnings=warnings,
                                 stage="ai_direct",
-                                primary_provider="local_ai",
+                                primary_provider=provider_type,
+                            )
+                        remaining = len(segments) - len(completed_ai_segments)
+                        scope = f"remaining {remaining} cues; kept_ai={len(completed_ai_segments)}" if completed_ai_segments else f"all {len(segments)} cues"
+                        if fallback_policy == "keep_original":
+                            msg = f"{reason}\nAI translation failed. Keeping original text for untranslated cues."
+                            if completed_ai_segments:
+                                msg += f" Kept {len(completed_ai_segments)} AI-translated cues; keeping original text for {remaining} remaining cues."
+                            print(f"[AI Translation] WARNING: {msg} (error_type={type(exc).__name__}, {exc}); fallback_scope={scope}", flush=True)
+                            warnings.append(msg)
+                            if status_callback:
+                                try:
+                                    status_callback("Original text", msg)
+                                except Exception:
+                                    pass
+                            return self._fallback_untranslated_segments(
+                                segments=segments, source_texts=source_texts,
+                                completed=completed_ai_segments,
+                                normalized_src=normalized_src, target_lang=target_lang,
+                                ms_batch_size=ms_batch_size, batch_callback=batch_callback,
+                                warnings=warnings, status_callback=status_callback,
+                                is_canceled=is_canceled,
+                                fallback_mode="keep_original",
+                            )
+                        if fallback_policy == "bing":
+                            msg = f"{reason}\nAI translation failed. Falling back to Bing Translator."
+                            if completed_ai_segments:
+                                msg += f" Kept {len(completed_ai_segments)} AI-translated cues; translating only {remaining} remaining cues."
+                            print(f"[AI Translation] WARNING: {msg} (error_type={type(exc).__name__}, {exc}); fallback_scope={scope}", flush=True)
+                            warnings.append(msg)
+                            if status_callback:
+                                try:
+                                    status_callback("Bing Translator", msg)
+                                except Exception:
+                                    pass
+                            if completed_ai_segments:
+                                return self._fallback_untranslated_segments(
+                                    segments=segments, source_texts=source_texts,
+                                    completed=completed_ai_segments,
+                                    normalized_src=normalized_src, target_lang=target_lang,
+                                    ms_batch_size=ms_batch_size, batch_callback=batch_callback,
+                                    warnings=warnings, status_callback=status_callback,
+                                    is_canceled=is_canceled,
+                                    fallback_mode="bing",
+                                )
+                            return self._run_bing_translate(
+                                segments=segments,
+                                source_texts=source_texts,
+                                normalized_src=normalized_src,
+                                target_lang=target_lang,
+                                ms_batch_size=ms_batch_size,
+                                batch_callback=batch_callback,
+                                warnings=warnings,
+                                is_fallback=True,
+                                status_callback=status_callback,
+                                is_canceled=is_canceled,
                             )
                         if isinstance(exc, AIBatchTranslationError):
                             msg = "AI batch translation failed. Falling back to Google Translate."
                         else:
                             msg = "AI Provider is unavailable. Falling back to Google Translate..."
-                        msg = f"{translation_failure_reason(exc)}\n{msg}"
-                        remaining = len(segments) - len(completed_ai_segments)
+                        msg = f"{reason}\n{msg}"
                         if completed_ai_segments:
                             msg += f" Kept {len(completed_ai_segments)} AI-translated cues; translating only {remaining} remaining cues."
-                        scope = f"remaining {remaining} cues; kept_ai={len(completed_ai_segments)}" if completed_ai_segments else f"all {len(segments)} cues"
                         print(f"[AI Translation] WARNING: {msg} (error_type={type(exc).__name__}, {exc}); fallback_scope={scope}", flush=True)
                         warnings.append(msg)
                         if status_callback:
@@ -367,7 +432,19 @@ class TranslationOrchestrator:
                                 ms_batch_size=ms_batch_size, batch_callback=batch_callback,
                                 warnings=warnings, status_callback=status_callback,
                                 is_canceled=is_canceled,
+                                fallback_mode="google",
                             )
+                        return self._run_google_translate(
+                            segments=segments,
+                            source_texts=source_texts,
+                            normalized_src=normalized_src,
+                            target_lang=target_lang,
+                            ms_batch_size=ms_batch_size,
+                            batch_callback=batch_callback,
+                            warnings=warnings,
+                            status_callback=status_callback,
+                            is_canceled=is_canceled,
+                        )
                 else:
                     if supporter_mode:
                         return TranslationResult(
@@ -400,6 +477,58 @@ class TranslationOrchestrator:
                         )
                     selected_provider = str(os.getenv("OPENAI_PROVIDER") or "google").strip().lower()
                     if selected_provider not in ("google", "bing"):
+                        fallback_policy = self._resolve_fallback_policy(provider_type)
+                        if fallback_policy == "stop":
+                            return TranslationResult(
+                                success=False,
+                                errors=["AI API key or model is not configured."],
+                                warnings=warnings,
+                                stage="ai_direct",
+                                primary_provider=provider_type,
+                            )
+                        if fallback_policy == "keep_original":
+                            msg = "AI API key or model is not configured.\nAI Provider is unavailable. Keeping original text."
+                            print(f"[AI Translation] WARNING: {msg}")
+                            warnings.append(msg)
+                            if status_callback:
+                                try:
+                                    status_callback("Original text", msg)
+                                except Exception:
+                                    pass
+                            return self._fallback_untranslated_segments(
+                                segments=segments,
+                                source_texts=source_texts,
+                                completed={},
+                                normalized_src=normalized_src,
+                                target_lang=target_lang,
+                                ms_batch_size=ms_batch_size,
+                                batch_callback=batch_callback,
+                                warnings=warnings,
+                                status_callback=status_callback,
+                                is_canceled=is_canceled,
+                                fallback_mode="keep_original",
+                            )
+                        if fallback_policy == "bing":
+                            msg = "AI API key or model is not configured.\nAI Provider is unavailable. Falling back to Bing Translator."
+                            print(f"[AI Translation] WARNING: {msg}")
+                            warnings.append(msg)
+                            if status_callback:
+                                try:
+                                    status_callback("Bing Translator", msg)
+                                except Exception:
+                                    pass
+                            return self._run_bing_translate(
+                                segments=segments,
+                                source_texts=source_texts,
+                                normalized_src=normalized_src,
+                                target_lang=target_lang,
+                                ms_batch_size=ms_batch_size,
+                                batch_callback=batch_callback,
+                                warnings=warnings,
+                                is_fallback=True,
+                                status_callback=status_callback,
+                                is_canceled=is_canceled,
+                            )
                         msg = "AI API key or model is not configured.\nAI Provider is unavailable. Falling back to Google Translate..."
                         print(f"[AI Translation] WARNING: {msg}")
                         warnings.append(msg)
@@ -456,8 +585,9 @@ class TranslationOrchestrator:
     def _fallback_untranslated_segments(
         self, *, segments, source_texts, completed, normalized_src, target_lang,
         ms_batch_size, batch_callback, warnings, status_callback, is_canceled,
+        fallback_mode: str = "google",
     ):
-        """Keep validated AI cues at their original indices; translate only gaps."""
+        """Keep validated AI cues at their original indices; fill only gaps."""
         merged = [completed.get(index) for index in range(len(segments))]
         index = 0
         while index < len(segments):
@@ -474,15 +604,35 @@ class TranslationOrchestrator:
                 if batch_callback:
                     batch_callback(start + offset, cues)
 
-            fallback = self._run_google_translate(
-                segments=segments[start:index], source_texts=source_texts[start:index],
-                normalized_src=normalized_src, target_lang=target_lang,
-                ms_batch_size=ms_batch_size, batch_callback=forward_batch,
-                warnings=warnings, status_callback=status_callback, is_canceled=is_canceled,
-            )
-            if not fallback.success:
-                return fallback
-            merged[start:index] = fallback.segments
+            if fallback_mode == "keep_original":
+                gap_cues = clone_with_texts(
+                    segments[start:index], source_texts[start:index],
+                    provider="original", polished=False,
+                )
+                if batch_callback:
+                    batch_callback(start, gap_cues)
+                merged[start:index] = gap_cues
+            elif fallback_mode == "bing":
+                fallback = self._run_bing_translate(
+                    segments=segments[start:index], source_texts=source_texts[start:index],
+                    normalized_src=normalized_src, target_lang=target_lang,
+                    ms_batch_size=ms_batch_size, batch_callback=forward_batch,
+                    warnings=warnings, is_fallback=True,
+                    status_callback=status_callback, is_canceled=is_canceled,
+                )
+                if not fallback.success:
+                    return fallback
+                merged[start:index] = fallback.segments
+            else:
+                fallback = self._run_google_translate(
+                    segments=segments[start:index], source_texts=source_texts[start:index],
+                    normalized_src=normalized_src, target_lang=target_lang,
+                    ms_batch_size=ms_batch_size, batch_callback=forward_batch,
+                    warnings=warnings, status_callback=status_callback, is_canceled=is_canceled,
+                )
+                if not fallback.success:
+                    return fallback
+                merged[start:index] = fallback.segments
 
         providers = list(dict.fromkeys(cue.get("provider", "") for cue in merged))
         return TranslationResult(

@@ -559,5 +559,93 @@ class TestTranslationProgressDialogLocalAI(unittest.TestCase):
         self.assertEqual(provider_label("local_ai"), "Local AI (Index-Translate-2B)")
 
 
+class TestTranslationFallbackUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        i18n.set_language("en")
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.settings = QSettings(str(Path(self._tmpdir.name) / "settings.ini"), QSettings.IniFormat)
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "OPENAI_PROVIDER": "",
+                "AI_POLISHER_PROVIDER": "",
+                "CAPCAP_TRANSLATION_FALLBACK": "",
+            },
+        )
+        self._env_patch.start()
+        os.environ.pop("CAPCAP_TRANSLATION_FALLBACK", None)
+
+    def tearDown(self):
+        self._env_patch.stop()
+        self._tmpdir.cleanup()
+        i18n.set_language("en")
+
+    def _build_panel(self):
+        dialog = QDialog()
+        content = QWidget(dialog)
+        layout = QVBoxLayout(content)
+        with (
+            patch(
+                "translation.providers.browser_bridge_provider.ensure_bridge_server_running",
+                return_value=None,
+            ),
+            patch(
+                "translation.providers.browser_bridge_provider.get_bridge_status",
+                return_value={"ok": False, "extension_connected": False},
+            ),
+            _patch_local_ai_status({"ready": True, "summary": "Ready"}),
+        ):
+            fields = build_translation_settings(dialog, content, layout, self.settings, lambda *_args: None)
+        return dialog, fields
+
+    def _dispose(self, dialog):
+        dialog.reject()
+        dialog.deleteLater()
+        self.app.processEvents()
+
+    def test_fallback_combo_options_and_provider_visibility(self):
+        dialog, fields = self._build_panel()
+        try:
+            self.assertIsInstance(fields.fallback_mode, QComboBox)
+            option_values = [
+                fields.fallback_mode.itemData(i)
+                for i in range(fields.fallback_mode.count())
+            ]
+            self.assertEqual(option_values, ["google", "bing", "keep_original", "stop"])
+
+            fallback_widget = fields.fallback_mode.parentWidget()
+            for provider in ("google_ai_studio", "openai", "ollama", "browser_ai", "local_ai"):
+                with self.subTest(provider=provider, expect_visible=True):
+                    idx = fields.provider.findData(provider)
+                    self.assertGreaterEqual(idx, 0)
+                    fields.provider.setCurrentIndex(idx)
+                    self.assertFalse(fallback_widget.isHidden())
+
+            for provider in ("google", "bing", "supporter_ai"):
+                with self.subTest(provider=provider, expect_visible=False):
+                    idx = fields.provider.findData(provider)
+                    self.assertGreaterEqual(idx, 0)
+                    fields.provider.setCurrentIndex(idx)
+                    self.assertTrue(fallback_widget.isHidden())
+        finally:
+            self._dispose(dialog)
+
+    def test_fallback_default_selection_when_unset(self):
+        self.settings.remove("translation_fallback")
+        for provider, expected in (("local_ai", "stop"), ("openai", "google")):
+            with self.subTest(provider=provider, expected=expected):
+                self.settings.setValue("translation_provider", provider)
+                dialog, fields = self._build_panel()
+                try:
+                    self.assertEqual(fields.provider.currentData(), provider)
+                    self.assertEqual(fields.fallback_mode.currentData(), expected)
+                finally:
+                    self._dispose(dialog)
+
+
 if __name__ == "__main__":
     unittest.main()

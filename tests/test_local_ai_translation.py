@@ -16,7 +16,9 @@ for directory in (ROOT, ROOT / "app"):
 from app.services import processing_queue
 from app.translation.batch_cache import TranslationBatchCache, translation_settings
 from app.translation.errors import TranslationConfigError, TranslationProviderError, TranslationValidationError
+from app.translation.models import TranslationResult
 from app.translation.orchestrator import TranslationOrchestrator
+from app.translation.srt_utils import clone_with_texts
 from app.translation.providers import local_ai
 from app.translation.providers.local_ai import (
     LocalAIRuntime,
@@ -110,6 +112,28 @@ class LocalAIPromptAndPayloadTest(unittest.TestCase):
         )
         labels = _extract_speaker_labels(guidance)
         self.assertEqual(labels, {"SPEAKER_00": "Tiểu Mỹ, Nữ"})
+
+    def test_extract_speaker_labels_omits_multislash_pronoun_lists(self):
+        guidance = (
+            "[SPEAKER_00] Thẩm An Di — nữ. Tiểu thư.\n"
+            "[SPEAKER_00] → [SPEAKER_01] Lục điện hạ: self=tiểu nữ / thần nữ / dân nữ / nô tỳ / ta, address=điện hạ / ngài.\n"
+            "[SPEAKER_01] Lục điện hạ — nam. Hoàng tử.\n"
+            "[SPEAKER_01] → [SPEAKER_00] Thẩm An Di: self=bổn điện hạ / ta, address=cô nương / ngươi.\n"
+            "- SPEAKER_02 is female: self=thần thiếp / nô tỳ / ta, address=bệ hạ / người."
+        )
+        labels = _extract_speaker_labels(guidance)
+        self.assertEqual(
+            labels,
+            {
+                "SPEAKER_00": "Thẩm An Di, nữ",
+                "SPEAKER_01": "Lục điện hạ, nam",
+                "SPEAKER_02": "Female",
+            },
+        )
+        for value in labels.values():
+            self.assertNotIn("/", value)
+            self.assertNotIn("tiểu nữ", value)
+            self.assertNotIn("bổn điện", value)
 
     def test_extract_speaker_labels_freeform_couple_guidance(self):
         guidance = (
@@ -218,6 +242,96 @@ class LocalAIResponseParsingAndRetryTest(unittest.TestCase):
         )
         self.assertEqual(lines, ["[tiếng cười] Hay lắm", "[nhạc nền] Kết thúc"])
 
+    def test_parse_response_strips_hallucinated_tag_on_untagged_cue_when_batch_has_speakers(self):
+        raw = (
+            "1. [Thẩm An Di, nữ] Em biết rồi\n"
+            "2. [Cố tổng] Đừng đi mà\n"
+            "3. [SFX] Cửa đóng sầm"
+        )
+        lines = LocalAITranslationProvider._parse_response(
+            raw,
+            expected_count=3,
+            source_speakers=["SPEAKER_00", "", ""],
+            source_texts=["我知道了", "别走", "[SFX] 砰的一声"],
+        )
+        self.assertEqual(lines, ["Em biết rồi", "Đừng đi mà", "[SFX] Cửa đóng sầm"])
+
+    def test_parse_response_single_cue_unnumbered_or_mismatched_fallback(self):
+        for raw in (
+            "EMVY",
+            "[Thẩm An Di, nữ] EMVY",
+            "1) [Thẩm An Di, nữ] EMVY",
+            "1. [Thẩm An Di, nữ] EMVY",
+            "<think>ok</think>\n[Thẩm An Di, nữ]: EMVY",
+        ):
+            lines = LocalAITranslationProvider._parse_response(
+                raw,
+                expected_count=1,
+                source_speakers=["SPEAKER_00"],
+                source_texts=["EMVY"],
+            )
+            self.assertEqual(lines, ["EMVY"])
+
+        sfx_lines = LocalAITranslationProvider._parse_response(
+            "[SFX] Bùm",
+            expected_count=1,
+            source_speakers=["SPEAKER_00"],
+            source_texts=["[SFX] Boom"],
+        )
+        self.assertEqual(sfx_lines, ["[SFX] Bùm"])
+
+        with self.assertRaises(TranslationValidationError):
+            LocalAITranslationProvider._parse_response(
+                "<think>empty</think>\n   ",
+                expected_count=1,
+                source_speakers=["SPEAKER_00"],
+                source_texts=["EMVY"],
+            )
+
+    def test_polish_batch_bisects_failed_4_cue_batch_and_merges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            provider = LocalAITranslationProvider(workspace=ws)
+            seen_prompts: list[str] = []
+            responses = [
+                # 4-cue attempt 1 & attempt 2 fail validation (only 2 lines returned)
+                _completion_response("1. Sai 1\n2. Sai 2"),
+                _completion_response("1. Sai 1\n2. Sai 2"),
+                # Left half (2 cues) succeeds
+                _completion_response("1. Một\n2. Hai"),
+                # Right half (2 cues) succeeds
+                _completion_response("1. Ba\n2. Bốn"),
+            ]
+
+            def fake_chat(*, url, payload, timeout, is_canceled=None):
+                seen_prompts.append(payload["messages"][0]["content"])
+                return responses.pop(0)
+
+            with (
+                patch.object(local_ai.resources, "local_ai_status", return_value=_ready_status(ws)),
+                patch.object(provider, "effective_slots", return_value=1),
+                patch.object(local_ai._runtime, "ensure_server", return_value="http://127.0.0.1:9999"),
+                patch.object(local_ai._runtime, "chat_completion", side_effect=fake_chat),
+            ):
+                lines, warnings, prov_id = provider.polish_batch(
+                    source_texts=["一", "二", "三", "四"],
+                    source_speakers=["S0", "S1", "S2", "S3"],
+                    src_lang="zh-Hans",
+                    target_lang="vi",
+                )
+
+            self.assertEqual(lines, ["Một", "Hai", "Ba", "Bốn"])
+            self.assertEqual(warnings, [])
+            self.assertEqual(prov_id, "local_ai")
+            self.assertEqual(len(seen_prompts), 4)
+            # Verify speaker slices were passed to each half
+            self.assertIn("[S0] 一", seen_prompts[2])
+            self.assertIn("[S1] 二", seen_prompts[2])
+            self.assertNotIn("[S2]", seen_prompts[2])
+            self.assertIn("[S2] 三", seen_prompts[3])
+            self.assertIn("[S3] 四", seen_prompts[3])
+            self.assertNotIn("[S0]", seen_prompts[3])
+
     def test_count_mismatch_retries_once_at_temp_zero_then_succeeds(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
@@ -250,7 +364,7 @@ class LocalAIResponseParsingAndRetryTest(unittest.TestCase):
             self.assertEqual(payloads[1]["temperature"], 0.0)
             self.assertIn("wrong line count", payloads[1]["messages"][0]["content"])
 
-    def test_second_count_mismatch_raises_validation_error(self):
+    def test_single_cue_validation_failure_keeps_original_with_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             provider = LocalAITranslationProvider(workspace=ws)
@@ -258,7 +372,7 @@ class LocalAIResponseParsingAndRetryTest(unittest.TestCase):
 
             def fake_chat(*, url, payload, timeout, is_canceled=None):
                 payloads.append(payload)
-                return _completion_response("1. Chỉ một dòng")
+                return _completion_response("<think>empty</think>\n   ")
 
             with (
                 patch.object(local_ai.resources, "local_ai_status", return_value=_ready_status(ws)),
@@ -266,15 +380,27 @@ class LocalAIResponseParsingAndRetryTest(unittest.TestCase):
                 patch.object(local_ai._runtime, "ensure_server", return_value="http://127.0.0.1:9999"),
                 patch.object(local_ai._runtime, "chat_completion", side_effect=fake_chat),
             ):
-                with self.assertRaises(TranslationValidationError):
-                    provider.polish_batch(
-                        source_texts=["一", "二"],
-                        src_lang="zh-Hans",
-                        target_lang="vi",
-                    )
+                lines, warnings, prov_id = provider.polish_batch(
+                    source_texts=["一"],
+                    src_lang="zh-Hans",
+                    target_lang="vi",
+                    start_offset=4,
+                )
 
+            self.assertEqual(lines, ["一"])
+            self.assertEqual(prov_id, "local_ai")
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("cue 5", warnings[0])
+            self.assertIn("kept original text", warnings[0])
             self.assertEqual(len(payloads), 2)
             self.assertEqual(payloads[1]["temperature"], 0.0)
+
+        with self.assertRaises(TranslationValidationError):
+            LocalAITranslationProvider._parse_response(
+                "<think>empty</think>\n   ",
+                expected_count=1,
+                source_speakers=None,
+            )
 
     def test_polish_batch_rejects_rewrite_when_translated_texts_provided(self):
         provider = LocalAITranslationProvider()
@@ -540,6 +666,302 @@ class LocalAIOrchestratorAndCacheTest(unittest.TestCase):
             "CAPCAP_LOCAL_AI_SLOTS",
         ):
             self.assertIn(key, processing_queue.ENV_KEYS)
+
+    def test_finish_session_unloads_local_ai(self):
+        provider = LocalAITranslationProvider()
+        with patch.object(local_ai, "unload_local_ai") as mock_unload:
+            provider.finish_session()
+        mock_unload.assert_called_once_with()
+
+    def test_orchestrator_unloads_local_ai_once_after_multibatch_success(self):
+        orch = TranslationOrchestrator()
+        provider = LocalAITranslationProvider()
+        segments = [{"start": i, "end": i + 1, "text": f"句{i}"} for i in range(12)]
+        unload_counts_during_batches = []
+
+        with (
+            patch.dict(os.environ, {"CAPCAP_LOCAL_AI_BATCH_SIZE": "5"}),
+            patch.object(orch, "_resolve_ai_provider", return_value=("local_ai", provider)),
+            patch.object(provider, "is_configured", return_value=True),
+            patch.object(provider, "effective_slots", return_value=1),
+            patch.object(provider, "finish_session", wraps=provider.finish_session) as mock_finish,
+            patch.object(local_ai, "unload_local_ai") as mock_unload,
+        ):
+            def fake_polish(**kw):
+                unload_counts_during_batches.append(mock_unload.call_count)
+                return [f"vi:{t}" for t in kw["source_texts"]], [], "local_ai"
+
+            with patch.object(provider, "polish_batch", side_effect=fake_polish):
+                result = orch.translate_segments(
+                    segments=segments,
+                    src_lang="zh-Hans",
+                    target_lang="vi",
+                    override_provider="local_ai",
+                )
+
+        self.assertTrue(result.success)
+        self.assertEqual(unload_counts_during_batches, [0, 0, 0])
+        mock_finish.assert_called_once_with()
+        mock_unload.assert_called_once_with()
+
+    def test_orchestrator_unloads_local_ai_on_batch_failure(self):
+        orch = TranslationOrchestrator()
+        provider = LocalAITranslationProvider()
+        segments = [{"start": i, "end": i + 1, "text": f"句{i}"} for i in range(7)]
+        unload_counts_during_batches = []
+
+        with (
+            patch.dict(os.environ, {"CAPCAP_LOCAL_AI_BATCH_SIZE": "5"}),
+            patch.object(orch, "_resolve_ai_provider", return_value=("local_ai", provider)),
+            patch.object(provider, "is_configured", return_value=True),
+            patch.object(provider, "effective_slots", return_value=1),
+            patch.object(provider, "finish_session", wraps=provider.finish_session) as mock_finish,
+            patch.object(local_ai, "unload_local_ai") as mock_unload,
+        ):
+            def fake_polish(**kw):
+                unload_counts_during_batches.append(mock_unload.call_count)
+                if len(unload_counts_during_batches) == 2:
+                    raise TranslationProviderError("llama-server crashed")
+                return [f"vi:{t}" for t in kw["source_texts"]], [], "local_ai"
+
+            with patch.object(provider, "polish_batch", side_effect=fake_polish):
+                result = orch.translate_segments(
+                    segments=segments,
+                    src_lang="zh-Hans",
+                    target_lang="vi",
+                    override_provider="local_ai",
+                )
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.primary_provider, "local_ai")
+        self.assertIn("llama-server crashed", result.errors[0])
+        self.assertEqual(unload_counts_during_batches, [0, 0])
+        mock_finish.assert_called_once_with()
+        mock_unload.assert_called_once_with()
+
+
+def test_build_inst_trans_prompt_autoloads_and_sanitizes_active_preset(monkeypatch):
+    monkeypatch.setenv("CAPCAP_TRANSLATION_PRESET_ID", "zh_short_drama")
+    prompt = _build_inst_trans_prompt(
+        source_texts=["你等着"],
+        source_speakers=["SPEAKER_00"],
+        src_lang="zh-Hans",
+        target_lang="vi",
+        custom_system_prompt="",
+    )
+    assert "### Short Drama & Fast-Paced Rules:" in prompt
+    assert "Mandatory Expressive Address Forms" in prompt
+    assert "Format: N. translated text" not in prompt
+    assert "Never merge, omit, reorder, or split cue numbers." not in prompt
+    assert "Do NOT think, explain, or comment." not in prompt
+    assert "{{context_guidance}}" not in prompt
+    assert "{{style_clause}}" not in prompt
+
+
+def test_build_inst_trans_prompt_custom_system_prompt_overrides_preset(monkeypatch):
+    monkeypatch.setenv("CAPCAP_TRANSLATION_PRESET_ID", "zh_short_drama")
+    prompt = _build_inst_trans_prompt(
+        source_texts=["你好"],
+        source_speakers=None,
+        src_lang="zh-Hans",
+        target_lang="vi",
+        custom_system_prompt="Custom concise documentary tone.",
+    )
+    assert "Custom concise documentary tone." in prompt
+    assert "### Short Drama & Fast-Paced Rules:" not in prompt
+    assert "Mandatory Expressive Address Forms" not in prompt
+
+
+def test_build_inst_trans_prompt_orders_style_and_context_after_preset(monkeypatch):
+    monkeypatch.setenv("CAPCAP_TRANSLATION_PRESET_ID", "zh_short_drama")
+    style = "Use crisp casual phrasing."
+    context = "[SPEAKER_00] Lan — Nữ. Tự xưng 'tôi', gọi SPEAKER_01 là 'anh'."
+    prompt = _build_inst_trans_prompt(
+        source_texts=["别闹了"],
+        source_speakers=["SPEAKER_00"],
+        src_lang="zh-Hans",
+        target_lang="vi",
+        style_instruction=style,
+        custom_system_prompt="",
+        context_guidance=context,
+    )
+    preset_idx = prompt.index("### Short Drama & Fast-Paced Rules:")
+    style_idx = prompt.index(style)
+    context_idx = prompt.index(context)
+    assert preset_idx < style_idx < context_idx
+
+
+class TranslationFallbackPolicyTest(unittest.TestCase):
+    def _make_segments(self):
+        return [
+            {"start": 0, "end": 1, "text": "src 0"},
+            {"start": 1, "end": 2, "text": "src 1"},
+            {"start": 2, "end": 3, "text": "src 2"},
+            {"start": 3, "end": 4, "text": "src 3"},
+        ]
+
+    def _make_two_batch_provider(self, provider_type: str):
+        provider = MagicMock(spec=LocalAITranslationProvider) if provider_type == "local_ai" else MagicMock()
+        provider.provider_id = provider_type
+        provider.display_name = provider_type
+        provider.model_name = "mock-model"
+        provider.supports_context_updates = False
+        provider.is_configured.return_value = True
+        provider.effective_slots.return_value = 1
+        call_count = {"n": 0}
+
+        def fake_polish(**kw):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return [f"ai:{t}" for t in kw["source_texts"]], [], provider_type
+            raise TranslationProviderError("server crashed")
+
+        provider.polish_batch.side_effect = fake_polish
+        return provider
+
+    def _fake_fallback_result(self, provider_name: str):
+        def _run(*, segments, source_texts, warnings, **_kw):
+            segs = clone_with_texts(
+                segments,
+                [f"{provider_name}:{t}" for t in source_texts],
+                provider=provider_name,
+                polished=False,
+            )
+            return TranslationResult(
+                success=True,
+                segments=segs,
+                warnings=warnings,
+                stage="translation",
+                primary_provider=provider_name,
+                used_fallback=True,
+            )
+        return _run
+
+    def _run_two_batch_failure(self, provider_type: str, fallback_policy: str):
+        orch = TranslationOrchestrator()
+        segs = self._make_segments()
+        provider = self._make_two_batch_provider(provider_type)
+        batches = [
+            (["src 0", "src 1"], None, 2048, None),
+            (["src 2", "src 3"], None, 2048, None),
+        ]
+        env = {
+            "CAPCAP_TRANSLATION_FALLBACK": fallback_policy,
+            "CAPCAP_AUTO_TRANSLATION_CONTEXT": "0",
+            "CAPCAP_TRANSLATION_PARALLEL_BATCHES": "0",
+        }
+        with (
+            patch.dict(os.environ, env, clear=False),
+            patch.object(orch, "_resolve_ai_provider", return_value=(provider_type, provider)),
+            patch.object(orch, "_build_ai_batches", return_value=(batches, False)),
+            patch.object(
+                orch,
+                "_run_google_translate",
+                side_effect=self._fake_fallback_result("google-web"),
+            ) as mock_google,
+            patch.object(
+                orch,
+                "_run_bing_translate",
+                side_effect=self._fake_fallback_result("bing-web"),
+            ) as mock_bing,
+        ):
+            result = orch.translate_segments(
+                segments=segs,
+                src_lang="zh-Hans",
+                target_lang="vi",
+                override_provider=provider_type,
+            )
+        return result, mock_google, mock_bing
+
+    def test_resolve_fallback_policy_defaults_when_env_unset(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CAPCAP_TRANSLATION_FALLBACK", None)
+            self.assertEqual(TranslationOrchestrator._resolve_fallback_policy("local_ai"), "stop")
+            self.assertEqual(TranslationOrchestrator._resolve_fallback_policy("openai"), "google")
+            self.assertEqual(TranslationOrchestrator._resolve_fallback_policy("ollama"), "google")
+            self.assertEqual(TranslationOrchestrator._resolve_fallback_policy("supporter_ai"), "stop")
+
+    def test_resolve_fallback_policy_explicit_env(self):
+        for policy in ("google", "bing", "keep_original", "stop"):
+            with self.subTest(policy=policy):
+                with patch.dict(os.environ, {"CAPCAP_TRANSLATION_FALLBACK": policy}, clear=False):
+                    self.assertEqual(TranslationOrchestrator._resolve_fallback_policy("local_ai"), policy)
+                    self.assertEqual(TranslationOrchestrator._resolve_fallback_policy("openai"), policy)
+                    self.assertEqual(TranslationOrchestrator._resolve_fallback_policy("supporter_ai"), "stop")
+
+    def test_translate_segments_fallback_google_keeps_batch_1(self):
+        for provider_type in ("local_ai", "openai"):
+            with self.subTest(provider_type=provider_type):
+                result, mock_google, mock_bing = self._run_two_batch_failure(provider_type, "google")
+                self.assertTrue(result.success)
+                self.assertTrue(result.used_fallback)
+                self.assertEqual(
+                    [s["text"] for s in result.segments],
+                    ["ai:src 0", "ai:src 1", "google-web:src 2", "google-web:src 3"],
+                )
+                mock_google.assert_called_once()
+                self.assertEqual(mock_google.call_args.kwargs["source_texts"], ["src 2", "src 3"])
+                mock_bing.assert_not_called()
+
+    def test_translate_segments_fallback_bing_keeps_batch_1(self):
+        result, mock_google, mock_bing = self._run_two_batch_failure("local_ai", "bing")
+        self.assertTrue(result.success)
+        self.assertTrue(result.used_fallback)
+        self.assertEqual(
+            [s["text"] for s in result.segments],
+            ["ai:src 0", "ai:src 1", "bing-web:src 2", "bing-web:src 3"],
+        )
+        mock_bing.assert_called_once()
+        self.assertEqual(mock_bing.call_args.kwargs["source_texts"], ["src 2", "src 3"])
+        mock_google.assert_not_called()
+
+    def test_translate_segments_fallback_keep_original_keeps_batch_1_without_web_calls(self):
+        result, mock_google, mock_bing = self._run_two_batch_failure("local_ai", "keep_original")
+        self.assertTrue(result.success)
+        self.assertTrue(result.used_fallback)
+        self.assertEqual(
+            [s["text"] for s in result.segments],
+            ["ai:src 0", "ai:src 1", "src 2", "src 3"],
+        )
+        self.assertEqual(result.segments[2]["provider"], "original")
+        self.assertFalse(result.segments[2]["polished"])
+        self.assertEqual(result.segments[3]["provider"], "original")
+        self.assertFalse(result.segments[3]["polished"])
+        mock_google.assert_not_called()
+        mock_bing.assert_not_called()
+
+    def test_translate_segments_fallback_stop_returns_error(self):
+        for provider_type in ("local_ai", "openai"):
+            with self.subTest(provider_type=provider_type):
+                result, mock_google, mock_bing = self._run_two_batch_failure(provider_type, "stop")
+                self.assertFalse(result.success)
+                self.assertTrue(result.errors)
+                self.assertTrue(result.errors[0].strip())
+                mock_google.assert_not_called()
+                mock_bing.assert_not_called()
+
+    def test_unconfigured_local_ai_always_stops_even_with_google_fallback(self):
+        orch = TranslationOrchestrator()
+        segs = [{"start": 0, "end": 1, "text": "你好"}]
+        unconfigured = MagicMock(spec=LocalAITranslationProvider)
+        unconfigured.is_configured.return_value = False
+        with (
+            patch.dict(os.environ, {"CAPCAP_TRANSLATION_FALLBACK": "google"}, clear=False),
+            patch.object(orch, "_resolve_ai_provider", return_value=("local_ai", unconfigured)),
+            patch.object(orch, "_run_google_translate") as mock_google,
+            patch.object(orch, "_run_bing_translate") as mock_bing,
+            patch("services.local_translate_resources.local_ai_status", return_value={"summary": "Missing model"}),
+            patch("app.services.local_translate_resources.local_ai_status", return_value={"summary": "Missing model"}),
+        ):
+            result = orch.translate_segments(segments=segs, override_provider="local_ai")
+        self.assertFalse(result.success)
+        self.assertEqual(result.primary_provider, "local_ai")
+        self.assertIn("Missing model", result.errors[0])
+        mock_google.assert_not_called()
+        mock_bing.assert_not_called()
+
+    def test_processing_queue_env_keys_contains_translation_fallback(self):
+        self.assertIn("CAPCAP_TRANSLATION_FALLBACK", processing_queue.ENV_KEYS)
 
 
 if __name__ == "__main__":

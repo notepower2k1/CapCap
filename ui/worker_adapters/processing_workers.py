@@ -482,11 +482,15 @@ class TranslationWorker(QThread):
                     raise RuntimeError("; ".join(result.errors) or "Translation failed.")
                 translated_srt = orch.result_to_srt(result)
                 prov_str = str(result.primary_provider or "").lower()
-                if result.used_fallback and prov_str in ("google-web", "bing-web"):
-                    if "bing" in prov_str:
+                if result.used_fallback:
+                    if "original" in prov_str:
+                        fallback_notice = "KEEP_ORIGINAL_FALLBACK\n" + "\n".join(result.warnings or [])
+                    elif "bing-web" in prov_str or ("bing" in prov_str and "google" not in prov_str):
                         fallback_notice = "BING_FALLBACK\n" + "\n".join(result.warnings or [])
-                    else:
+                    elif "google-web" in prov_str:
                         fallback_notice = "\n".join(result.warnings or [])
+                    else:
+                        fallback_notice = ""
                 else:
                     fallback_notice = ""
             except Exception:

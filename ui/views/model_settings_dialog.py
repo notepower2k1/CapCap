@@ -1073,6 +1073,15 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
 
+        fallback_widget = getattr(translation_fields, "fallback_mode", None)
+        if fallback_widget is not None:
+            new_fallback = str(fallback_widget.currentData() or "google").strip().lower()
+            if new_fallback not in ("google", "bing", "keep_original", "stop"):
+                new_fallback = "google"
+            gui.settings.setValue("translation_fallback", new_fallback)
+            os.environ["CAPCAP_TRANSLATION_FALLBACK"] = new_fallback
+            updates["CAPCAP_TRANSLATION_FALLBACK"] = new_fallback
+
     updates.update(_engine_updates)
     updates.update(asr_env_updates)
 
