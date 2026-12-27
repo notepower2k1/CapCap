@@ -1235,6 +1235,7 @@ class PrepareWorkflowWorker(QThread):
         subtitle_presentation=None,
         analyze_dialogue_context=None,
         reuse_saved_analysis=False,
+        before_remote_request=None,
     ):
         super().__init__()
         self.workspace_root = workspace_root
@@ -1260,6 +1261,7 @@ class PrepareWorkflowWorker(QThread):
         self.subtitle_presentation = subtitle_presentation
         self.analyze_dialogue_context = analyze_dialogue_context
         self.reuse_saved_analysis = bool(reuse_saved_analysis)
+        self.before_remote_request = before_remote_request
         self.asr_options = dict(asr_options) if isinstance(asr_options, dict) else asr_options
 
     def run(self):
@@ -1318,6 +1320,8 @@ class PrepareWorkflowWorker(QThread):
                         prepare_payload["elevenlabs_model_id"] = self.elevenlabs_model_id
                     if self.subtitle_presentation is not None:
                         prepare_payload["subtitle_presentation"] = self.subtitle_presentation
+                    if callable(self.before_remote_request):
+                        self.before_remote_request()
                     response = remote_api_post(
                         "/v1/prepare",
                         prepare_payload,
@@ -1397,6 +1401,7 @@ class VoiceOverWorker(QThread):
         self.balance_loudness = bool(balance_loudness)
         self.reading_rhythm_options = None
         self.reading_rhythm_fit = None
+        self.failed_segment_indices = []
         self._is_cancelled = False
         self.workflow = None
 
@@ -1489,6 +1494,7 @@ class VoiceOverWorker(QThread):
                 if any(name.startswith("omnivoice:") for name in selected_voice_names):
                     workflow_kwargs["target_language"] = self.target_language
                 result = workflow.run(**workflow_kwargs)
+            self.failed_segment_indices = list(result.get("failed_segments") or [])
             if self._is_cancelled:
                 return
             voice_track = result.get("voice_track", "")

@@ -118,17 +118,32 @@ class ChunkingService:
                 merged_regions.append({"start": start, "end": end})
         return merged_regions
 
-    def extract_chunk_audio(self, source_audio_path: str, output_path: str, *, start_seconds: float, end_seconds: float) -> str:
+    def extract_chunk_audio(
+        self,
+        source_audio_path: str,
+        output_path: str,
+        *,
+        start_seconds: float,
+        end_seconds: float,
+        source_wav=None,
+    ) -> str:
         if not os.path.exists(source_audio_path):
             raise FileNotFoundError(f"Audio not found: {source_audio_path}")
-        with wave.open(source_audio_path, "rb") as source_wav:
-            frame_rate = source_wav.getframerate() or 16000
-            sample_width = source_wav.getsampwidth()
-            channels = source_wav.getnchannels()
+
+        def read_chunk_frames(wav_handle):
+            frame_rate = wav_handle.getframerate() or 16000
+            sample_width = wav_handle.getsampwidth()
+            channels = wav_handle.getnchannels()
             start_frame = max(0, int(float(start_seconds) * frame_rate))
             end_frame = max(start_frame, int(float(end_seconds) * frame_rate))
-            source_wav.setpos(start_frame)
-            frames = source_wav.readframes(max(0, end_frame - start_frame))
+            wav_handle.setpos(start_frame)
+            return wav_handle.readframes(max(0, end_frame - start_frame)), frame_rate, sample_width, channels
+
+        if source_wav is not None:
+            frames, frame_rate, sample_width, channels = read_chunk_frames(source_wav)
+        else:
+            with wave.open(source_audio_path, "rb") as wav_handle:
+                frames, frame_rate, sample_width, channels = read_chunk_frames(wav_handle)
 
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
         with wave.open(output_path, "wb") as target_wav:
@@ -167,18 +182,27 @@ class ChunkingService:
             max_chunk_duration=float(max_chunk_duration),
         )
         chunks: list[AudioChunk] = []
-        for region in bounded_regions:
-            chunks.append(
-                self._build_chunk(
-                    source_audio_path=audio_path,
-                    output_dir=output_dir,
-                    index=len(chunks),
-                    speech_start=float(region["start"]),
-                    speech_end=float(region["end"]),
-                    total_duration=total_duration,
-                    overlap_seconds=overlap_seconds,
+
+        def build_all(source_wav=None):
+            for region in bounded_regions:
+                chunks.append(
+                    self._build_chunk(
+                        source_audio_path=audio_path,
+                        output_dir=output_dir,
+                        index=len(chunks),
+                        speech_start=float(region["start"]),
+                        speech_end=float(region["end"]),
+                        total_duration=total_duration,
+                        overlap_seconds=overlap_seconds,
+                        source_wav=source_wav,
+                    )
                 )
-            )
+
+        if bounded_regions and os.path.exists(audio_path):
+            with wave.open(audio_path, "rb") as source_wav:
+                build_all(source_wav=source_wav)
+        else:
+            build_all()
         return chunks
 
     def _force_split_regions(self, speech_regions: list[dict], *, target_chunk_duration: float, max_chunk_duration: float) -> list[dict]:
@@ -224,6 +248,7 @@ class ChunkingService:
         speech_end: float,
         total_duration: float,
         overlap_seconds: float,
+        source_wav=None,
     ) -> AudioChunk:
         chunk_start = max(0.0, float(speech_start) - float(overlap_seconds))
         chunk_end = min(float(total_duration), float(speech_end) + float(overlap_seconds))
@@ -236,6 +261,7 @@ class ChunkingService:
             chunk_path,
             start_seconds=chunk_start,
             end_seconds=chunk_end,
+            source_wav=source_wav,
         )
         return AudioChunk(
             chunk_id=chunk_id,

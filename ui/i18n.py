@@ -2027,6 +2027,8 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Use Delete for an unnecessary segment instead of leaving translated text empty.": "Dùng Delete cho đoạn không cần thiết thay vì để trống nội dung đã dịch.",
     "Vietnamese subtitles already exist and the original transcript has not changed.": "Phụ đề tiếng Việt đã tồn tại và bản chép lời gốc không thay đổi.",
     "Voiceover failed:\n\n{error}": "Lồng tiếng thất bại:\n\n{error}",
+    "Voiceover Warning": "Cảnh báo lồng tiếng",
+    "Voiceover completed with {count} failed segment(s) replaced by silence: {segments}.\n\nCheck those lines (or regenerate them) so no dialogue is missed.": "Lồng tiếng hoàn tất nhưng có {count} đoạn lỗi đã bị thay bằng im lặng: {segments}.\n\nHãy kiểm tra hoặc tạo lại các đoạn này để không bị sót thoại.",
     "Warning": "Cảnh báo",
     "Would you like to reuse the existing translation (saves time and AI tokens), or re-translate from scratch with AI?": "Bạn muốn dùng lại bản dịch hiện có (tiết kiệm thời gian và token AI) hay dịch lại từ đầu bằng AI?",
     "audio with": "âm thanh bằng",

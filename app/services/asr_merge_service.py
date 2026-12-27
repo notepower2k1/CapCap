@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
 import hashlib
 import json
 import os
@@ -18,10 +19,65 @@ _ASR_WORKER_MODEL = None
 _ASR_WORKER_OPTIONS = None
 
 
-def _init_asr_worker(model_path: str, asr_options: dict | None = None) -> None:
+def _available_memory_mb() -> int | None:
+    try:
+        if os.name == "nt":
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return int(status.ullAvailPhys // (1024 * 1024))
+        with open("/proc/meminfo", "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(int(parts[1]) // 1024)
+    except Exception:
+        return None
+    return None
+
+
+def _estimated_whisper_model_ram_mb(model_path: str) -> int:
+    raw = str(model_path or "")
+    for candidate in (os.path.basename(raw).lower(), raw.lower()):
+        if "tiny" in candidate:
+            return 250
+        if "base" in candidate:
+            return 350
+        if "small" in candidate:
+            return 700
+        if "medium" in candidate:
+            return 1600
+        if "large" in candidate or "turbo" in candidate:
+            return 2400
+    return 1000
+
+
+def _init_asr_worker(
+    model_path: str,
+    asr_options: dict | None = None,
+    cpu_threads: int | None = None,
+) -> None:
     global _ASR_WORKER_MODEL, _ASR_WORKER_OPTIONS
     from whisper_processor import load_whisper_model
-    _ASR_WORKER_MODEL = load_whisper_model(model_path)
+    if cpu_threads is not None:
+        _ASR_WORKER_MODEL = load_whisper_model(model_path, cpu_threads=cpu_threads)
+    else:
+        _ASR_WORKER_MODEL = load_whisper_model(model_path)
     _ASR_WORKER_OPTIONS = normalize_asr_options(asr_options)
 
 
@@ -153,11 +209,28 @@ class AsrMergeService:
         end = min(float(left.end_seconds), float(right.end_seconds))
         return max(0.0, end - start)
 
-    def _recommended_worker_count(self, pending_count: int) -> int:
+    def _recommended_worker_count(self, pending_count: int, model_path: str = "") -> int:
         if pending_count <= 1:
             return 1
+        override = os.getenv("CAPCAP_ASR_CPU_WORKERS", "").strip()
+        if override:
+            try:
+                parsed = int(override)
+                if parsed >= 1:
+                    return max(1, min(pending_count, parsed))
+            except ValueError:
+                pass
         cpu_count = max(1, os.cpu_count() or 1)
-        return max(1, min(self.DEFAULT_MAX_WORKERS, pending_count, cpu_count))
+        if cpu_count <= 4:
+            return 1
+        cpu_limit = min(self.DEFAULT_MAX_WORKERS, max(1, (cpu_count - 1) // 2))
+        avail_mb = _available_memory_mb()
+        if avail_mb is not None:
+            per_worker_mb = _estimated_whisper_model_ram_mb(model_path)
+            ram_limit = 1 if avail_mb <= 2048 else max(1, (avail_mb - 2048) // max(250, per_worker_mb))
+        else:
+            ram_limit = cpu_limit
+        return max(1, min(pending_count, cpu_limit, ram_limit))
 
     def _transcribe_chunks_parallel(
         self,
@@ -168,16 +241,25 @@ class AsrMergeService:
         language: str,
         asr_options: dict,
         on_item_done=None,
+        worker_count: int | None = None,
     ) -> None:
-        worker_count = self._recommended_worker_count(len(pending_items))
+        worker_count = (
+            worker_count
+            if worker_count is not None
+            else self._recommended_worker_count(len(pending_items), model_path=model_path)
+        )
         if worker_count <= 1:
-            raise RuntimeError("Parallel ASR requested with only one pending chunk.")
+            raise RuntimeError("Parallel ASR requested with only one worker.")
 
-        print(f"[ASR] Using process worker pool on CPU: workers={worker_count}, pending={len(pending_items)}")
+        per_worker_threads = max(1, min(4, max(1, (os.cpu_count() or 1) - 1) // worker_count))
+        print(
+            f"[ASR] Using process worker pool on CPU: workers={worker_count}, "
+            f"cpu_threads={per_worker_threads}, pending={len(pending_items)}"
+        )
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=worker_count,
             initializer=_init_asr_worker,
-            initargs=(model_path, asr_options),
+            initargs=(model_path, asr_options, per_worker_threads),
         ) as executor:
             future_map = {
                 executor.submit(_transcribe_chunk_job, item["chunk"].audio_path, language): item
@@ -347,15 +429,20 @@ class AsrMergeService:
                     )
                     used_parallel = True
                 elif len(pending_items) > 1:
-                    self._transcribe_chunks_parallel(
-                        pending_items,
-                        cache_dir=cache_dir,
-                        model_path=model_path,
-                        language=language,
-                        asr_options=options_snapshot,
-                        on_item_done=_on_item_done,
-                    )
-                    used_parallel = True
+                    worker_count = self._recommended_worker_count(len(pending_items), model_path=model_path)
+                    if worker_count > 1:
+                        self._transcribe_chunks_parallel(
+                            pending_items,
+                            cache_dir=cache_dir,
+                            model_path=model_path,
+                            language=language,
+                            asr_options=options_snapshot,
+                            on_item_done=_on_item_done,
+                            worker_count=worker_count,
+                        )
+                        used_parallel = True
+                    else:
+                        print(f"[ASR] Using sequential CPU transcription (workers=1, model={os.path.basename(str(model_path or ''))})")
             except Exception as exc:
                 print(f"[ASR] Parallel mode failed, falling back to sequential: {exc}")
             if not used_parallel:

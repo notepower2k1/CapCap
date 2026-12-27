@@ -57,6 +57,8 @@ def validate_srt_text(srt_text, expected_len=None, strict_indexing: bool = False
 
         if end < start:
             return False, [], f"Subtitle block {block_index} ends before it starts ({format_timestamp(start)} --> {format_timestamp(end)})."
+        if end == start:
+            end = round(start + 0.1, 3)
 
         if not text:
             return False, [], f"Subtitle block {block_index} is missing subtitle text."
@@ -67,6 +69,27 @@ def validate_srt_text(srt_text, expected_len=None, strict_indexing: bool = False
         return False, [], f"SRT segment count mismatch. Expected {int(expected_len)}, got {len(segments)}."
 
     return True, segments, ""
+
+
+def normalize_imported_srt_segments(segments) -> tuple[list[dict], bool]:
+    normalized = []
+    reordered = False
+    prev_start = None
+    for seg in list(segments or []):
+        item = dict(seg or {})
+        start = float(item.get("start", 0.0) or 0.0)
+        end = float(item.get("end", start) or start)
+        if end <= start:
+            end = round(start + 0.1, 3)
+        item["start"] = start
+        item["end"] = end
+        if prev_start is not None and start < prev_start:
+            reordered = True
+        prev_start = start
+        normalized.append(item)
+    if reordered:
+        normalized.sort(key=lambda s: float(s.get("start", 0.0) or 0.0))
+    return normalized, reordered
 
 
 def extract_subtitle_text_entries(srt_text):

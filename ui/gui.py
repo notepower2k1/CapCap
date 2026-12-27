@@ -1,8 +1,10 @@
+import atexit
 import multiprocessing
 import os
 import shutil
 import sys
 import threading
+import time
 import traceback
 
 _UI_PATH = os.path.dirname(os.path.abspath(__file__))
@@ -161,6 +163,10 @@ class _RuntimeLogCollector:
         self._pending = []
         self._window = None
         self._file_path = ""
+        self._file_lock = threading.Lock()
+        self._file_handle = None
+        self._file_buffer = []
+        self._last_flush_ts = time.monotonic()
         # A windowed PyInstaller build has no terminal. Keep a small
         # session log beside the executable so startup failures are not
         # silently lost before the in-app Logs panel is available.
@@ -170,21 +176,59 @@ class _RuntimeLogCollector:
             log_dir = os.path.join(root, "temp")
             os.makedirs(log_dir, exist_ok=True)
             self._file_path = os.path.join(log_dir, "capcap_runtime.log")
-            with open(self._file_path, "w", encoding="utf-8") as handle:
-                handle.write("[CapCap] Runtime log started.\n")
+            self._file_handle = open(self._file_path, "w", encoding="utf-8")
+            self._file_handle.write("[CapCap] Runtime log started.\n")
+            self._file_handle.flush()
+            atexit.register(self.close)
         except OSError:
             self._file_path = ""
+            self._file_handle = None
+
+    def flush_file(self, *, force: bool = True) -> None:
+        with self._file_lock:
+            if not self._file_buffer or self._file_handle is None:
+                return
+            try:
+                self._file_handle.write("".join(self._file_buffer))
+                self._file_buffer.clear()
+                if force or (time.monotonic() - self._last_flush_ts) >= 0.25:
+                    self._file_handle.flush()
+                    self._last_flush_ts = time.monotonic()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._file_lock:
+            if self._file_handle is not None:
+                try:
+                    if self._file_buffer:
+                        self._file_handle.write("".join(self._file_buffer))
+                        self._file_buffer.clear()
+                    self._file_handle.flush()
+                except OSError:
+                    pass
+                try:
+                    self._file_handle.close()
+                except OSError:
+                    pass
+                self._file_handle = None
 
     def add(self, message: str) -> None:
         text = str(message or "").strip()
         if not text:
             return
-        if self._file_path:
-            try:
-                with open(self._file_path, "a", encoding="utf-8") as handle:
-                    handle.write(text + "\n")
-            except OSError:
-                pass
+        if self._file_handle is not None:
+            with self._file_lock:
+                if self._file_handle is not None:
+                    try:
+                        self._file_buffer.append(text + "\n")
+                        if len(self._file_buffer) >= 32 or (time.monotonic() - self._last_flush_ts) >= 0.25:
+                            self._file_handle.write("".join(self._file_buffer))
+                            self._file_buffer.clear()
+                            self._file_handle.flush()
+                            self._last_flush_ts = time.monotonic()
+                    except OSError:
+                        pass
         if self._window is None:
             self._pending.append(text)
             self._pending = self._pending[-10000:]
@@ -203,6 +247,7 @@ class _LogTee:
         self._stream = stream
         self._collector = collector
         self._partial = ""
+        self._lock = threading.Lock()
 
     def write(self, data):
         text = str(data or "")
@@ -214,14 +259,18 @@ class _LogTee:
                 # None or as an already-closed stream. Runtime logs should
                 # still reach the in-app collector in that case.
                 pass
-        self._partial += text
-        lines = self._partial.splitlines(keepends=True)
-        self._partial = ""
-        for line in lines:
-            if line.endswith(("\n", "\r")):
-                self._collector.add(line.rstrip())
-            else:
-                self._partial = line
+        completed_lines = []
+        with self._lock:
+            self._partial += text
+            lines = self._partial.splitlines(keepends=True)
+            self._partial = ""
+            for line in lines:
+                if line.endswith(("\n", "\r")):
+                    completed_lines.append(line.rstrip())
+                else:
+                    self._partial = line
+        for line in completed_lines:
+            self._collector.add(line)
         return len(text)
 
     def flush(self):
@@ -230,9 +279,11 @@ class _LogTee:
                 self._stream.flush()
             except Exception:
                 pass
-        if self._partial:
-            self._collector.add(self._partial)
+        with self._lock:
+            pending = self._partial
             self._partial = ""
+        if pending:
+            self._collector.add(pending)
 
     def isatty(self):
         return bool(self._stream is not None and getattr(self._stream, "isatty", lambda: False)())

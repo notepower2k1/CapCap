@@ -53,6 +53,7 @@ from helpers import (
     parse_srt_to_segments,
     validate_srt_text,
 )
+from helpers.srt_helpers import normalize_imported_srt_segments
 from video_processor import srt_to_ass
 from app.layers.logo_motion import (
     evaluate_logo_motion,
@@ -5722,7 +5723,7 @@ class VideoTranslatorGUI(QMainWindow):
                 if hidden_editor is not None:
                     if isinstance(hidden_editor, QWidget):
                         hidden_text_blockers.append(QSignalBlocker(hidden_editor))
-                    set_text_fn = getattr(hidden_editor, "setText", None)
+                    set_text_fn = getattr(hidden_editor, "setPlainText", None) or getattr(hidden_editor, "setText", None)
                     if callable(set_text_fn):
                         set_text_fn(self.format_to_srt(self.current_segments))
             if self.current_translated_segments:
@@ -5730,7 +5731,7 @@ class VideoTranslatorGUI(QMainWindow):
                 if hidden_editor is not None:
                     if isinstance(hidden_editor, QWidget):
                         hidden_text_blockers.append(QSignalBlocker(hidden_editor))
-                    set_text_fn = getattr(hidden_editor, "setText", None)
+                    set_text_fn = getattr(hidden_editor, "setPlainText", None) or getattr(hidden_editor, "setText", None)
                     if callable(set_text_fn):
                         set_text_fn(self.format_to_srt(self.current_translated_segments))
         finally:
@@ -17909,6 +17910,11 @@ class VideoTranslatorGUI(QMainWindow):
             )
             return
 
+        imported_segments, was_reordered = normalize_imported_srt_segments(imported_segments)
+        if was_reordered:
+            self.log(f"[Import Info] Reordered out-of-order subtitle timestamps ({len(imported_segments)} segments).")
+            srt_text = self.format_to_srt(imported_segments)
+
         old_original_segments = copy.deepcopy(list(self.current_segments or []))
         if old_original_segments:
             preserved = _preserve_locked_with(self, imported_segments, old_original_segments)
@@ -17965,6 +17971,11 @@ class VideoTranslatorGUI(QMainWindow):
                 f"{t('Tip: Ensure each subtitle block has an index, time range (00:00:00,000 --> 00:00:00,000), and text.')}",
             )
             return
+
+        imported_segments, was_reordered = normalize_imported_srt_segments(imported_segments)
+        if was_reordered:
+            self.log(f"[Import Info] Reordered out-of-order subtitle timestamps ({len(imported_segments)} segments).")
+            srt_text = self.format_to_srt(imported_segments)
 
         # An SRT only stores text/timestamps. Keep diarization metadata from
         # the current translated transcript first (manual speaker corrections
@@ -18083,7 +18094,7 @@ class VideoTranslatorGUI(QMainWindow):
                 imported_segments = preserved
                 srt_text = self.format_to_srt(imported_segments)
         self.translated_text.setText(srt_text)
-        self.apply_edited_translation(show_message=False, force_apply=True)
+        self.apply_edited_translation(show_message=False, force_apply=True, preserve_tts_metadata=False)
         # ``apply_edited_translation`` rebuilds dictionaries from SRT (which
         # has no speaker field). Re-apply the metadata-bearing imported list
         # after that conversion so the speaker assignments survive both the
@@ -19539,8 +19550,13 @@ class VideoTranslatorGUI(QMainWindow):
     def open_model_settings_dialog(self):
         show_model_settings_dialog(self, remote_mode=is_remote_profile())
 
-    def apply_edited_translation(self, show_message=True, force_apply=True, provider=None):
-        result = self.subtitle_controller.apply_edited_translation(show_message=show_message, force_apply=force_apply, provider=provider)
+    def apply_edited_translation(self, show_message=True, force_apply=True, provider=None, preserve_tts_metadata: bool = True):
+        result = self.subtitle_controller.apply_edited_translation(
+            show_message=show_message,
+            force_apply=force_apply,
+            provider=provider,
+            preserve_tts_metadata=preserve_tts_metadata,
+        )
         if result:
             self.sync_segment_editor_rows()
             return result
@@ -20008,29 +20024,46 @@ class VideoTranslatorGUI(QMainWindow):
         if pct is not None:
             try:
                 if hasattr(self, "progress_bar"):
-                    val = 85 + int((pct / 100.0) * 14.0)
-                    self.progress_bar.setValue(min(99, max(85, val)))
+                    pb_val = min(99, max(85, 85 + int((pct / 100.0) * 14.0)))
+                    if self.progress_bar.value() != pb_val:
+                        self.progress_bar.setValue(pb_val)
 
                 if dlg and dlg.isVisible():
                     if "voiceover" in dlg.steps:
                         status_label = dlg.steps["voiceover"].status_label
-                        status_label.setText(f"{int(pct)}%")
-                        status_label.setStyleSheet("color: #00E5FF; font-weight: bold;")
+                        pct_text = f"{int(pct)}%"
+                        if status_label.text() != pct_text:
+                            status_label.setText(pct_text)
+                        status_style = "color: #00E5FF; font-weight: bold;"
+                        if status_label.styleSheet() != status_style:
+                            status_label.setStyleSheet(status_style)
                     if getattr(dlg, "step_order", None) and "voiceover" in dlg.step_order:
                         total_stages = max(1, len(dlg.step_order))
                         stage_slice = 100.0 / total_stages
                         current_stage_idx = dlg.step_order.index("voiceover")
-                        overall_val = (current_stage_idx * stage_slice) + ((pct / 100.0) * stage_slice)
-                        dlg.overall_progress.setValue(min(100, max(0, int(overall_val))))
+                        overall_val = min(100, max(0, int((current_stage_idx * stage_slice) + ((pct / 100.0) * stage_slice))))
+                        if dlg.overall_progress.value() != overall_val:
+                            dlg.overall_progress.setValue(overall_val)
             except Exception:
                 pass
 
         if dlg and dlg.isVisible() and raw_msg:
             try:
                 disp_text = raw_msg
+                skip_footer_update = False
                 if cue_progress and pct is not None:
-                    disp_text = t("Generating speech: {done}/{total} cues ({percent}%)", done=cue_progress.group(1), total=cue_progress.group(2), percent=int(pct))
+                    done_i = int(cue_progress.group(1))
+                    total_i = int(cue_progress.group(2))
+                    pct_i = int(pct)
+                    disp_text = t("Generating speech: {done}/{total} cues ({percent}%)", done=cue_progress.group(1), total=cue_progress.group(2), percent=pct_i)
                     dlg._voiceover_cue_progress_text = disp_text
+                    last_ts = getattr(dlg, "_voiceover_last_cue_ts", None)
+                    last_pct = getattr(dlg, "_voiceover_last_cue_pct", None)
+                    if isinstance(last_ts, float) and last_pct == pct_i and 0 < done_i < total_i and (time.monotonic() - last_ts) < 0.12:
+                        skip_footer_update = True
+                    else:
+                        dlg._voiceover_last_cue_ts = time.monotonic()
+                        dlg._voiceover_last_cue_pct = pct_i
                 elif raw_msg == "Generating speech with OmniVoice (audio.cpp)..." and isinstance(getattr(dlg, "_voiceover_cue_progress_text", None), str):
                     # Per-cue runtime notices must not replace the completed-cue
                     # count or alternate with it every time another cue starts.
@@ -20041,7 +20074,7 @@ class VideoTranslatorGUI(QMainWindow):
                     disp_text = raw_msg.replace("Synthesizing ", t("Synthesizing ") + " ").replace("subtitle segments", t("segments"))
                 else:
                     disp_text = t(raw_msg)
-                if dlg.footer.text() != disp_text:
+                if not skip_footer_update and dlg.footer.text() != disp_text:
                     dlg.footer.setText(disp_text)
                 footer_style = "color: #9fb7d5; font-size: 13px; margin-top: 15px;"
                 if dlg.footer.styleSheet() != footer_style:
@@ -20157,7 +20190,23 @@ class VideoTranslatorGUI(QMainWindow):
                                seconds=rhythm_fit.added_seconds, count=rhythm_fit.unresolved)
             self.log(rhythm_summary)
             self.statusBar().showMessage(rhythm_summary, 10000)
-        if not getattr(self, "_pipeline_active", False) and not pipeline_advanced:
+        failed_indices = list(getattr(completed_worker, "failed_segment_indices", []) or [])
+        if failed_indices:
+            preview_nums = ", ".join(f"#{i}" for i in failed_indices[:15]) + (", ..." if len(failed_indices) > 15 else "")
+            warning_msg = t(
+                "Voiceover completed with {count} failed segment(s) replaced by silence: {segments}.\n\nCheck those lines (or regenerate them) so no dialogue is missed.",
+                count=len(failed_indices),
+                segments=preview_nums,
+            )
+            self.log(f"[Voiceover Warning] {warning_msg.replace(chr(10), ' ')}")
+            self.statusBar().showMessage(warning_msg.splitlines()[0], 12000)
+            if not getattr(self, "_pipeline_active", False) and not pipeline_advanced:
+                QMessageBox.warning(
+                    self,
+                    t("Voiceover Warning"),
+                    warning_msg + (f"\n\n{rhythm_summary}" if rhythm_summary else ""),
+                )
+        elif not getattr(self, "_pipeline_active", False) and not pipeline_advanced:
             QMessageBox.information(
                 self,
                 t("Success"),

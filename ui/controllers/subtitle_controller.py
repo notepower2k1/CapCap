@@ -2314,7 +2314,7 @@ class SubtitleController:
         _update_preview_validity()
         dialog.exec()
 
-    def apply_edited_translation(self, show_message=True, force_apply=True, provider=None):
+    def apply_edited_translation(self, show_message=True, force_apply=True, provider=None, preserve_tts_metadata: bool = True):
         srt_text = self.gui.translated_text.toPlainText()
         locked_base = copy.deepcopy(list(getattr(self.gui, "current_translated_segments", None) or []))
         segments = []
@@ -2332,12 +2332,13 @@ class SubtitleController:
                         "manual_highlights": list(base.get("manual_highlights", [])),
                         "speaker": str(base.get("speaker", "") or ""),
                     }
-                    for fld in (
-                        "tts_text", "tts_group_id", "tts_group_start", "tts_group_end",
-                        "extended_duration", "time_warp_id", "_audio_end", "_wav_path",
-                    ):
-                        if fld in base:
-                            d[fld] = base[fld]
+                    if preserve_tts_metadata:
+                        for fld in (
+                            "tts_text", "tts_group_id", "tts_group_start", "tts_group_end",
+                            "extended_duration", "time_warp_id", "_audio_end", "_wav_path",
+                        ):
+                            if fld in base:
+                                d[fld] = base[fld]
                     if not provider:
                         for fld in ("provider", "translation_provider"):
                             if fld in base:
@@ -2374,12 +2375,13 @@ class SubtitleController:
                     speaker = str(metadata_base[idx].get("speaker", "") or "").strip()
                     if speaker:
                         segment["speaker"] = speaker
-                    for fld in (
-                        "tts_text", "tts_group_id", "tts_group_start", "tts_group_end",
-                        "extended_duration", "time_warp_id", "_audio_end", "_wav_path",
-                    ):
-                        if fld in metadata_base[idx] and fld not in segment:
-                            segment[fld] = metadata_base[idx][fld]
+                    if preserve_tts_metadata:
+                        for fld in (
+                            "tts_text", "tts_group_id", "tts_group_start", "tts_group_end",
+                            "extended_duration", "time_warp_id", "_audio_end", "_wav_path",
+                        ):
+                            if fld in metadata_base[idx] and fld not in segment:
+                                segment[fld] = metadata_base[idx][fld]
                     if not provider:
                         for fld in ("provider", "translation_provider"):
                             if fld in metadata_base[idx] and fld not in segment:

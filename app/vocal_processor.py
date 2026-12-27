@@ -69,10 +69,20 @@ def _get_session():
         _ensure_cuda_runtime()
         available = ort.get_available_providers()
         providers = [p for p in ["CUDAExecutionProvider", "CPUExecutionProvider"] if p in available]
-        _ONNX_SESSION = ort.InferenceSession(
-            path,
-            providers=providers,
-        )
+        if "CUDAExecutionProvider" in providers:
+            _ONNX_SESSION = ort.InferenceSession(
+                path,
+                providers=providers,
+            )
+        else:
+            sess_options = ort.SessionOptions()
+            sess_options.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2) - 1))
+            sess_options.inter_op_num_threads = 1
+            _ONNX_SESSION = ort.InferenceSession(
+                path,
+                sess_options=sess_options,
+                providers=providers,
+            )
     return _ONNX_SESSION
 
 

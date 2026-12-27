@@ -32,6 +32,18 @@ def _lang_code(code: str) -> str:
     return normalized
 
 
+def _default_sensevoice_threads() -> int:
+    override = os.getenv("CAPCAP_SENSEVOICE_THREADS", "").strip()
+    if override:
+        try:
+            val = int(override)
+            if val > 0:
+                return max(1, val)
+        except ValueError:
+            pass
+    return max(1, min(4, (os.cpu_count() or 2) - 1))
+
+
 def load_model(model_dir: str, language: str = "auto"):
     global _recognizer, _current_model_dir, _current_language
     import sherpa_onnx
@@ -49,11 +61,12 @@ def load_model(model_dir: str, language: str = "auto"):
         pref = "model.int8.onnx" if "model.int8.onnx" in onnx_files else onnx_files[0]
         model_path = os.path.join(model_dir, pref)
 
+        num_threads = _default_sensevoice_threads()
         try:
             _recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=model_path,
                 tokens=tokens_path,
-                num_threads=4,
+                num_threads=num_threads,
                 use_itn=True,
                 sense_voice_language=lang,
             )
@@ -61,7 +74,7 @@ def load_model(model_dir: str, language: str = "auto"):
             _recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=model_path,
                 tokens=tokens_path,
-                num_threads=4,
+                num_threads=num_threads,
                 use_itn=True,
             )
         _current_model_dir = model_dir

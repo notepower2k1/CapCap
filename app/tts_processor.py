@@ -366,6 +366,17 @@ def _validate_generated_wav(wav_path: str) -> None:
         raise RuntimeError(f"Generated WAV file is invalid: {exc}") from exc
 
 
+_ASS_OVERRIDE_TAG_RE = re.compile(r"\{\\[^}]*\}")
+_HTML_SUBTITLE_TAG_RE = re.compile(r"</?(?:i|b|u|s|font|span|br)\b[^>]*>", re.IGNORECASE)
+
+
+def strip_subtitle_markup_for_tts(text: str) -> str:
+    value = str(text or "")
+    value = _ASS_OVERRIDE_TAG_RE.sub("", value)
+    value = _HTML_SUBTITLE_TAG_RE.sub(" ", value)
+    return " ".join(value.replace("\n", " ").split()).strip()
+
+
 def normalize_text_for_tts(
     text: str,
     *,
@@ -373,7 +384,7 @@ def normalize_text_for_tts(
     language: str = "vi",
     normalizer_dictionary=None,
 ) -> str:
-    value = " ".join(str(text or "").replace("\n", " ").split()).strip()
+    value = strip_subtitle_markup_for_tts(text)
     if not value:
         return ""
     is_piper_vi = (
@@ -746,7 +757,8 @@ def synthesize_text_to_wav_16k_mono(
     voice_to_search = str(voice).strip()
     model_to_use = str(model_id or os.getenv("ELEVENLABS_MODEL", "eleven_turbo_v2_5") or "eleven_turbo_v2_5").strip()
     lang_to_use = language_code or language
-    spoken_text = apply_pronunciation_dictionary(text, normalizer_dictionary) if normalizer_dictionary else text
+    clean_text = strip_subtitle_markup_for_tts(text)
+    spoken_text = apply_pronunciation_dictionary(clean_text, normalizer_dictionary) if normalizer_dictionary else clean_text
 
     if voice_to_search.startswith("omnivoice:"):
         from engines.omnivoice_tts import synthesize_omnivoice_wav_16k_mono
@@ -855,7 +867,7 @@ def synthesize_text_to_wav_16k_mono(
             raise FileNotFoundError(f"Piper model not found at {model_path}. Please download and place the model there.")
         
         return piper_tts_to_wav_16k_mono(
-            text=text,
+            text=clean_text,
             wav_path=wav_path,
             model_path=model_path,
             language=str(voice_entry.get("language", "vi") or "vi"),

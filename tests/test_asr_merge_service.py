@@ -14,7 +14,11 @@ sys.path.insert(0, str(ROOT / "app"))
 
 from core.models import AudioChunk
 from asr_options import normalize_asr_options
-from services.asr_merge_service import AsrMergeService, _init_asr_worker
+from services.asr_merge_service import (
+    AsrMergeService,
+    _estimated_whisper_model_ram_mb,
+    _init_asr_worker,
+)
 
 
 def make_chunks(count, duration):
@@ -102,7 +106,8 @@ class TestAsrMergeService(unittest.TestCase):
         adapter = MagicMock()
         with patch("whisper_processor._detect_faster_whisper_runtime", return_value={"device": "cpu"}), \
              patch("services.asr_merge_service.concurrent.futures.ProcessPoolExecutor") as pool, \
-             patch("services.asr_merge_service.os.cpu_count", return_value=4), \
+             patch("services.asr_merge_service.os.cpu_count", return_value=8), \
+             patch("services.asr_merge_service._available_memory_mb", return_value=12288), \
              redirect_stdout(io.StringIO()):
             def submit(job, audio_path, language):
                 future = concurrent.futures.Future()
@@ -116,10 +121,65 @@ class TestAsrMergeService(unittest.TestCase):
         pool.assert_called_once_with(
             max_workers=3,
             initializer=_init_asr_worker,
-            initargs=("small", normalize_asr_options()),
+            initargs=("small", normalize_asr_options(), 2),
         )
         self.assertEqual([item["segments"] for item in results], [segments_for(c.audio_path) for c in chunks])
         adapter.transcribe_with_model.assert_not_called()
+
+    def test_weak_cpu_uses_sequential_mode(self):
+        chunks = make_chunks(4, 600.0)
+        adapter = MagicMock()
+        adapter.transcribe_with_model.side_effect = lambda model, path, **kwargs: segments_for(path)
+        with patch("whisper_processor._detect_faster_whisper_runtime", return_value={"device": "cpu"}), \
+             patch("services.asr_merge_service.concurrent.futures.ProcessPoolExecutor",
+                   side_effect=AssertionError("Weak CPU must stay sequential")) as pool, \
+             patch("services.asr_merge_service.os.cpu_count", return_value=4), \
+             patch("services.asr_merge_service._available_memory_mb", return_value=16384), \
+             redirect_stdout(io.StringIO()):
+            results = AsrMergeService().transcribe_chunks(
+                chunks, whisper_adapter=adapter, model_path="small", language="zh",
+            )
+        pool.assert_not_called()
+        self.assertEqual(adapter.transcribe_with_model.call_count, len(chunks))
+        self.assertEqual([item["segments"] for item in results], [segments_for(c.audio_path) for c in chunks])
+
+    def test_low_available_ram_falls_back_to_sequential_mode(self):
+        chunks = make_chunks(4, 600.0)
+        for model_path in ("medium", "large-v3"):
+            with self.subTest(model=model_path):
+                adapter = MagicMock()
+                adapter.transcribe_with_model.side_effect = lambda model, path, **kwargs: segments_for(path)
+                with patch("whisper_processor._detect_faster_whisper_runtime", return_value={"device": "cpu"}), \
+                     patch("services.asr_merge_service.concurrent.futures.ProcessPoolExecutor",
+                           side_effect=AssertionError("Low RAM must stay sequential")) as pool, \
+                     patch("services.asr_merge_service.os.cpu_count", return_value=8), \
+                     patch("services.asr_merge_service._available_memory_mb", return_value=3072), \
+                     redirect_stdout(io.StringIO()):
+                    results = AsrMergeService().transcribe_chunks(
+                        chunks, whisper_adapter=adapter, model_path=model_path, language="zh",
+                    )
+                pool.assert_not_called()
+                self.assertEqual(adapter.transcribe_with_model.call_count, len(chunks))
+                self.assertEqual([item["segments"] for item in results], [segments_for(c.audio_path) for c in chunks])
+
+    def test_explicit_asr_cpu_workers_override_applies_on_weak_cpu(self):
+        with patch.dict(os.environ, {"CAPCAP_ASR_CPU_WORKERS": "2"}), \
+             patch("services.asr_merge_service.os.cpu_count", return_value=4):
+            self.assertEqual(AsrMergeService()._recommended_worker_count(4, "small"), 2)
+
+    def test_estimated_whisper_model_ram_mb_buckets(self):
+        cases = [
+            ("tiny", 250),
+            ("base", 350),
+            ("small", 700),
+            ("medium", 1600),
+            ("large-v3", 2400),
+            ("turbo", 2400),
+            ("custom-unknown-model", 1000),
+        ]
+        for model_path, expected_mb in cases:
+            with self.subTest(model=model_path):
+                self.assertEqual(_estimated_whisper_model_ram_mb(model_path), expected_mb)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows frozen worker startup")

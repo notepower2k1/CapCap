@@ -114,6 +114,7 @@ class VoiceWorkflow:
         self.project_service = ProjectService(workspace_root)
         self.engine_runtime = EngineRuntime()
         self._cancelled = False
+        self._last_failed_segment_indices = []
 
     def cancel(self):
         self._cancelled = True
@@ -332,10 +333,17 @@ class VoiceWorkflow:
         return voice_provider(voice_name)
 
     def _segment_tts_text(self, seg: dict) -> str:
+        try:
+            from tts_processor import strip_subtitle_markup_for_tts
+        except ImportError:
+            from app.tts_processor import strip_subtitle_markup_for_tts
         current = dict(seg or {})
-        subtitle_text = str(current.get("text") or "").strip()
+        subtitle_text = strip_subtitle_markup_for_tts(current.get("text") or "")
         if bool(current.get("voice_edited")):
-            edited_text = str(current.get("tts_text") or current.get("dubbing_vi") or "").strip()
+            edited_text = (
+                strip_subtitle_markup_for_tts(current.get("tts_text") or "")
+                or strip_subtitle_markup_for_tts(current.get("dubbing_vi") or "")
+            )
             if edited_text:
                 return edited_text
         return subtitle_text
@@ -1343,10 +1351,16 @@ class VoiceWorkflow:
             if not wav_path or not os.path.exists(wav_path):
                 synced_wavs.append(wav_path)
                 continue
-            limit = segments[idx + 1]["start"] if idx + 1 < len(segments) else seg["end"]
-            target_duration = float(limit) - float(seg["start"])
-            if target_duration <= 0:
-                synced_wavs.append("")
+            seg_start = float(seg.get("start", 0.0) or 0.0)
+            seg_end = float(seg.get("end", seg_start) or seg_start)
+            seg_duration = max(0.0, seg_end - seg_start)
+            if idx + 1 < len(segments):
+                next_start = float(segments[idx + 1].get("start", seg_start) or seg_start)
+                target_duration = (next_start - seg_start) if next_start > seg_start else seg_duration
+            else:
+                target_duration = seg_duration
+            if target_duration <= 0.05:
+                synced_wavs.append(wav_path)
                 continue
             synced_path = os.path.join(tmp_dir, f"seg_{idx:04d}_timelinefit.wav")
             fitted_path = self.engine_runtime.fit_wav_to_duration(
@@ -1406,6 +1420,8 @@ class VoiceWorkflow:
         model_id: str | None = None,
     ):
         segments = list(segments or [])
+        self._last_failed_segment_indices = []
+        failed_indices: set[int] = set()
         effective_model_id = self._effective_elevenlabs_model_id(model_id)
         effective_language_code = self._normalize_language_code(language_code)
         manifest = self._load_manifest(tmp_dir)
@@ -1469,6 +1485,7 @@ class VoiceWorkflow:
                     if not cached_usable:
                         manifest_by_cache_key.pop(cache_key, None)
             if cached_usable:
+                segments[idx].pop("_tts_failed", None)
                 wavs[idx] = cached_wav
                 manifest_entry = {
                     "cache_key": cache_key,
@@ -1538,6 +1555,7 @@ class VoiceWorkflow:
                         "synthesis_succeeded": True,
                     }
                     manifest_by_cache_key[str(pending_jobs[0]["cache_key"])] = dict(manifest_segments[str(pending_jobs[0]["global_idx"])])
+                    segments[int(pending_jobs[0]["idx"])].pop("_tts_failed", None)
                     wavs[int(pending_jobs[0]["idx"])] = str(pending_jobs[0]["wav_path"])
                     pending_jobs = pending_jobs[1:]
                     cache_hits += 1
@@ -1588,6 +1606,7 @@ class VoiceWorkflow:
         _checkpoint(force=True)
 
         if _is_stopped():
+            self._last_failed_segment_indices = sorted(failed_indices)
             return wavs
 
         if on_progress:
@@ -1601,6 +1620,7 @@ class VoiceWorkflow:
             manifest["segments"] = manifest_segments
             manifest["by_cache_key"] = manifest_by_cache_key
             self._save_manifest(tmp_dir, manifest)
+            self._last_failed_segment_indices = sorted(failed_indices)
             return wavs
         def _voice_label(vname: str) -> str:
             raw = str(vname or "").strip()
@@ -1701,6 +1721,7 @@ class VoiceWorkflow:
                 return
             if completed_path != str(job["wav_path"]):
                 os.replace(completed_path, str(job["wav_path"]))
+            segments[int(job["idx"])].pop("_tts_failed", None)
             _record_job_result(job)
 
         if pending_providers == {"capcut"} and capcut_batch_size > 1:
@@ -1771,6 +1792,10 @@ class VoiceWorkflow:
                                     float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
                                 )
                                 self._write_silence_wav(seg_wav, target_duration)
+                                failed_indices.add(idx + 1)
+                                segments[idx]["_tts_failed"] = True
+                            else:
+                                segments[idx].pop("_tts_failed", None)
                             _record_job_result(job)
                     except Exception as exc:
                         print(f"[Voice Workflow] CapCut batch execution exception: {exc}")
@@ -1783,6 +1808,10 @@ class VoiceWorkflow:
                                     float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
                                 )
                                 self._write_silence_wav(seg_wav, target_duration)
+                                failed_indices.add(idx + 1)
+                                segments[idx]["_tts_failed"] = True
+                            else:
+                                segments[idx].pop("_tts_failed", None)
                             _record_job_result(job)
 
                     completed_segments += len(batch)
@@ -1829,6 +1858,7 @@ class VoiceWorkflow:
                                 raise RuntimeError("ElevenLabs output could not be saved as valid audio.")
                         elif not is_valid_non_silent_wav(seg_wav):
                             raise RuntimeError("TTS returned invalid or silent audio.")
+                        segments[idx].pop("_tts_failed", None)
                     except Exception as exc:
                         if job["provider"] == "omnivoice":
                             omnivoice_failure_event.set()
@@ -1872,6 +1902,7 @@ class VoiceWorkflow:
                                         continue
                                 if not os.path.exists(completed_path) or os.path.getsize(completed_path) <= 44:
                                     continue
+                                segments[int(completed_job["idx"])].pop("_tts_failed", None)
                                 _record_job_result(completed_job)
                             for pending_job in pending_jobs:
                                 work_path = str(pending_job.get("work_wav_path") or "")
@@ -1898,6 +1929,8 @@ class VoiceWorkflow:
                             float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
                         )
                         self._write_silence_wav(seg_wav, target_duration)
+                        failed_indices.add(idx + 1)
+                        segments[idx]["_tts_failed"] = True
                         print(
                             f"[Voice Workflow] TTS failed at subtitle segment {idx + 1}: "
                             f"\"{preview}\". Using silence placeholder. Error: {exc}"
@@ -1918,6 +1951,7 @@ class VoiceWorkflow:
         manifest["segments"] = manifest_segments
         manifest["by_cache_key"] = manifest_by_cache_key
         self._save_manifest(tmp_dir, manifest)
+        self._last_failed_segment_indices = sorted(failed_indices)
         return wavs
 
     def prime_tts_cache(
@@ -2001,7 +2035,7 @@ class VoiceWorkflow:
         effective_model_id = self._effective_elevenlabs_model_id(elevenlabs_model_id)
         language_code = None
         if self._cancelled or (is_cancelled and is_cancelled()):
-            return {"voice_track": "", "mixed_path": "", "segments": []}
+            return {"voice_track": "", "mixed_path": "", "segments": [], "failed_segments": []}
         state = self._load_state(project_state_path)
         if balance_loudness is None:
             if state is not None and isinstance(getattr(state, "settings", None), dict):
@@ -2055,7 +2089,7 @@ class VoiceWorkflow:
         )
 
         if self._cancelled or (is_cancelled and is_cancelled()):
-            return {"voice_track": "", "mixed_path": "", "segments": []}
+            return {"voice_track": "", "mixed_path": "", "segments": [], "failed_segments": []}
 
         synth_started = time.perf_counter()
         wavs = self._synthesize_segment_wavs(
@@ -2071,7 +2105,7 @@ class VoiceWorkflow:
             model_id=effective_model_id,
         )
         if self._cancelled or (is_cancelled and is_cancelled()):
-            return {"voice_track": "", "mixed_path": "", "segments": []}
+            return {"voice_track": "", "mixed_path": "", "segments": [], "failed_segments": []}
         self._update_manifest_entries(
             tmp_dir=tmp_dir,
             segments=segments,
@@ -2112,7 +2146,7 @@ class VoiceWorkflow:
         )
 
         if self._cancelled or (is_cancelled and is_cancelled()):
-            return {"voice_track": "", "mixed_path": "", "segments": []}
+            return {"voice_track": "", "mixed_path": "", "segments": [], "failed_segments": []}
 
         voice_track = os.path.join(tmp_dir, "voice_vi.wav")
         build_started = time.perf_counter()
@@ -2177,4 +2211,5 @@ class VoiceWorkflow:
             "voice_track": voice_track,
             "mixed_path": mixed,
             "segments": segments,
+            "failed_segments": list(getattr(self, "_last_failed_segment_indices", []) or []),
         }
