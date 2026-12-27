@@ -53,7 +53,7 @@ from helpers import (
     parse_srt_to_segments,
     validate_srt_text,
 )
-from helpers.srt_helpers import normalize_imported_srt_segments
+from helpers.srt_helpers import normalize_imported_srt_segments, parse_subtitle_file
 from video_processor import srt_to_ass
 from app.layers.logo_motion import (
     evaluate_logo_motion,
@@ -7327,6 +7327,8 @@ class VideoTranslatorGUI(QMainWindow):
             self._generate_transcript_action.setText(t("Re-transcript") if transcript else t("Auto Transcript"))
         if hasattr(self, "_generate_import_original_srt_action"):
             self._generate_import_original_srt_action.setEnabled(has_video and not self._pipeline_active)
+        if hasattr(self, "_generate_extract_embedded_subtitle_action"):
+            self._generate_extract_embedded_subtitle_action.setEnabled(has_video and not self._pipeline_active)
         if hasattr(self, "_generate_translate_action"):
             self._generate_translate_action.setEnabled(transcript and not self._pipeline_active)
             self._generate_translate_action.setText(t("Re-translate") if translated else t("Auto Translate"))
@@ -17878,53 +17880,38 @@ class VideoTranslatorGUI(QMainWindow):
         except Exception as exc:
             self.show_error(t("Export Failed"), t("Could not export audio file."), str(exc))
 
-    def import_original_srt(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            t("Import Original Subtitle"),
-            self.srt_output_folder_edit.text().strip() or self.workspace_root,
-            t("Subtitle Files (*.srt)"),
-        )
-        if not file_path:
-            return
-
-        try:
-            with open(file_path, "r", encoding="utf-8-sig") as handle:
-                srt_text = handle.read().strip()
-        except Exception as exc:
-            self.show_error(t("Import Failed"), t("Could not read the selected subtitle file."), str(exc))
-            return
-
-        if not srt_text:
-            QMessageBox.warning(self, t("Import Failed"), t("The selected subtitle file is empty."))
-            return
-
-        is_valid, imported_segments, parse_error = self.validate_srt_text(srt_text)
-        if not is_valid or not imported_segments:
-            self.log(f"[Import Error] Failed to parse original subtitle {file_path}: {parse_error}")
-            QMessageBox.critical(
-                self,
-                t("SRT Syntax Error"),
-                f"{t('The subtitle file contains syntax errors:')}\n\n{parse_error}\n\n"
-                f"{t('Tip: Ensure each subtitle block has an index, time range (00:00:00,000 --> 00:00:00,000), and text.')}",
-            )
-            return
-
+    def _apply_imported_original_segments(self, imported_segments, source_path: str, *, fmt: str = "srt", success_message: str = ""):
         imported_segments, was_reordered = normalize_imported_srt_segments(imported_segments)
         if was_reordered:
             self.log(f"[Import Info] Reordered out-of-order subtitle timestamps ({len(imported_segments)} segments).")
-            srt_text = self.format_to_srt(imported_segments)
 
         old_original_segments = copy.deepcopy(list(self.current_segments or []))
         if old_original_segments:
             preserved = _preserve_locked_with(self, imported_segments, old_original_segments)
             if preserved != imported_segments:
                 imported_segments = preserved
-                srt_text = self.format_to_srt(imported_segments)
+
+        format_to_srt = getattr(self, "format_to_srt", None)
+        srt_text = format_to_srt(imported_segments) if callable(format_to_srt) else format_segments_to_srt(imported_segments)
+        effective_srt_path = source_path
+        if fmt != "srt" and source_path:
+            state = self.ensure_current_project()
+            project_root = str(getattr(state, "project_root", "") or "") if state else ""
+            if project_root:
+                canonical_path = os.path.join(project_root, "subtitle", "imported_original.srt")
+                os.makedirs(os.path.dirname(canonical_path), exist_ok=True)
+                with open(canonical_path, "w", encoding="utf-8") as handle:
+                    handle.write(srt_text)
+                effective_srt_path = canonical_path
+
         self.current_segments = imported_segments
-        self.transcript_text.setText(srt_text)
-        self.last_original_srt_path = file_path
-        self.persist_transcription_project_data(imported_segments, srt_path=file_path)
+        set_transcript = getattr(self.transcript_text, "setPlainText", None)
+        if callable(set_transcript):
+            set_transcript(srt_text)
+        else:
+            self.transcript_text.setText(srt_text)
+        self.last_original_srt_path = effective_srt_path
+        self.persist_transcription_project_data(imported_segments, srt_path=effective_srt_path)
         state = self.ensure_current_project()
         if state:
             state.set_setting("transcription_signature", "")
@@ -17936,32 +17923,166 @@ class VideoTranslatorGUI(QMainWindow):
             self.timeline.set_segments(self.current_segments)
             if hasattr(self, "schedule_timeline_visual_refresh"):
                 self.schedule_timeline_visual_refresh(waveform=True, thumbnails=True, delay_ms=0)
-        self.log(f"[Import] Original subtitle loaded: {file_path} ({len(imported_segments)} segments)")
-        QMessageBox.information(self, t("Import Success"), t("Loaded {count} segments from original subtitle.", count=len(imported_segments)))
+        self.log(f"[Import] Original subtitle loaded: {effective_srt_path} ({len(imported_segments)} segments)")
+        QMessageBox.information(
+            self,
+            t("Import Success"),
+            success_message or t("Loaded {count} segments from original subtitle.", count=len(imported_segments)),
+        )
         self.refresh_ui_state()
+
+    def import_original_srt(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Import Original Subtitle"),
+            self.srt_output_folder_edit.text().strip() or self.workspace_root,
+            t("Subtitle Files (*.srt *.ass *.ssa *.vtt)"),
+        )
+        if not file_path:
+            return
+
+        try:
+            is_valid, imported_segments, parse_error, fmt = parse_subtitle_file(
+                file_path, validate_srt_fn=self.validate_srt_text
+            )
+        except Exception as exc:
+            self.show_error(t("Import Failed"), t("Could not read the selected subtitle file."), str(exc))
+            return
+
+        if not is_valid or not imported_segments:
+            self.log(f"[Import Error] Failed to parse original subtitle {file_path}: {parse_error}")
+            QMessageBox.critical(
+                self,
+                t("SRT Syntax Error"),
+                f"{t('The subtitle file contains syntax errors:')}\n\n{parse_error}\n\n"
+                f"{t('Tip: Ensure each subtitle block has an index, time range (00:00:00,000 --> 00:00:00,000), and text.')}",
+            )
+            return
+
+        apply_imported = getattr(self, "_apply_imported_original_segments", None)
+        if not callable(apply_imported):
+            apply_imported = lambda *args, **kwargs: VideoTranslatorGUI._apply_imported_original_segments(self, *args, **kwargs)
+        apply_imported(imported_segments, file_path, fmt=fmt)
+
+    def import_embedded_subtitle(self, tracks=None):
+        if isinstance(tracks, bool):
+            tracks = None
+        video_path = ""
+        video_edit = getattr(self, "video_path_edit", None)
+        if video_edit is not None and hasattr(video_edit, "text"):
+            video_path = str(video_edit.text() or "").strip()
+        if not video_path:
+            video_path = str(getattr(self, "_current_video_path", "") or "").strip()
+        if not video_path:
+            video_path = str(getattr(self, "last_video_path", "") or "").strip()
+        if not video_path or not os.path.exists(video_path):
+            QMessageBox.warning(self, t("Error"), t("Please select a video file first."))
+            return
+
+        try:
+            from services.embedded_subtitle_service import extract_embedded_subtitle, probe_embedded_subtitles
+        except ImportError:
+            from app.services.embedded_subtitle_service import extract_embedded_subtitle, probe_embedded_subtitles
+
+        if tracks is None:
+            tracks = probe_embedded_subtitles(video_path)
+        tracks = list(tracks or [])
+        if not tracks:
+            QMessageBox.information(
+                self,
+                t("Extract Embedded Subtitle"),
+                t("No embedded text subtitle track was found in this video.\n\nIf subtitles are burned into the video image (hardsub), switch Subtitle Source to OCR."),
+            )
+            return
+
+        labels = [str(track.get("label") or f"Track {idx + 1}") for idx, track in enumerate(tracks)]
+        choice, ok = QInputDialog.getItem(
+            self,
+            t("Extract Embedded Subtitle"),
+            t("Select an embedded subtitle track to import:"),
+            labels,
+            0,
+            False,
+        )
+        if not ok or not choice:
+            return
+        try:
+            selected = tracks[labels.index(choice)]
+        except ValueError:
+            return
+
+        state = self.ensure_current_project()
+        project_root = str(getattr(state, "project_root", "") or "") if state else ""
+        if not project_root:
+            self.show_error(
+                t("Extract Embedded Subtitle"),
+                t("Could not extract the selected subtitle track."),
+                t("No active project is available."),
+            )
+            return
+        out_path = os.path.join(project_root, "subtitle", f"embedded_track_{int(selected['subtitle_index'])}.srt")
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        try:
+            extract_embedded_subtitle(video_path, int(selected["subtitle_index"]), out_path)
+        except Exception as exc:
+            self.show_error(
+                t("Extract Embedded Subtitle"),
+                t("Could not extract the selected subtitle track."),
+                str(exc),
+            )
+            return
+
+        try:
+            is_valid, imported_segments, parse_error, _fmt = parse_subtitle_file(
+                out_path, validate_srt_fn=self.validate_srt_text
+            )
+        except Exception as exc:
+            self.show_error(
+                t("Extract Embedded Subtitle"),
+                t("Could not extract the selected subtitle track."),
+                str(exc),
+            )
+            return
+        if not is_valid or not imported_segments:
+            self.show_error(
+                t("Extract Embedded Subtitle"),
+                t("Could not extract the selected subtitle track."),
+                parse_error,
+            )
+            return
+
+        apply_imported = getattr(self, "_apply_imported_original_segments", None)
+        if not callable(apply_imported):
+            apply_imported = lambda *args, **kwargs: VideoTranslatorGUI._apply_imported_original_segments(self, *args, **kwargs)
+        apply_imported(
+            imported_segments,
+            out_path,
+            fmt="srt",
+            success_message=t(
+                "Extracted {count} segments from embedded subtitle track ({label}).",
+                count=len(imported_segments),
+                label=selected["label"],
+            ),
+        )
 
     def import_translated_srt(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             t("Import Translated Subtitle"),
             self.srt_output_folder_edit.text().strip() or self.workspace_root,
-            t("Subtitle Files (*.srt)"),
+            t("Subtitle Files (*.srt *.ass *.ssa *.vtt)"),
         )
         if not file_path:
             return
 
         try:
-            with open(file_path, "r", encoding="utf-8-sig") as handle:
-                srt_text = handle.read().strip()
+            is_valid, imported_segments, parse_error, _fmt = parse_subtitle_file(
+                file_path, validate_srt_fn=self.validate_srt_text
+            )
         except Exception as exc:
             self.show_error(t("Import Failed"), t("Could not read the selected subtitle file."), str(exc))
             return
 
-        if not srt_text:
-            QMessageBox.warning(self, t("Import Failed"), t("The selected subtitle file is empty."))
-            return
-
-        is_valid, imported_segments, parse_error = self.validate_srt_text(srt_text)
         if not is_valid or not imported_segments:
             self.log(f"[Import Error] Failed to parse translated subtitle {file_path}: {parse_error}")
             QMessageBox.critical(
@@ -17975,7 +18096,10 @@ class VideoTranslatorGUI(QMainWindow):
         imported_segments, was_reordered = normalize_imported_srt_segments(imported_segments)
         if was_reordered:
             self.log(f"[Import Info] Reordered out-of-order subtitle timestamps ({len(imported_segments)} segments).")
-            srt_text = self.format_to_srt(imported_segments)
+        format_to_srt = getattr(self, "format_to_srt", None)
+        def _format_imported_segments(segments):
+            return format_to_srt(segments) if callable(format_to_srt) else format_segments_to_srt(segments)
+        srt_text = _format_imported_segments(imported_segments)
 
         # An SRT only stores text/timestamps. Keep diarization metadata from
         # the current translated transcript first (manual speaker corrections
@@ -18085,15 +18209,19 @@ class VideoTranslatorGUI(QMainWindow):
                     merged["manual_highlights"] = list(base.get("manual_highlights", []))
                 merged_segments.append(merged)
             imported_segments = merged_segments
-            srt_text = self.format_to_srt(imported_segments)
+            srt_text = _format_imported_segments(imported_segments)
 
         old_translated_segments = copy.deepcopy(list(self.current_translated_segments or []))
         if old_translated_segments:
             preserved = _preserve_locked_with(self, imported_segments, old_translated_segments)
             if preserved != imported_segments:
                 imported_segments = preserved
-                srt_text = self.format_to_srt(imported_segments)
-        self.translated_text.setText(srt_text)
+        srt_text = _format_imported_segments(imported_segments)
+        set_translated = getattr(self.translated_text, "setPlainText", None)
+        if callable(set_translated):
+            set_translated(srt_text)
+        else:
+            self.translated_text.setText(srt_text)
         self.apply_edited_translation(show_message=False, force_apply=True, preserve_tts_metadata=False)
         # ``apply_edited_translation`` rebuilds dictionaries from SRT (which
         # has no speaker field). Re-apply the metadata-bearing imported list
@@ -19221,7 +19349,9 @@ class VideoTranslatorGUI(QMainWindow):
             transcript_action.triggered.connect(lambda: self.run_pipeline_to_stage("transcript"))
             import_transcript_action = QAction(t("Import Transcript File…"), transcript_menu)
             import_transcript_action.triggered.connect(self.import_original_srt)
-            transcript_menu.addActions([transcript_action, import_transcript_action])
+            extract_embedded_action = QAction(t("Extract Embedded Subtitle…"), transcript_menu)
+            extract_embedded_action.triggered.connect(lambda: self.import_embedded_subtitle())
+            transcript_menu.addActions([transcript_action, import_transcript_action, extract_embedded_action])
             translate_menu = step_menu.addMenu(t("Run to Translate"))
             translate_menu.setObjectName("generateStepMenu")
             translate_menu.setMinimumWidth(220)
@@ -19252,6 +19382,7 @@ class VideoTranslatorGUI(QMainWindow):
             btn.setText(t("Generate"))
             self._generate_transcript_action = transcript_action
             self._generate_import_original_srt_action = import_transcript_action
+            self._generate_extract_embedded_subtitle_action = extract_embedded_action
             self._generate_translate_action = translate_action
             self._generate_import_translated_srt_action = import_translation_action
             self._generate_use_original_subtitles_action = use_original_subtitles_action
@@ -21465,6 +21596,30 @@ class VideoTranslatorGUI(QMainWindow):
             self.load_project_context(self.current_project_state)
             if not is_current_media_request():
                 return
+            if (
+                not getattr(self, "current_segments", None)
+                and source_path
+                and os.path.exists(source_path)
+                and os.path.splitext(source_path)[1].lower() in {".mkv", ".mp4", ".mov", ".webm", ".avi"}
+            ):
+                def _probe_softsubs():
+                    try:
+                        try:
+                            from services.embedded_subtitle_service import probe_embedded_subtitles
+                        except ImportError:
+                            from app.services.embedded_subtitle_service import probe_embedded_subtitles
+                        found = probe_embedded_subtitles(source_path)
+                        if found and is_current_media_request():
+                            self.runtime_log_received.emit(
+                                t(
+                                    "Detected {count} embedded subtitle track(s) in this video. Use Generate → Step-by-Step → Run to Transcript → Extract Embedded Subtitle… to import.",
+                                    count=len(found),
+                                )
+                            )
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_probe_softsubs, daemon=True, name="softsub-probe").start()
             if self.current_project_state.settings.get("processing_profile"):
                 from utils.performance_config import restore
                 restore(self,self.current_project_state.settings["processing_profile"])

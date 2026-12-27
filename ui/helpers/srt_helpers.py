@@ -1,9 +1,27 @@
+import html
+import os
 import re
 
 
 _TIMESTAMP_TOKEN = r"\d{1,2}:\d{2}(?::\d{2})?[,\.]\d{1,3}"
 _TIMESTAMP_PATTERN = _TIMESTAMP_TOKEN
 _TIME_RANGE_RE = re.compile(rf"^\s*({_TIMESTAMP_TOKEN})\s*(?:-->|->|—>|- >)\s*({_TIMESTAMP_TOKEN})\s*$")
+
+_VTT_TIMESTAMP_TOKEN = r"(?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3}"
+_VTT_TIME_RANGE_RE = re.compile(
+    rf"^\s*({_VTT_TIMESTAMP_TOKEN})\s*-->\s*({_VTT_TIMESTAMP_TOKEN})(?:\s+.*)?\s*$"
+)
+_VTT_INLINE_TIMESTAMP_RE = re.compile(rf"<{_VTT_TIMESTAMP_TOKEN}>")
+_VTT_INLINE_TAG_RE = re.compile(
+    r"</?(?:c|v|b|i|u|ruby|rt|lang)(?:\.[^\s>]+)?(?:\s+[^>]*)?>",
+    re.IGNORECASE,
+)
+
+_ASS_DEFAULT_COLUMNS = [
+    "Layer", "Start", "End", "Style", "Name",
+    "MarginL", "MarginR", "MarginV", "Effect", "Text",
+]
+_ASS_TIMESTAMP_RE = re.compile(r"^(\d+):(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$")
 
 
 def parse_srt_to_segments(srt_text):
@@ -69,6 +87,201 @@ def validate_srt_text(srt_text, expected_len=None, strict_indexing: bool = False
         return False, [], f"SRT segment count mismatch. Expected {int(expected_len)}, got {len(segments)}."
 
     return True, segments, ""
+
+
+def read_subtitle_file_text(file_path: str) -> tuple[str, str]:
+    with open(file_path, "rb") as handle:
+        raw = handle.read()
+
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16"), "utf-16"
+
+    # BOM-less UTF-16 text contains null bytes; only use UTF-16 in that case
+    # so even-length GB18030/CP1252 files are never mis-decoded as UTF-16.
+    if b"\x00" in raw and len(raw) % 2 == 0:
+        even_nulls = sum(1 for idx in range(0, len(raw), 2) if raw[idx] == 0)
+        odd_nulls = sum(1 for idx in range(1, len(raw), 2) if raw[idx] == 0)
+        encoding = "utf-16-be" if even_nulls > odd_nulls else "utf-16-le"
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            pass
+
+    for encoding in ("utf-8-sig", "gb18030", "shift_jis", "cp1252", "latin-1"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1", errors="replace"), "latin-1"
+
+
+def _clean_vtt_cue_text(raw_text: str) -> str:
+    text = str(raw_text or "")
+    text = _VTT_INLINE_TIMESTAMP_RE.sub("", text)
+    text = _VTT_INLINE_TAG_RE.sub("", text)
+    text = html.unescape(text)
+    return text.strip()
+
+
+def parse_vtt_to_segments(vtt_text: str) -> tuple[bool, list[dict], str]:
+    segments = []
+    normalized_text = _normalize_srt_text(vtt_text).lstrip("\ufeff")
+    if not normalized_text:
+        return False, [], "VTT content contains no valid subtitle cues."
+
+    blocks = [block for block in re.split(r"\n\s*\n", normalized_text) if block.strip()]
+    for block in blocks:
+        lines = [line.rstrip() for line in block.split("\n")]
+        if not lines:
+            continue
+        first_line = lines[0].strip().lstrip("\ufeff")
+        first_upper = first_line.upper()
+        if first_upper.startswith("WEBVTT"):
+            continue
+        if first_upper.startswith(("NOTE", "STYLE", "REGION")):
+            continue
+
+        timestamp_idx = -1
+        time_match = None
+        for idx, line in enumerate(lines):
+            candidate = _VTT_TIME_RANGE_RE.match(line)
+            if candidate:
+                timestamp_idx = idx
+                time_match = candidate
+                break
+        if timestamp_idx < 0 or time_match is None:
+            continue
+
+        try:
+            start = _timestamp_to_seconds(time_match.group(1))
+            end = _timestamp_to_seconds(time_match.group(2))
+        except ValueError:
+            continue
+        if end < start:
+            continue
+        if end == start:
+            end = round(start + 0.1, 3)
+
+        raw_text = "\n".join(lines[timestamp_idx + 1:])
+        text = _clean_vtt_cue_text(raw_text)
+        if not text:
+            continue
+        segments.append({"start": start, "end": end, "text": text})
+
+    if not segments:
+        return False, [], "VTT content contains no valid subtitle cues."
+    return True, segments, ""
+
+
+def _ass_timestamp_to_seconds(value: str) -> float:
+    raw = str(value or "").strip()
+    match = _ASS_TIMESTAMP_RE.match(raw)
+    if not match:
+        raise ValueError(f"Invalid ASS timestamp '{raw}'")
+    hours = int(match.group(1))
+    minutes = int(match.group(2))
+    seconds = int(match.group(3))
+    fraction = match.group(4) or ""
+    frac_seconds = int(fraction) / (10 ** len(fraction)) if fraction else 0.0
+    return round(hours * 3600 + minutes * 60 + seconds + frac_seconds, 3)
+
+
+def parse_ass_to_segments(ass_text: str) -> tuple[bool, list[dict], str]:
+    segments = []
+    normalized_text = _normalize_srt_text(ass_text).lstrip("\ufeff")
+    if not normalized_text:
+        return False, [], "ASS/SSA content contains no valid Dialogue cues."
+
+    lines = normalized_text.split("\n")
+    has_events_section = any(line.strip().lower() == "[events]" for line in lines)
+    if has_events_section:
+        events_lines = []
+        in_events = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_events = stripped.lower() == "[events]"
+                continue
+            if in_events:
+                events_lines.append(line)
+    else:
+        events_lines = lines
+
+    columns = list(_ASS_DEFAULT_COLUMNS)
+    for raw_line in events_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        lower_line = line.lower()
+        if lower_line.startswith("format:"):
+            header = line.split(":", 1)[1]
+            parsed_columns = [part.strip() for part in header.split(",")]
+            if any(parsed_columns):
+                columns = parsed_columns
+            continue
+        if not lower_line.startswith("dialogue:"):
+            continue
+
+        payload = line.split(":", 1)[1].lstrip(" \t")
+        fields = payload.split(",", max(0, len(columns) - 1))
+        column_map = {name.strip().lower(): idx for idx, name in enumerate(columns)}
+        start_idx = column_map.get("start", 1)
+        end_idx = column_map.get("end", 2)
+        text_idx = column_map.get("text", 9)
+        if max(start_idx, end_idx, text_idx) >= len(fields):
+            continue
+
+        raw_text = fields[text_idx]
+        if re.search(r"\{\\p[1-9]\d*", raw_text):
+            continue
+        try:
+            start = _ass_timestamp_to_seconds(fields[start_idx])
+            end = _ass_timestamp_to_seconds(fields[end_idx])
+        except ValueError:
+            continue
+        if end < start:
+            continue
+        if end == start:
+            end = round(start + 0.1, 3)
+
+        text = raw_text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+        text = re.sub(r"\{[^}]*\}", "", text).strip()
+        if not text:
+            continue
+        segments.append({"start": start, "end": end, "text": text})
+
+    if not segments:
+        return False, [], "ASS/SSA content contains no valid Dialogue cues."
+    return True, segments, ""
+
+
+def parse_subtitle_file(file_path: str, validate_srt_fn=None) -> tuple[bool, list[dict], str, str]:
+    text, _encoding = read_subtitle_file_text(file_path)
+    ext = os.path.splitext(str(file_path or ""))[1].lower()
+    fmt = {".vtt": "vtt", ".ass": "ass", ".ssa": "ass", ".srt": "srt"}.get(ext)
+    if not fmt:
+        normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        stripped = normalized.lstrip("\ufeff \t\r\n")
+        lower_text = normalized.lower()
+        if stripped.startswith("WEBVTT"):
+            fmt = "vtt"
+        elif (
+            "[script info]" in lower_text
+            or "\ndialogue:" in lower_text
+            or stripped.lower().startswith("dialogue:")
+        ):
+            fmt = "ass"
+        else:
+            fmt = "srt"
+
+    if fmt == "vtt":
+        is_valid, segments, parse_error = parse_vtt_to_segments(text)
+    elif fmt == "ass":
+        is_valid, segments, parse_error = parse_ass_to_segments(text)
+    else:
+        validator = validate_srt_fn or validate_srt_text
+        is_valid, segments, parse_error = validator(text)
+    return is_valid, segments, parse_error, fmt
 
 
 def normalize_imported_srt_segments(segments) -> tuple[list[dict], bool]:

@@ -217,7 +217,7 @@ class _RuntimeLogCollector:
         text = str(message or "").strip()
         if not text:
             return
-        if self._file_handle is not None:
+        if getattr(self, "_file_handle", None) is not None:
             with self._file_lock:
                 if self._file_handle is not None:
                     try:
@@ -229,6 +229,12 @@ class _RuntimeLogCollector:
                             self._last_flush_ts = time.monotonic()
                     except OSError:
                         pass
+        elif getattr(self, "_file_path", ""):
+            try:
+                with open(self._file_path, "a", encoding="utf-8") as handle:
+                    handle.write(text + "\n")
+            except OSError:
+                pass
         if self._window is None:
             self._pending.append(text)
             self._pending = self._pending[-10000:]

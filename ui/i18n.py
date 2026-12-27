@@ -2973,6 +2973,14 @@ VI_TRANSLATIONS: dict[str, str] = {
     "⚠ Could not verify Local AI status: {error}": "⚠ Không xác minh được trạng thái AI Cục Bộ: {error}",
     "Local AI Not Ready": "AI Cục Bộ chưa sẵn sàng",
     "Local AI Translation cannot start because required files are missing.\n\n{summary}": "Không thể bắt đầu Dịch AI Cục Bộ vì thiếu tệp cần thiết.\n\n{summary}",
+    "Subtitle Files (*.srt *.ass *.ssa *.vtt)": "Tệp phụ đề (*.srt *.ass *.ssa *.vtt)",
+    "Extract Embedded Subtitle…": "Tách phụ đề nhúng…",
+    "Extract Embedded Subtitle": "Tách phụ đề nhúng",
+    "No embedded text subtitle track was found in this video.\n\nIf subtitles are burned into the video image (hardsub), switch Subtitle Source to OCR.": "Không tìm thấy track phụ đề văn bản nhúng sẵn trong video này.\n\nNếu phụ đề được dán cứng lên hình (hardsub), hãy chuyển Nguồn phụ đề sang OCR.",
+    "Select an embedded subtitle track to import:": "Chọn track phụ đề nhúng muốn nhập:",
+    "Could not extract the selected subtitle track.": "Không thể tách track phụ đề đã chọn.",
+    "Extracted {count} segments from embedded subtitle track ({label}).": "Đã tách {count} đoạn phụ đề từ track nhúng ({label}).",
+    "Detected {count} embedded subtitle track(s) in this video. Use Generate → Step-by-Step → Run to Transcript → Extract Embedded Subtitle… to import.": "Phát hiện {count} track phụ đề nhúng trong video. Vào Tạo → Từng bước → Tới bước Tách phụ đề → Tách phụ đề nhúng… để nhập.",
 }
 
 

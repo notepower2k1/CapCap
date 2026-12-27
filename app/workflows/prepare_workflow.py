@@ -554,19 +554,82 @@ class PrepareWorkflow:
             self.project_service.save_project(project_state)
 
             audio_output_path = self.project_service.build_path(project_state, "source", "extracted_audio.wav")
-            os.makedirs(os.path.dirname(audio_output_path), exist_ok=True)
-            ffmpeg_bin = os.path.join(bin_path(), "ffmpeg", "ffmpeg.exe")
-            subprocess.run(
-                [ffmpeg_bin, "-y", "-i", video_path, "-vn", "-af", "aresample=async=1", "-acodec", "pcm_s16le",
-                 "-ar", "16000", "-ac", "1", audio_output_path],
-                capture_output=True, **subprocess_hidden_kwargs(),
-            )
-            if os.path.isfile(audio_output_path) and os.path.getsize(audio_output_path) > 0:
-                project_state.set_artifact("extracted_audio", audio_output_path)
+            extraction_signature = self.project_service.build_extraction_signature(video_path)
+            cached_extraction_signature = str(project_state.settings.get("extraction_signature", "") or "").strip()
+            cached_extracted_audio = project_state.artifacts.get("extracted_audio", "")
+            if (
+                cached_extraction_signature == extraction_signature
+                and cached_extracted_audio
+                and os.path.exists(cached_extracted_audio)
+                and os.path.getsize(cached_extracted_audio) > 0
+            ):
+                audio_output_path = cached_extracted_audio
+                print(f"[Prepare Workflow] Reusing cached extracted audio: {audio_output_path}")
                 project_state.set_step_status("extract_audio", "completed")
             else:
-                project_state.set_step_status("extract_audio", "skipped")
+                os.makedirs(os.path.dirname(audio_output_path), exist_ok=True)
+                extracted_ok = False
+                try:
+                    extracted_ok = bool(self.engine_runtime.extract_audio(video_path, audio_output_path))
+                except Exception as exc:
+                    print(f"[OCR] Audio extraction skipped: {exc}")
+                if extracted_ok and os.path.isfile(audio_output_path) and os.path.getsize(audio_output_path) > 0:
+                    project_state.set_setting("extraction_signature", extraction_signature)
+                    project_state.set_artifact("extracted_audio", audio_output_path)
+                    project_state.set_step_status("extract_audio", "completed")
+                else:
+                    project_state.set_step_status("extract_audio", "skipped")
             self.project_service.save_project(project_state)
+
+            audio_mode_key = str(audio_handling_mode or "fast").strip().lower()
+            if (
+                os.path.isfile(audio_output_path)
+                and os.path.getsize(audio_output_path) > 0
+                and mode in ("voice", "both")
+                and audio_mode_key == "clean"
+            ):
+                print("\n--- Step 1.5: Separating vocals/background ---")
+                _report_step("separation")
+                print("[Audio Handling] Clean Voice enabled: running Demucs stem separation before transcription.")
+                project_state.set_step_status("separate_audio", "running")
+                self.project_service.save_project(project_state)
+                separated_root = self.project_service.build_path(project_state, "audio", "separated")
+                separation_signature = self.project_service.build_separation_signature(
+                    audio_output_path,
+                    audio_handling_mode="clean",
+                )
+                cached_separation_signature = str(project_state.settings.get("separation_signature", "") or "").strip()
+                cached_vocal_path = project_state.artifacts.get("vocals", "")
+                cached_music_path = project_state.artifacts.get("music", "")
+                if (
+                    cached_separation_signature == separation_signature
+                    and cached_vocal_path
+                    and cached_music_path
+                    and os.path.exists(cached_vocal_path)
+                    and os.path.exists(cached_music_path)
+                ):
+                    vocal_path, music_path = cached_vocal_path, cached_music_path
+                    print("[Prepare Workflow] Reusing cached separated stems.")
+                else:
+                    try:
+                        vocal_path, music_path = self.engine_runtime.separate_vocals(
+                            audio_output_path,
+                            separated_root,
+                            on_progress=lambda pct, msg: _report_step("separation", msg, pct),
+                        )
+                    except Exception as exc:
+                        project_state.set_step_status("separate_audio", "failed")
+                        self.project_service.save_project(project_state)
+                        raise RuntimeError(f"Audio separation failed: {exc}") from exc
+                    if not vocal_path or not music_path:
+                        project_state.set_step_status("separate_audio", "failed")
+                        self.project_service.save_project(project_state)
+                        raise RuntimeError("Audio separation failed: Demucs did not return vocals/background stems.")
+                project_state.set_setting("separation_signature", separation_signature)
+                project_state.set_artifact("vocals", vocal_path)
+                project_state.set_artifact("music", music_path)
+                project_state.set_step_status("separate_audio", "done")
+                self.project_service.save_project(project_state)
 
             print("--- Step 2: Extracting subtitles via OCR ---")
             _report_step("transcription")
