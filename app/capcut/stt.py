@@ -438,7 +438,8 @@ def _plan_silence_aware_chunks(
         try:
             proc = subprocess.run(
                 [
-                    ffmpeg, "-hide_banner", "-i", str(audio_path),
+                    ffmpeg, "-nostdin", "-hide_banner", "-i", str(audio_path),
+                    "-vn", "-sn", "-dn",
                     "-af", "silencedetect=noise=-30dB:d=0.3",
                     "-f", "null", "-",
                 ],

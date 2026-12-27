@@ -23,6 +23,9 @@ _current_language: str | None = None
 # the catalog can be extended without changing callers.  Technical product
 # names and values entered by the user intentionally stay in English.
 VI_TRANSLATIONS: dict[str, str] = {
+    "Finalizing separated audio files...": "Đang lưu các tệp âm thanh đã tách...",
+    "Audio separation complete.": "Đã tách âm thanh hoàn tất.",
+    "Optimizing vocals for speech recognition...": "Đang tối ưu giọng nói cho nhận dạng...",
     "Series memory": "Bộ nhớ series",
     "Voice suggestion": "Gợi ý theo giọng",
     "Voice and name differ": "Giọng và tên khác nhau",

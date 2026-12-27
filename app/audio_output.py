@@ -97,7 +97,7 @@ def normalize_video_audio_lufs(
     root, ext = os.path.splitext(video_path)
     tmp_path = f"{root}.lufs_tmp{ext or '.mp4'}"
     cmd = [
-        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
         "-i", video_path,
         "-map", "0:v?", "-map", "0:a",
         "-c:v", "copy",

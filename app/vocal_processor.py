@@ -210,8 +210,8 @@ def separate_vocals(audio_path: str, output_dir: str, on_progress=None):
         temp_voc_441 = os.path.join(temp_dir, "voc_441.wav")
 
         with sf.SoundFile(temp_mix_441, "r") as in_f, \
-             sf.SoundFile(temp_inst_441, "w", samplerate=SR, channels=1, subtype="FLOAT") as inst_f, \
-             sf.SoundFile(temp_voc_441, "w", samplerate=SR, channels=1, subtype="FLOAT") as voc_f:
+             sf.SoundFile(temp_inst_441, "w", samplerate=SR, channels=1, subtype="PCM_16") as inst_f, \
+             sf.SoundFile(temp_voc_441, "w", samplerate=SR, channels=1, subtype="PCM_16") as voc_f:
 
             for chunk_idx in range(total_chunks):
                 skip = chunk_idx * chunk_size
@@ -281,42 +281,77 @@ def separate_vocals(audio_path: str, output_dir: str, on_progress=None):
                 orig_chunk = cmix[0, valid_start:valid_end]
                 vocal_chunk = orig_chunk - inst_chunk
 
-                inst_f.write(inst_chunk)
-                voc_f.write(vocal_chunk)
+                inst_f.write(np.clip(inst_chunk, -1.0, 1.0))
+                voc_f.write(np.clip(vocal_chunk, -1.0, 1.0))
 
-                pct = int((chunk_idx + 1) / total_chunks * 100)
+                pct = min(95, int((chunk_idx + 1) / total_chunks * 95))
                 msg = f"Separating audio: {chunk_idx + 1}/{total_chunks} chunks ({pct}%)"
                 print(f"[Vocal Separation Progress] {chunk_idx + 1}/{total_chunks} chunks ({pct}%)", flush=True)
                 if on_progress:
                     on_progress(pct, msg)
 
-        # Resample back to original sample rate and save as standard 16-bit PCM WAV
-        cmd_vocal = [
-            ffmpeg_bin, "-y", "-i", temp_voc_441,
-            "-ar", str(orig_sr), "-ac", "1",
-            "-c:a", "pcm_s16le",
-            vocal_out
-        ]
-        cmd_music = [
-            ffmpeg_bin, "-y", "-i", temp_inst_441,
-            "-ar", str(orig_sr), "-ac", "1",
-            "-c:a", "pcm_s16le",
-            music_out
-        ]
-        subprocess.run(
-            cmd_vocal,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **subprocess_hidden_kwargs()
-        )
-        subprocess.run(
-            cmd_music,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **subprocess_hidden_kwargs()
-        )
+        if on_progress:
+            on_progress(97, "Finalizing separated audio files...")
+
+        # temp_voc_441 / temp_inst_441 are already mono 44.1kHz 16-bit PCM.
+        # Skip FFmpeg entirely when the source sample rate matches; otherwise
+        # resample both stems concurrently.
+        if orig_sr == SR:
+            shutil.move(temp_voc_441, vocal_out)
+            shutil.move(temp_inst_441, music_out)
+        else:
+            cmd_vocal = [
+                ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", temp_voc_441,
+                "-vn", "-sn", "-dn", "-ar", str(orig_sr), "-ac", "1", "-c:a", "pcm_s16le", vocal_out,
+            ]
+            cmd_music = [
+                ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", temp_inst_441,
+                "-vn", "-sn", "-dn", "-ar", str(orig_sr), "-ac", "1", "-c:a", "pcm_s16le", music_out,
+            ]
+            proc_vocal = subprocess.Popen(
+                cmd_vocal,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **subprocess_hidden_kwargs()
+            )
+            try:
+                proc_music = subprocess.Popen(
+                    cmd_music,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **subprocess_hidden_kwargs()
+                )
+            except Exception:
+                if proc_vocal.poll() is None:
+                    proc_vocal.terminate()
+                try:
+                    proc_vocal.wait(timeout=5)
+                except Exception:
+                    proc_vocal.kill()
+                raise
+            rc_vocal = proc_vocal.wait()
+            if rc_vocal != 0:
+                if proc_music.poll() is None:
+                    proc_music.terminate()
+                    try:
+                        proc_music.wait(timeout=5)
+                    except Exception:
+                        proc_music.kill()
+                else:
+                    proc_music.wait()
+                raise subprocess.CalledProcessError(rc_vocal, cmd_vocal)
+            rc_music = proc_music.wait()
+            if rc_music != 0:
+                if proc_vocal.poll() is None:
+                    proc_vocal.terminate()
+                    try:
+                        proc_vocal.wait(timeout=5)
+                    except Exception:
+                        proc_vocal.kill()
+                raise subprocess.CalledProcessError(rc_music, cmd_music)
+
+        if on_progress:
+            on_progress(100, "Audio separation complete.")
 
         return vocal_out, music_out
     finally:

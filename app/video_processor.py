@@ -2508,8 +2508,8 @@ def extract_audio(video_path, audio_output_path, ffmpeg_path=None):
         raise FileNotFoundError(f"FFmpeg not found at {ffmpeg}")
 
     command = [
-        ffmpeg, '-y', '-i', video_path,
-        '-vn',
+        ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-i', video_path,
+        '-vn', '-sn', '-dn',
         '-af', 'aresample=async=1',
         '-acodec', 'pcm_s16le',
         '-ar', '16000', '-ac', '1',
