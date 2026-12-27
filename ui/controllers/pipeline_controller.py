@@ -505,6 +505,77 @@ class PipelineController:
         self.progress_dialog.raise_()
         self.progress_dialog.activateWindow()
 
+    def _resolve_cached_video_duration_seconds(self) -> float:
+        try:
+            timeline = getattr(self.gui, "timeline", None)
+            if timeline is not None:
+                for attr in ("_base_video_duration", "_duration"):
+                    val = getattr(timeline, attr, None)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                        return float(val)
+            player = getattr(self.gui, "media_player", None)
+            if player is not None and callable(getattr(player, "duration", None)):
+                val = player.duration()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                    return float(val) / 1000.0
+        except Exception:
+            return 0.0
+        return 0.0
+
+    def _long_video_warning_threshold_seconds(self, is_cuda: bool) -> float:
+        if is_cuda:
+            env_name = "CAPCAP_LONG_VIDEO_WARN_CUDA_SECONDS"
+            default = 7200.0
+        else:
+            env_name = "CAPCAP_LONG_VIDEO_WARN_CPU_SECONDS"
+            default = 1800.0
+        raw = os.getenv(env_name)
+        if raw is None:
+            return default
+        text = str(raw).strip()
+        if not text:
+            return default
+        try:
+            value = float(text)
+        except (TypeError, ValueError):
+            return default
+        if value <= 0:
+            return 0.0
+        return value
+
+    def _confirm_long_video_if_needed(self, video_path: str) -> bool:
+        duration_s = self._resolve_cached_video_duration_seconds()
+        if duration_s <= 0:
+            return True
+        is_cuda = str(os.getenv("CAPCAP_DEVICE", "cpu") or "cpu").strip().lower() == "cuda"
+        threshold_s = self._long_video_warning_threshold_seconds(is_cuda)
+        if threshold_s <= 0 or duration_s <= threshold_s:
+            return True
+        minutes = max(1, int(round(duration_s / 60.0)))
+        if not is_cuda:
+            msg = t(
+                "This video is {minutes} minutes long and is running on CPU.\n\n"
+                "Processing may take a long time and use significant RAM. For smoother performance, "
+                "consider splitting it into 15-30 minute parts or using SenseVoice / Whisper small with Fast audio mode.\n\n"
+                "Do you want to continue?",
+                minutes=minutes,
+            )
+        else:
+            msg = t(
+                "This video is {minutes} minutes long.\n\n"
+                "Processing a very long video requires extra temporary disk space and time for translation and voiceover.\n\n"
+                "Do you want to continue?",
+                minutes=minutes,
+            )
+        reply = QMessageBox.question(
+            self.gui,
+            t("Long Video Warning"),
+            msg,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        return reply == QMessageBox.Yes
+
     def run_all_pipeline(self, video_path=None, requires_separation=None, target_stage="full", *, force_transcription=False):
         """Entry point for the full generation process."""
         finder = getattr(self.gui, "subtitle_region_controller", None)
@@ -522,6 +593,9 @@ class PipelineController:
 
         if not video_path or not os.path.exists(video_path):
             QMessageBox.warning(self.gui, t("Error"), t("Please select a video file first."))
+            return
+
+        if not self._confirm_long_video_if_needed(video_path):
             return
 
         # Determine if we need vocal separation based on UI settings

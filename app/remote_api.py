@@ -32,7 +32,7 @@ def remote_api_headers() -> dict[str, str]:
     return headers
 
 
-def remote_api_post(path: str, payload: dict, *, timeout: int | None = None, retries: int = 3) -> dict:
+def remote_api_post(path: str, payload: dict, *, timeout: int | float | tuple[float | None, float | None] | None = None, retries: int = 3) -> dict:
     url = f"{remote_api_base_url()}{path}"
     last_error = None
     for attempt in range(max(1, retries)):
@@ -41,7 +41,7 @@ def remote_api_post(path: str, payload: dict, *, timeout: int | None = None, ret
                 url,
                 json=payload,
                 headers=remote_api_headers(),
-                timeout=timeout or remote_api_timeout_seconds(),
+                timeout=timeout if timeout is not None else remote_api_timeout_seconds(),
             )
             if not response.ok:
                 # ``raise_for_status`` loses the JSON body returned by the

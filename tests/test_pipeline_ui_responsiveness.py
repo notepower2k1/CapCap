@@ -30,9 +30,11 @@ import whisper_processor
 
 
 def _ensure_qapp():
-    app = QCoreApplication.instance()
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
     if app is None:
-        app = QCoreApplication([])
+        app = QApplication([])
     return app
 
 
@@ -335,6 +337,153 @@ class TestPipelineUiResponsiveness(unittest.TestCase):
                 self.assertEqual(sensevoice_processor._default_sensevoice_threads(), 4)
         with patch.dict(os.environ, {"CAPCAP_SENSEVOICE_THREADS": "6"}):
             self.assertEqual(sensevoice_processor._default_sensevoice_threads(), 6)
+
+    def test_remote_api_post_preserves_explicit_tuple_timeout(self):
+        import remote_api
+
+        response = MagicMock()
+        response.ok = True
+        response.json.return_value = {"ok": True}
+        with patch.object(remote_api.requests, "post", return_value=response) as post_mock, \
+             patch.object(
+                 remote_api,
+                 "remote_api_timeout_seconds",
+                 side_effect=AssertionError("Explicit timeout must not be replaced"),
+             ):
+            result = remote_api.remote_api_post(
+                "/v1/prepare",
+                {"video_path": "input.mp4"},
+                timeout=(15, None),
+                retries=1,
+            )
+
+        self.assertEqual(result, {"ok": True})
+        post_mock.assert_called_once()
+        self.assertEqual(post_mock.call_args.kwargs["timeout"], (15, None))
+
+    def _make_prepare_worker(self, **overrides):
+        params = dict(
+            workspace_root=str(ROOT),
+            video_path="input.mp4",
+            mode="subtitle",
+            audio_handling_mode="keep",
+            source_language="en",
+            target_language="vi",
+            translator_ai="mock",
+            optimize_subtitles=False,
+            translator_style="natural",
+            whisper_model_name="small",
+            remote_api_url="http://127.0.0.1:5000",
+            remote_api_token="tok",
+        )
+        params.update(overrides)
+        return PrepareWorkflowWorker(**params)
+
+    def test_prepare_workflow_worker_timeout_for_local_and_remote_api(self):
+        cases = [
+            (True, (15, None)),
+            (False, 3600),
+        ]
+        for force_remote, expected_timeout in cases:
+            with self.subTest(force_remote_api=force_remote):
+                worker = self._make_prepare_worker(force_remote_api=force_remote)
+                finished_results = []
+                worker.finished.connect(lambda path, err: finished_results.append((path, err)))
+                fake_post = MagicMock(return_value={"project_state_path": "project_state.json"})
+                with patch("remote_api.remote_api_post", fake_post), \
+                     patch("runtime_profile.is_remote_profile", return_value=True), \
+                     patch("ui.worker_adapters.processing_workers._get_voice_preview_utils") as voice_utils:
+                    voice_utils.return_value.voice_provider.return_value = "edge"
+                    worker.run()
+
+                self.assertEqual(finished_results, [("project_state.json", "")])
+                fake_post.assert_called_once()
+                self.assertEqual(fake_post.call_args.kwargs["timeout"], expected_timeout)
+
+    def test_long_video_warning_cpu_under_threshold_skips_dialog(self):
+        self.gui.timeline = SimpleNamespace(_base_video_duration=1200.0)
+        with patch.dict(os.environ, {"CAPCAP_DEVICE": "cpu"}, clear=False):
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CPU_SECONDS", None)
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CUDA_SECONDS", None)
+            with patch.object(pc.QMessageBox, "question") as question:
+                self.assertTrue(self.controller._confirm_long_video_if_needed("input.mp4"))
+        question.assert_not_called()
+
+    def test_long_video_warning_cpu_over_threshold_returns_question_result(self):
+        self.gui.timeline = SimpleNamespace(_base_video_duration=2700.0)
+        with patch.dict(os.environ, {"CAPCAP_DEVICE": "cpu"}, clear=False):
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CPU_SECONDS", None)
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CUDA_SECONDS", None)
+            with patch.object(pc.QMessageBox, "question", return_value=pc.QMessageBox.No) as question:
+                self.assertFalse(self.controller._confirm_long_video_if_needed("input.mp4"))
+            question.assert_called_once()
+            with patch.object(pc.QMessageBox, "question", return_value=pc.QMessageBox.Yes) as question:
+                self.assertTrue(self.controller._confirm_long_video_if_needed("input.mp4"))
+            question.assert_called_once()
+
+    def test_long_video_warning_cancel_in_run_all_pipeline_leaves_state_untouched(self):
+        self.gui.timeline = SimpleNamespace(_base_video_duration=2700.0)
+        self.gui._pipeline_active = False
+        self.controller.start_prepare_workflow = MagicMock()
+        prepare_run_id = self.controller.prepare_run_id
+        with patch.dict(os.environ, {"CAPCAP_DEVICE": "cpu"}, clear=False):
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CPU_SECONDS", None)
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CUDA_SECONDS", None)
+            with patch.object(pc.os.path, "exists", return_value=True), \
+                 patch.object(pc.QMessageBox, "question", return_value=pc.QMessageBox.No) as question:
+                self.controller.run_all_pipeline("input.mp4")
+
+        question.assert_called_once()
+        self.assertFalse(self.gui._pipeline_active)
+        self.assertEqual(self.controller.prepare_run_id, prepare_run_id)
+        self.controller.start_prepare_workflow.assert_not_called()
+        self.assertIsNone(self.controller.progress_dialog)
+
+    def test_long_video_warning_cuda_thresholds(self):
+        self.gui.timeline = SimpleNamespace(_base_video_duration=2700.0)
+        with patch.dict(os.environ, {"CAPCAP_DEVICE": "cuda"}, clear=False):
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CPU_SECONDS", None)
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CUDA_SECONDS", None)
+            with patch.object(pc.QMessageBox, "question") as question:
+                self.assertTrue(self.controller._confirm_long_video_if_needed("input.mp4"))
+        question.assert_not_called()
+
+        self.gui.timeline = SimpleNamespace(_base_video_duration=9000.0)
+        with patch.dict(os.environ, {"CAPCAP_DEVICE": "cuda"}, clear=False):
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CPU_SECONDS", None)
+            os.environ.pop("CAPCAP_LONG_VIDEO_WARN_CUDA_SECONDS", None)
+            with patch.object(pc.QMessageBox, "question", return_value=pc.QMessageBox.Yes) as question:
+                self.assertTrue(self.controller._confirm_long_video_if_needed("input.mp4"))
+        question.assert_called_once()
+
+    def test_long_video_warning_vietnamese_translations_exist(self):
+        from ui import i18n
+
+        cpu_key = (
+            "This video is {minutes} minutes long and is running on CPU.\n\n"
+            "Processing may take a long time and use significant RAM. For smoother performance, "
+            "consider splitting it into 15-30 minute parts or using SenseVoice / Whisper small with Fast audio mode.\n\n"
+            "Do you want to continue?"
+        )
+        cuda_key = (
+            "This video is {minutes} minutes long.\n\n"
+            "Processing a very long video requires extra temporary disk space and time for translation and voiceover.\n\n"
+            "Do you want to continue?"
+        )
+        self.assertEqual(i18n.VI_TRANSLATIONS["Long Video Warning"], "Cảnh báo video dài")
+        self.assertEqual(
+            i18n.VI_TRANSLATIONS[cpu_key],
+            "Video này dài {minutes} phút và đang xử lý bằng CPU.\n\n"
+            "Quá trình chạy có thể mất nhiều thời gian và tốn RAM. Để mượt hơn, bạn nên chia nhỏ thành từng đoạn 15-30 phút "
+            "hoặc chọn SenseVoice / Whisper small cùng chế độ âm thanh Nhanh.\n\n"
+            "Bạn vẫn muốn tiếp tục?",
+        )
+        self.assertEqual(
+            i18n.VI_TRANSLATIONS[cuda_key],
+            "Video này dài {minutes} phút.\n\n"
+            "Xử lý video rất dài sẽ cần thêm dung lượng ổ đĩa tạm và thời gian dịch/lồng tiếng.\n\n"
+            "Bạn vẫn muốn tiếp tục?",
+        )
 
 
 class _StatefulLabel:

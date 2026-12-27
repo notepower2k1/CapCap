@@ -1325,7 +1325,7 @@ class PrepareWorkflowWorker(QThread):
                     response = remote_api_post(
                         "/v1/prepare",
                         prepare_payload,
-                        timeout=3600,
+                        timeout=(15, None) if self.force_remote_api else 3600,
                         retries=1 if self.force_remote_api else 3,
                     )
                     self.finished.emit(str(response.get("project_state_path", "")), "")
