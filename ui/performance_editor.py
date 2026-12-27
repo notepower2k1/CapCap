@@ -484,7 +484,7 @@ class PerformanceEditor(VideoTranslatorGUI):
         plan = self.source_edits.plan()
         if plan:
             # Keep layer timing on the project clock while reading a moved clip.
-            source_time = next((clip["source_start"] + requested - clip["start"]
+            source_time = next((clip["source_start"] + (requested - clip["start"]) * float(clip.get("speed", 1.0))
                                 for clip in plan["video"] if clip["start"] <= requested < clip["end"]), 0)
         worker = StillFrameWorker(video,str(folder/(uuid4().hex+".jpg")),source_time,self)
         self._frame_worker = worker

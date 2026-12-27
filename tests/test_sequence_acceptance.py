@@ -198,9 +198,32 @@ class TestSequencePhase2Acceptance(unittest.TestCase):
         return mean[2] > 120 and mean[0] < 110 and mean[1] < 110
 
     @staticmethod
-    def patch_std(frame):
+    def _blur_roi():
+        # Match _build_blur_filter_chain (app/video_processor.py): even-clamped
+        # ROI dimensions and 16px feathered alphamerge border (since aff8523).
         x, y, w, h = BLUR_BOX
-        return float(frame[y + 4:y + h - 4, x + 4:x + w - 4].astype(np.float32).std())
+        w = max(2, (w // 2) * 2)
+        h = max(2, (h // 2) * 2)
+        feather = min(int(min(w, h) // 4), 16)
+        return x, y, w, h, feather
+
+    @classmethod
+    def blur_core_std(cls, frame):
+        x, y, w, h, feather = cls._blur_roi()
+        return float(
+            frame[y + feather:y + h - feather, x + feather:x + w - feather]
+            .astype(np.float32)
+            .std()
+        )
+
+    @classmethod
+    def blur_ring_std(cls, frame):
+        x, y, w, h, feather = cls._blur_roi()
+        patch = frame[y:y + h, x:x + w].astype(np.float32)
+        mask = np.zeros((h, w), dtype=bool)
+        mask[4:h - 4, 4:w - 4] = True
+        mask[feather:h - feather, feather:w - feather] = False
+        return float(patch[mask].std())
 
     def make_timeline(self, state):
         timeline = {
@@ -377,11 +400,30 @@ class TestSequencePhase2Acceptance(unittest.TestCase):
             self.assertGreater(self.white_count(at(0.65)), 20, f"{case}/{label}: subtitle missing")
             self.assertEqual(self.white_count(at(1.15)), 0, f"{case}/{label}: subtitle late")
 
-            # Blur: checkerboard contrast collapses only inside its main-time window.
-            before, inside, after = (self.patch_std(at(t)) for t in (0.25, 0.75, 1.25))
+            # Blur: since aff8523, _build_blur_filter_chain feathers the edges
+            # of the even-clamped 64x64 ROI by 16px via alphamerge, so check
+            # the 32x32 core with the original <40% contrast collapse threshold.
+            before, inside, after = (self.blur_core_std(at(t)) for t in (0.25, 0.75, 1.25))
             self.assertGreater(before, 30, f"{case}/{label}: blur early {before}")
             self.assertLess(inside, before * 0.4, f"{case}/{label}: blur missing {inside} vs {before}")
             self.assertGreater(after, 30, f"{case}/{label}: blur late {after}")
+
+            # Confirm the feathered outer ring stays higher-contrast than the
+            # core (fails on hard edges) while still showing partial blur vs
+            # its before/after frames (fails if unblurred or wrong ROI size).
+            ring_before, ring_inside, ring_after = (self.blur_ring_std(at(t)) for t in (0.25, 0.75, 1.25))
+            self.assertGreater(
+                ring_inside, inside * 1.5,
+                f"{case}/{label}: blur feather ring missing ({ring_inside:.2f} vs core {inside:.2f})",
+            )
+            self.assertLess(
+                ring_inside, ring_before * 0.95,
+                f"{case}/{label}: blur feather ring unblurred vs before ({ring_inside:.2f} vs {ring_before:.2f})",
+            )
+            self.assertLess(
+                ring_inside, ring_after * 0.95,
+                f"{case}/{label}: blur feather ring unblurred vs after ({ring_inside:.2f} vs {ring_after:.2f})",
+            )
 
             # Layers must not leak into intro/outro.
             for role, seconds in segments:

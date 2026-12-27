@@ -128,7 +128,7 @@ def _build_header_bar(gui):
     gui.preview_5s_btn.setObjectName("secondaryActionBtn")
     gui.preview_5s_btn.setMinimumHeight(42)
     gui.preview_5s_btn.setMinimumWidth(140)
-    gui.preview_5s_btn.setToolTip("Render five seconds with final export subtitle styling")
+    gui.preview_5s_btn.setToolTip("Render five seconds with current edits, framing, layers, audio, and optional subtitles")
     actions_layout.addWidget(gui.preview_5s_btn)
 
     gui.toggle_panel_btn = QPushButton("Control")

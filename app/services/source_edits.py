@@ -2,8 +2,15 @@
 from copy import deepcopy
 from uuid import uuid4
 
-SOURCE_TRACKS = {"V1 Video": "video", "A1 Audio": "audio"}
-EPS = .0005
+from app.services.render_plan import (
+    EDIT_EPS as EPS,
+    SOURCE_TRACKS,
+    are_contiguous_layers as _are_contiguous,
+    layer_source_end as _source_end,
+    layer_source_start as _source_start,
+    layer_speed,
+    render_plan,
+)
 
 
 def partition(layer, boundaries):
@@ -11,35 +18,17 @@ def partition(layer, boundaries):
     if not cuts:
         return [layer]
     pieces = []
-    origin = float(layer.metadata.get("source_start", layer.source_start))
+    origin = _source_start(layer)
+    speed = layer_speed(layer)
     for start, end in zip([layer.start, *cuts], [*cuts, layer.end]):
         part = deepcopy(layer)
         if pieces:
             part.id = uuid4().hex[:12]
         part.start, part.end = start, end
-        part.source_start = round(origin + start - layer.start, 6)
+        part.source_start = round(origin + (start - layer.start) * speed, 6)
         part.metadata["source_start"] = part.source_start
         pieces.append(part)
     return pieces
-
-
-def _source_start(clip):
-    return float(clip.metadata.get("source_start", clip.source_start))
-
-
-def _source_end(clip):
-    return _source_start(clip) + (clip.end - clip.start)
-
-
-def _are_contiguous(first, second):
-    """True when second continues first's exact source media without overlap.
-
-    Allows closing an accidental gap between consecutive slices (e.g. after a slight
-    nudge or Ripple Move), while rejecting deletions where source frames are missing.
-    """
-    if second.start < first.end - EPS:
-        return False
-    return abs(_source_end(first) - _source_start(second)) <= EPS
 
 
 def _merge_boundary_points(tracks, ids):
@@ -262,25 +251,3 @@ def _ripple_move_sources(tracks, selected, linked, delta):
             raise ValueError("Move the clip into an empty space on both affected tracks.")
         affected[track.name] = edited
     return affected
-
-
-def render_plan(tracks, duration, *, keep_splits=False):
-    """Coalesce adjacent slices so a split by itself never triggers encoding."""
-    base_duration = float(duration)
-    clip_end = max((float(clip.end) for tr in tracks for clip in tr.layers), default=0.0)
-    effective_duration = max(base_duration, clip_end)
-    result = {"duration": effective_duration}
-    changed = effective_duration > base_duration + EPS
-    for tr in tracks:
-        rows = []
-        for clip in sorted(tr.layers, key=lambda c: c.start):
-            start = float(clip.metadata.get("source_start", clip.source_start))
-            if (not keep_splits and rows and abs(rows[-1]["end"] - clip.start) < EPS and
-                    abs(rows[-1]["source_start"] + clip.start - rows[-1]["start"] - start) < EPS):
-                rows[-1]["end"] = clip.end
-            else:
-                rows.append(dict(start=clip.start, end=clip.end, source_start=start))
-        result[SOURCE_TRACKS[tr.name]] = rows
-        if len(rows) != 1 or rows[0]["start"] > EPS or rows[0]["source_start"] > EPS or abs(rows[0]["end"] - base_duration) > EPS:
-            changed = True
-    return result if changed and "audio" in result and "video" in result else {}

@@ -3,111 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import subprocess
 import tempfile
-from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
 
-
-@dataclass(frozen=True)
-class SourcePart:
-    start: float
-    end: float
-    source_start: float | None
-    speed: float = 1.0
-
-
-def source_parts(plan, track, *, merge=True):
-    """Return a continuous clock of source ranges and gaps for one track."""
-    duration = float(plan.get("duration", 0))
-    if not math.isfinite(duration) or duration <= 0:
-        raise ValueError("Invalid source timeline duration")
-    if track not in plan:
-        return [SourcePart(0, duration, 0)]
-    ranges = []
-    cursor = 0.0
-    for clip in sorted(plan[track], key=lambda clip: clip["start"]):
-        start, end, source = (float(clip[field]) for field in ("start", "end", "source_start"))
-        speed = float(clip.get("speed", 1.0))
-        if not all(math.isfinite(value) for value in (start, end, source, speed)) or source < 0 or speed <= 0:
-            raise ValueError("Invalid source clip range")
-        left, right = max(cursor, start), min(duration, end)
-        if right <= left + 1e-7:
-            continue
-        if left > cursor + 1e-7:
-            ranges.append(SourcePart(cursor, left, None))
-        source += (left - start) * speed
-        previous = ranges[-1] if ranges else None
-        if (merge and previous and previous.source_start is not None and abs(previous.end - left) < 1e-7
-                and abs(previous.speed - speed) < 1e-7
-                and abs(previous.source_start + (previous.end - previous.start) * speed - source) < 1e-7):
-            ranges[-1] = SourcePart(previous.start, right, previous.source_start, speed)
-        else:
-            ranges.append(SourcePart(left, right, source, speed))
-        cursor = right
-    if cursor < duration - 1e-7:
-        ranges.append(SourcePart(cursor, duration, None))
-    return ranges
-
-
-def _edited_parts(plan, track):
-    if track not in (plan or {}):
-        return []
-    parts = source_parts(plan, track)
-    if (len(parts) == 1 and parts[0].source_start == 0 and abs(parts[0].start) < 1e-7
-            and abs(parts[0].end - float(plan["duration"])) < 1e-7 and parts[0].speed == 1):
-        return []
-    return parts
-
-
-def has_source_edits(plan, track):
-    return bool(_edited_parts(plan, track))
-
-
-def warped_source_parts(parts, clock_parts):
-    """Yield source/timeline mappings after applying the global Fit Voice clock.
-
-    Each result is (source, start, duration, speed, freeze). A None source
-    represents a gap, including freezes whose anchor lands inside a gap.
-    """
-    for media, target, duration, speed, freeze in clock_parts:
-        if freeze:
-            anchor = min(media, max(0.0, parts[-1].end - 1e-7))
-            for clip in parts:
-                if clip.start <= anchor < clip.end:
-                    source = None if clip.source_start is None else clip.source_start + (anchor - clip.start) * clip.speed
-                    yield source, target, duration, 1.0, True
-                    break
-            continue
-        right = media + duration * speed
-        for clip in parts:
-            left, end = max(media, clip.start), min(right, clip.end)
-            if end <= left + 1e-7:
-                continue
-            source = None if clip.source_start is None else clip.source_start + (left - clip.start) * clip.speed
-            yield source, target + (left - media) / speed, (end - left) / speed, clip.speed * speed, False
-
-
-def video_gaps(plan, warps=None):
-    if "video" not in (plan or {}):
-        return []
-    parts = source_parts(plan, "video")
-    if not warps:
-        return [(part.start, part.end) for part in parts if part.source_start is None]
-    from app.services.time_warp_service import TimeWarpService
-
-    clock = TimeWarpService.build_video_parts(float(plan["duration"]), warps)
-    gaps = []
-    for source, start, duration, _, _ in warped_source_parts(parts, clock):
-        if source is None:
-            if gaps and abs(gaps[-1][1] - start) < 1e-7:
-                gaps[-1] = (gaps[-1][0], start + duration)
-            else:
-                gaps.append((start, start + duration))
-    return gaps
+from app.services.render_plan import (
+    PLAN_EPS,
+    SourcePart,
+    edited_parts as _edited_parts,
+    has_source_edits,
+    source_parts,
+    video_gaps,
+    warped_source_parts,
+)
 
 
 def window_video_filters(state, start, duration):
@@ -173,31 +83,61 @@ def _ffmpeg():
     return [_binary("ffmpeg"), "-nostdin", "-v", "error", "-y"]
 
 
-def _assemble(parts, output, units_per_second, make_segment, metadata_source=None):
+def _assemble(
+    parts,
+    output,
+    units_per_second,
+    make_segment,
+    metadata_source=None,
+    *,
+    segment_key=None,
+    segment_kind=None,
+    segment_cache=None,
+):
     if output.is_file():
         return str(output)
-    with tempfile.TemporaryDirectory(prefix=".source-", dir=output.parent) as directory:
-        directory = Path(directory)
-        entries = []
-        for part in parts:
-            count = round(part.end * units_per_second) - round(part.start * units_per_second)
-            if count <= 0:
-                continue
-            filename = f"part_{len(entries)}{output.suffix}"
-            make_segment(part, count, directory / filename)
-            entries.append(f"file {filename}\nduration {count / units_per_second:.9f}\n")
-        if not entries:
-            filename = f"part_0{output.suffix}"
-            make_segment(parts[0], 1, directory / filename)
-            entries.append(f"file {filename}\n")
-        manifest = directory / "parts.txt"
-        manifest.write_text("".join(entries), encoding="ascii")
-        staged = directory / output.name
-        command = [*_ffmpeg(), "-f", "concat", "-safe", "1", "-i", str(manifest)]
-        if metadata_source:
-            command += ["-i", str(metadata_source), "-map", "0:v:0", "-map_metadata", "1", "-map_chapters", "1"]
-        _run([*command, "-c", "copy", str(staged)])
-        _publish(staged, output)
+    cache = None
+    if segment_key is not None and segment_kind:
+        from app.services.source_segment_cache import SourceSegmentCache
+
+        cache = segment_cache if segment_cache is not None else SourceSegmentCache(output.parent)
+
+    def prepare_segment(part, count, target):
+        if cache is None:
+            make_segment(part, count, target)
+            return
+        key = segment_key(part, count)
+        if cache.materialize(segment_kind, output.suffix, key, target):
+            return
+        make_segment(part, count, target)
+        cache.store(segment_kind, output.suffix, key, target)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix=".source-", dir=output.parent) as directory:
+            directory = Path(directory)
+            entries = []
+            for part in parts:
+                count = round(part.end * units_per_second) - round(part.start * units_per_second)
+                if count <= 0:
+                    continue
+                filename = f"part_{len(entries)}{output.suffix}"
+                prepare_segment(part, count, directory / filename)
+                entries.append(f"file {filename}\nduration {count / units_per_second:.9f}\n")
+            if not entries:
+                filename = f"part_0{output.suffix}"
+                prepare_segment(parts[0], 1, directory / filename)
+                entries.append(f"file {filename}\n")
+            manifest = directory / "parts.txt"
+            manifest.write_text("".join(entries), encoding="ascii")
+            staged = directory / output.name
+            command = [*_ffmpeg(), "-f", "concat", "-safe", "1", "-i", str(manifest)]
+            if metadata_source:
+                command += ["-i", str(metadata_source), "-map", "0:v:0", "-map_metadata", "1", "-map_chapters", "1"]
+            _run([*command, "-c", "copy", str(staged)])
+            _publish(staged, output)
+    finally:
+        if cache is not None:
+            cache.prune()
     return str(output)
 
 
@@ -214,34 +154,11 @@ def edited_video(path, plan, cache_dir, *, threads: int | None = None):
     parts = _edited_parts(plan, "video")
     if not parts:
         return path
-    output = _cache_file(cache_dir, "video", ".mp4", (_signature(path), parts))
+    source_sig = _signature(path)
+    output = _cache_file(cache_dir, "video", ".mp4", (source_sig, parts))
     if output.is_file():
         return str(output)
-    info = _stream(path, "v:0")
-    if not info:
-        raise ValueError("Source has no video stream")
-    width, height = int(info["width"]), int(info["height"])
-    sar = str(info.get("sample_aspect_ratio", "1:1"))
-    if sar in ("0:1", "N/A"):
-        sar = "1:1"
-    rotation = next((data.get("rotation", 0) for data in info.get("side_data_list", []) if "rotation" in data), 0)
-    if abs(rotation) % 180 == 90:
-        width, height = height, width
-        sar = ":".join(reversed(sar.split(":")))
-    width += width % 2
-    height += height % 2
-    try:
-        fps = Fraction(info["avg_frame_rate"])
-    except (KeyError, ValueError, ZeroDivisionError):
-        fps = Fraction(30)
-    if fps <= 0:
-        fps = Fraction(30)
-    color_args = []
-    for field, option in (("color_space", "-colorspace"), ("color_primaries", "-color_primaries"),
-                          ("color_transfer", "-color_trc"), ("color_range", "-color_range")):
-        value = info.get(field)
-        if value and value not in ("unknown", "reserved"):
-            color_args += [option, value]
+    info, width, height, sar, fps, color_args = _video_spec(path)
 
     def make_segment(part, count, target):
         if part.source_start is None:
@@ -258,7 +175,29 @@ def edited_video(path, plan, cache_dir, *, threads: int | None = None):
               "-an", *thread_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
               *color_args, str(target)])
 
-    return _assemble(parts, output, fps, make_segment, metadata_source=path)
+    def segment_key(part, count):
+        from app.services.source_segment_cache import build_segment_key
+
+        return build_segment_key(
+            "video",
+            "v1-libx264-veryfast-crf18-yuv420p",
+            source_sig,
+            part.source_start,
+            part.speed,
+            count,
+            (width, height, sar, f"{fps.numerator}/{fps.denominator}",
+             tuple(color_args), str(info.get("color_range") or "")),
+        )
+
+    return _assemble(
+        parts,
+        output,
+        fps,
+        make_segment,
+        metadata_source=path,
+        segment_key=segment_key,
+        segment_kind="video",
+    )
 
 
 def edited_audio(path, plan, cache_dir):
@@ -266,7 +205,8 @@ def edited_audio(path, plan, cache_dir):
     parts = _edited_parts(plan, "audio")
     if not parts or not path:
         return path
-    output = _cache_file(cache_dir, "audio", ".wav", (_signature(path), parts))
+    source_sig = _signature(path)
+    output = _cache_file(cache_dir, "audio", ".wav", (source_sig, parts))
     if output.is_file():
         return str(output)
     info = _stream(path, "a:0")
@@ -289,7 +229,27 @@ def edited_audio(path, plan, cache_dir):
         _run([*_ffmpeg(), *input_args, "-map", "0:a:0", "-af", filters, "-ac", str(channels),
               "-c:a", "pcm_s16le", str(target)])
 
-    return _assemble(parts, output, rate, make_segment)
+    def segment_key(part, count):
+        from app.services.source_segment_cache import build_segment_key
+
+        return build_segment_key(
+            "audio",
+            "a1-pcm_s16le",
+            source_sig,
+            part.source_start,
+            part.speed,
+            count,
+            (rate, channels, layout),
+        )
+
+    return _assemble(
+        parts,
+        output,
+        rate,
+        make_segment,
+        segment_key=segment_key,
+        segment_kind="audio",
+    )
 
 
 def prepared_source(path, plan, cache_dir, *, include_audio=True, threads: int | None = None):
@@ -381,7 +341,7 @@ def build_mpv_edl(path, plan, cache_dir):
     parts = _edited_parts(plan, "video")
     if not parts:
         return ""
-    if any(abs(part.speed - 1.0) > 1e-6 for part in parts):
+    if any(abs(part.speed - 1.0) > PLAN_EPS for part in parts):
         return ""
     filler = None
     if any(part.source_start is None for part in parts):
@@ -393,11 +353,11 @@ def build_mpv_edl(path, plan, cache_dir):
     entries = []
     for part in parts:
         dur = part.end - part.start
-        if dur <= 1e-6:
+        if dur <= PLAN_EPS:
             continue
         if part.source_start is None:
             remaining = dur
-            while remaining > 1e-6:
+            while remaining > PLAN_EPS:
                 chunk = min(1.0, remaining)
                 entries.append(f"{filler_enc},0,{chunk:.6f}")
                 remaining -= chunk

@@ -2,6 +2,7 @@ import os
 import shutil
 import sys
 import time
+from tempfile import TemporaryDirectory
 
 from PySide6.QtCore import QThread, Signal
 
@@ -10,6 +11,13 @@ if APP_PATH not in sys.path:
     sys.path.append(APP_PATH)
 
 from services import EngineRuntime
+
+
+def _is_no_subtitles_mode(subtitle_style) -> bool:
+    if not isinstance(subtitle_style, dict):
+        return False
+    presentation = subtitle_style.get("subtitle_presentation")
+    return isinstance(presentation, dict) and str(presentation.get("mode") or "").strip().lower() == "none"
 
 
 class PreviewMuxWorker(QThread):
@@ -41,17 +49,23 @@ class PreviewMuxWorker(QThread):
             from preview_processor import apply_timewarp_to_video_clip, mux_audio_into_video_for_preview
             from app.services.source_render import prepared_source, video_gaps
 
-            final_render_applies_filters = bool(
+            no_subs = _is_no_subtitles_mode(self.subtitle_style)
+            want_subtitles = bool(
                 self.render_subtitles
+                and not no_subs
                 and self.mode in ("subtitle", "both")
                 and self.srt_path
                 and os.path.exists(self.srt_path)
+            )
+            has_dubbed_audio = bool(self.mode in ("voice", "both") and self.audio_path and os.path.exists(self.audio_path))
+            final_render_applies_filters = bool(
+                want_subtitles
+                or (has_dubbed_audio and (self.mask_regions or self.logo_layers))
             )
 
             temp_dir = self.temp_dir or os.path.join(os.getcwd(), "temp")
             os.makedirs(temp_dir, exist_ok=True)
             warps = (self.subtitle_style or {}).get("video_time_warps")
-            has_dubbed_audio = bool(self.mode in ("voice", "both") and self.audio_path and os.path.exists(self.audio_path))
             plan = self.subtitle_style.get("source_edits") or {}
             current_video = prepared_source(self.video_path, plan, self.subtitle_style.get("source_edits_cache") or temp_dir,
                                             include_audio=not has_dubbed_audio)
@@ -89,7 +103,13 @@ class PreviewMuxWorker(QThread):
                     video_filter_state={} if final_render_applies_filters else filters,
                 )
 
-            if self.render_subtitles and self.mode in ("subtitle", "both") and self.srt_path and os.path.exists(self.srt_path):
+            has_visual_edits = bool(
+                self.mask_regions
+                or self.logo_layers
+                or (self.target_width and self.target_height)
+                or filters
+            )
+            if want_subtitles:
                 engine = EngineRuntime()
                 ok = engine.embed_subtitles(
                     current_video,
@@ -110,34 +130,29 @@ class PreviewMuxWorker(QThread):
                 if not ok:
                     raise RuntimeError("Failed to render subtitle preview video.")
                 output = self.output_path
-            elif effective_warps_for_subtitles or (plan and not has_dubbed_audio):
+            elif effective_warps_for_subtitles or (plan and not has_dubbed_audio) or (has_dubbed_audio and (self.mask_regions or self.logo_layers)) or (not has_dubbed_audio and has_visual_edits):
                 from video_processor import embed_ass_subtitles, get_video_dimensions, srt_to_ass
-                empty_srt = os.path.join(temp_dir, f"empty_preview_{int(time.time())}.srt")
-                with open(empty_srt, "w", encoding="utf-8") as f:
-                    f.write("")
-                source_w, source_h = get_video_dimensions(current_video)
-                empty_ass = srt_to_ass(empty_srt, self.target_width or source_w, self.target_height or source_h)
-                ok = embed_ass_subtitles(
-                    current_video,
-                    empty_ass,
-                    self.output_path,
-                    mask_regions=self.mask_regions,
-                    logo_layers=self.logo_layers,
-                    target_width=self.target_width,
-                    target_height=self.target_height,
-                    output_scale_mode=self.output_scale_mode,
-                    output_fill_focus_x=self.output_fill_focus_x,
-                    output_fill_focus_y=self.output_fill_focus_y,
-                    video_filter_state=filters,
-                    fast=True,
-                    video_time_warps=effective_warps_for_subtitles,
-                )
-                for p in (empty_srt, empty_ass):
-                    try:
-                        if os.path.exists(p):
-                            os.remove(p)
-                    except OSError:
-                        pass
+                with TemporaryDirectory(prefix="capcap-preview-nosub-", dir=temp_dir) as no_sub_dir:
+                    empty_srt = os.path.join(no_sub_dir, "empty_preview.srt")
+                    with open(empty_srt, "w", encoding="utf-8") as f:
+                        f.write("")
+                    source_w, source_h = get_video_dimensions(current_video)
+                    empty_ass = srt_to_ass(empty_srt, self.target_width or source_w, self.target_height or source_h)
+                    ok = embed_ass_subtitles(
+                        current_video,
+                        empty_ass,
+                        self.output_path,
+                        mask_regions=self.mask_regions,
+                        logo_layers=self.logo_layers,
+                        target_width=self.target_width,
+                        target_height=self.target_height,
+                        output_scale_mode=self.output_scale_mode,
+                        output_fill_focus_x=self.output_fill_focus_x,
+                        output_fill_focus_y=self.output_fill_focus_y,
+                        video_filter_state=filters,
+                        fast=True,
+                        video_time_warps=effective_warps_for_subtitles,
+                    )
                 if not ok:
                     raise RuntimeError("Failed to render freeze frame preview video.")
                 output = self.output_path
@@ -195,11 +210,12 @@ class QuickPreviewWorker(QThread):
             from app.services.source_render import prepared_source, video_gaps, window_video_filters
             from app.services.time_warp_service import TimeWarpService
 
+            no_subs = _is_no_subtitles_mode(self.subtitle_style)
             temp_dir = self.temp_dir or os.path.join(os.getcwd(), "temp")
             os.makedirs(temp_dir, exist_ok=True)
             if self.text_ass_path and os.path.exists(self.text_ass_path):
                 temp_paths.append(self.text_ass_path)
-            if self.ass_path and os.path.exists(self.ass_path):
+            if not no_subs and self.ass_path and os.path.exists(self.ass_path):
                 temp_paths.append(self.ass_path)
             temp_paths.extend(str(item.get("path", "")) for item in self.text_image_layers if item.get("path"))
             stamp = int(time.time())
@@ -264,6 +280,10 @@ class QuickPreviewWorker(QThread):
                 )
                 current_video = voice_clip
 
+            has_audio_edit = bool(
+                self.mode == "subtitle"
+                and (abs(self.original_audio_gain_db) > 0.001 or self.audio_quality)
+            )
             has_overlays = bool(
                 self.mask_regions
                 or self.blur_regions
@@ -272,9 +292,10 @@ class QuickPreviewWorker(QThread):
                 or self.text_ass_path
                 or (self.target_width and self.target_height)
                 or filters
+                or has_audio_edit
             )
 
-            if self.mode in ("subtitle", "both") and self.ass_path and os.path.exists(self.ass_path):
+            if not no_subs and self.mode in ("subtitle", "both") and self.ass_path and os.path.exists(self.ass_path):
                 engine = EngineRuntime()
                 ok = engine.embed_ass_subtitles(
                     current_video,
@@ -298,7 +319,7 @@ class QuickPreviewWorker(QThread):
                 )
                 if not ok:
                     raise RuntimeError("Failed to render subtitle preview clip.")
-            elif self.mode in ("subtitle", "both") and self.srt_path and os.path.exists(self.srt_path):
+            elif not no_subs and self.mode in ("subtitle", "both") and self.srt_path and os.path.exists(self.srt_path):
                 engine = EngineRuntime()
                 subtitle_style = dict(self.subtitle_style)
                 subtitle_style["blur_region"] = self.blur_regions
@@ -325,39 +346,33 @@ class QuickPreviewWorker(QThread):
                 if not ok:
                     raise RuntimeError("Failed to render subtitle preview clip.")
             elif has_overlays:
-                from video_processor import embed_ass_subtitles, srt_to_ass
-                empty_srt = os.path.join(temp_dir, f"empty_clip_{stamp}.srt")
-                with open(empty_srt, "w", encoding="utf-8") as f:
-                    f.write("")
-                from video_processor import get_video_dimensions
-                source_w, source_h = get_video_dimensions(current_video)
-                empty_ass = srt_to_ass(empty_srt, self.target_width or source_w, self.target_height or source_h)
-                ok = embed_ass_subtitles(
-                    current_video,
-                    empty_ass,
-                    self.output_path,
-                    blur_region=self.blur_regions,
-                    mask_regions=self.mask_regions,
-                    logo_layers=self.logo_layers,
-                    text_ass_path=self.text_ass_path,
-                    text_image_layers=self.text_image_layers,
-                    target_width=self.target_width,
-                    target_height=self.target_height,
-                    output_scale_mode=self.output_scale_mode,
-                    output_fill_focus_x=self.output_fill_focus_x,
-                    output_fill_focus_y=self.output_fill_focus_y,
-                    video_filter_state=filters,
-                    audio_gain_db=self.original_audio_gain_db if self.mode == "subtitle" else 0.0,
-                    fast=True,
-                    audio_quality=self.audio_quality if self.mode == "subtitle" else None,
-                    video_time_warps=None,
-                )
-                for p in (empty_srt, empty_ass):
-                    try:
-                        if os.path.exists(p):
-                            os.remove(p)
-                    except OSError:
-                        pass
+                from video_processor import embed_ass_subtitles, get_video_dimensions, srt_to_ass
+                with TemporaryDirectory(prefix="capcap-quick-nosub-", dir=temp_dir) as no_sub_dir:
+                    empty_srt = os.path.join(no_sub_dir, "empty_clip.srt")
+                    with open(empty_srt, "w", encoding="utf-8") as f:
+                        f.write("")
+                    source_w, source_h = get_video_dimensions(current_video)
+                    empty_ass = srt_to_ass(empty_srt, self.target_width or source_w, self.target_height or source_h)
+                    ok = embed_ass_subtitles(
+                        current_video,
+                        empty_ass,
+                        self.output_path,
+                        blur_region=self.blur_regions,
+                        mask_regions=self.mask_regions,
+                        logo_layers=self.logo_layers,
+                        text_ass_path=self.text_ass_path,
+                        text_image_layers=self.text_image_layers,
+                        target_width=self.target_width,
+                        target_height=self.target_height,
+                        output_scale_mode=self.output_scale_mode,
+                        output_fill_focus_x=self.output_fill_focus_x,
+                        output_fill_focus_y=self.output_fill_focus_y,
+                        video_filter_state=filters,
+                        audio_gain_db=self.original_audio_gain_db if self.mode == "subtitle" else 0.0,
+                        fast=True,
+                        audio_quality=self.audio_quality if self.mode == "subtitle" else None,
+                        video_time_warps=None,
+                    )
                 if not ok:
                     raise RuntimeError("Failed to render preview clip.")
             else:

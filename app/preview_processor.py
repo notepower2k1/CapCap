@@ -647,7 +647,9 @@ def render_subtitle_frame_preview(
     ]
     from app.subtitle_presentation import config
     presentation = config(subtitle_presentation)
-    if presentation["mode"] != "single":
+    if presentation["mode"] == "none":
+        pass
+    elif presentation["mode"] != "single":
         from app.subtitle_presentation import render_ass, read_srt, compose_ass, secondary_style, style_from_controls
         from app.services.time_warp_service import TimeWarpService
         primary = read_srt(srt_path) if presentation["mode"] == "bilingual" and srt_path else []
@@ -717,15 +719,17 @@ def render_subtitle_frame_preview(
         str(max(0.0, float(timestamp_seconds))),
         "-i",
         video_path,
-        "-vf",
-        vf,
+    ]
+    if vf:
+        cmd += ["-vf", vf]
+    cmd += [
         "-frames:v",
         "1",
         output_image_path,
     ]
     proc = subprocess.run(cmd, capture_output=True, **subprocess_text_kwargs())
     try:
-        if os.path.exists(ass_path):
+        if ass_path and os.path.exists(ass_path):
             os.remove(ass_path)
     except OSError:
         pass

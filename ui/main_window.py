@@ -257,6 +257,52 @@ def _preserve_locked_with(gui, rows, base_rows):
     return result
 
 
+def _is_valid_video_path(path) -> bool:
+    cleaned = str(path or "").strip()
+    return bool(cleaned) and os.path.isfile(cleaned)
+
+
+def _is_worker_running(worker) -> bool:
+    is_running = getattr(worker, "isRunning", None)
+    if not callable(is_running):
+        return False
+    try:
+        return is_running() is True
+    except RuntimeError:
+        return False
+
+
+def _queue_is_busy() -> bool:
+    try:
+        from services.processing_queue import busy
+        return busy() is True
+    except Exception:
+        return False
+
+
+def _edit_only_action_states(gui, *, has_video: bool | None = None) -> dict:
+    """Return live-state enabled flags for edit-only export and preview actions."""
+    if has_video is None:
+        video_path = gui.video_path_edit.text() if hasattr(gui, "video_path_edit") else ""
+        has_video = _is_valid_video_path(video_path)
+    pipeline_active = getattr(gui, "_pipeline_active", False) is True
+    queue_busy = _queue_is_busy()
+    voice_thread_running = _is_worker_running(getattr(gui, "voice_thread", None))
+    export_running = _is_worker_running(getattr(gui, "export_thread", None))
+    quick_preview_running = _is_worker_running(getattr(gui, "quick_preview_thread", None))
+    frame_running = (
+        getattr(gui, "_frame_preview_running", False) is True
+        or _is_worker_running(getattr(gui, "frame_preview_thread", None))
+    )
+    common_ok = bool(has_video) and not (pipeline_active or queue_busy or voice_thread_running)
+    return {
+        "has_video": bool(has_video),
+        "can_export": common_ok and not export_running,
+        "can_preview_5s": common_ok and not quick_preview_running,
+        "can_preview_frame": common_ok and not frame_running,
+    }
+
+
 class VideoTranslatorGUI(QMainWindow):
     _update_workers_combo_state = staticmethod(_update_workers_combo_state)
     _format_sub_label = staticmethod(format_elevenlabs_sub_label)
@@ -6846,7 +6892,7 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _workflow_dependency_state(self) -> dict:
         video_path = self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else ""
-        has_video = bool(video_path and os.path.exists(video_path))
+        has_video = _is_valid_video_path(video_path)
         return {
             "media": {"enabled": True, "reason": ""},
             "language": {"enabled": has_video, "reason": "Select a video first to transcribe and translate."},
@@ -7236,7 +7282,11 @@ class VideoTranslatorGUI(QMainWindow):
         state = getattr(self, "current_project_state", None)
         artifacts = getattr(state, "artifacts", {}) or {}
         steps = getattr(state, "steps", {}) or {}
-        has_video = bool(video_path and os.path.exists(video_path))
+        has_video = _is_valid_video_path(video_path)
+        is_performance_mode = getattr(self, "performance_mode", False) is True
+        can_show_ready_to_export = (
+            not is_performance_mode and _edit_only_action_states(self, has_video=has_video)["can_export"]
+        )
         transcript = bool(self.current_segments) or bool(artifacts.get("transcript_segments"))
         # PrepareWorkflow writes a compatibility SRT even when translation is
         # intentionally skipped. Only a completed translation artifact/step
@@ -7292,7 +7342,10 @@ class VideoTranslatorGUI(QMainWindow):
             ):
                 text, color = t("Skipped"), "#8394aa"
             elif key == "export" and has_video and not exported and (
-                is_recap or (original_subtitles and transcript) or (tts_skipped and translated)
+                can_show_ready_to_export
+                or is_recap
+                or (original_subtitles and transcript)
+                or (tts_skipped and translated)
             ):
                 text, color = t("Ready to export"), "#6ee7d6"
             elif complete:
@@ -7763,14 +7816,65 @@ class VideoTranslatorGUI(QMainWindow):
         color = QColor(hex_color)
         return f"&H00{color.blue():02X}{color.green():02X}{color.red():02X}"
 
+    def _preflight_edit_only_action(self, action_key: str) -> bool:
+        actions = _edit_only_action_states(self)
+        if not actions["has_video"]:
+            QMessageBox.warning(self, t("Error"), t("Please choose a video first."))
+            return False
+        if (
+            getattr(self, "performance_mode", False) is True
+            and action_key == "can_preview_frame"
+            and not bool(self.get_active_segments())
+        ):
+            message = t("Frame preview is unavailable in Performance Mode without active segments.")
+            log = getattr(self, "log", None)
+            if callable(log):
+                try:
+                    log(f"[Action] Blocked '{action_key}' in Performance Mode without active segments.")
+                except Exception:
+                    pass
+            try:
+                status_bar_getter = getattr(self, "statusBar", None)
+                status_bar = status_bar_getter() if callable(status_bar_getter) else None
+                if status_bar is not None:
+                    status_bar.showMessage(message, 4000)
+            except Exception:
+                pass
+            return False
+        if not bool(actions.get(action_key, False)):
+            log = getattr(self, "log", None)
+            if callable(log):
+                try:
+                    log(f"[Action] Blocked '{action_key}' while another task is running.")
+                except Exception:
+                    pass
+            try:
+                status_bar_getter = getattr(self, "statusBar", None)
+                status_bar = status_bar_getter() if callable(status_bar_getter) else None
+                if status_bar is not None:
+                    status_bar.showMessage(
+                        t("Another task is currently running. Please wait until it finishes."),
+                        4000,
+                    )
+            except Exception:
+                pass
+            return False
+        return True
+
     def export_final_video(self):
+        if not self._preflight_edit_only_action("can_export"):
+            return
         self._flush_pending_timeline_persist()
         self.preview_controller.export_final_video()
 
     def preview_five_seconds(self):
+        if not self._preflight_edit_only_action("can_preview_5s"):
+            return
         self.preview_controller.preview_five_seconds()
 
     def preview_exact_frame(self):
+        if not self._preflight_edit_only_action("can_preview_frame"):
+            return
         self.preview_controller.start_exact_frame_preview(show_dialog=True)
 
     def build_subtitle_preview_srt(self, start_seconds: float, duration_seconds: float):
@@ -18306,12 +18410,15 @@ class VideoTranslatorGUI(QMainWindow):
         self.preview_controller.on_export_finished(output_path, error)
         if not error and output_path and hasattr(self, "_complete_onboarding_step"):
             self._complete_onboarding_step("export")
+        self.refresh_ui_state()
 
     def on_quick_preview_ready(self, output_path, error):
         self.preview_controller.on_quick_preview_ready(output_path, error)
+        self.refresh_ui_state()
 
     def on_exact_frame_ready(self, output_path, error):
         self.preview_controller.on_exact_frame_ready(output_path, error)
+        self.refresh_ui_state()
 
     def show_frame_preview_dialog(self, image_path: str):
         show_frame_preview_dialog_impl(self, image_path, QPixmap, Qt)
@@ -19101,7 +19208,7 @@ class VideoTranslatorGUI(QMainWindow):
         # accidentally make the obsolete radio buttons appear.
         self._hide_legacy_audio_source_controls()
         review_mode = self._preview_is_playing()
-        v_ok = bool(self.video_path_edit.text().strip()) and os.path.exists(self.video_path_edit.text().strip())
+        v_ok = _is_valid_video_path(self.video_path_edit.text())
         a_ok = bool(self.audio_source_edit.text().strip()) and os.path.exists(self.audio_source_edit.text().strip())
         has_translated_text = bool(self.translated_text.toPlainText().strip())
         translation_ready = self._translation_phase_complete()
@@ -19111,19 +19218,30 @@ class VideoTranslatorGUI(QMainWindow):
         mode = self.get_output_mode_key()
         steps = getattr(getattr(self, "current_project_state", None), "steps", {}) or {}
         voice_running = steps.get("generate_tts") == "running" or steps.get("mix_audio") == "running"
-        # Translation is sufficient for a final subtitle-only export.  TTS
-        # remains optional: if it has not been generated, Export and Fast
-        # Preview retain the source audio and burn the translated subtitles.
-        # Voice-only projects without subtitles keep their historical rule.
+        actions = _edit_only_action_states(self, has_video=v_ok)
+        # Regular desktop editing allows direct MP4 export and previews for any
+        # valid loaded video without requiring transcript, subtitles, or voice.
+        # Only live workers/pipeline/queue block them so stale saved steps
+        # cannot permanently disable export after reopening a project.
         has_overlays = self.has_active_overlay_layers()
-        can_export = v_ok and (
-            has_subtitle_track
-            or bool(getattr(self, "source_edits", None) and self.source_edits.has_changes)
-            or (mode == "voice" and has_voice_audio)
-            or has_overlays
-            or (hasattr(self, "sequence_controller") and self.sequence_controller.enabled())
-            or (uses_original_subtitles(self.current_project_state) and bool(self.current_segments))
-            or bool(self.current_project_state and self.current_project_state.settings.get("recap_project"))
+        is_performance_mode = getattr(self, "performance_mode", False) is True
+        if is_performance_mode:
+            can_export = v_ok and (
+                has_subtitle_track
+                or bool(getattr(self, "source_edits", None) and self.source_edits.has_changes)
+                or (mode == "voice" and has_voice_audio)
+                or has_overlays
+                or (hasattr(self, "sequence_controller") and self.sequence_controller.enabled())
+                or (uses_original_subtitles(self.current_project_state) and bool(self.current_segments))
+                or bool(self.current_project_state and self.current_project_state.settings.get("recap_project"))
+            )
+        else:
+            can_export = actions["can_export"]
+        can_preview_5s = actions["can_preview_5s"]
+        can_preview_frame = (
+            v_ok and bool(self.get_active_segments())
+            if is_performance_mode
+            else actions["can_preview_frame"]
         )
 
         self.extract_btn.setEnabled(v_ok)
@@ -19305,10 +19423,10 @@ class VideoTranslatorGUI(QMainWindow):
         if hasattr(self, "clean_project_action"):
             self.clean_project_action.setEnabled(self._has_cleanable_project_data())
         self.run_all_btn.setEnabled(v_ok and not self._pipeline_active)
-        self.preview_frame_btn.setEnabled(v_ok and bool(self.get_active_segments()))
-        self.preview_5s_btn.setEnabled(v_ok)
+        self.preview_frame_btn.setEnabled(can_preview_frame)
+        self.preview_5s_btn.setEnabled(can_preview_5s)
         if getattr(self, "preview_5s_action", None) is not None:
-            self.preview_5s_action.setEnabled(v_ok)
+            self.preview_5s_action.setEnabled(can_preview_5s)
         self.export_btn.setEnabled(can_export)
         if hasattr(self, "download_subtitle_action"):
             self.download_subtitle_action.setEnabled(bool(self.translated_text.toPlainText().strip()))

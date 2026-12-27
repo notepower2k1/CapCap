@@ -194,7 +194,10 @@ class SourceEdits(QObject):
         )
         if can_direct_preview:
             try:
+                from app.services.render_plan import PLAN_EPS, edited_parts
                 from app.services.source_render import build_mpv_edl, has_source_edits
+                if any(abs(part.speed - 1.0) > PLAN_EPS for part in edited_parts(self._plan, "audio")):
+                    raise RuntimeError("Direct audio speed preview unavailable")
                 edl_uri = ""
                 if has_source_edits(self._plan, "video"):
                     edl_uri = build_mpv_edl(source, self._plan, gui.get_project_temp_dir("source_edits"))

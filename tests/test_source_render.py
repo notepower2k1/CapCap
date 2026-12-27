@@ -199,7 +199,8 @@ class SourceRenderTests(unittest.TestCase):
             controller.export_final_video()
         worker.assert_called_once()
         self.assertEqual(worker.call_args.kwargs["mode"], "subtitle")
-        self.assertEqual(worker.call_args.kwargs["srt_path"], empty_srt)
+        self.assertEqual(worker.call_args.kwargs["srt_path"], "")
+        self.assertEqual(worker.call_args.kwargs["subtitle_style"]["subtitle_presentation"], {"mode": "none"})
         self.assertEqual(worker.call_args.kwargs["subtitle_style"]["source_edits"], self.plan)
 
     def test_draft_split_only_with_background_layers_bakes_once(self):

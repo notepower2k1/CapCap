@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView, QMenu, QPus
 from app.layers.base import BaseLayer, LayerType
 from app.layers.timeline import Timeline, Track, Clip
 from app.layers.dub_subtitle import DubSubtitleLayer
+from app.services.render_plan import layer_speed
 from app.services.time_warp_service import TimeWarpService
 from app.voice_timing_status import layer_voice_timing_status
 from app.runtime_paths import subprocess_hidden_kwargs
@@ -771,8 +772,12 @@ class EditorTimeline(QGraphicsView):
             clip_start, clip_end = max(layer.start, media_start), min(layer.end, media_end)
             if not layer.visible or clip_end < clip_start:
                 continue
-            offset = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0))) - layer.start
-            ranges.append((clip_start + offset, clip_end + offset))
+            source_start = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+            speed = layer_speed(layer)
+            ranges.append((
+                source_start + (clip_start - layer.start) * speed,
+                source_start + (clip_end - layer.start) * speed,
+            ))
         return ranges
 
     def visible_waveform_source_range(self) -> tuple[float, float]:
@@ -2403,14 +2408,18 @@ class EditorTimeline(QGraphicsView):
             # uses only the cached data and clips to the current viewport, so
             # playback never decodes video or reads audio samples.
             source_start = None
+            speed = 1.0
             if self.source_tracks_edited and source_track:
                 source_start = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+                speed = layer_speed(layer)
             if track.name == "V1 Video":
                 self._draw_video_thumbnails(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
-                                            media_start=start, draw_start=draw_start, source_plan=source_plan)
+                                            media_start=start, draw_start=draw_start, source_plan=source_plan,
+                                            speed=speed)
             elif track.name == "A1 Audio":
                 self._draw_waveform(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
-                                    media_start=start, draw_start=draw_start, source_plan=source_plan)
+                                    media_start=start, draw_start=draw_start, source_plan=source_plan,
+                                    speed=speed)
             if is_selected and track.type in (LayerType.VIDEO, LayerType.AUDIO):
                 painter.setPen(QPen(QColor(SELECTED_LAYER_ACCENT), 2))
                 painter.setBrush(Qt.NoBrush)
@@ -2438,6 +2447,10 @@ class EditorTimeline(QGraphicsView):
         samples = self._waveform_samples
         duration_s = self._waveform_duration_s or self._duration
         source_start = kwargs.get("source_start")
+        raw_speed = kwargs.get("speed", 1.0)
+        clip_speed = 1.0 if source_start is None or raw_speed is None else float(raw_speed)
+        if clip_speed <= 0.0:
+            return
         sample_start = source_start if source_start is not None else 0.0
         seconds_per_pixel = 1.0 / self.pixels_per_second if source_start is not None else duration_s / max(1, w)
         source_plan = kwargs.get("source_plan", ())
@@ -2460,7 +2473,7 @@ class EditorTimeline(QGraphicsView):
             offset = local_x * seconds_per_pixel
             if source_plan:
                 offset = TimeWarpService.timeline_to_media_time(draw_start + offset, source_plan) - media_start
-            return sample_start + offset
+            return sample_start + offset * clip_speed
 
         def _sample_amplitude(time_s: float, max_amp: float) -> float:
             if detail is not None and detail[0] <= time_s <= detail[1] and detail[2]:
@@ -2478,7 +2491,7 @@ class EditorTimeline(QGraphicsView):
             return raw_amp * max_amp
 
         cache_key = (int(w), int(h), round(float(self.pixels_per_second), 3), n_samples, id(samples),
-                     detail_sig, source_start, duration_s, source_plan, media_start)
+                     detail_sig, source_start, duration_s, source_plan, media_start, round(clip_speed, 6))
 
         if w <= 8192:
             if self._waveform_pixmap_cache is not None and self._waveform_pixmap_cache[0] == cache_key:
@@ -2624,23 +2637,30 @@ class EditorTimeline(QGraphicsView):
             return
 
         source_start = kwargs.get("source_start")
+        raw_speed = kwargs.get("speed", 1.0)
+        clip_speed = 1.0 if source_start is None or raw_speed is None else float(raw_speed)
+        if clip_speed <= 0.0:
+            return
         pps_val = float(self.pixels_per_second)
         start_s = source_start if source_start is not None else 0.0
         source_plan = kwargs.get("source_plan", ())
         media_start = kwargs.get("media_start", 0.0) if source_plan else 0.0
         draw_start = kwargs.get("draw_start", 0.0)
-        end_s = start_s + w / pps_val if source_start is not None else self._duration
         if source_plan:
-            end_s = start_s + TimeWarpService.timeline_to_media_time(draw_start + w / pps_val, source_plan) - media_start
+            end_s = start_s + (TimeWarpService.timeline_to_media_time(draw_start + w / pps_val, source_plan) - media_start) * clip_speed
+        elif source_start is not None:
+            end_s = start_s + (w / pps_val) * clip_speed
+        else:
+            end_s = self._duration
 
         def _source_pixel(timestamp: float) -> int:
-            offset = timestamp - start_s
+            offset = (timestamp - start_s) / clip_speed
             if source_plan:
                 offset = TimeWarpService.media_to_timeline_time(media_start + offset, source_plan) - draw_start
             return int(offset * pps_val)
 
         cache_key = (int(w), int(h), round(pps_val, 3), len(thumbnails), id(thumbnails),
-                     start_s, end_s, source_plan, media_start)
+                     start_s, end_s, source_plan, media_start, round(clip_speed, 6))
 
         if w <= 8192:
             if self._thumbnails_pixmap_cache is not None and self._thumbnails_pixmap_cache[0] == cache_key:
