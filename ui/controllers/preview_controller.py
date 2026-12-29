@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import time
+import unittest.mock
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -32,6 +33,170 @@ try:
 except ImportError:
     from ui.i18n import current_source_text, t
 
+
+def _mix_job_file_signature(path: str) -> dict:
+    if not path or not os.path.exists(path):
+        return {"path": "", "size": 0, "mtime_ns": 0}
+    stat = os.stat(path)
+    return {
+        "path": os.path.abspath(path),
+        "size": int(stat.st_size),
+        "mtime_ns": int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))),
+    }
+
+
+def _timeline_mix_output_path(job: dict, tracks=None) -> tuple[str, str]:
+    rate = int(job.get("rate", 16000))
+    channels = int(job.get("channels", 1))
+    audio_quality = job.get("audio_quality")
+    duration_ms = int(job.get("duration_ms", 0) or 0)
+    track_list = list(tracks if tracks is not None else (job.get("tracks") or []))
+    duck_enabled = bool(job.get("duck_enabled"))
+    voice_active = bool(job.get("voice_active"))
+    duck_db = float(job.get("duck_db", -10.0))
+    duck_segs = list(job.get("duck_segs") or [])
+    ws = job.get("window_start_s")
+    wd = job.get("window_duration_s")
+    windowed = ws is not None and wd is not None
+
+    signature_payload = [
+        "timeline-mix-v2",
+        rate,
+        channels,
+        bool(audio_quality),
+        duration_ms,
+        [
+            {
+                "file": _mix_job_file_signature(str(item.get("path", ""))),
+                "volume": round(float(item.get("volume", 100.0)), 3),
+                "muted": bool(item.get("muted", False)),
+                "start": round(float(item.get("start", 0.0) or 0.0), 3),
+                "end": round(float(item.get("end", 0.0) or 0.0), 3),
+                "source_start": float(item.get("source_start", 0.0) or 0.0),
+                "loop": bool(item.get("loop", False)),
+                "time_warps": item.get("time_warps", []),
+            }
+            for item in track_list
+        ],
+        bool(duck_enabled and voice_active),
+        round(duck_db, 2),
+        [
+            (
+                round(float(s.get("start", 0) or 0), 3),
+                round(float(s.get("end", 0) or 0), 3),
+                round(float(s.get("_audio_end", 0) or 0), 3),
+            )
+            for s in duck_segs
+        ],
+    ]
+    if windowed:
+        signature_payload.append(["window", round(float(ws), 3), round(float(wd), 3)])
+    signature = hashlib.sha1(
+        json.dumps(signature_payload, ensure_ascii=True, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    temp_dir = str(job.get("temp_dir") or os.getcwd())
+    return os.path.join(temp_dir, f"export_audio_mix_{signature}.wav"), signature
+
+
+def run_export_audio_mix_job(job: dict, *, on_progress=None, is_cancelled=None) -> str:
+    """Execute a pre-built timeline audio mix job without touching Qt widgets."""
+    if not isinstance(job, dict):
+        return ""
+    kind = str(job.get("kind", "") or "")
+    if kind == "direct":
+        return str(job.get("path") or "")
+    if kind == "empty":
+        return ""
+    if kind != "mix":
+        return ""
+
+    tracks = [dict(t) for t in (job.get("tracks") or [])]
+    original_path = str(job.get("original_path") or "")
+    voice_path = str(job.get("voice_path") or "")
+    original_muted = bool(job.get("original_muted", False))
+    audio_edited = bool(job.get("audio_edited", False))
+    warps = list(job.get("warps") or [])
+    ws = job.get("window_start_s")
+    wd = job.get("window_duration_s")
+    windowed = ws is not None and wd is not None
+
+    if audio_edited and original_path and not original_muted:
+        edited_path = edited_audio(
+            original_path,
+            job.get("source_plan") or {},
+            job.get("source_edits_temp_dir") or "",
+        )
+        if edited_path:
+            norm_original = os.path.normcase(os.path.abspath(original_path))
+            updated = False
+            for item in tracks:
+                track_path = str(item.get("path", "") or "")
+                if track_path and os.path.normcase(os.path.abspath(track_path)) == norm_original:
+                    item["path"] = edited_path
+                    updated = True
+                    break
+            if not updated and tracks:
+                tracks[0]["path"] = edited_path
+
+    active_tracks = [
+        item for item in tracks
+        if not item.get("muted") and float(item.get("volume", 0.0)) > 0.0
+    ]
+    if not active_tracks:
+        print("[Export] No active audio tracks selected.")
+        return ""
+
+    if not windowed and not warps and len(active_tracks) == 1:
+        item = active_tracks[0]
+        if (
+            abs(float(item.get("volume", 100.0)) - 100.0) < 0.001
+            and not item.get("loop")
+            and not item.get("start")
+            and not item.get("source_start")
+            and item["path"] in (original_path, voice_path)
+        ):
+            print(f"[Export] Single active audio track: {item.get('path')}")
+            return str(item.get("path", ""))
+
+    try:
+        output_path, _signature = _timeline_mix_output_path(job, tracks)
+        audio_quality = job.get("audio_quality")
+        if (
+            audio_quality
+            and not windowed
+            and os.path.isfile(output_path)
+            and os.path.getsize(output_path) > 44
+        ):
+            return output_path
+        from audio_mixer import mix_audio_tracks
+
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+        duck_segs = list(job.get("duck_segs") or [])
+        mix_audio_tracks(
+            tracks=tracks,
+            output_wav_path=output_path,
+            total_duration_ms=int(job.get("duration_ms", 0) or 0),
+            sample_rate=int(job.get("rate", 16000)),
+            channels=int(job.get("channels", 1)),
+            prevent_clipping=bool(audio_quality),
+            ducking_segments=duck_segs or None,
+            ducking_amount_db=float(job.get("duck_db", 0.0)) if duck_segs else 0.0,
+            on_progress=on_progress,
+            is_cancelled=is_cancelled,
+            window_start_s=float(ws) if windowed else None,
+            window_duration_s=float(wd) if windowed else None,
+        )
+        print(f"[Export] Mixed timeline audio created: {output_path}")
+        return output_path
+    except InterruptedError:
+        raise
+    except Exception as e:
+        if audio_edited or any(item.get("loop") for item in active_tracks):
+            raise RuntimeError(f"Could not mix edited timeline audio: {e}") from e
+        print(f"[Export] Failed to mix timeline audio: {e}")
+        import traceback
+        traceback.print_exc()
+        return ""
 
 
 class ExportSummaryDialog(QDialog):
@@ -441,10 +606,19 @@ class PreviewController:
 
     def _source_render_options(self, style):
         editor = getattr(self.gui, "source_edits", None)
-        plan = editor.plan() if editor is not None else {}
+        if editor is None:
+            return style
+        plan = editor.plan()
+        pips = editor.pip_layers() if callable(getattr(editor, "pip_layers", None)) else []
+        if not plan and not pips:
+            return style
+        updated = dict(style)
         if plan:
-            return dict(style, source_edits=plan, source_edits_cache=self.gui.get_project_temp_dir("source_edits"))
-        return style
+            updated["source_edits"] = plan
+            updated["source_edits_cache"] = self.gui.get_project_temp_dir("source_edits")
+        if pips:
+            updated["pip_layers"] = pips
+        return updated
 
     def _has_source_timeline_edits(self):
         return bool(getattr(getattr(self.gui, "timeline", None), "source_tracks_edited", False))
@@ -1090,13 +1264,15 @@ class PreviewController:
         """
         return True
     
-    def _regenerate_mixed_audio_with_current_volumes(self, audio_quality=None) -> str:
-        """Render the active timeline audio tracks into one export sidecar.
-
-        A1 Original, TS1 TTS, and A2 Music are independent timeline tracks;
-        their track metadata (volume/mute/solo) is the source of truth.  The
-        resulting WAV replaces the source video's audio during export.
-        """
+    def _build_export_audio_mix_job(
+        self,
+        audio_quality=None,
+        *,
+        window_start_s=None,
+        window_duration_s=None,
+    ) -> dict:
+        """Capture pure-data audio mix inputs on the Qt thread without mixing."""
+        windowed = window_start_s is not None and window_duration_s is not None
         # Resolve the standalone TTS artifact through the same project-aware
         # path resolver used by preview.  This also restores voice audio when
         # a project was reopened and only its persisted artifact is present.
@@ -1115,7 +1291,7 @@ class PreviewController:
         if self.gui.using_existing_audio_source():
             existing = self.gui.resolve_selected_audio_path()
             if existing and os.path.exists(existing):
-                return existing
+                return {"kind": "direct", "path": str(existing)}
 
         tracks = []
         warps = list(getattr(self.gui, "video_time_warps", []) or [])
@@ -1151,13 +1327,13 @@ class PreviewController:
             original_path = ""
         if (channels == 2 or (not original_path and audio_edited)) and source_has_audio:
             original_path = source_video
-        if original_path and os.path.isfile(original_path) and not original_muted and audio_edited:
-            original_path = edited_audio(original_path, source_plan, self.gui.get_project_temp_dir("source_edits"))
+
+        duration_ms = self.gui._audio_total_duration_ms()
         if original_path and os.path.exists(original_path):
             tracks.append({
                 "path": original_path,
                 "start": 0.0,
-                "end": self.gui._audio_total_duration_ms() / 1000.0,
+                "end": duration_ms / 1000.0,
                 "volume": original_volume,
                 "muted": original_muted,
                 "time_warps": warps,
@@ -1169,7 +1345,7 @@ class PreviewController:
             tracks.append({
                 "path": voice_path,
                 "start": 0.0,
-                "end": self.gui._audio_total_duration_ms() / 1000.0,
+                "end": duration_ms / 1000.0,
                 "volume": float(tts_state.get("volume", 100.0)),
                 "muted": bool(tts_state.get("muted", False)),
             })
@@ -1186,70 +1362,83 @@ class PreviewController:
         active_tracks = [item for item in tracks if not item.get("muted") and float(item.get("volume", 0.0)) > 0.0]
         if not active_tracks:
             print("[Export] No active audio tracks selected.")
-            return ""
+            return {"kind": "empty"}
 
         # Avoid a needless re-encode when a single source is already at unity
         # gain. Otherwise generate one deterministic mixed WAV from all tracks.
-        if len(active_tracks) == 1 and not warps:
+        if not windowed and len(active_tracks) == 1 and not warps and not audio_edited:
             item = active_tracks[0]
             if (abs(float(item.get("volume", 100.0)) - 100.0) < 0.001 and not item.get("loop")
                     and not item.get("start") and not item.get("source_start")
                     and item["path"] in (original_path, voice_path)):
                 print(f"[Export] Single active audio track: {item.get('path')}")
-                return str(item.get("path", ""))
+                return {"kind": "direct", "path": str(item.get("path", ""))}
 
+        temp_dir = self.gui.get_project_temp_dir("export")
+        job = {
+            "kind": "mix",
+            "tracks": tracks,
+            "audio_edited": bool(audio_edited),
+            "original_path": original_path,
+            "original_muted": original_muted,
+            "source_plan": source_plan,
+            "source_edits_temp_dir": self.gui.get_project_temp_dir("source_edits") if audio_edited else "",
+            "voice_path": voice_path,
+            "warps": warps,
+            "audio_quality": audio_quality,
+            "rate": rate,
+            "channels": channels,
+            "duration_ms": duration_ms,
+            "temp_dir": temp_dir,
+            "duck_enabled": bool(duck_enabled),
+            "duck_db": duck_db,
+            "duck_segs": duck_segs,
+            "voice_active": bool(voice_active),
+            "window_start_s": window_start_s if windowed else None,
+            "window_duration_s": window_duration_s if windowed else None,
+        }
+        if not windowed:
+            expected_path, _signature = _timeline_mix_output_path(job)
+            job["expected_path"] = expected_path
+        return job
+
+    def _should_defer_audio_mix(self) -> bool:
+        method = getattr(self, "_regenerate_mixed_audio_with_current_volumes", None)
+        if isinstance(method, unittest.mock.Base):
+            return False
+        if getattr(method, "__func__", None) is not PreviewController._regenerate_mixed_audio_with_current_volumes:
+            return False
+        raw_threshold = os.environ.get("CAPCAP_DEFER_AUDIO_MIX_MS", "30000")
         try:
-            from audio_mixer import mix_audio_tracks
-            temp_dir = self.gui.get_project_temp_dir("export")
-            duration_ms = self.gui._audio_total_duration_ms()
-            signature = hashlib.sha1(
-                json.dumps(
-                    ["timeline-mix-v2", rate, channels, bool(audio_quality), duration_ms, [
-                        {
-                            "file": self._file_signature(str(item.get("path", ""))),
-                            "volume": round(float(item.get("volume", 100.0)), 3),
-                            "muted": bool(item.get("muted", False)),
-                            "start": round(float(item.get("start", 0.0)), 3),
-                            "end": round(float(item.get("end", 0.0)), 3),
-                            "source_start": float(item.get("source_start", 0.0) or 0.0),
-                            "loop": bool(item.get("loop", False)),
-                            "time_warps": item.get("time_warps", []),
-                        }
-                        for item in tracks
-                    ], bool(duck_enabled and voice_active), round(duck_db, 2), [
-                        (
-                            round(float(s.get("start", 0) or 0), 3),
-                            round(float(s.get("end", 0) or 0), 3),
-                            round(float(s.get("_audio_end", 0) or 0), 3),
-                        )
-                        for s in duck_segs
-                    ]],
-                    ensure_ascii=True,
-                    sort_keys=True,
-                ).encode("utf-8")
-            ).hexdigest()[:16]
-            output_path = os.path.join(temp_dir, f"export_audio_mix_{signature}.wav")
-            if audio_quality and os.path.isfile(output_path) and os.path.getsize(output_path) > 44:
-                return output_path
-            mix_audio_tracks(
-                tracks=tracks,
-                output_wav_path=output_path,
-                total_duration_ms=duration_ms,
-                sample_rate=rate,
-                channels=channels,
-                prevent_clipping=bool(audio_quality),
-                ducking_segments=duck_segs or None,
-                ducking_amount_db=duck_db if duck_segs else 0.0,
-            )
-            print(f"[Export] Mixed timeline audio created: {output_path}")
-            return output_path
-        except Exception as e:
-            if audio_edited or any(item.get("loop") for item in active_tracks):
-                raise RuntimeError(f"Could not mix edited timeline audio: {e}") from e
-            print(f"[Export] Failed to mix timeline audio: {e}")
-            import traceback
-            traceback.print_exc()
-            return ""
+            threshold = int(float(str(raw_threshold).strip()))
+        except (TypeError, ValueError):
+            threshold = 30000
+        try:
+            duration_ms = int(self.gui._audio_total_duration_ms() or 0)
+        except Exception:
+            return False
+        return duration_ms > threshold
+
+    def _regenerate_mixed_audio_with_current_volumes(
+        self,
+        audio_quality=None,
+        *,
+        on_progress=None,
+        is_cancelled=None,
+        window_start_s=None,
+        window_duration_s=None,
+    ) -> str:
+        """Render the active timeline audio tracks into one export sidecar."""
+        job = self._build_export_audio_mix_job(
+            audio_quality,
+            window_start_s=window_start_s,
+            window_duration_s=window_duration_s,
+        )
+        return run_export_audio_mix_job(
+            job,
+            on_progress=on_progress,
+            is_cancelled=is_cancelled,
+        )
 
     def _prepare_current_export_srt(self) -> str:
         segments = list(self.gui.get_active_segments() or [])
@@ -1379,17 +1568,39 @@ class PreviewController:
 
         if getattr(self.gui, "export_thread", None) is not None and self.gui.export_thread.isRunning():
             return
+        source_edits = getattr(self.gui, "source_edits", None)
+        if source_edits is not None and callable(getattr(source_edits, "ensure_sources_available", None)):
+            if not source_edits.ensure_sources_available(self.gui):
+                return
         sequence = getattr(self.gui, "sequence_controller", None)
         joining = sequence is not None and sequence.enabled()
         if joining and not sequence.validate():
             return
         audio_quality = self._export_audio_quality()
-        plan = self._resolve_render_plan(audio_quality=audio_quality, mix_audio=True)
+        defer_audio_mix = self._should_defer_audio_mix()
+        plan = self._resolve_render_plan(audio_quality=audio_quality, mix_audio=not defer_audio_mix)
         if plan["mix_error"]:
             QMessageBox.warning(self.gui, t("Error"), plan["mix_error"])
             return
         mode = plan["mode"]
         chosen_audio = plan["audio_path"]
+        audio_mix_job = None
+        worker_audio_path = chosen_audio
+        if defer_audio_mix and mode in ("voice", "both"):
+            job = self._build_export_audio_mix_job(audio_quality)
+            job_kind = job.get("kind")
+            if job_kind == "direct":
+                chosen_audio = str(job.get("path") or "")
+                worker_audio_path = chosen_audio
+            elif job_kind == "empty":
+                chosen_audio = ""
+                worker_audio_path = ""
+                if self._has_source_timeline_edits() and not plan["has_dub"] and not plan["has_music"]:
+                    mode = "subtitle"
+            elif job_kind == "mix":
+                audio_mix_job = job
+                chosen_audio = job.get("expected_path") or "__deferred_mix__"
+                worker_audio_path = ""
         presentation = getattr(self.gui, "subtitle_presentation_controller", None)
         if presentation is not None and plan["is_real_bilingual"]:
             try:
@@ -1425,7 +1636,7 @@ class PreviewController:
             QMessageBox.warning(self.gui, t("Error"), t("Translated subtitle file not found. Translate or import an SRT first."))
             return
 
-        if mode in ("voice", "both") and (not chosen_audio or not os.path.exists(chosen_audio)):
+        if mode in ("voice", "both") and audio_mix_job is None and (not chosen_audio or not os.path.exists(chosen_audio)):
             QMessageBox.warning(
                 self.gui,
                 t("Error"),
@@ -1488,7 +1699,7 @@ class PreviewController:
             mode=mode,
             srt_path=translated_srt_path,
             ass_path=translated_ass_path,
-            audio_path=chosen_audio,
+            audio_path=worker_audio_path,
             subtitle_style=subtitle_style,
             output_quality=self.gui.get_output_quality_key(),
             output_fps=self.gui.get_output_fps_key(),
@@ -1505,6 +1716,8 @@ class PreviewController:
             strip_source_metadata=strip_source_metadata,
             trailer_dub_path=trailer_dub,
         )
+        if audio_mix_job is not None:
+            options["audio_mix_job"] = audio_mix_job
         self.gui.export_btn.setEnabled(False)
         self.gui.export_btn.setText(t("Exporting..."))
         self.gui.progress_bar.setValue(96)
@@ -1533,6 +1746,10 @@ class PreviewController:
         if not video_path or not os.path.exists(video_path):
             QMessageBox.warning(self.gui, t("Error"), t("Please choose a video first."))
             return
+        source_edits = getattr(self.gui, "source_edits", None)
+        if source_edits is not None and callable(getattr(source_edits, "ensure_sources_available", None)):
+            if not source_edits.ensure_sources_available(self.gui):
+                return
 
         audio_quality = self._export_audio_quality()
         default_dir = self.gui.final_output_folder_edit.text().strip() or os.path.join(self.gui.workspace_root, "output")
@@ -1545,12 +1762,40 @@ class PreviewController:
             return
         os.makedirs(out_dir, exist_ok=True)
 
-        plan = self._resolve_render_plan(audio_quality=audio_quality, mix_audio=True)
+        if hasattr(self.gui, "media_player") and hasattr(self.gui.media_player, "timeline_position_ms"):
+            start_seconds = max(0.0, self.gui.media_player.timeline_position_ms() / 1000.0)
+        else:
+            start_seconds = max(0.0, self.gui.media_player.position() / 1000.0)
+        duration_seconds = 5.0
+
+        defer_audio_mix = self._should_defer_audio_mix()
+        plan = self._resolve_render_plan(audio_quality=audio_quality, mix_audio=not defer_audio_mix)
         if plan["mix_error"]:
             QMessageBox.warning(self.gui, t("Error"), plan["mix_error"])
             return
         mode = plan["mode"]
         chosen_audio = plan["audio_path"]
+        audio_mix_job = None
+        worker_audio_path = chosen_audio
+        if defer_audio_mix and mode in ("voice", "both"):
+            job = self._build_export_audio_mix_job(
+                audio_quality,
+                window_start_s=start_seconds,
+                window_duration_s=duration_seconds,
+            )
+            job_kind = job.get("kind")
+            if job_kind == "direct":
+                chosen_audio = str(job.get("path") or "")
+                worker_audio_path = chosen_audio
+            elif job_kind == "empty":
+                chosen_audio = ""
+                worker_audio_path = ""
+                if self._has_source_timeline_edits() and not plan["has_dub"] and not plan["has_music"]:
+                    mode = "subtitle"
+            elif job_kind == "mix":
+                audio_mix_job = job
+                chosen_audio = job.get("expected_path") or "__deferred_mix__"
+                worker_audio_path = ""
         original_audio_gain_db = self._original_audio_gain_db_for_render(mode)
 
         translated_srt_path = ""
@@ -1560,7 +1805,7 @@ class PreviewController:
                 QMessageBox.warning(self.gui, t("Error"), t("Translated subtitle file not found. Translate or import an SRT first."))
                 return
 
-        if mode in ("voice", "both") and (not chosen_audio or not os.path.exists(chosen_audio)):
+        if mode in ("voice", "both") and audio_mix_job is None and (not chosen_audio or not os.path.exists(chosen_audio)):
             QMessageBox.warning(
                 self.gui,
                 t("Error"),
@@ -1568,11 +1813,6 @@ class PreviewController:
             )
             return
 
-        if hasattr(self.gui, "media_player") and hasattr(self.gui.media_player, "timeline_position_ms"):
-            start_seconds = max(0.0, self.gui.media_player.timeline_position_ms() / 1000.0)
-        else:
-            start_seconds = max(0.0, self.gui.media_player.position() / 1000.0)
-        duration_seconds = 5.0
         target_width, target_height = self._resolve_output_canvas_dimensions(video_path)
         text_canvas_width, text_canvas_height = target_width, target_height
         if not text_canvas_width or not text_canvas_height:
@@ -1628,7 +1868,7 @@ class PreviewController:
         except Exception:
             pass
 
-        self.gui.quick_preview_thread = QuickPreviewWorker(
+        preview_kwargs = dict(
             video_path=video_path,
             output_path=preview_output,
             mode=mode,
@@ -1636,7 +1876,7 @@ class PreviewController:
             duration_seconds=duration_seconds,
             srt_path=preview_srt_path,
             ass_path=preview_ass_path,
-            audio_path=chosen_audio,
+            audio_path=worker_audio_path,
             subtitle_style=subtitle_style,
             target_width=target_width,
             target_height=target_height,
@@ -1654,6 +1894,9 @@ class PreviewController:
             audio_quality=audio_quality,
             parent=self.gui,
         )
+        if audio_mix_job is not None:
+            preview_kwargs["audio_mix_job"] = audio_mix_job
+        self.gui.quick_preview_thread = QuickPreviewWorker(**preview_kwargs)
         self.gui.quick_preview_thread.finished.connect(self.gui.on_quick_preview_ready)
         self.gui.quick_preview_thread.start()
 

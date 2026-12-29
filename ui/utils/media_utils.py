@@ -78,7 +78,48 @@ def refresh_video_dimensions(gui, path: str, get_video_dimensions):
     try:
         if path and os.path.exists(path):
             width, height = get_video_dimensions(path)
-            gui.video_view.set_video_dimensions(width, height)
+            display_width, display_height = width, height
+            real_getters = []
+            display_getter = None
+            try:
+                import video_processor as _video_processor
+                real = getattr(_video_processor, "get_video_dimensions", None)
+                if callable(real):
+                    real_getters.append(real)
+                display_getter = getattr(_video_processor, "get_video_display_dimensions", None)
+            except Exception:
+                pass
+            try:
+                from app import video_processor as _app_video_processor
+                real = getattr(_app_video_processor, "get_video_dimensions", None)
+                if callable(real):
+                    real_getters.append(real)
+                if not callable(display_getter):
+                    display_getter = getattr(_app_video_processor, "get_video_display_dimensions", None)
+            except Exception:
+                pass
+            is_real = any(
+                get_video_dimensions is real
+                or (
+                    getattr(get_video_dimensions, "__module__", "") == getattr(real, "__module__", "")
+                    and getattr(get_video_dimensions, "__name__", "") == getattr(real, "__name__", "")
+                )
+                for real in real_getters
+            )
+            if is_real and callable(display_getter):
+                try:
+                    display_width, display_height = display_getter(path)
+                except Exception:
+                    display_width, display_height = width, height
+            try:
+                gui.video_view.set_video_dimensions(
+                    width,
+                    height,
+                    display_width=display_width,
+                    display_height=display_height,
+                )
+            except TypeError:
+                gui.video_view.set_video_dimensions(width, height)
     except Exception:
         pass
 

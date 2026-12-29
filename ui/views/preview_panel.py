@@ -1304,6 +1304,9 @@ def build_preview_panel(gui):
     gui.timeline.sourceMoveRequested.connect(
         lambda layer_id, start: gui.source_edits.move(layer_id, start) if hasattr(gui, "source_edits") else None
     )
+    gui.timeline.sourceTrimRequested.connect(
+        lambda layer_id, edge, new_time: gui.source_edits.trim(layer_id, edge, new_time) if hasattr(gui, "source_edits") else None
+    )
     gui.timeline.segmentRippleMoveRequested.connect(gui.on_timeline_segment_ripple_move)
     gui.timeline.overlayRippleMoveRequested.connect(gui.on_timeline_overlay_ripple_move)
     gui.timeline.retranscribeRangeRequested.connect(

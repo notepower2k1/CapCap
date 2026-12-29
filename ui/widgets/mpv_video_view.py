@@ -1221,8 +1221,14 @@ class _BlurRegionOverlayWindow(QWidget):
                 from app.video_layout import geometry
                 view = self._target_view
                 canvas = view.get_preview_canvas_rect()
+                getter = getattr(view, "_effective_display_dimensions", None)
+                if callable(getter):
+                    display_w, display_h = getter()
+                else:
+                    display_w = getattr(view, "video_source_width", 0)
+                    display_h = getattr(view, "video_source_height", 0)
                 slot, displayed = geometry(view.video_layout, canvas.width(), canvas.height(),
-                    view.video_source_width, view.video_source_height, view.preview_scale_mode, view.get_preview_fill_focus())
+                    display_w, display_h, view.preview_scale_mode, view.get_preview_fill_focus())
                 return QRectF(canvas.left()+slot[0], canvas.top()+slot[1], slot[2], slot[3])
             rect = self._target_view.get_preview_canvas_rect()
             if rect.width() > 0 and rect.height() > 0:
@@ -1261,11 +1267,18 @@ class _BlurRegionOverlayWindow(QWidget):
         visible_rect = self._visible_canvas_rect()
         width = max(1.0, float(content_rect.width()))
         height = max(1.0, float(content_rect.height()))
+        outside_source = getattr(self, "allow_outside_source", False)
         # Stored geometry remains source-normalized, but editing is bounded
-        # by the output canvas. In Fill mode the source display rect is wider
-        # or taller than the canvas, so using it as the bound exposed areas
-        # that export later crops away.
-        bounds = visible_rect if visible_rect.width() > 0 and visible_rect.height() > 0 else content_rect
+        # by the output canvas. Blur and Mask also stay inside the visible
+        # portion of the source (letterboxed/pillarboxed matte is excluded).
+        if not outside_source:
+            if visible_rect.width() > 0 and visible_rect.height() > 0:
+                inter = content_rect.intersected(visible_rect)
+                bounds = inter if inter.width() > 0 and inter.height() > 0 else content_rect
+            else:
+                bounds = content_rect
+        else:
+            bounds = visible_rect if visible_rect.width() > 0 and visible_rect.height() > 0 else content_rect
         bounded = QRectF(rect)
         min_width = min(float(self.MIN_WIDTH), max(1.0, bounds.width()))
         min_height = min(float(self.MIN_HEIGHT), max(1.0, bounds.height()))
@@ -1284,11 +1297,14 @@ class _BlurRegionOverlayWindow(QWidget):
         if bounded.bottom() > bounds.bottom():
             bounded.moveBottom(bounds.bottom())
 
-        outside_source = getattr(self, "allow_outside_source", False)
         nx, ny = (bounded.x() - content_rect.x()) / width, (bounded.y() - content_rect.y()) / height
         nw, nh = bounded.width() / width, bounded.height() / height
-        self._regions[index] = QRectF(nx if outside_source else max(0., nx), ny if outside_source else max(0., ny),
-                                    nw if outside_source else min(1., nw), nh if outside_source else min(1., nh))
+        if not outside_source:
+            nx = max(0.0, min(1.0, nx))
+            ny = max(0.0, min(1.0, ny))
+            nw = max(0.0, min(1.0 - nx, nw))
+            nh = max(0.0, min(1.0 - ny, nh))
+        self._regions[index] = QRectF(nx, ny, nw, nh)
         if callable(self._on_region_changed):
             self._on_region_changed()
         self.update()
@@ -2545,6 +2561,8 @@ class MpvVideoView(QWidget):
         self.setMinimumSize(320, 180)
         self.video_source_width = 0
         self.video_source_height = 0
+        self.video_display_width = 0
+        self.video_display_height = 0
         # Subtitle layout follows the final export canvas, which can differ
         # from the input media when an output quality or ratio is selected.
         self.subtitle_render_width = 0
@@ -2793,15 +2811,39 @@ class MpvVideoView(QWidget):
         self.text_overlay.set_items(layers, active_id)
         self._sync_overlay_stack_order()
 
-    def set_video_dimensions(self, width: int, height: int):
+    def set_video_dimensions(
+        self,
+        width: int,
+        height: int,
+        *,
+        display_width: int | None = None,
+        display_height: int | None = None,
+    ):
         self.video_source_width = max(0, int(width or 0))
         self.video_source_height = max(0, int(height or 0))
-        content_rect = self.get_video_content_rect().toRect()
+        self.video_display_width = max(0, int(display_width or width or 0))
+        self.video_display_height = max(0, int(display_height or height or 0))
         self.video_surface.setGeometry(self._video_surface_rect())
         self._sync_preview_stack()
         self._update_ratio_badge()
         self._last_subtitle_reposition_state = None
         self.reposition_subtitle()
+        if getattr(self, "blur_overlay", None) is not None:
+            self.blur_overlay.sync_to_view()
+        if getattr(self, "mask_overlay", None) is not None:
+            self.mask_overlay.sync_to_view()
+        if getattr(self, "logo_overlay", None) is not None:
+            self.logo_overlay.sync_to_view()
+        if getattr(self, "text_overlay", None) is not None:
+            self.text_overlay.sync_to_view()
+        if getattr(self, "crop_overlay", None) is not None:
+            self.crop_overlay.sync_to_view()
+
+    def _effective_display_dimensions(self) -> tuple[int, int]:
+        return (
+            int(getattr(self, "video_display_width", 0) or getattr(self, "video_source_width", 0) or 0),
+            int(getattr(self, "video_display_height", 0) or getattr(self, "video_source_height", 0) or 0),
+        )
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -3101,8 +3143,14 @@ class MpvVideoView(QWidget):
         ratio = canvas_ratio(getattr(self, "preview_aspect_key", "source"))
         if ratio:
             return ratio[0] / ratio[1]
-        if self.video_source_width and self.video_source_height:
-            return self.video_source_width / self.video_source_height
+        getter = getattr(self, "_effective_display_dimensions", None)
+        if callable(getter):
+            display_w, display_h = getter()
+        else:
+            display_w = getattr(self, "video_display_width", 0) or getattr(self, "video_source_width", 0) or 0
+            display_h = getattr(self, "video_display_height", 0) or getattr(self, "video_source_height", 0) or 0
+        if display_w and display_h:
+            return display_w / display_h
         return None
 
     def get_preview_canvas_rect(self) -> QRectF:
@@ -3130,15 +3178,21 @@ class MpvVideoView(QWidget):
         canvas_rect = self.get_preview_canvas_rect()
         if canvas_rect.width() <= 0 or canvas_rect.height() <= 0:
             return QRectF(0, 0, 0, 0)
-        if not self.video_source_width or not self.video_source_height:
+        getter = getattr(self, "_effective_display_dimensions", None)
+        if callable(getter):
+            display_w, display_h = getter()
+        else:
+            display_w = int(getattr(self, "video_display_width", 0) or getattr(self, "video_source_width", 0) or 0)
+            display_h = int(getattr(self, "video_display_height", 0) or getattr(self, "video_source_height", 0) or 0)
+        if not display_w or not display_h:
             return canvas_rect
 
         if getattr(self, "video_layout", None):
             from app.video_layout import geometry
             _, (x, y, w, h) = geometry(self.video_layout, canvas_rect.width(), canvas_rect.height(),
-                self.video_source_width, self.video_source_height, self.preview_scale_mode, self.get_preview_fill_focus())
+                display_w, display_h, self.preview_scale_mode, self.get_preview_fill_focus())
             return QRectF(canvas_rect.left()+x, canvas_rect.top()+y, w, h)
-        source_ratio = self.video_source_width / self.video_source_height
+        source_ratio = display_w / display_h
         canvas_ratio = canvas_rect.width() / canvas_rect.height() if canvas_rect.height() else source_ratio
         scale_mode = str(getattr(self, "preview_scale_mode", "fit") or "fit").strip().lower()
         if scale_mode == "fill":

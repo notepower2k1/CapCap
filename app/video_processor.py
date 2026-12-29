@@ -2,6 +2,9 @@ import subprocess
 import os
 import re
 import math
+import json
+import shutil
+import wave
 import hashlib
 import threading
 import time
@@ -52,6 +55,18 @@ def _text_subprocess_run_kwargs() -> dict:
     return {"text": True, "encoding": "utf-8", "errors": "replace", **_subprocess_run_kwargs()}
 
 
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+
+def _ffmpeg_subprocess_kwargs(low_priority: bool = False) -> dict:
+    """Return decoded FFmpeg subprocess kwargs, optionally at below-normal priority."""
+    kwargs = _text_subprocess_run_kwargs()
+    if low_priority and os.name == "nt":
+        flags = int(kwargs.get("creationflags", 0) or 0)
+        kwargs["creationflags"] = flags | BELOW_NORMAL_PRIORITY_CLASS
+    return kwargs
+
+
 _cancel_encoding = ContextVar("cancel_encoding", default=None)
 
 
@@ -82,10 +97,16 @@ class _CompletedProcess:
         self.stderr = stderr
 
 
-def _run_ffmpeg_command_with_progress(command: list, total_duration: float = None, on_progress=None):
+def _run_ffmpeg_command_with_progress(
+    command: list,
+    total_duration: float = None,
+    on_progress=None,
+    low_priority: bool = False,
+):
     # Long Fit Voice projects can exceed Windows' 32767-character process
     # command-line limit. Keep the graph in a scoped UTF-8 file instead.
     cmd = list(command)
+    extra = {"low_priority": True} if low_priority else {}
     if "-filter_complex" in cmd and len(subprocess.list2cmdline([str(x) for x in cmd])) > 24000:
         index = cmd.index("-filter_complex")
         with tempfile.TemporaryDirectory(prefix="capcap-ffgraph-") as directory:
@@ -93,11 +114,16 @@ def _run_ffmpeg_command_with_progress(command: list, total_duration: float = Non
             with open(graph_path, "w", encoding="utf-8") as graph:
                 graph.write(str(cmd[index + 1]))
             cmd[index:index + 2] = ["-filter_complex_script", graph_path]
-            return _run_ffmpeg_command_with_progress_impl(cmd, total_duration, on_progress)
-    return _run_ffmpeg_command_with_progress_impl(cmd, total_duration, on_progress)
+            return _run_ffmpeg_command_with_progress_impl(cmd, total_duration, on_progress, **extra)
+    return _run_ffmpeg_command_with_progress_impl(cmd, total_duration, on_progress, **extra)
 
 
-def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float = None, on_progress=None):
+def _run_ffmpeg_command_with_progress_impl(
+    command: list,
+    total_duration: float = None,
+    on_progress=None,
+    low_priority: bool = False,
+):
     """Run an FFmpeg command with optional live progress parsing via `-progress pipe:1`.
 
     If on_progress is callable and total_duration is known (>0), parses
@@ -107,8 +133,9 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
     if canceled and canceled():
         raise InterruptedError()
     report = bool(on_progress and total_duration and total_duration > 0)
+    subprocess_kwargs = _ffmpeg_subprocess_kwargs(low_priority)
     if not report and not canceled:
-        return subprocess.run(command, capture_output=True, check=True, **_text_subprocess_run_kwargs())
+        return subprocess.run(command, capture_output=True, check=True, **subprocess_kwargs)
 
     cmd = list(command)
     cmd.insert(1, "-progress")
@@ -119,7 +146,7 @@ def _run_ffmpeg_command_with_progress_impl(command: list, total_duration: float 
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        **_text_subprocess_run_kwargs(),
+        **subprocess_kwargs,
     )
 
     stderr_tail = deque(maxlen=400)
@@ -226,6 +253,116 @@ def _summarize_ffmpeg_stderr(stderr_text: str, max_chars: int = 1200) -> str:
     if len(summary) > max_chars:
         summary = summary[-max_chars:]
     return summary
+
+
+def _trim_ffmpeg_stderr(stderr: str, max_lines: int = 20, max_chars: int = 2000) -> str:
+    """Keep only a bounded tail of FFmpeg stderr diagnostics."""
+    lines = [line for line in str(stderr or "").splitlines() if line.strip()]
+    if len(lines) > max_lines:
+        omitted = len(lines) - max_lines
+        lines = [f"[... truncated {omitted} earlier lines ...]"] + lines[-max_lines:]
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = "[... truncated ...]\n" + text[-max_chars:]
+    return text
+
+
+def validate_video_file_fast(video_path: str, ffmpeg_path=None) -> tuple[bool, str]:
+    """Quickly validate a video file header using ffprobe.
+
+    Returns (True, "") when valid or when ffprobe is unavailable (graceful
+    fallback). Returns (False, reason) when the file is missing/empty/invalid.
+    """
+    if not video_path or not os.path.isfile(video_path):
+        return False, "File does not exist."
+    try:
+        if os.path.getsize(video_path) <= 0:
+            return False, "File is empty."
+    except OSError:
+        return False, "File does not exist."
+
+    ffprobe = None
+    candidates = []
+    try:
+        candidates.append(_ffprobe_path())
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(os.path.dirname(_ffmpeg_path(ffmpeg_path)), "ffprobe.exe"))
+    except Exception:
+        pass
+    try:
+        found = shutil.which("ffprobe")
+        if found:
+            candidates.append(found)
+    except Exception:
+        pass
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            ffprobe = candidate
+            break
+    if not ffprobe:
+        return True, ""
+
+    command = [
+        ffprobe, "-v", "error",
+        "-show_entries", "format=duration",
+        "-show_entries", "stream=codec_type,codec_name,width,height",
+        "-of", "json",
+        video_path,
+    ]
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=8,
+            **_text_subprocess_run_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Timed out reading video header."
+    except Exception as exc:
+        return False, f"Failed to run ffprobe: {exc}"
+
+    if proc.returncode != 0:
+        detail = _trim_ffmpeg_stderr(proc.stderr or proc.stdout, max_lines=5, max_chars=400)
+        return False, detail or "ffprobe failed."
+
+    try:
+        info = json.loads(proc.stdout or "{}")
+    except (ValueError, TypeError):
+        return False, "Invalid ffprobe output."
+
+    streams = info.get("streams") or []
+    has_video = False
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        if stream.get("codec_type") != "video":
+            continue
+        try:
+            width = int(stream.get("width") or 0)
+            height = int(stream.get("height") or 0)
+        except (TypeError, ValueError):
+            width, height = 0, 0
+        if width > 0 and height > 0:
+            has_video = True
+            break
+    if not has_video:
+        return False, "No valid video stream found."
+
+    fmt = info.get("format") or {}
+    raw_duration = fmt.get("duration") if isinstance(fmt, dict) else None
+    if raw_duration is not None and raw_duration != "":
+        try:
+            duration = float(raw_duration)
+        except (TypeError, ValueError):
+            return False, "Invalid video duration."
+        if not math.isfinite(duration) or duration <= 0:
+            return False, "Invalid video duration."
+
+    return True, ""
+
+
 # libass FontSize is not a one-to-one Pillow pixel size on Windows.  In the
 # current bundled libass/DirectWrite path it renders at roughly 64% of the
 # Pillow pixel metric.  Apply this conversion once before measuring layouts;
@@ -744,6 +881,10 @@ def _build_mask_filter_chain(mask_regions, video_width, video_height, *, canvas_
             blur_strength = int(region.get("blur_strength", 20))
         except (TypeError, ValueError):
             continue
+        x_norm = max(0.0, min(1.0, x_norm))
+        y_norm = max(0.0, min(1.0, y_norm))
+        w_norm = max(0.0, min(1.0 - x_norm, w_norm))
+        h_norm = max(0.0, min(1.0 - y_norm, h_norm))
         if w_norm <= 0 or h_norm <= 0:
             continue
 
@@ -765,7 +906,10 @@ def _build_mask_filter_chain(mask_regions, video_width, video_height, *, canvas_
         source = str(region.get("source", ""))
         if mode not in {"solid", "pixelate", "blur", "image"} or (mode == "image" and not os.path.isfile(source)):
             continue
-        regions.append((x, y, w, h, mode, color, pixelate_size, blur_strength, start, end, region))
+        regions.append((
+            x, y, w, h, x_norm, y_norm, w_norm, h_norm,
+            mode, color, pixelate_size, blur_strength, start, end, region,
+        ))
     
     if not regions:
         return ""
@@ -773,7 +917,10 @@ def _build_mask_filter_chain(mask_regions, video_width, video_height, *, canvas_
     filter_statements = []
     current_input = "[0:v]"
 
-    for index, (x, y, w, h, mode, color, pixelate_size, blur_strength, start, end, region) in enumerate(regions):
+    for index, (
+        x, y, w, h, x_norm, y_norm, w_norm, h_norm,
+        mode, color, pixelate_size, blur_strength, start, end, region,
+    ) in enumerate(regions):
         output_label = f"[m{index}]"
         timing = f":enable='between(t,{start:.3f},{end:.3f})'" if end > start else ""
 
@@ -796,13 +943,20 @@ def _build_mask_filter_chain(mask_regions, video_width, video_height, *, canvas_
             )
         elif mode == "solid":
             color_clean = color.lstrip("#")
+            if len(color_clean) == 3:
+                color_clean = "".join(c * 2 for c in color_clean)
             if len(color_clean) != 6:
                 color_clean = "000000"
-            opacity = max(0., min(1., float(region.get("opacity", 1.0)))) if canvas_overlay else 1.
+            try:
+                opacity = float(region.get("opacity", region.get("mask_opacity", 1.0)))
+            except (TypeError, ValueError):
+                opacity = 1.0
+            opacity = max(0.0, min(1.0, opacity))
             filter_statements.append(
-                f"color=c=0x{color_clean}@{opacity}:s={w}x{h}:d=1,format=rgba[solid{index}]"
+                f"{current_input}drawbox=x=floor(iw*{x_norm:.6f}):y=floor(ih*{y_norm:.6f}):"
+                f"w=ceil(iw*{w_norm:.6f}):h=ceil(ih*{h_norm:.6f}):"
+                f"color=0x{color_clean}@{opacity:.3f}:t=fill{timing}{output_label}"
             )
-            filter_statements.append(f"{current_input}[solid{index}]overlay={x}:{y}{timing}{output_label}")
 
         elif mode == "pixelate":
             pixel_size = max(1, min(50, pixelate_size))
@@ -1013,6 +1167,7 @@ def _build_video_lut_chain(video_filter_state=None):
 
 
 _VIDEO_DIMS_CACHE: dict = {}
+_VIDEO_DISPLAY_DIMS_CACHE: dict = {}
 _VIDEO_DUR_CACHE: dict = {}
 
 
@@ -1053,6 +1208,63 @@ def get_video_dimensions(video_path):
     except Exception as e:
         print(f"ffprobe failed ({e}) — using default 1920x1080")
         return 1920, 1080
+
+
+def get_video_display_dimensions(video_path) -> tuple[int, int]:
+    """Return display dimensions after applying the video's sample aspect ratio."""
+    if not video_path:
+        return get_video_dimensions(video_path)
+    norm_path = os.path.abspath(video_path)
+    try:
+        mtime = os.path.getmtime(norm_path)
+        cache_key = (norm_path, mtime)
+        if cache_key in _VIDEO_DISPLAY_DIMS_CACHE:
+            return _VIDEO_DISPLAY_DIMS_CACHE[cache_key]
+    except OSError:
+        cache_key = None
+
+    ffprobe = _ffprobe_path()
+    if not os.path.exists(ffprobe):
+        return get_video_dimensions(video_path)
+    try:
+        result = subprocess.run(
+            [ffprobe, '-v', 'error',
+             '-select_streams', 'v:0',
+             '-show_entries', 'stream=width,height,sample_aspect_ratio',
+             '-of', 'default=noprint_wrappers=1',
+             video_path],
+            capture_output=True, check=True,
+            **_text_subprocess_run_kwargs(),
+        )
+        values = {}
+        for line in str(result.stdout or "").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip()
+        w = int(values.get("width") or 0)
+        h = int(values.get("height") or 0)
+        if w <= 0 or h <= 0:
+            return get_video_dimensions(video_path)
+        sar = values.get("sample_aspect_ratio")
+        if not sar or sar in {"N/A", "0:1", "1:1"}:
+            res = (w, h)
+        else:
+            try:
+                num_text, den_text = sar.split(":", 1)
+                num, den = int(num_text), int(den_text)
+            except (TypeError, ValueError):
+                num, den = 0, 0
+            if num <= 0 or den <= 0 or num == den:
+                res = (w, h)
+            elif num > den:
+                res = (max(2, int(round(w * num / den)) // 2 * 2), h)
+            else:
+                res = (w, max(2, int(round(h * den / num)) // 2 * 2))
+        if cache_key:
+            _VIDEO_DISPLAY_DIMS_CACHE[cache_key] = res
+        return res
+    except Exception:
+        return get_video_dimensions(video_path)
 
 
 def get_video_duration(video_path):
@@ -2521,7 +2733,47 @@ def extract_audio(video_path, audio_output_path, ffmpeg_path=None):
         print("Audio extraction successful.")
         return True
     except subprocess.CalledProcessError as e:
-        print(f"Error during audio extraction: {e.stderr}")
+        print(f"Error during audio extraction: {_trim_ffmpeg_stderr(e.stderr)}")
+
+        retry_command = [
+            ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error',
+            '-fflags', '+discardcorrupt+genpts', '-err_detect', 'ignore_err',
+            '-y', '-i', video_path,
+            '-vn', '-sn', '-dn',
+            '-max_error_rate', '1.0',
+            '-af', 'aresample=async=1',
+            '-acodec', 'pcm_s16le',
+            '-ar', '16000', '-ac', '1',
+            audio_output_path,
+        ]
+        retry_proc = None
+        try:
+            retry_proc = subprocess.run(
+                retry_command, capture_output=True, **_text_subprocess_run_kwargs()
+            )
+        except Exception as retry_err:
+            print(f"Audio extraction retry failed to run: {retry_err}")
+
+        def _audio_output_valid(path: str) -> bool:
+            try:
+                if not path or not os.path.exists(path) or os.path.getsize(path) <= 44:
+                    return False
+                with wave.open(path, "rb") as wav_file:
+                    return wav_file.getnframes() > 0
+            except Exception:
+                return False
+
+        if _audio_output_valid(audio_output_path):
+            print("[Audio Extract] Recovered audio from corrupted source stream (corrupt packets discarded).")
+            return True
+
+        try:
+            if audio_output_path and os.path.exists(audio_output_path):
+                os.remove(audio_output_path)
+        except OSError:
+            pass
+        if retry_proc is not None:
+            print(_trim_ffmpeg_stderr(retry_proc.stderr))
         return False
 
 

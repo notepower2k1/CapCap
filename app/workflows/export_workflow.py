@@ -858,6 +858,19 @@ class ExportWorkflow:
                 source_cache = subtitle_style.get("source_edits_cache") or os.path.join(project_temp_dir or self.workspace_root, "source_edits")
                 video_path = prepared_source(video_path, source_plan, source_cache, include_audio=mode == "subtitle")
                 video_filter_state = dict(video_filter_state or {}, video_gaps=video_gaps(source_plan, warps))
+            pip_layers = (subtitle_style or {}).get("pip_layers")
+            if not pip_layers and state is not None:
+                from app.services.pip_and_transitions import extract_pip_layers
+
+                pip_layers = extract_pip_layers(getattr(state, "timeline", None))
+            if pip_layers:
+                from app.services.pip_and_transitions import apply_pip_layers
+
+                pip_dir = project_temp_dir or os.path.dirname(output_path) or self.workspace_root
+                os.makedirs(pip_dir, exist_ok=True)
+                pip_out = os.path.join(pip_dir, f"pip_composited_{os.getpid()}.mp4")
+                self._emit_progress(on_progress, 10, "Compositing PiP layers...")
+                video_path = apply_pip_layers(video_path, pip_layers, pip_out, window_start=0.0, window_duration=None)
             if mode == "subtitle":
                 video_for_sub = video_path
                 effective_style = subtitle_style

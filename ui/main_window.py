@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
                              QFileDialog, QTextEdit, QComboBox, QCheckBox,
                              QFrame, QProgressBar, QMessageBox,
                              QScrollArea,
-                             QColorDialog, QTabWidget, QDialog, QSizePolicy, QInputDialog, QLayout)
+                             QColorDialog, QTabWidget, QDialog, QSizePolicy, QInputDialog, QLayout,
+                             QDoubleSpinBox, QDialogButtonBox)
 from PySide6.QtCore import Qt, QUrl, QTimer, QSettings, QEvent, Signal, QSignalBlocker, QPoint, QRect, QSize, QThread
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QIcon, QImage, QKeySequence, QPixmap, QShortcut, QTextCursor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -167,6 +168,7 @@ def _default_asr_engine() -> str:
 
 from ui.controllers.source_edits import SourceEdits, update_edit_buttons, delete_multiple, replay_multiple
 from app.services.source_edits import SOURCE_TRACKS
+from app.services.render_plan import layer_source_id
 
 
 def _source_edit_proxy(gui) -> str:
@@ -3818,6 +3820,13 @@ class VideoTranslatorGUI(QMainWindow):
             )
             self.schedule_viewport_waveform_refresh(delay_ms=80)
             return
+        viewport_only_dur = float(os.environ.get("CAPCAP_VIEWPORT_ONLY_VISUALS_DURATION", 600.0))
+        if duration_s > viewport_only_dur:
+            self._timeline_waveform_cache_key = request_signature
+            self._timeline_waveform_samples = []
+            self._timeline_waveform_duration_s = duration_s
+            self.timeline.set_waveform_data([], duration_s)
+            return
         worker = self._timeline_waveform_worker
         if worker is not None and worker.isRunning():
             return
@@ -4175,6 +4184,17 @@ class VideoTranslatorGUI(QMainWindow):
                 self.timeline.set_video_thumbnails(merged)
                 self.schedule_viewport_thumbnail_refresh(delay_ms=80)
                 return
+        viewport_only_dur = float(os.environ.get("CAPCAP_VIEWPORT_ONLY_VISUALS_DURATION", 600.0))
+        if duration_s > viewport_only_dur:
+            self._timeline_video_thumb_cache_key = request_signature
+            self._timeline_overview_thumbnails = []
+            try:
+                merged = self._merged_timeline_thumbnails()
+            except Exception:
+                merged = []
+            self._timeline_video_thumbnails = merged
+            self.timeline.set_video_thumbnails(merged)
+            return
         worker = self._timeline_thumbnail_worker
         if worker is not None and worker.isRunning():
             if getattr(worker, "request_signature", None) != request_signature:
@@ -4401,6 +4421,7 @@ class VideoTranslatorGUI(QMainWindow):
             duration_s = max(0.0, float(getattr(self.timeline, "_duration", 0.0) or 0.0))
         if getattr(self.timeline, "source_tracks_edited", False) is True:
             duration_s = self.timeline._base_video_duration or duration_s
+        viewport_only_dur = float(os.environ.get("CAPCAP_VIEWPORT_ONLY_VISUALS_DURATION", 600.0))
         video_path = self._normalize_local_file_path(self.video_path_edit.text().strip())
         thumb_dir = os.path.join(self.get_workspace_temp_root(create=True), "timeline_thumbnails")
         worker = TimelineThumbnailWorker(
@@ -4410,6 +4431,7 @@ class VideoTranslatorGUI(QMainWindow):
             thumb_dir,
             timestamps=missing,
             width=160,
+            keyframe_only=(duration_s > viewport_only_dur),
         )
         worker.setParent(self)
         worker.completed.connect(self._on_viewport_video_thumbnails_ready)
@@ -6590,6 +6612,8 @@ class VideoTranslatorGUI(QMainWindow):
         # previous Ratio's height/scale payload.
         self._refresh_text_layer_preview(getattr(getattr(self, "timeline", None), "_selected_layer_id", ""))
         self.apply_preview_blur_region()
+        if hasattr(self, "_apply_mask_to_preview"):
+            self._apply_mask_to_preview()
         layout = getattr(self, "video_layout_controller", None)
         if layout is not None:
             if layout.current():
@@ -6607,6 +6631,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.update_subtitle_preview_style()
         self._refresh_text_layer_preview(getattr(getattr(self, "timeline", None), "_selected_layer_id", ""))
         self.apply_preview_blur_region()
+        if hasattr(self, "_apply_mask_to_preview"):
+            self._apply_mask_to_preview()
         layout = getattr(self, "video_layout_controller", None)
         if layout is not None:
             if layout.current():
@@ -6618,6 +6644,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._sync_preview_framing_to_player()
         self._refresh_text_layer_preview(getattr(getattr(self, "timeline", None), "_selected_layer_id", ""))
         self.apply_preview_blur_region()
+        if hasattr(self, "_apply_mask_to_preview"):
+            self._apply_mask_to_preview()
         layout = getattr(self, "video_layout_controller", None)
         if layout is not None:
             if layout.current():
@@ -6719,6 +6747,8 @@ class VideoTranslatorGUI(QMainWindow):
             self.video_view.reset_preview_fill_focus()
         self._sync_preview_framing_to_player()
         self.apply_preview_blur_region()
+        if hasattr(self, "_apply_mask_to_preview"):
+            self._apply_mask_to_preview()
         self.refresh_ui_state()
 
     def _can_use_native_subtitle_preview(self):
@@ -12969,6 +12999,288 @@ class VideoTranslatorGUI(QMainWindow):
         self.persist_current_timeline_project_data()
         self.schedule_live_subtitle_preview_refresh()
         self.refresh_ui_state()
+
+    def add_video_clip_to_timeline(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Add Video Clip…"),
+            "",
+            t("Video Files (*.mp4 *.mkv *.avi *.mov *.webm)"),
+        )
+        if file_path:
+            self.source_edits.append_video_clip(file_path)
+
+    def relink_selected_source_clip(self):
+        source_id = ""
+        timeline = getattr(self, "timeline", None)
+        model = getattr(timeline, "_timeline", None)
+        selected = str(getattr(timeline, "_selected_layer_id", "") or "")
+        if model is not None and selected:
+            for track in getattr(model, "tracks", []) or []:
+                if track.name not in SOURCE_TRACKS:
+                    continue
+                for layer in getattr(track, "layers", []) or []:
+                    if layer.id == selected:
+                        source_id = layer_source_id(layer)
+                        break
+                if source_id:
+                    break
+        if not source_id:
+            missing = self.source_edits.missing_sources()
+            if missing:
+                source_id = str(missing[0].get("source_id") or "")
+        if not source_id:
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Replace Missing Source"),
+            "",
+            t("Video Files (*.mp4 *.mkv *.avi *.mov *.webm)"),
+        )
+        if file_path:
+            self.source_edits.relink_source(source_id, file_path)
+
+    def copy_selected_source_clips(self):
+        return self.source_edits.copy_selected()
+
+    def duplicate_selected_source_clips(self):
+        return self.source_edits.duplicate_selected()
+
+    def paste_source_clips_at_playhead(self):
+        return self.source_edits.paste_at_playhead()
+
+    def ripple_delete_selected_source_clips(self):
+        return self.source_edits.ripple_delete()
+
+    def _selected_source_clip(self):
+        timeline = getattr(self, "timeline", None)
+        selected = str(getattr(timeline, "_selected_layer_id", "") or "")
+        if not selected or timeline is None:
+            return None, None
+        finder = getattr(timeline, "_find_layer_by_id", None)
+        if not callable(finder):
+            return None, None
+        track, layer = finder(selected)
+        if (
+            track is not None
+            and layer is not None
+            and getattr(track, "name", "") in SOURCE_TRACKS
+        ):
+            return track, layer
+        return None, None
+
+    def _add_source_edit_dialog_buttons(self, dialog, layout):
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return buttons
+
+    def edit_selected_source_clip_speed(self):
+        _track, layer = self._selected_source_clip()
+        if layer is None:
+            return False
+        dialog = QDialog(self)
+        dialog.setWindowTitle(t("Clip Speed…"))
+        layout = QVBoxLayout(dialog)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(t("Speed"), dialog))
+        spin = QDoubleSpinBox(dialog)
+        spin.setObjectName("sourceClipSpeedSpin")
+        spin.setRange(0.1, 8.0)
+        spin.setSingleStep(0.1)
+        spin.setDecimals(4)
+        try:
+            current_speed = float(getattr(layer, "speed", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            current_speed = 1.0
+        spin.setValue(max(0.1, min(8.0, current_speed)))
+        row.addWidget(spin)
+        layout.addLayout(row)
+        self._add_source_edit_dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.Accepted:
+            return False
+        return self.source_edits.set_clip_speed(layer.id, spin.value())
+
+    def edit_selected_source_clip_volume(self):
+        _track, layer = self._selected_source_clip()
+        if layer is None:
+            return False
+        dialog = QDialog(self)
+        dialog.setWindowTitle(t("Clip Volume…"))
+        layout = QVBoxLayout(dialog)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(t("Volume"), dialog))
+        spin = QDoubleSpinBox(dialog)
+        spin.setObjectName("sourceClipVolumeSpin")
+        spin.setRange(0.0, 4.0)
+        spin.setSingleStep(0.1)
+        spin.setDecimals(4)
+        try:
+            current_volume = float(getattr(layer, "volume", 1.0) or 0.0)
+        except (TypeError, ValueError):
+            current_volume = 1.0
+        spin.setValue(max(0.0, min(4.0, current_volume)))
+        row.addWidget(spin)
+        layout.addLayout(row)
+        muted = QCheckBox(t("Muted"), dialog)
+        muted.setObjectName("sourceClipMutedCheck")
+        muted.setChecked(bool(getattr(layer, "muted", False)))
+        layout.addWidget(muted)
+        self._add_source_edit_dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.Accepted:
+            return False
+        return self.source_edits.set_clip_volume(
+            layer.id, spin.value(), muted=muted.isChecked()
+        )
+
+    def edit_selected_source_clip_transform(self):
+        _track, layer = self._selected_source_clip()
+        if layer is None:
+            return False
+        transform = getattr(layer, "transform", None)
+
+        def transform_value(name, default):
+            raw = getattr(transform, name, default) if transform is not None else default
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return float(default)
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(t("Clip Transform…"))
+        layout = QVBoxLayout(dialog)
+        fields = (
+            ("X", "x", transform_value("x", 0.0), -10000.0, 10000.0, 1.0),
+            ("Y", "y", transform_value("y", 0.0), -10000.0, 10000.0, 1.0),
+            ("Scale X", "scale_x", transform_value("scale_x", 1.0), 0.01, 100.0, 0.05),
+            ("Scale Y", "scale_y", transform_value("scale_y", 1.0), 0.01, 100.0, 0.05),
+            ("Rotation (°)", "rotation", transform_value("rotation", 0.0), -360.0, 360.0, 1.0),
+        )
+        spins = {}
+        for label, key, value, minimum, maximum, step in fields:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(t(label), dialog))
+            spin = QDoubleSpinBox(dialog)
+            spin.setObjectName(f"sourceClipTransform{key.title().replace('_', '')}Spin")
+            spin.setRange(minimum, maximum)
+            spin.setSingleStep(step)
+            spin.setDecimals(4)
+            spin.setValue(max(minimum, min(maximum, value)))
+            row.addWidget(spin)
+            layout.addLayout(row)
+            spins[key] = spin
+        flip_h = QCheckBox(t("Flip Horizontal"), dialog)
+        flip_h.setObjectName("sourceClipFlipHCheck")
+        flip_h.setChecked(bool(getattr(layer, "flip_h", False)))
+        layout.addWidget(flip_h)
+        flip_v = QCheckBox(t("Flip Vertical"), dialog)
+        flip_v.setObjectName("sourceClipFlipVCheck")
+        flip_v.setChecked(bool(getattr(layer, "flip_v", False)))
+        layout.addWidget(flip_v)
+        self._add_source_edit_dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.Accepted:
+            return False
+        return self.source_edits.set_clip_transform(
+            layer.id,
+            x=spins["x"].value(),
+            y=spins["y"].value(),
+            scale_x=spins["scale_x"].value(),
+            scale_y=spins["scale_y"].value(),
+            rotation=spins["rotation"].value(),
+            flip_h=flip_h.isChecked(),
+            flip_v=flip_v.isChecked(),
+        )
+
+    def insert_freeze_frame_at_playhead(self):
+        _track, layer = self._selected_source_clip()
+        if layer is None:
+            return False
+        return self.source_edits.insert_freeze_frame(layer.id)
+
+    def insert_video_clip_at_playhead(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Insert Clip at Playhead…"),
+            "",
+            t("Video Files (*.mp4 *.mkv *.avi *.mov *.webm)"),
+        )
+        if not file_path:
+            return False
+        return self.source_edits.insert_clip_at_playhead(file_path)
+
+    def replace_selected_source_clip_source(self):
+        _track, layer = self._selected_source_clip()
+        if layer is None:
+            return False
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Replace Clip Source…"),
+            "",
+            t("Video Files (*.mp4 *.mkv *.avi *.mov *.webm)"),
+        )
+        if not file_path:
+            return False
+        return self.source_edits.replace_clip_source(layer.id, file_path)
+
+    def edit_selected_source_clip_transition(self):
+        _track, layer = self._selected_source_clip()
+        if layer is None:
+            return False
+        from app.services.pip_and_transitions import SUPPORTED_TRANSITIONS
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(t("Clip Transition…"))
+        layout = QVBoxLayout(dialog)
+        type_row = QHBoxLayout()
+        type_row.addWidget(QLabel(t("Transition Type"), dialog))
+        combo = QComboBox(dialog)
+        combo.setObjectName("sourceClipTransitionTypeCombo")
+        combo.addItem(t("None (Cut)"), "")
+        for transition in SUPPORTED_TRANSITIONS:
+            combo.addItem(str(transition), str(transition))
+        type_row.addWidget(combo)
+        layout.addLayout(type_row)
+        duration_row = QHBoxLayout()
+        duration_row.addWidget(QLabel(t("Transition Duration (s)"), dialog))
+        spin = QDoubleSpinBox(dialog)
+        spin.setObjectName("sourceClipTransitionDurationSpin")
+        spin.setRange(0.1, 3.0)
+        spin.setSingleStep(0.1)
+        spin.setDecimals(3)
+        spin.setValue(0.4)
+        duration_row.addWidget(spin)
+        layout.addLayout(duration_row)
+        current = getattr(layer, "transition", None) or {}
+        if isinstance(current, dict):
+            current_type = str(current.get("type") or "")
+            index = combo.findData(current_type)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            try:
+                current_duration = float(current.get("duration") or 0.4)
+            except (TypeError, ValueError):
+                current_duration = 0.4
+            spin.setValue(max(0.1, min(3.0, current_duration)))
+        self._add_source_edit_dialog_buttons(dialog, layout)
+        if dialog.exec() != QDialog.Accepted:
+            return False
+        return self.source_edits.set_clip_transition(
+            layer.id, combo.currentData(), spin.value()
+        )
+
+    def add_pip_clip_to_timeline(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Add PiP Clip…"),
+            "",
+            t("Video Files (*.mp4 *.mkv *.avi *.mov *.webm)"),
+        )
+        if not file_path:
+            return False
+        return self.source_edits.add_pip_clip(file_path)
 
     def split_selected_timeline_segment(self):
         if self._preview_is_playing():

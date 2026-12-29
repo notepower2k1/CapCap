@@ -17,6 +17,7 @@ class AudioLayer(BaseLayer):
     pan: float = 0.0
     fade_in: float = 0.0
     fade_out: float = 0.0
+    source_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         base = super().to_dict()
@@ -30,6 +31,8 @@ class AudioLayer(BaseLayer):
             "fade_in": self.fade_in,
             "fade_out": self.fade_out,
         })
+        if self.source_id:
+            base["source_id"] = self.source_id
         return base
 
     @classmethod
@@ -50,4 +53,5 @@ class AudioLayer(BaseLayer):
             pan=float(data.get("pan", 0.0)),
             fade_in=float(data.get("fade_in", 0.0)),
             fade_out=float(data.get("fade_out", 0.0)),
+            source_id=str(data.get("source_id", "") or ""),
         )

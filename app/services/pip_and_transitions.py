@@ -1,0 +1,565 @@
+"""Picture-in-picture compositing and clip transition rendering helpers."""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+SUPPORTED_TRANSITIONS = (
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "wipeleft",
+    "wiperight",
+    "slideleft",
+    "slideright",
+    "dissolve",
+)
+PIP_TRACK_NAME = "P1 PiP"
+
+
+def _ff_binary(name):
+    try:
+        from runtime_paths import bin_path
+    except ImportError:
+        from app.runtime_paths import bin_path
+
+    path = bin_path("ffmpeg", f"{name}.exe")
+    return path if Path(path).is_file() else name
+
+
+def _hidden_kwargs():
+    try:
+        from runtime_paths import subprocess_hidden_kwargs
+    except ImportError:
+        from app.runtime_paths import subprocess_hidden_kwargs
+
+    return subprocess_hidden_kwargs()
+
+
+def _probe_dims(path) -> tuple[int, int]:
+    command = [
+        _ff_binary("ffprobe"),
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "json",
+        str(path),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_hidden_kwargs(),
+        )
+        data = json.loads(result.stdout or "{}")
+        stream = next(iter(data.get("streams") or []), None)
+        if not stream:
+            raise RuntimeError(f"Could not probe video dimensions: {Path(path).name}")
+        return int(stream["width"]), int(stream["height"])
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError((error.stderr or str(error)).strip()) from error
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"Could not probe video dimensions: {Path(path).name}") from error
+
+
+def _field(obj, name, default=None):
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _float_value(value, default: float) -> float:
+    if value is None:
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _transform_value(transform, name: str, default: float) -> float:
+    if transform is None:
+        return float(default)
+    value = _field(transform, name, None)
+    return _float_value(value, default)
+
+
+def _extract_keyframes(transform) -> list[dict]:
+    if transform is None:
+        return []
+    raw_tracks = _field(transform, "keyframes", None) or []
+    result = []
+    for track in raw_tracks:
+        if isinstance(track, dict):
+            prop = track.get("property")
+            if prop is None:
+                prop = track.get("property_name", "")
+            raw_keyframes = track.get("keyframes", []) or []
+        else:
+            prop = getattr(track, "property_name", getattr(track, "property", ""))
+            raw_keyframes = getattr(track, "keyframes", []) or []
+        prop = str(prop or "")
+        if not prop:
+            continue
+        entries = []
+        for keyframe in raw_keyframes:
+            if isinstance(keyframe, dict):
+                raw_time = keyframe.get("time", 0.0)
+                raw_value = keyframe.get("value", 0.0)
+                easing = keyframe.get("easing", "linear")
+            else:
+                raw_time = getattr(keyframe, "time", 0.0)
+                raw_value = getattr(keyframe, "value", 0.0)
+                easing = getattr(keyframe, "easing", "linear")
+            try:
+                time_value = float(raw_time)
+                value = float(raw_value)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(time_value) and math.isfinite(value)):
+                continue
+            entries.append({
+                "time": time_value,
+                "value": value,
+                "easing": str(easing or "linear"),
+            })
+        result.append({"property": prop, "keyframes": entries})
+    return result
+
+
+def _extract_crop(layer, filters: dict, metadata: dict) -> dict | None:
+    raw_crop = None
+    if isinstance(filters, dict):
+        raw_crop = filters.get("crop")
+    if not raw_crop and isinstance(metadata, dict):
+        raw_crop = metadata.get("crop")
+    if not isinstance(raw_crop, dict):
+        return None
+    if "w" not in raw_crop or "h" not in raw_crop:
+        return None
+    try:
+        return {
+            "x": _float_value(raw_crop.get("x", 0.0), 0.0),
+            "y": _float_value(raw_crop.get("y", 0.0), 0.0),
+            "w": _float_value(raw_crop.get("w", 0.0), 0.0),
+            "h": _float_value(raw_crop.get("h", 0.0), 0.0),
+        }
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_pip_layers(timeline_or_dict) -> list[dict]:
+    """Extract visible PiP layers from the dedicated PiP track."""
+    if timeline_or_dict is None:
+        return []
+    if isinstance(timeline_or_dict, dict):
+        tracks = timeline_or_dict.get("tracks") or []
+    elif isinstance(timeline_or_dict, (list, tuple)):
+        tracks = timeline_or_dict
+    else:
+        tracks = getattr(timeline_or_dict, "tracks", None) or []
+
+    layers: list[dict] = []
+    for track in tracks:
+        if str(_field(track, "name", "") or "") != PIP_TRACK_NAME:
+            continue
+        if not bool(_field(track, "visible", True)):
+            continue
+        for layer in _field(track, "layers", None) or []:
+            if not bool(_field(layer, "visible", True)):
+                continue
+            source = str(_field(layer, "source", "") or "").strip()
+            if not source:
+                continue
+            start = _float_value(_field(layer, "start", 0.0), 0.0)
+            end = _float_value(_field(layer, "end", 0.0), 0.0)
+            if not (math.isfinite(start) and math.isfinite(end) and end > start):
+                continue
+            source_start = _float_value(_field(layer, "source_start", 0.0), 0.0)
+            z_index = int(_float_value(_field(layer, "z_index", 0), 0))
+            opacity = _float_value(_field(layer, "opacity", 1.0), 1.0)
+            metadata = _field(layer, "metadata", None)
+            if not isinstance(metadata, dict):
+                metadata = {}
+            filters = _field(layer, "filters", None)
+            if not isinstance(filters, dict):
+                filters = {}
+
+            transform = _field(layer, "transform", None)
+            x = _transform_value(transform, "x", 0.0)
+            y = _transform_value(transform, "y", 0.0)
+            scale_x = _transform_value(transform, "scale_x", 0.3)
+            scale_y = _transform_value(transform, "scale_y", 0.3)
+            if (transform is None
+                    or (abs(x) <= 1e-9 and abs(y) <= 1e-9
+                        and abs(scale_x - 1.0) <= 1e-9
+                        and abs(scale_y - 1.0) <= 1e-9)):
+                x, y, scale_x, scale_y = 0.0, 0.0, 0.3, 0.3
+
+            entry = {
+                "id": str(_field(layer, "id", "") or ""),
+                "source": source,
+                "start": start,
+                "end": end,
+                "source_start": source_start,
+                "z_index": z_index,
+                "opacity": opacity,
+                "x": x,
+                "y": y,
+                "scale_x": scale_x,
+                "scale_y": scale_y,
+                "normalized": metadata.get("normalized") is not False,
+                "keyframes": _extract_keyframes(transform),
+            }
+            crop = _extract_crop(layer, filters, metadata)
+            if crop is not None:
+                entry["crop"] = crop
+            layers.append(entry)
+    layers.sort(key=lambda item: (int(item.get("z_index", 0)), float(item.get("start", 0.0))))
+    return layers
+
+
+def compile_keyframe_expr(keyframes, prop, default_val, *, time_offset=0.0, scale_expr=None) -> str:
+    """Compile a keyframe track into an FFmpeg expression for output-window time t."""
+    default_val = float(default_val)
+    match = None
+    for entry in keyframes or []:
+        if isinstance(entry, dict):
+            name = entry.get("property")
+            if name is None:
+                name = entry.get("property_name")
+        else:
+            name = getattr(entry, "property_name", getattr(entry, "property", None))
+        if name == prop:
+            match = entry
+            break
+
+    raw_keyframes = []
+    if match is not None:
+        if isinstance(match, dict):
+            raw_keyframes = match.get("keyframes", []) or []
+        else:
+            raw_keyframes = getattr(match, "keyframes", []) or []
+
+    points: list[tuple[float, float]] = []
+    offset = float(time_offset)
+    for keyframe in raw_keyframes:
+        if isinstance(keyframe, dict):
+            raw_time = keyframe.get("time", 0.0)
+            raw_value = keyframe.get("value", default_val)
+        else:
+            raw_time = getattr(keyframe, "time", 0.0)
+            raw_value = getattr(keyframe, "value", default_val)
+        try:
+            t = float(raw_time) - offset
+            v = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(t) and math.isfinite(v):
+            points.append((t, v))
+    points.sort(key=lambda item: item[0])
+
+    if not points:
+        if scale_expr:
+            return f"({default_val:.6g}*{scale_expr})"
+        return f"{default_val:.6g}"
+    if len(points) == 1:
+        value = points[0][1]
+        if scale_expr:
+            return f"({value:.6g}*{scale_expr})"
+        return f"{value:.6g}"
+
+    ts = [point[0] for point in points]
+    vs = [point[1] for point in points]
+    expr = f"{vs[-1]:.6g}"
+    for index in range(len(points) - 1, 0, -1):
+        t0, v0 = ts[index - 1], vs[index - 1]
+        t1, v1 = ts[index], vs[index]
+        if abs(t1 - t0) > 1e-12:
+            slope = (v1 - v0) / (t1 - t0)
+            segment = f"{v0:.6g}+({slope:.6g})*(t-({t0:.6g}))"
+        else:
+            segment = f"{v1:.6g}"
+        expr = f"if(lt(t,{t1:.6g}),{segment},{expr})"
+    expr = f"if(lt(t,{ts[0]:.6g}),{vs[0]:.6g},{expr})"
+    expr = expr.replace(",", r"\,")
+    if scale_expr:
+        return f"({expr})*{scale_expr}"
+    return expr
+
+
+def apply_pip_layers(
+    base_video_path,
+    pip_layers,
+    output_path,
+    *,
+    window_start=0.0,
+    window_duration=None,
+    threads=None,
+) -> str:
+    """Composite active PiP layers onto a base video."""
+    window_start = float(window_start)
+    window_end = None if window_duration is None else window_start + float(window_duration)
+    active = []
+    for pip in pip_layers or []:
+        source = str((pip or {}).get("source") or "")
+        if not source or not os.path.isfile(source):
+            continue
+        try:
+            start = float(pip.get("start", 0.0))
+            end = float(pip.get("end", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start) and math.isfinite(end) and end > start):
+            continue
+        if end <= window_start:
+            continue
+        if window_end is not None and start >= window_end:
+            continue
+        active.append(pip)
+    if not active:
+        return base_video_path
+
+    base_w, base_h = _probe_dims(base_video_path)
+    command = [_ff_binary("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(base_video_path)]
+    chains: list[str] = []
+    prev_label = "[0:v]"
+
+    for index, pip in enumerate(active):
+        pip_start = float(pip.get("start", 0.0))
+        pip_end = float(pip.get("end", 0.0))
+        win_end = window_end if window_end is not None else pip_end
+        clip_start = max(pip_start, window_start)
+        clip_end = min(pip_end, win_end) if window_duration is not None else pip_end
+        rel_start = max(0.0, clip_start - window_start)
+        rel_end = max(rel_start + 0.01, clip_end - window_start)
+        pip_seek = max(
+            0.0,
+            float(pip.get("source_start", 0.0) or 0.0) + (clip_start - pip_start),
+        )
+        pip_dur = max(0.04, rel_end - rel_start)
+        command += [
+            "-ss", f"{pip_seek:.6f}",
+            "-t", f"{pip_dur:.6f}",
+            "-i", str(pip["source"]),
+        ]
+
+        filters: list[str] = []
+        crop = pip.get("crop")
+        if isinstance(crop, dict) and "w" in crop and "h" in crop:
+            try:
+                cx = _float_value(crop.get("x", 0.0), 0.0)
+                cy = _float_value(crop.get("y", 0.0), 0.0)
+                cw = _float_value(crop.get("w", 0.0), 0.0)
+                ch = _float_value(crop.get("h", 0.0), 0.0)
+            except (TypeError, ValueError):
+                cx = cy = cw = ch = 0.0
+            if cw > 0 and ch > 0:
+                if all(value <= 1.01 for value in (cx, cy, cw, ch)):
+                    filters.append(f"crop=iw*{cw:.6g}:ih*{ch:.6g}:iw*{cx:.6g}:ih*{cy:.6g}")
+                else:
+                    filters.append(
+                        f"crop={int(cw)}:{int(ch)}:{int(cx)}:{int(cy)}"
+                    )
+
+        scale_x = _float_value(pip.get("scale_x", 0.3), 0.3)
+        scale_y = _float_value(pip.get("scale_y", 0.3), 0.3)
+        tw = max(2, int(round(base_w * scale_x)) // 2 * 2)
+        th = max(2, int(round(base_h * scale_y)) // 2 * 2)
+        filters.append(f"scale={tw}:{th}")
+
+        opacity = _float_value(pip.get("opacity", 1.0), 1.0)
+        if opacity < 0.999:
+            filters.append(f"format=rgba,colorchannelmixer=aa={opacity:.4f}")
+        filters.append(f"setpts=PTS-STARTPTS+{rel_start:.6f}/TB")
+        chains.append(f"[{index + 1}:v]{','.join(filters)}[pip{index}]")
+
+        normalized = bool(pip.get("normalized", True))
+        time_offset = window_start - pip_start
+        x_expr = compile_keyframe_expr(
+            pip.get("keyframes") or [],
+            "x",
+            _float_value(pip.get("x", 0.0), 0.0),
+            time_offset=time_offset,
+            scale_expr="main_w" if normalized else None,
+        )
+        y_expr = compile_keyframe_expr(
+            pip.get("keyframes") or [],
+            "y",
+            _float_value(pip.get("y", 0.0), 0.0),
+            time_offset=time_offset,
+            scale_expr="main_h" if normalized else None,
+        )
+        out_label = f"[ov{index}]"
+        chains.append(
+            f"{prev_label}[pip{index}]overlay="
+            f"x={x_expr}:y={y_expr}:"
+            f"enable='between(t,{rel_start:.6f},{rel_end:.6f})':"
+            f"eof_action=pass:shortest=0{out_label}"
+        )
+        prev_label = out_label
+
+    last = len(active) - 1
+    command += [
+        "-filter_complex", ";".join(chains),
+        "-map", f"[ov{last}]",
+        "-map", "0:a?",
+        "-c:a", "copy",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+    ]
+    if threads:
+        command += ["-threads", str(max(1, int(threads)))]
+    command.append(str(output_path))
+    try:
+        subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_hidden_kwargs(),
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError((error.stderr or str(error)).strip()) from error
+    return str(output_path)
+
+
+def _parse_transition(tx):
+    if isinstance(tx, dict):
+        tx_type = tx.get("type")
+        raw_duration = tx.get("duration", 0.0)
+    elif isinstance(tx, (tuple, list)) and len(tx) >= 2:
+        tx_type = tx[0]
+        raw_duration = tx[1]
+    else:
+        return None
+    if not isinstance(tx_type, str) or tx_type not in SUPPORTED_TRANSITIONS:
+        return None
+    try:
+        duration = float(raw_duration)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(duration) or duration <= 0:
+        return None
+    return tx_type, duration
+
+
+def apply_clip_transitions(
+    segment_paths,
+    segment_durations,
+    transitions,
+    output_path,
+    *,
+    audio=False,
+    threads=None,
+) -> str:
+    """Join rendered segments with hard cuts and supported FFmpeg transitions."""
+    segment_paths = list(segment_paths or [])
+    segment_durations = list(segment_durations or [])
+    transitions = list(transitions or [])
+    count = len(segment_paths)
+    if count == 0:
+        raise ValueError("No segments to assemble")
+    if count != len(segment_durations):
+        raise ValueError("Segment durations must match segment paths")
+    if count == 1:
+        source = str(segment_paths[0])
+        target = str(output_path)
+        if os.path.abspath(source) != os.path.abspath(target):
+            shutil.copyfile(source, target)
+        return target
+
+    command = [_ff_binary("ffmpeg"), "-nostdin", "-v", "error", "-y"]
+    for path in segment_paths:
+        command += ["-i", str(path)]
+
+    chains: list[str] = []
+    if audio:
+        prev = "[0:a]"
+    else:
+        for index in range(count):
+            chains.append(f"[{index}:v]settb=AVTB,format=yuv420p[v{index}]")
+        prev = "[v0]"
+
+    cumulative = float(segment_durations[0])
+    for index in range(1, count):
+        dur_prev = float(segment_durations[index - 1])
+        dur_curr = float(segment_durations[index])
+        tx = transitions[index - 1] if index - 1 < len(transitions) else None
+        final = index == count - 1
+        if audio:
+            input_label = f"[{index}:a]"
+            out_label = "[aout]" if final else f"[s{index}]"
+        else:
+            input_label = f"[v{index}]"
+            out_label = "[vout]" if final else f"[s{index}]"
+
+        parsed = _parse_transition(tx)
+        used_transition = False
+        if parsed is not None:
+            tx_type, tx_duration = parsed
+            overlap = min(tx_duration, min(dur_prev, dur_curr) * 0.45)
+            if overlap > 0.005:
+                if audio:
+                    chains.append(
+                        f"{prev}{input_label}acrossfade=d={overlap:.6f}:c1=tri:c2=tri{out_label}"
+                    )
+                else:
+                    offset = max(0.0, cumulative - overlap)
+                    chains.append(
+                        f"{prev}{input_label}xfade=transition={tx_type}:"
+                        f"duration={overlap:.6f}:offset={offset:.6f}{out_label}"
+                    )
+                cumulative = cumulative + dur_curr - overlap
+                used_transition = True
+        if not used_transition:
+            if audio:
+                chains.append(
+                    f"{prev}{input_label}concat=n=2:v=0:a=1{out_label}"
+                )
+            else:
+                chains.append(
+                    f"{prev}{input_label}concat=n=2:v=1:a=0{out_label}"
+                )
+            cumulative += dur_curr
+        prev = out_label
+
+    command += ["-filter_complex", ";".join(chains), "-map", prev]
+    if audio:
+        command += ["-c:a", "pcm_s16le", "-vn"]
+    else:
+        command += [
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+        ]
+        if threads:
+            command += ["-threads", str(max(1, int(threads)))]
+        command += ["-an"]
+    command.append(str(output_path))
+    try:
+        subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_hidden_kwargs(),
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError((error.stderr or str(error)).strip()) from error
+    return str(output_path)

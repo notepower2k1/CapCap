@@ -43,6 +43,29 @@ def _ensure_vad():
         _VAD = False
 
 
+def _drain_detector(detector, sr, segments):
+    while not detector.empty():
+        seg = detector.front
+        start_sample = seg.start
+        samples = seg.samples
+
+        if samples is not None and len(samples) > 0:
+            end_sample = start_sample + len(samples)
+        else:
+            end_sample = start_sample
+
+        start = start_sample / sr
+        end = end_sample / sr
+
+        if end > start:
+            segments.append({
+                "start": round(start, 3),
+                "end": round(end, 3),
+            })
+
+        detector.pop()
+
+
 def get_speech_segments(audio: np.ndarray, sr: int = 16000) -> list[dict]:
     _ensure_vad()
 
@@ -59,7 +82,13 @@ def get_speech_segments(audio: np.ndarray, sr: int = 16000) -> list[dict]:
     if audio is None or len(audio) == 0:
         return []
 
-    print(f"[VAD] audio stats: min={audio.min():.4f} max={audio.max():.4f} mean_abs={np.abs(audio).mean():.6f}")
+    samples = np.ascontiguousarray(audio, dtype=np.float32)
+    if samples.ndim > 1:
+        samples = samples.mean(axis=1).astype(np.float32, copy=False)
+    if samples.ndim != 1:
+        samples = samples.reshape(-1)
+
+    print(f"[VAD] audio stats: min={samples.min():.4f} max={samples.max():.4f} mean_abs={np.abs(samples).mean():.6f}")
 
     try:
         detector = _VAD
@@ -70,68 +99,93 @@ def get_speech_segments(audio: np.ndarray, sr: int = 16000) -> list[dict]:
             detector.reset()
 
         segments = []
-        buffer = np.array([], dtype=np.float32)
-        offset = 0
-
-        while offset < len(audio):
-            remaining = len(audio) - offset
-            chunk = audio[offset:offset + remaining]
-            buffer = np.concatenate([buffer, chunk])
-            offset += remaining
-
-            while len(buffer) >= _WINDOW_SIZE:
-                detector.accept_waveform(buffer[:_WINDOW_SIZE])
-                buffer = buffer[_WINDOW_SIZE:]
-
-            while not detector.empty():
-                seg = detector.front
-                start_sample = seg.start
-                samples = seg.samples
-
-                if samples is not None and len(samples) > 0:
-                    end_sample = start_sample + len(samples)
-                else:
-                    end_sample = start_sample
-
-                start = start_sample / sr
-                end = end_sample / sr
-
-                if end > start:
-                    segments.append({
-                        "start": round(start, 3),
-                        "end": round(end, 3),
-                    })
-
-                detector.pop()
+        for pos in range(0, len(samples) - _WINDOW_SIZE + 1, _WINDOW_SIZE):
+            detector.accept_waveform(samples[pos:pos + _WINDOW_SIZE])
+            _drain_detector(detector, sr, segments)
 
         detector.flush()
-
-        while not detector.empty():
-            seg = detector.front
-            start_sample = seg.start
-            samples = seg.samples
-
-            if samples is not None and len(samples) > 0:
-                end_sample = start_sample + len(samples)
-            else:
-                end_sample = start_sample
-
-            start = start_sample / sr
-            end = end_sample / sr
-
-            if end > start:
-                segments.append({
-                    "start": round(start, 3),
-                    "end": round(end, 3),
-                })
-
-            detector.pop()
+        _drain_detector(detector, sr, segments)
 
         print(f"[VAD] raw segments: {len(segments)}")
 
         if not segments:
             # An empty result is a valid "no speech" outcome.  Do not turn
             # it into a full-duration speech segment.
+            return []
+
+        return segments
+
+    except Exception:
+        traceback.print_exc()
+        message = "Silero VAD failed; refusing unsafe full-audio fallback."
+        print(f"[VAD] {message}")
+        raise RuntimeError(message)
+
+
+def get_speech_segments_from_file(audio_path: str, sr: int = 16000, *, is_cancelled=None) -> list[dict]:
+    _ensure_vad()
+
+    if _VAD is False:
+        message = "Silero VAD is unavailable; refusing unsafe full-audio fallback."
+        print(f"[VAD] {message}")
+        raise RuntimeError(message)
+
+    if sr != 16000:
+        message = f"Silero VAD requires 16000Hz audio, received {sr}Hz."
+        print(f"[VAD] {message}")
+        raise RuntimeError(message)
+
+    if not audio_path or not os.path.isfile(audio_path):
+        return []
+
+    import soundfile as sf
+
+    try:
+        with sf.SoundFile(audio_path) as f:
+            if int(f.samplerate or 0) != 16000 or len(f) <= 0:
+                return []
+
+        detector = _VAD
+        if _VAD_CONFIG is not None:
+            import sherpa_onnx as _sherpa
+            detector = _sherpa.VoiceActivityDetector(_VAD_CONFIG, buffer_size_in_seconds=30)
+        elif hasattr(detector, "reset"):
+            detector.reset()
+
+        segments = []
+        tail = np.array([], dtype=np.float32)
+        blocksize = max(_WINDOW_SIZE * 32, 16000 * 10)
+
+        for block in sf.blocks(
+            audio_path,
+            blocksize=blocksize,
+            dtype="float32",
+            always_2d=True,
+        ):
+            if callable(is_cancelled) and is_cancelled():
+                return []
+
+            mono = block.mean(axis=1) if block.shape[1] > 1 else block[:, 0]
+            mono = np.ascontiguousarray(mono, dtype=np.float32)
+
+            if tail.size:
+                buf = np.concatenate([tail, mono])
+            else:
+                buf = mono
+
+            complete = len(buf) - (len(buf) % _WINDOW_SIZE)
+            for pos in range(0, complete, _WINDOW_SIZE):
+                detector.accept_waveform(buf[pos:pos + _WINDOW_SIZE])
+                _drain_detector(detector, sr, segments)
+
+            tail = buf[complete:].copy() if complete < len(buf) else np.array([], dtype=np.float32)
+
+        detector.flush()
+        _drain_detector(detector, sr, segments)
+
+        print(f"[VAD] raw segments: {len(segments)}")
+
+        if not segments:
             return []
 
         return segments

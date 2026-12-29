@@ -786,6 +786,7 @@ def build_waveform(
     *,
     bucket_count: int = 1200,
     long_duration_threshold_s: float = 1200.0,
+    is_cancelled=None,
 ) -> Tuple[list[float], float]:
     """Build audio waveform envelope without decoding full PCM array into RAM.
 
@@ -793,7 +794,12 @@ def build_waveform(
     For long PyAV-decoded streams (> long_duration_threshold_s), uses sampled-seek extraction.
     Returns (waveform_envelope, duration_seconds).
     """
+    def _cancelled() -> bool:
+        return bool(is_cancelled and is_cancelled())
+
     if not path or not os.path.exists(path):
+        return [], 0.0
+    if _cancelled():
         return [], 0.0
 
     stat = os.stat(path)
@@ -829,6 +835,8 @@ def build_waveform(
             offset = 0
 
             while offset < total_samples:
+                if _cancelled():
+                    return [], duration_s
                 count = min(block_size, total_samples - offset)
                 block = sf_file.read(count, dtype="float32")
                 if len(block) == 0:
@@ -899,6 +907,9 @@ def build_waveform(
                 decoded_buckets = 0
 
                 for i in range(sample_buckets):
+                    if _cancelled():
+                        container.close()
+                        return [], duration_s
                     t_sec = (i / float(sample_buckets)) * duration_s
                     seek_pts = start_pts + int(round(t_sec / tb))
                     try:
@@ -977,6 +988,9 @@ def build_waveform(
             sample_offset = 0
 
             for frame in container.decode(astream):
+                if _cancelled():
+                    container.close()
+                    return [], duration_s
                 arr = frame.to_ndarray()
                 if arr.ndim == 2:
                     arr = np.mean(arr, axis=0, dtype=np.float32)
@@ -1071,6 +1085,8 @@ def build_waveform(
         offset = 0
 
         while offset < total_samples:
+            if _cancelled():
+                return [], duration_s
             count = min(block_size, total_samples - offset)
             block = reader.read(offset, count)
             if len(block) == 0:

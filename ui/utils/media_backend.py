@@ -504,6 +504,64 @@ class MpvMediaPlayerBackend(QObject):
     def _emit_media_ready(self):
         self.mediaReady.emit()
 
+    @Slot()
+    def _sync_loaded_video_dimensions(self):
+        if getattr(self, "_is_closed", False):
+            return
+        player = getattr(self, "_player", None)
+        vp = getattr(player, "video_params", None)
+        if not isinstance(vp, dict):
+            return
+        try:
+            w = int(vp.get("w") or 0)
+            h = int(vp.get("h") or 0)
+        except (TypeError, ValueError):
+            return
+        if w <= 0 or h <= 0:
+            return
+        try:
+            raw_dw = int(vp.get("dw") or 0)
+            raw_dh = int(vp.get("dh") or 0)
+        except (TypeError, ValueError):
+            raw_dw, raw_dh = 0, 0
+        if raw_dw > 0 and raw_dh > 0:
+            dw, dh = raw_dw, raw_dh
+        else:
+            try:
+                aspect = float(vp.get("aspect") or 0)
+            except (TypeError, ValueError):
+                aspect = 0.0
+            if aspect > 0:
+                if aspect >= (w / h):
+                    dw, dh = max(2, int(round(h * aspect))), h
+                else:
+                    dw, dh = w, max(2, int(round(w / aspect)))
+            else:
+                dw, dh = w, h
+        view = getattr(self, "video_view", None)
+        if view is None:
+            return
+        current = (
+            int(getattr(view, "video_source_width", 0) or 0),
+            int(getattr(view, "video_source_height", 0) or 0),
+            int(getattr(view, "video_display_width", 0) or 0),
+            int(getattr(view, "video_display_height", 0) or 0),
+        )
+        if current == (w, h, dw, dh):
+            return
+        try:
+            view.set_video_dimensions(w, h, display_width=dw, display_height=dh)
+        except TypeError:
+            view.set_video_dimensions(w, h)
+        state = self._color_filter_state if isinstance(getattr(self, "_color_filter_state", None), dict) else {}
+        if (
+            getattr(self, "_blur_region", None)
+            or getattr(self, "_mask_region", None)
+            or state.get("transform")
+            or state.get("video_layout")
+        ):
+            self._apply_all_filters()
+
     def __init__(self, video_view):
         super().__init__(video_view)
         self.backend_name = "libmpv"
@@ -630,6 +688,19 @@ class MpvMediaPlayerBackend(QObject):
             self._apply_blur_filter()
             try:
                 QMetaObject.invokeMethod(self, "_emit_media_ready", Qt.QueuedConnection)
+            except Exception:
+                pass
+            try:
+                QMetaObject.invokeMethod(self, "_sync_loaded_video_dimensions", Qt.QueuedConnection)
+            except Exception:
+                pass
+
+        @self._player.event_callback("video-reconfig")
+        def _on_video_reconfig(event):
+            if getattr(self, "_is_closed", False):
+                return
+            try:
+                QMetaObject.invokeMethod(self, "_sync_loaded_video_dimensions", Qt.QueuedConnection)
             except Exception:
                 pass
 
@@ -1394,6 +1465,23 @@ class MpvMediaPlayerBackend(QObject):
         except Exception:
             pass
 
+    def _live_video_frame_size(self) -> tuple[int, int]:
+        player = getattr(self, "_player", None)
+        vp = getattr(player, "video_params", None)
+        if isinstance(vp, dict):
+            try:
+                w = int(vp.get("w") or 0)
+                h = int(vp.get("h") or 0)
+            except (TypeError, ValueError):
+                w, h = 0, 0
+            if w > 0 and h > 0:
+                return (w, h)
+        view = getattr(self, "video_view", None)
+        return (
+            int(getattr(view, "video_source_width", 0) or 0),
+            int(getattr(view, "video_source_height", 0) or 0),
+        )
+
     def _build_blur_filter(self):
         """Return a `lavfi=[...]` string for the blur effect, or ''."""
         body = self._build_blur_body()
@@ -1411,8 +1499,12 @@ class MpvMediaPlayerBackend(QObject):
             raw_regions = [raw_regions]
         if not isinstance(raw_regions, list) or not raw_regions:
             return ""
-        video_width = int(self.video_view.video_source_width or 0)
-        video_height = int(self.video_view.video_source_height or 0)
+        getter = getattr(self, "_live_video_frame_size", None)
+        if callable(getter):
+            video_width, video_height = getter()
+        else:
+            video_width = int(self.video_view.video_source_width or 0)
+            video_height = int(self.video_view.video_source_height or 0)
         if video_width <= 0 or video_height <= 0:
             return ""
         regions = []
@@ -1701,23 +1793,18 @@ class MpvMediaPlayerBackend(QObject):
         return f"lavfi=[{body}]" if body else ""
 
     def _build_mask_body(self, input_label: str | None = None) -> str:
-        """Return the lavfi graph body (no `lavfi=[` wrapper) for
-        the mask effect. Takes the source video (or the named
-        `input_label` from a previous filter in the same graph) and
-        outputs the masked video.
-
-        The colour stream is a single frame (`d=1`). The overlay
-        filter's default `eof_action=repeat` holds that single frame
-        for the rest of the main stream's duration, so the mask
-        doesn't extend the video past its real length.
-        """
+        """Return the lavfi graph body (no `lavfi=[` wrapper) for the mask."""
         raw = self._mask_region or []
         if isinstance(raw, dict):
             raw = [raw]
         if not isinstance(raw, list) or not raw:
             return ""
-        video_width = int(self.video_view.video_source_width or 0)
-        video_height = int(self.video_view.video_source_height or 0)
+        getter = getattr(self, "_live_video_frame_size", None)
+        if callable(getter):
+            video_width, video_height = getter()
+        else:
+            video_width = int(self.video_view.video_source_width or 0)
+            video_height = int(self.video_view.video_source_height or 0)
         if video_width <= 0 or video_height <= 0:
             return ""
         items = []
@@ -1725,13 +1812,20 @@ class MpvMediaPlayerBackend(QObject):
             if not isinstance(mask, dict):
                 continue
             try:
-                x = max(0, min(video_width - 2, int(round(float(mask.get("x", 0.0)) * video_width))))
-                y = max(0, min(video_height - 2, int(round(float(mask.get("y", 0.0)) * video_height))))
-                w = max(2, min(video_width - x, int(round(float(mask.get("width", 0.0)) * video_width))))
-                h = max(2, min(video_height - y, int(round(float(mask.get("height", 0.0)) * video_height))))
+                x_norm = max(0.0, min(1.0, float(mask.get("x", 0.0))))
+                y_norm = max(0.0, min(1.0, float(mask.get("y", 0.0))))
+                w_norm = max(0.0, min(1.0 - x_norm, float(mask.get("width", 0.0))))
+                h_norm = max(0.0, min(1.0 - y_norm, float(mask.get("height", 0.0))))
             except (TypeError, ValueError):
                 continue
+            if w_norm <= 0 or h_norm <= 0:
+                continue
             color = str(mask.get("color", "#000000") or "#000000")
+            hex_color = color.lstrip("#")
+            if len(hex_color) == 3:
+                hex_color = "".join(c * 2 for c in hex_color)
+            if len(hex_color) != 6:
+                hex_color = "000000"
             try:
                 opacity = float(mask.get("opacity", mask.get("mask_opacity", 1.0)))
             except (TypeError, ValueError):
@@ -1742,44 +1836,19 @@ class MpvMediaPlayerBackend(QObject):
                 end = float(mask.get("end", 0.0) or 0.0)
             except (TypeError, ValueError):
                 start, end = 0.0, 0.0
-            items.append((x, y, w, h, color, opacity, start, end))
-        if not items:
-            return ""
-
-        # The first overlay's base label is either the previous
-        # filter's output label (when chained) or undefined (when
-        # the mask is alone, in which case the lavfi input becomes
-        # the base via label mapping).
-        base_label = input_label or "main_in"
-
-        chain_parts: list[str] = []
-        for i, (x, y, w, h, color, opacity, start, end) in enumerate(items):
-            hex_color = color.lstrip("#")
-            if len(hex_color) == 3:
-                hex_color = "".join(c * 2 for c in hex_color)
-            if len(hex_color) != 6:
-                hex_color = "000000"
-            if opacity < 0.999:
-                synth = (
-                    f"color=0x{hex_color}:s={w}x{h}:d=1,"
-                    f"format=yuva420p,colorchannelmixer=aa={opacity:.3f}"
-                )
-            else:
-                synth = f"color=0x{hex_color}:s={w}x{h}:d=1,format=yuva420p"
-            chain_parts.append(f"{synth}[rect{i}]")
-            current_label = base_label if i == 0 else f"b{i - 1}"
-            out_label = "" if i == len(items) - 1 else f"[b{i}]"
-            # Keep the graph loaded for the whole playback session and let
-            # FFmpeg enable this overlay at its own timeline interval. This
-            # avoids clearing/recreating the MPV filter at a mask boundary,
-            # which caused a visible flicker when the mask first appeared.
             timing = ""
             if end > start:
                 timing = f":enable='between(t,{start:.3f},{end:.3f})'"
-            chain_parts.append(
-                f"[{current_label}][rect{i}]overlay={x}:{y}{timing}{out_label}"
-            )
-        return ";".join(chain_parts)
+            items.append((x_norm, y_norm, w_norm, h_norm, hex_color, opacity, timing))
+        if not items:
+            return ""
+        body = ",".join(
+            f"drawbox=x=floor(iw*{x_norm:.6f}):y=floor(ih*{y_norm:.6f}):"
+            f"w=ceil(iw*{w_norm:.6f}):h=ceil(ih*{h_norm:.6f}):"
+            f"color=0x{hex_color}@{opacity:.3f}:t=fill{timing}"
+            for x_norm, y_norm, w_norm, h_norm, hex_color, opacity, timing in items
+        )
+        return f"[{input_label}]{body}" if input_label else body
 
     def set_audio_file(self, audio_path):
         """Load the dubbed audio file into the QMediaPlayer sidecar."""

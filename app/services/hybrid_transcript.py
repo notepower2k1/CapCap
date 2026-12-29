@@ -189,19 +189,31 @@ def _extract_audio_speech_intervals(
         import numpy as np
         import soundfile as sf
 
-        samples, sr = sf.read(audio_path, dtype="float32", always_2d=False)
-        if getattr(samples, "ndim", 1) > 1:
-            samples = samples.mean(axis=1)
-        if not sr or sr <= 0 or len(samples) == 0:
-            return []
+        with sf.SoundFile(audio_path) as f:
+            sr = int(f.samplerate or 0)
+            if sr <= 0 or len(f) <= 0:
+                return []
+            step = max(1, int(sr * frame_ms / 1000))
 
-        step = max(1, int(sr * frame_ms / 1000))
-        n_frames = len(samples) // step
-        if n_frames == 0:
-            return []
+            rms_chunks: list[Any] = []
+            tail = np.array([], dtype=np.float32)
+            for block in f.blocks(blocksize=step * 1024, dtype="float32", always_2d=False):
+                if getattr(block, "ndim", 1) > 1:
+                    block = block.mean(axis=1)
+                if tail.size:
+                    buf = np.concatenate([tail, block])
+                else:
+                    buf = block
+                n_frames = len(buf) // step
+                if n_frames > 0:
+                    frames = buf[: n_frames * step].reshape(n_frames, step)
+                    rms_chunks.append(np.sqrt(np.mean(frames ** 2, axis=1)))
+                consumed = n_frames * step
+                tail = buf[consumed:].copy() if consumed < len(buf) else np.array([], dtype=np.float32)
 
-        frames = samples[: n_frames * step].reshape(n_frames, step)
-        rms = np.sqrt(np.mean(frames ** 2, axis=1))
+        if not rms_chunks:
+            return []
+        rms = np.concatenate(rms_chunks)
         thresh = _speech_rms_threshold(rms)
         active = rms >= thresh
 

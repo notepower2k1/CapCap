@@ -385,6 +385,27 @@ def _prepare_timeline_visual_cache(video_path: str, temp_root: str, progress_cb=
                 progress_cb(t("Ready to open project!"), 100)
             return
 
+        viewport_only_dur = float(os.environ.get("CAPCAP_VIEWPORT_ONLY_VISUALS_DURATION", 600.0))
+        if duration_s > viewport_only_dur:
+            print(f"[Launcher] Video duration ({duration_s:.1f}s > {viewport_only_dur:.0f}s): using viewport-only timeline visuals.")
+            manifest = {
+                "visual_version": 4,
+                "source": source,
+                "size": int(stat.st_size),
+                "mtime_ns": int(getattr(stat, "st_mtime_ns", 0)),
+                "duration_s": duration_s,
+                "waveform": [],
+                "thumbnails": [],
+            }
+            try:
+                with open(manifest_path, "w", encoding="utf-8") as handle:
+                    json.dump(manifest, handle, indent=2)
+            except OSError:
+                pass
+            if callable(progress_cb):
+                progress_cb(t("Ready to open project!"), 100)
+            return
+
         if is_cancelled and is_cancelled():
             return
 
@@ -411,7 +432,7 @@ def _prepare_timeline_visual_cache(video_path: str, temp_root: str, progress_cb=
         try:
             from app.media_decode import build_waveform as native_build_waveform
 
-            native_wf, native_dur = native_build_waveform(source)
+            native_wf, native_dur = native_build_waveform(source, is_cancelled=is_cancelled)
             if is_cancelled and is_cancelled():
                 return
             waveform = native_wf
@@ -1342,6 +1363,20 @@ class LauncherWindow(QDialog):
             if hasattr(self, "onboarding_tour"):
                 self.onboarding_tour.stop(emit_dismissed=False)
             super().accept()
+            return
+
+        from app.video_processor import validate_video_file_fast
+        is_valid, reason = validate_video_file_fast(self.selected_video)
+        if not is_valid:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(
+                self,
+                t("Invalid or Corrupted Video"),
+                t(
+                    "The selected video file cannot be read or is corrupted. Please convert it to a standard MP4 file before opening.\n\nDetails: {reason}",
+                    reason=reason,
+                ),
+            )
             return
 
         from services.project_work_mode import project_work_mode

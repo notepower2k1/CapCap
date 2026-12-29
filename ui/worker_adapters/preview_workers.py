@@ -176,12 +176,14 @@ class PreviewMuxWorker(QThread):
 class QuickPreviewWorker(QThread):
     finished = Signal(str, str)
 
-    def __init__(self, video_path, output_path, mode, start_seconds, duration_seconds, srt_path="", ass_path="", audio_path="", subtitle_style=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, mask_regions=None, blur_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, temp_dir="", video_time_warps=None, parent=None, *, audio_quality=None):
+    def __init__(self, video_path, output_path, mode, start_seconds, duration_seconds, srt_path="", ass_path="", audio_path="", subtitle_style=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, mask_regions=None, blur_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, temp_dir="", video_time_warps=None, parent=None, *, audio_quality=None, pip_layers=None, audio_mix_job=None):
         super().__init__(parent)
         self.video_path = video_path
         self.output_path = output_path
         self.mode = mode
         self.audio_quality = audio_quality
+        self.pip_layers = pip_layers
+        self.audio_mix_job = audio_mix_job
         self.start_seconds = start_seconds
         self.duration_seconds = duration_seconds
         self.srt_path = srt_path
@@ -261,24 +263,56 @@ class QuickPreviewWorker(QThread):
             else:
                 current_video = base_clip
 
-            # If voice or both mode, mux the timeline audio slice into current_video
-            if self.mode in ("voice", "both") and self.audio_path and os.path.exists(self.audio_path):
-                prefix = "preview_mux" if self.audio_quality else "preview_voice"
-                voice_clip = os.path.join(temp_dir, f"{prefix}_{stamp}.mp4")
-                temp_paths.append(voice_clip)
-                mux_audio_into_video_clip_for_preview(
+            effective_pips = self.pip_layers or (self.subtitle_style or {}).get("pip_layers")
+            if effective_pips:
+                from app.services.pip_and_transitions import apply_pip_layers
+                pip_clip = os.path.join(temp_dir, f"preview_pip_{stamp}.mp4")
+                temp_paths.append(pip_clip)
+                current_video = apply_pip_layers(
                     current_video,
-                    self.audio_path,
-                    voice_clip,
-                    self.start_seconds,
-                    self.duration_seconds,
-                    scale_mode=self.output_scale_mode,
-                    focus_x=self.output_fill_focus_x,
-                    focus_y=self.output_fill_focus_y,
-                    video_is_pretrimmed=True,
-                    audio_quality=self.audio_quality,
+                    effective_pips,
+                    pip_clip,
+                    window_start=self.start_seconds,
+                    window_duration=self.duration_seconds,
                 )
-                current_video = voice_clip
+
+            # If voice or both mode, mux the timeline audio slice into current_video
+            if self.mode in ("voice", "both"):
+                audio_path_to_mux = ""
+                mux_start_seconds = self.start_seconds
+                if self.audio_mix_job:
+                    try:
+                        from ui.controllers.preview_controller import run_export_audio_mix_job
+                    except ImportError:
+                        from controllers.preview_controller import run_export_audio_mix_job
+                    mixed_slice = run_export_audio_mix_job(
+                        self.audio_mix_job,
+                        is_cancelled=self.isInterruptionRequested,
+                    )
+                    if mixed_slice:
+                        audio_path_to_mux = mixed_slice
+                        if self.audio_mix_job.get("window_start_s") is not None:
+                            temp_paths.append(mixed_slice)
+                            mux_start_seconds = 0.0
+                elif self.audio_path and os.path.exists(self.audio_path):
+                    audio_path_to_mux = self.audio_path
+                if audio_path_to_mux and os.path.exists(audio_path_to_mux):
+                    prefix = "preview_mux" if self.audio_quality else "preview_voice"
+                    voice_clip = os.path.join(temp_dir, f"{prefix}_{stamp}.mp4")
+                    temp_paths.append(voice_clip)
+                    mux_audio_into_video_clip_for_preview(
+                        current_video,
+                        audio_path_to_mux,
+                        voice_clip,
+                        mux_start_seconds,
+                        self.duration_seconds,
+                        scale_mode=self.output_scale_mode,
+                        focus_x=self.output_fill_focus_x,
+                        focus_y=self.output_fill_focus_y,
+                        video_is_pretrimmed=True,
+                        audio_quality=self.audio_quality,
+                    )
+                    current_video = voice_clip
 
             has_audio_edit = bool(
                 self.mode == "subtitle"

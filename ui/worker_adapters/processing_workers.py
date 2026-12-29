@@ -804,7 +804,10 @@ class TimelineWaveformWorker(QThread):
         try:
             if self.isInterruptionRequested():
                 return
-            max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
+            max_visual_dur = float(os.environ.get(
+                "CAPCAP_MAX_VISUAL_DURATION",
+                os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0),
+            ))
             if self.duration_s > max_visual_dur:
                 self.completed.emit(self.request_signature, [], self.duration_s, "")
                 return
@@ -827,7 +830,7 @@ class TimelineWaveformWorker(QThread):
                     self.completed.emit(self.request_signature, [], float(self.duration_s), "")
                     return
                 if audio_status is True:
-                    wf, dur = build_waveform(source_media)
+                    wf, dur = build_waveform(source_media, is_cancelled=self.isInterruptionRequested)
                     if self.isInterruptionRequested():
                         return
                     dur_s = max(dur, self.duration_s)
@@ -878,6 +881,24 @@ class TimelineWaveformWorker(QThread):
 
             if not audio_path or not os.path.exists(audio_path):
                 self.completed.emit(self.request_signature, [], 0.0, "")
+                return
+
+            probed_duration_s = 0.0
+            try:
+                import soundfile as sf
+                audio_info = sf.info(audio_path)
+                if audio_info.samplerate and audio_info.samplerate > 0:
+                    probed_duration_s = max(0.0, float(audio_info.frames) / float(audio_info.samplerate))
+            except Exception:
+                probed_duration_s = 0.0
+            if probed_duration_s <= 0.0:
+                try:
+                    from video_processor import get_video_duration
+                    probed_duration_s = max(0.0, float(get_video_duration(audio_path) or 0.0))
+                except Exception:
+                    probed_duration_s = 0.0
+            if probed_duration_s > max_visual_dur:
+                self.completed.emit(self.request_signature, [], probed_duration_s, "")
                 return
 
             from audio_mixer import _require_pydub
@@ -1011,7 +1032,7 @@ class TimelineThumbnailWorker(QThread):
     completed = Signal(object, object, str)
     batch_ready = Signal(object, object)
 
-    def __init__(self, request_signature, video_path, duration_s, thumb_dir, *, timestamps=None, width: int = 180):
+    def __init__(self, request_signature, video_path, duration_s, thumb_dir, *, timestamps=None, width: int = 180, keyframe_only: bool = False):
         super().__init__()
         self.request_signature = request_signature
         self.video_path = str(video_path or "").strip()
@@ -1019,6 +1040,7 @@ class TimelineThumbnailWorker(QThread):
         self.thumb_dir = str(thumb_dir or "").strip()
         self.timestamps = list(timestamps) if timestamps is not None else None
         self.width = max(64, int(width or 180))
+        self.keyframe_only = bool(keyframe_only)
         self._cancelled = False
 
     def requestInterruption(self):
@@ -1105,7 +1127,7 @@ class TimelineThumbnailWorker(QThread):
                         self.video_path,
                         timestamps,
                         width=thumb_width,
-                        keyframe_only=False,
+                        keyframe_only=self.keyframe_only,
                     )
                 ):
                     if self.isInterruptionRequested():
@@ -1529,7 +1551,7 @@ class FinalExportWorker(QThread):
     finished = Signal(str, str)
     progress = Signal(int, str)
 
-    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None, strip_source_metadata: bool = False, trailer_dub_path: str = ""):
+    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None, strip_source_metadata: bool = False, trailer_dub_path: str = "", audio_mix_job=None):
         super().__init__(parent)
         self.workspace_root = workspace_root
         self.video_path = video_path
@@ -1553,10 +1575,27 @@ class FinalExportWorker(QThread):
         self.audio_quality = audio_quality
         self.strip_source_metadata = bool(strip_source_metadata)
         self.trailer_dub_path = str(trailer_dub_path or "")
+        self.audio_mix_job = audio_mix_job
         self.was_canceled = False
 
     def run(self):
         try:
+            if self.audio_mix_job and self.mode in ("voice", "both"):
+                if self.isInterruptionRequested():
+                    raise InterruptedError("Export canceled")
+                self.progress.emit(2, "Mixing timeline audio...")
+                try:
+                    from ui.controllers.preview_controller import run_export_audio_mix_job
+                except ImportError:
+                    from controllers.preview_controller import run_export_audio_mix_job
+                mixed = run_export_audio_mix_job(
+                    self.audio_mix_job,
+                    on_progress=lambda pct: self.progress.emit(
+                        2 + int(pct * 0.06), f"Mixing timeline audio ({pct}%)..."
+                    ),
+                    is_cancelled=self.isInterruptionRequested,
+                )
+                self.audio_path = mixed
             from runtime_profile import is_remote_profile
             self.progress.emit(0, "Sending export request to backend...")
             if is_remote_profile():

@@ -1,14 +1,18 @@
 """Prepare edited V1 and A1 media on the original, unwarped project clock."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
+import math
 import subprocess
 import tempfile
 from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
 
+from app.services.media_sources import PRIMARY_SOURCE_ID, resolve_source_path
 from app.services.render_plan import (
     PLAN_EPS,
     SourcePart,
@@ -44,13 +48,29 @@ def _binary(name):
     return path if Path(path).is_file() else name
 
 
-def _run(args):
+_low_priority_var = ContextVar("source_render_low_priority", default=False)
+
+
+def _run(args, *, low_priority: bool = False):
     from video_processor import _run_ffmpeg_command_with_progress
 
+    effective = bool(low_priority or _low_priority_var.get())
     try:
+        if effective:
+            return _run_ffmpeg_command_with_progress(args, low_priority=True).stdout
         return _run_ffmpeg_command_with_progress(args).stdout
     except subprocess.CalledProcessError as error:
         raise RuntimeError((error.stderr or "Source media preparation failed").strip()) from error
+
+
+def _call_run(args, low_priority=False):
+    if not low_priority:
+        return _run(args)
+    token = _low_priority_var.set(True)
+    try:
+        return _run(args)
+    finally:
+        _low_priority_var.reset(token)
 
 
 def _stream(path, selector):
@@ -79,6 +99,47 @@ def _signature(path):
     return str(path), stat.st_size, stat.st_mtime_ns
 
 
+def _resolve_part_source(part: SourcePart, default_path: str, plan: dict) -> str:
+    resolved = resolve_source_path(part.source_id, plan.get("sources"), default_path)
+    if not resolved or not Path(resolved).is_file():
+        raise FileNotFoundError(f"Missing media source '{part.source_id}': {resolved}")
+    return resolved
+
+
+def _clip_transform_filters(transform_tuple, width, height) -> list[str]:
+    if not transform_tuple:
+        return []
+    cfg = dict(transform_tuple)
+    filters = []
+    if cfg.get("flip_h"):
+        filters.append("hflip")
+    if cfg.get("flip_v"):
+        filters.append("vflip")
+    sx = float(cfg.get("scale_x", 1.0))
+    sy = float(cfg.get("scale_y", 1.0))
+    if abs(sx - 1.0) > 1e-4 or abs(sy - 1.0) > 1e-4:
+        tw = max(2, int(round(width * sx)) // 2 * 2)
+        th = max(2, int(round(height * sy)) // 2 * 2)
+        filters.append(f"scale={tw}:{th}")
+        filters.append(
+            f"pad=max(iw\\,{width}):max(ih\\,{height}):(ow-iw)/2:(oh-ih)/2:black,"
+            f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2"
+        )
+    rot = float(cfg.get("rotation", 0.0))
+    if abs(rot) > 1e-4:
+        filters.append(f"rotate={math.radians(rot):.8f}:ow=iw:oh=ih:fillcolor=black")
+    ox = int(round(float(cfg.get("x", 0.0))))
+    oy = int(round(float(cfg.get("y", 0.0))))
+    if ox != 0 or oy != 0:
+        ax, ay = abs(ox), abs(oy)
+        pw, ph = width + 2 * ax, height + 2 * ay
+        filters.append(
+            f"pad={pw}:{ph}:(ow-iw)/2+{ox}:(oh-ih)/2+{oy}:black,"
+            f"crop={width}:{height}:{ax}:{ay}"
+        )
+    return filters
+
+
 def _ffmpeg():
     return [_binary("ffmpeg"), "-nostdin", "-v", "error", "-y"]
 
@@ -93,6 +154,8 @@ def _assemble(
     segment_key=None,
     segment_kind=None,
     segment_cache=None,
+    threads=None,
+    low_priority=False,
 ):
     if output.is_file():
         return str(output)
@@ -116,25 +179,54 @@ def _assemble(
         with tempfile.TemporaryDirectory(prefix=".source-", dir=output.parent) as directory:
             directory = Path(directory)
             entries = []
+            valid_parts = []
+            seg_paths = []
+            seg_durations = []
             for part in parts:
                 count = round(part.end * units_per_second) - round(part.start * units_per_second)
                 if count <= 0:
                     continue
                 filename = f"part_{len(entries)}{output.suffix}"
-                prepare_segment(part, count, directory / filename)
+                target = directory / filename
+                prepare_segment(part, count, target)
+                valid_parts.append(part)
+                seg_paths.append(str(target))
+                seg_durations.append(count / units_per_second)
                 entries.append(f"file {filename}\nduration {count / units_per_second:.9f}\n")
             if not entries:
                 filename = f"part_0{output.suffix}"
-                prepare_segment(parts[0], 1, directory / filename)
+                target = directory / filename
+                prepare_segment(parts[0], 1, target)
+                valid_parts = [parts[0]]
+                seg_paths = [str(target)]
+                seg_durations = [1 / units_per_second]
                 entries.append(f"file {filename}\n")
             manifest = directory / "parts.txt"
             manifest.write_text("".join(entries), encoding="ascii")
             staged = directory / output.name
-            command = [*_ffmpeg(), "-f", "concat", "-safe", "1", "-i", str(manifest)]
-            if metadata_source:
-                command += ["-i", str(metadata_source), "-map", "0:v:0", "-map_metadata", "1", "-map_chapters", "1"]
-            _run([*command, "-c", "copy", str(staged)])
-            _publish(staged, output)
+            has_transitions = (
+                len(valid_parts) >= 2
+                and any(part.transition is not None for part in valid_parts[:-1])
+            )
+            if has_transitions:
+                from app.services.pip_and_transitions import apply_clip_transitions
+
+                seg_transitions = [part.transition for part in valid_parts[:-1]]
+                apply_clip_transitions(
+                    seg_paths,
+                    seg_durations,
+                    seg_transitions,
+                    staged,
+                    audio=(output.suffix.lower() == ".wav"),
+                    threads=threads,
+                )
+                _publish(staged, output)
+            else:
+                command = [*_ffmpeg(), "-f", "concat", "-safe", "1", "-i", str(manifest)]
+                if metadata_source:
+                    command += ["-i", str(metadata_source), "-map", "0:v:0", "-map_metadata", "1", "-map_chapters", "1"]
+                _call_run([*command, "-c", "copy", str(staged)], low_priority=low_priority)
+                _publish(staged, output)
     finally:
         if cache is not None:
             cache.prune()
@@ -155,10 +247,31 @@ def edited_video(path, plan, cache_dir, *, threads: int | None = None):
     if not parts:
         return path
     source_sig = _signature(path)
-    output = _cache_file(cache_dir, "video", ".mp4", (source_sig, parts))
+    source_paths = {}
+    source_sigs = {}
+    for part in parts:
+        if part.source_start is None:
+            continue
+        sid = part.source_id
+        if sid in source_paths:
+            continue
+        clip_path = _resolve_part_source(part, path, plan)
+        source_paths[sid] = clip_path
+        source_sigs[sid] = _signature(clip_path)
+    has_secondary = any(part.source_id != PRIMARY_SOURCE_ID for part in parts)
+    cache_signature = (source_sig, parts)
+    if has_secondary:
+        cache_signature = (source_sig, parts, sorted(source_sigs.items()))
+    output = _cache_file(cache_dir, "video", ".mp4", cache_signature)
     if output.is_file():
         return str(output)
     info, width, height, sar, fps, color_args = _video_spec(path)
+    spec_cache = {path: (info, width, height, sar, fps, color_args)}
+
+    def clip_spec(clip_path):
+        if clip_path not in spec_cache:
+            spec_cache[clip_path] = _video_spec(clip_path)
+        return spec_cache[clip_path]
 
     def make_segment(part, count, target):
         if part.source_start is None:
@@ -167,13 +280,29 @@ def edited_video(path, plan, cache_dir, *, threads: int | None = None):
             if info.get("color_range") == "pc":
                 filters = f"scale=in_range=tv:out_range=pc,{filters}"
         else:
-            input_args = ["-ss", f"{part.source_start:.9f}", "-i", str(path)]
-            filters = (f"setpts=(PTS-STARTPTS)/{part.speed:.12g},fps={fps},"
-                       f"pad={width}:{height}:0:0,setsar={sar.replace(':', '/')},tpad=stop=-1:stop_mode=clone")
+            clip_path = source_paths[part.source_id]
+            clip_info, clip_w, clip_h, clip_sar, _clip_fps, _ = clip_spec(clip_path)
+            input_args = ["-ss", f"{part.source_start:.9f}", "-i", str(clip_path)]
+            transform_filters = _clip_transform_filters(part.transform, width, height)
+            transform_prefix = f"{','.join(transform_filters)}," if transform_filters else ""
+            if part.freeze:
+                filters = (f"trim=end_frame=1,setpts=PTS-STARTPTS,fps={fps},"
+                           f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                           f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                           f"{transform_prefix}setsar={sar.replace(':', '/')},tpad=stop=-1:stop_mode=clone")
+            elif clip_path != path or (clip_w, clip_h, clip_sar) != (width, height, sar):
+                filters = (f"setpts=(PTS-STARTPTS)/{part.speed:.12g},fps={fps},"
+                           f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                           f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                           f"{transform_prefix}setsar={sar.replace(':', '/')},tpad=stop=-1:stop_mode=clone")
+            else:
+                filters = (f"setpts=(PTS-STARTPTS)/{part.speed:.12g},fps={fps},"
+                           f"pad={width}:{height}:0:0,{transform_prefix}setsar={sar.replace(':', '/')},"
+                           f"tpad=stop=-1:stop_mode=clone")
         thread_args = ["-threads", str(max(1, int(threads)))] if threads else []
-        _run([*_ffmpeg(), *input_args, "-map", "0:v:0", "-vf", filters, "-frames:v", str(count),
-              "-an", *thread_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-              *color_args, str(target)])
+        _call_run([*_ffmpeg(), *input_args, "-map", "0:v:0", "-vf", filters, "-frames:v", str(count),
+                   "-an", *thread_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                   *color_args, str(target)], low_priority=bool(threads))
 
     def segment_key(part, count):
         from app.services.source_segment_cache import build_segment_key
@@ -181,12 +310,13 @@ def edited_video(path, plan, cache_dir, *, threads: int | None = None):
         return build_segment_key(
             "video",
             "v1-libx264-veryfast-crf18-yuv420p",
-            source_sig,
+            source_sigs.get(part.source_id, source_sig),
             part.source_start,
             part.speed,
             count,
             (width, height, sar, f"{fps.numerator}/{fps.denominator}",
-             tuple(color_args), str(info.get("color_range") or "")),
+             tuple(color_args), str(info.get("color_range") or ""),
+             bool(part.freeze), part.transform),
         )
 
     return _assemble(
@@ -197,49 +327,102 @@ def edited_video(path, plan, cache_dir, *, threads: int | None = None):
         metadata_source=path,
         segment_key=segment_key,
         segment_kind="video",
+        threads=threads,
+        low_priority=bool(threads),
     )
 
 
 def edited_audio(path, plan, cache_dir):
     """Return the A1-only source with silence wherever an A1 clip is absent."""
     parts = _edited_parts(plan, "audio")
-    if not parts or not path:
+    if not parts:
         return path
-    source_sig = _signature(path)
-    output = _cache_file(cache_dir, "audio", ".wav", (source_sig, parts))
+    has_secondary = any(part.source_id != PRIMARY_SOURCE_ID for part in parts)
+    if not path and not has_secondary:
+        return path
+    source_paths = {}
+    source_sigs = {}
+    for part in parts:
+        if part.source_start is None:
+            continue
+        sid = part.source_id
+        if sid in source_paths:
+            continue
+        clip_path = _resolve_part_source(part, path, plan)
+        source_paths[sid] = clip_path
+        source_sigs[sid] = _signature(clip_path)
+    source_sig = _signature(path) if path and Path(path).is_file() else ("", 0, 0)
+    cache_signature = (source_sig, parts)
+    if has_secondary:
+        cache_signature = (source_sig, parts, sorted(source_sigs.items()))
+    output = _cache_file(cache_dir, "audio", ".wav", cache_signature)
     if output.is_file():
         return str(output)
-    info = _stream(path, "a:0")
-    if not info:
+    audio_info_cache = {}
+
+    def audio_info_for(clip_path):
+        if clip_path not in audio_info_cache:
+            audio_info_cache[clip_path] = _stream(clip_path, "a:0")
+        return audio_info_cache[clip_path]
+
+    canonical = audio_info_for(path) if path and Path(path).is_file() else None
+    if not canonical:
+        for part in parts:
+            if part.source_start is None:
+                continue
+            clip_path = source_paths.get(part.source_id)
+            if not clip_path:
+                continue
+            info = audio_info_for(clip_path)
+            if info:
+                canonical = info
+                break
+    if not canonical:
         return ""
-    rate = int(info["sample_rate"])
-    channels = int(info["channels"])
-    layout = info.get("channel_layout") or f"{channels}c"
+    rate = int(canonical["sample_rate"])
+    channels = int(canonical["channels"])
+    layout = canonical.get("channel_layout") or f"{channels}c"
 
     def make_segment(part, count, target):
-        if part.source_start is None:
+        silent = (part.source_start is None or part.freeze or part.muted
+                  or part.volume <= 1e-4)
+        clip_path = None
+        if not silent:
+            clip_path = source_paths[part.source_id]
+            if not audio_info_for(clip_path):
+                silent = True
+        if silent:
             input_args = ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl={layout}"]
             filters = f"atrim=end_sample={count}"
         else:
             from app.services.time_warp_service import TimeWarpService
 
-            input_args = ["-ss", f"{part.source_start:.9f}", "-i", str(path)]
+            input_args = ["-ss", f"{part.source_start:.9f}", "-i", str(clip_path)]
             tempo = TimeWarpService._format_atempo_chain(part.speed) + "," if part.speed != 1 else ""
-            filters = f"{tempo}apad=whole_len={count},atrim=end_sample={count}"
+            gain = f"volume={part.volume:.6g}," if abs(part.volume - 1.0) > PLAN_EPS else ""
+            filters = (f"{gain}{tempo}aresample={rate},aformat=channel_layouts={layout},"
+                       f"apad=whole_len={count},atrim=end_sample={count}")
         _run([*_ffmpeg(), *input_args, "-map", "0:a:0", "-af", filters, "-ac", str(channels),
               "-c:a", "pcm_s16le", str(target)])
 
     def segment_key(part, count):
         from app.services.source_segment_cache import build_segment_key
 
+        if part.muted or part.freeze or part.volume <= 1e-4:
+            sig = "silent"
+        elif part.source_start is None:
+            sig = source_sigs.get(part.source_id, source_sig)
+        else:
+            clip_path = source_paths[part.source_id]
+            sig = source_sigs[part.source_id] if audio_info_for(clip_path) else "silent"
         return build_segment_key(
             "audio",
             "a1-pcm_s16le",
-            source_sig,
+            sig,
             part.source_start,
             part.speed,
             count,
-            (rate, channels, layout),
+            (rate, channels, layout, round(part.volume, 6)),
         )
 
     return _assemble(
@@ -275,7 +458,8 @@ def prepared_source(path, plan, cache_dir, *, include_audio=True, threads: int |
     else:
         source_index = "0"
     try:
-        _run([*command, *mapping, "-map_metadata", source_index, "-map_chapters", source_index, "-c", "copy", str(staged)])
+        _call_run([*command, *mapping, "-map_metadata", source_index, "-map_chapters", source_index, "-c", "copy", str(staged)],
+                  low_priority=bool(threads))
         _publish(staged, output)
     finally:
         staged.unlink(missing_ok=True)
@@ -341,7 +525,11 @@ def build_mpv_edl(path, plan, cache_dir):
     parts = _edited_parts(plan, "video")
     if not parts:
         return ""
+    if any(part.source_id != PRIMARY_SOURCE_ID for part in parts):
+        return ""
     if any(abs(part.speed - 1.0) > PLAN_EPS for part in parts):
+        return ""
+    if any(part.freeze or part.transform is not None or part.transition is not None for part in parts):
         return ""
     filler = None
     if any(part.source_start is None for part in parts):

@@ -1,5 +1,9 @@
+import contextlib
 import copy
+import io
+import math
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -16,6 +20,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QCheckBox, QTextEdit, QWidget
 
+from app.audio_mixer import fit_wav_to_duration
+from app.capcut.tts import (
+    CapCutVoiceError,
+    synthesize_capcut_tts_wav_16k_mono,
+)
 from app.tts_processor import normalize_text_for_tts, strip_subtitle_markup_for_tts
 from app.utils.voice_preview_utils import is_valid_non_silent_wav
 from app.workflows.voice_workflow import VoiceWorkflow
@@ -23,6 +32,7 @@ from ui.controllers.subtitle_controller import SubtitleController
 from ui.helpers.srt_helpers import (
     extract_subtitle_text_entries,
     normalize_imported_srt_segments,
+    parse_subtitle_file,
     validate_srt_text,
 )
 
@@ -35,6 +45,21 @@ def _write_non_silent_wav(path: str | Path, duration_s: float = 0.25, sample_rat
     with wave.open(target, "wb") as wav:
         wav.setparams((1, 2, sample_rate, 0, "NONE", ""))
         wav.writeframes(b"\x01\x02" * frames)
+    return target
+
+
+def _write_two_tone_wav(path: str | Path, sample_rate: int = 16000) -> str:
+    target = str(path)
+    total_frames = sample_rate  # 1.0 second
+    split_frame = sample_rate // 2
+    samples = bytearray()
+    for frame_idx in range(total_frames):
+        frequency = 440.0 if frame_idx < split_frame else 880.0
+        sample = int(0.5 * 32767 * math.sin(2.0 * math.pi * frequency * frame_idx / sample_rate))
+        samples.extend(struct.pack("<h", sample))
+    with wave.open(target, "wb") as wav:
+        wav.setparams((1, 2, sample_rate, 0, "NONE", ""))
+        wav.writeframes(bytes(samples))
     return target
 
 
@@ -421,6 +446,244 @@ class TestSrtValidationNormalizationAndMerge(unittest.TestCase):
                 if keep_timeline:
                     self.assertEqual(result["words"], original["words"])
                     self.assertEqual(result["manual_highlights"], original["manual_highlights"])
+
+
+class TestImportedSrtVoiceoverRegressionFixes(unittest.TestCase):
+    def test_capcut_single_segment_retries_transient_failure_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            wav_path = str(Path(tmp_dir) / "single.wav")
+            client = MagicMock()
+            client.session = MagicMock()
+            client.synthesize.side_effect = [
+                TimeoutError("transient timeout 1"),
+                TimeoutError("transient timeout 2"),
+                [{"speech_url": "https://offline.invalid/audio.mp3"}],
+            ]
+
+            def fake_convert(_audio_data, path, *_args, **_kwargs):
+                return _write_non_silent_wav(path, duration_s=0.25, sample_rate=16000)
+
+            clock = {"now": 0.0}
+
+            def fake_monotonic():
+                return clock["now"]
+
+            def fake_sleep(delay):
+                clock["now"] += max(float(delay), 0.05)
+
+            with (
+                patch("app.capcut.tts.CapCutTTSClient", return_value=client),
+                patch("app.capcut.tts._download_audio", return_value=b"dummy-audio-bytes"),
+                patch("app.capcut.tts.convert_audio_data_to_wav", side_effect=fake_convert),
+                patch("app.capcut.tts.time.sleep", side_effect=fake_sleep),
+                patch("app.capcut.tts.time.monotonic", side_effect=fake_monotonic),
+            ):
+                result = synthesize_capcut_tts_wav_16k_mono(
+                    text="Xin chào",
+                    wav_path=wav_path,
+                    voice_id="capcut:BV421_vivn_streaming",
+                )
+
+            self.assertEqual(result, wav_path)
+            self.assertEqual(client.synthesize.call_count, 3)
+            self.assertTrue(is_valid_non_silent_wav(wav_path))
+            with wave.open(wav_path, "rb") as wav:
+                self.assertEqual(wav.getnchannels(), 1)
+                self.assertEqual(wav.getsampwidth(), 2)
+                self.assertEqual(wav.getframerate(), 16000)
+
+            error_wav_path = str(Path(tmp_dir) / "voice_error.wav")
+            error_client = MagicMock()
+            error_client.session = MagicMock()
+            error_client.synthesize.side_effect = CapCutVoiceError("unknown CapCut voice")
+            with (
+                patch("app.capcut.tts.CapCutTTSClient", return_value=error_client),
+                patch("app.capcut.tts._download_audio", return_value=b"unused"),
+                patch("app.capcut.tts.convert_audio_data_to_wav", side_effect=AssertionError("must not convert")),
+                patch("app.capcut.tts.time.sleep") as mock_sleep,
+            ):
+                with self.assertRaises(CapCutVoiceError):
+                    synthesize_capcut_tts_wav_16k_mono(
+                        text="Xin chào",
+                        wav_path=error_wav_path,
+                        voice_id="capcut:missing_voice",
+                    )
+
+            self.assertEqual(error_client.synthesize.call_count, 1)
+            mock_sleep.assert_not_called()
+
+    def test_capcut_default_workers_and_batch_size_throttled(self):
+        def make_segments(count: int, prefix: str):
+            return [
+                {"start": float(i), "end": float(i) + 0.9, "text": f"{prefix} {i}"}
+                for i in range(count)
+            ]
+
+        def run_case(count: int, prefix: str):
+            recorded_batches = []
+
+            def fake_batch(batch_jobs, **_kwargs):
+                first_idx = min(int(job["idx"]) for job in batch_jobs)
+                recorded_batches.append((first_idx, len(batch_jobs)))
+                for job in batch_jobs:
+                    _write_non_silent_wav(job["wav_path"], duration_s=0.1)
+                return batch_jobs
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                workflow = VoiceWorkflow(tmp_dir)
+                segments = make_segments(count, prefix)
+                stdout_buffer = io.StringIO()
+                with (
+                    patch.dict(os.environ, {}, clear=False),
+                    patch("app.capcut.tts.synthesize_capcut_tts_batch", side_effect=fake_batch),
+                ):
+                    os.environ.pop("CAPCUT_TTS_WORKERS", None)
+                    os.environ.pop("CAPCUT_TTS_BATCH_SIZE", None)
+                    with contextlib.redirect_stdout(stdout_buffer):
+                        wavs = workflow._synthesize_segment_wavs(
+                            segments=segments,
+                            tmp_dir=tmp_dir,
+                            voice_name="capcut:BV421_vivn_streaming",
+                            log=True,
+                        )
+
+                self.assertEqual(len(wavs), count)
+                self.assertTrue(all(is_valid_non_silent_wav(path) for path in wavs))
+                self.assertEqual(workflow._last_failed_segment_indices, [])
+                batch_sizes = [size for _first_idx, size in sorted(recorded_batches)]
+                return batch_sizes, stdout_buffer.getvalue()
+
+        batch_sizes_45, stdout_45 = run_case(45, "CapCut cue")
+        self.assertEqual(batch_sizes_45, [20, 20, 5])
+        self.assertIn("workers=3", stdout_45)
+
+        batch_sizes_125, stdout_125 = run_case(125, "CapCut long cue")
+        self.assertEqual(batch_sizes_125, [20, 20, 20, 20, 20, 20, 5])
+        self.assertIn("workers=6", stdout_125)
+
+    def test_voice_workflow_punctuation_fallback_rescues_interjection(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workflow = VoiceWorkflow(tmp_dir)
+            segments = [
+                {"start": 0.0, "end": 1.0, "text": "Hừ,"},
+                {"start": 1.0, "end": 2.0, "text": "Á..."},
+            ]
+            synth_calls = []
+
+            def fake_synth(*, text, wav_path, **_kwargs):
+                synth_calls.append(text)
+                if text in {"Hừ,", "Á..."}:
+                    raise RuntimeError("provider rejected punctuation")
+                if text in {"Hừ", "Á"}:
+                    return _write_non_silent_wav(wav_path, duration_s=0.1)
+                raise AssertionError(f"unexpected retry text: {text!r}")
+
+            with patch.object(workflow.engine_runtime, "synthesize_segment", side_effect=fake_synth):
+                wavs = workflow._synthesize_segment_wavs(
+                    segments=segments,
+                    tmp_dir=tmp_dir,
+                    voice_name="edge:vi-VN-HoaiMyNeural",
+                    log=False,
+                )
+
+            self.assertEqual(workflow._last_failed_segment_indices, [])
+            self.assertIn("Hừ", synth_calls)
+            self.assertIn("Á", synth_calls)
+            for wav_path in wavs:
+                self.assertTrue(is_valid_non_silent_wav(wav_path))
+
+    def test_capcut_batch_failed_item_rescued_by_isolated_retry(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workflow = VoiceWorkflow(tmp_dir)
+            segments = [{"start": 0.0, "end": 1.0, "text": "Ồ..."}]
+            batch_texts = []
+            synth_texts = []
+
+            def fake_batch(batch_jobs, **_kwargs):
+                batch_texts.append([job["text"] for job in batch_jobs])
+                return batch_jobs
+
+            def fake_synth(*, text, wav_path, **_kwargs):
+                synth_texts.append(text)
+                if text == "Ồ":
+                    return _write_non_silent_wav(wav_path, duration_s=0.1)
+                raise RuntimeError(f"unexpected isolated retry text: {text!r}")
+
+            with (
+                patch.dict(os.environ, {"CAPCUT_TTS_BATCH_SIZE": "20", "CAPCUT_TTS_WORKERS": "1"}),
+                patch("app.capcut.tts.synthesize_capcut_tts_batch", side_effect=fake_batch),
+                patch.object(workflow.engine_runtime, "synthesize_segment", side_effect=fake_synth),
+            ):
+                wavs = workflow._synthesize_segment_wavs(
+                    segments=segments,
+                    tmp_dir=tmp_dir,
+                    voice_name="capcut:BV421_vivn_streaming",
+                    log=False,
+                )
+
+            self.assertEqual(batch_texts, [["Ồ..."]])
+            self.assertEqual(synth_texts, ["Ồ"])
+            self.assertEqual(workflow._last_failed_segment_indices, [])
+            self.assertTrue(is_valid_non_silent_wav(wavs[0]))
+
+    def test_timeline_fit_speeds_up_before_truncating_and_keeps_exact_duration(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            input_wav = _write_two_tone_wav(Path(tmp_dir) / "two_tone.wav")
+            output_wav = str(Path(tmp_dir) / "fitted.wav")
+            target_samples = int(round(0.6 * 16000))
+
+            with (
+                patch("subprocess.Popen", side_effect=AssertionError("subprocess.Popen must not be used")),
+                patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be used")),
+            ):
+                result = fit_wav_to_duration(
+                    input_wav_path=input_wav,
+                    output_wav_path=output_wav,
+                    target_duration_seconds=0.6,
+                    mode="timeline",
+                )
+
+            self.assertEqual(result, output_wav)
+            with wave.open(input_wav, "rb") as wav_in:
+                input_frames = wav_in.getnframes()
+                input_samples = struct.unpack(f"<{input_frames}h", wav_in.readframes(input_frames))
+            with wave.open(output_wav, "rb") as wav_out:
+                output_frames = wav_out.getnframes()
+                output_samples = struct.unpack(f"<{output_frames}h", wav_out.readframes(output_frames))
+
+            self.assertEqual(output_frames, target_samples)
+            naive_truncation = input_samples[:target_samples]
+            self.assertNotEqual(list(output_samples), list(naive_truncation))
+
+    def test_customer_feedback_srt_parses_normalizes_and_fallback_texts_valid(self):
+        feedback_srt = PROJECT_ROOT / "feedback" / "Phần 1 Vietsub.srt"
+        if not feedback_srt.exists():
+            self.skipTest(f"feedback SRT not available: {feedback_srt}")
+
+        is_valid, segments, error, fmt = parse_subtitle_file(str(feedback_srt))
+        self.assertTrue(is_valid, error)
+        self.assertEqual(error, "")
+        self.assertEqual(fmt, "srt")
+        self.assertEqual(len(segments), 3629)
+
+        normalized, _reordered = normalize_imported_srt_segments(segments)
+        self.assertEqual(len(normalized), 3629)
+        self.assertTrue(all(seg["end"] >= seg["start"] for seg in normalized))
+        empty_texts = [
+            idx
+            for idx, seg in enumerate(normalized)
+            if not strip_subtitle_markup_for_tts(seg.get("text", "")).strip()
+        ]
+        self.assertEqual(empty_texts, [])
+
+        fallback_cases = {
+            "Hừ,": "Hừ",
+            "Á...": "Á",
+            "Ồ...": "Ồ",
+            "Hả?!": "Hả",
+        }
+        for raw_text, expected in fallback_cases.items():
+            self.assertEqual(VoiceWorkflow._fallback_tts_text_for_retry(raw_text), expected)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,8 @@ from PySide6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView, QMenu, QPus
 from app.layers.base import BaseLayer, LayerType
 from app.layers.timeline import Timeline, Track, Clip
 from app.layers.dub_subtitle import DubSubtitleLayer
-from app.services.render_plan import layer_speed
+from app.services.media_sources import PRIMARY_SOURCE_ID, resolve_source_path
+from app.services.render_plan import layer_source_id, layer_speed
 from app.services.time_warp_service import TimeWarpService
 from app.voice_timing_status import layer_voice_timing_status
 from app.runtime_paths import subprocess_hidden_kwargs
@@ -32,6 +33,7 @@ class EditorTimeline(QGraphicsView):
     scrubFinished = Signal(int)
     layerSelected = Signal(str)
     sourceMoveRequested = Signal(str, float)
+    sourceTrimRequested = Signal(str, str, float)
     segmentRippleMoveRequested = Signal(int, float, float, float, float)  # idx, orig_start, new_start, push_anchor, push
     overlayRippleMoveRequested = Signal(str, str, object, object)  # track_id, layer_id, before_layers, after_layers
     layerMoved = Signal(str, float, float)
@@ -769,6 +771,8 @@ class EditorTimeline(QGraphicsView):
         media_end = TimeWarpService.timeline_to_media_time(end, plan)
         ranges = []
         for layer in track.layers:
+            if layer_source_id(layer) != PRIMARY_SOURCE_ID:
+                continue
             clip_start, clip_end = max(layer.start, media_start), min(layer.end, media_end)
             if not layer.visible or clip_end < clip_start:
                 continue
@@ -969,10 +973,103 @@ class EditorTimeline(QGraphicsView):
         clear_action.triggered.connect(lambda _checked=False: self.clear_selection_range())
         return menu
 
+    def _track_at_pos(self, pos):
+        if not self._timeline:
+            return None
+        click_y = pos.y() + self.verticalScrollBar().value()
+        y = self.RULER_HEIGHT
+        for track in self._timeline.tracks:
+            if not self.is_track_shown_on_timeline(track):
+                continue
+            th = self._track_heights.get(track.id, self.TRACK_DEFAULT_H)
+            if y <= click_y <= y + th:
+                return track
+            y += th
+        return None
+
+    def _invoke_window_method(self, name: str) -> None:
+        host = self.window()
+        callback = getattr(host, name, None) if host is not None else None
+        if not callable(callback):
+            gui = getattr(self, "gui", None)
+            callback = getattr(gui, name, None) if gui is not None else None
+        if callable(callback):
+            callback()
+
+    def _build_source_track_context_menu(self) -> QMenu:
+        menu = QMenu(self)
+        add_action = menu.addAction(t("Add Video Clip…"))
+        add_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("add_video_clip_to_timeline")
+        )
+        relink_action = menu.addAction(t("Relink Source…"))
+        relink_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("relink_selected_source_clip")
+        )
+        menu.addSeparator()
+        copy_action = menu.addAction(t("Copy Clip"))
+        copy_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("copy_selected_source_clips")
+        )
+        duplicate_action = menu.addAction(t("Duplicate Clip"))
+        duplicate_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("duplicate_selected_source_clips")
+        )
+        paste_action = menu.addAction(t("Paste at Playhead"))
+        paste_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("paste_source_clips_at_playhead")
+        )
+        ripple_delete_action = menu.addAction(t("Ripple Delete"))
+        ripple_delete_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("ripple_delete_selected_source_clips")
+        )
+        menu.addSeparator()
+        speed_action = menu.addAction(t("Clip Speed…"))
+        speed_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_speed")
+        )
+        volume_action = menu.addAction(t("Clip Volume…"))
+        volume_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_volume")
+        )
+        transform_action = menu.addAction(t("Clip Transform…"))
+        transform_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_transform")
+        )
+        freeze_action = menu.addAction(t("Insert Freeze Frame"))
+        freeze_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("insert_freeze_frame_at_playhead")
+        )
+        insert_clip_action = menu.addAction(t("Insert Clip at Playhead…"))
+        insert_clip_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("insert_video_clip_at_playhead")
+        )
+        replace_source_action = menu.addAction(t("Replace Clip Source…"))
+        replace_source_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("replace_selected_source_clip_source")
+        )
+        menu.addSeparator()
+        transition_action = menu.addAction(t("Clip Transition…"))
+        transition_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_transition")
+        )
+        pip_action = menu.addAction(t("Add PiP Clip…"))
+        pip_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("add_pip_clip_to_timeline")
+        )
+        return menu
+
     def contextMenuEvent(self, event) -> None:
         pos = event.pos()
         scroll_x = self.horizontalScrollBar().value()
         if not self._in_range_context_region(pos, scroll_x):
+            track = self._track_at_pos(pos)
+            if track is not None and track.name in self.SOURCE_TRACK_NAMES:
+                menu = self._build_source_track_context_menu()
+                menu.exec(event.globalPos())
+                menu.deleteLater()
+                event.accept()
+                return
             super().contextMenuEvent(event)
             return
         menu = self._build_range_context_menu()
@@ -2412,20 +2509,60 @@ class EditorTimeline(QGraphicsView):
             if self.source_tracks_edited and source_track:
                 source_start = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0)))
                 speed = layer_speed(layer)
+            sid = layer_source_id(layer)
             if track.name == "V1 Video":
-                self._draw_video_thumbnails(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
-                                            media_start=start, draw_start=draw_start, source_plan=source_plan,
-                                            speed=speed)
+                if sid == PRIMARY_SOURCE_ID:
+                    self._draw_video_thumbnails(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
+                                                media_start=start, draw_start=draw_start, source_plan=source_plan,
+                                                speed=speed)
+                else:
+                    self._draw_secondary_source_pill(painter, layer, x, bar_y, w, bar_h, view_w, sid)
             elif track.name == "A1 Audio":
-                self._draw_waveform(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
-                                    media_start=start, draw_start=draw_start, source_plan=source_plan,
-                                    speed=speed)
+                if sid == PRIMARY_SOURCE_ID:
+                    self._draw_waveform(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
+                                        media_start=start, draw_start=draw_start, source_plan=source_plan,
+                                        speed=speed)
+                else:
+                    self._draw_secondary_source_pill(painter, layer, x, bar_y, w, bar_h, view_w, sid)
             if is_selected and track.type in (LayerType.VIDEO, LayerType.AUDIO):
                 painter.setPen(QPen(QColor(SELECTED_LAYER_ACCENT), 2))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRoundedRect(QRectF(x, bar_y, w, bar_h), 4, 4)
             if locked:
                 self._draw_locked_layer(painter, x, bar_y, w, bar_h, view_w, is_selected)
+
+    def _draw_secondary_source_pill(self, painter: QPainter, layer, x, y, w, h, view_w, sid: str) -> None:
+        source_path = str(getattr(layer, "source", "") or "")
+        sources = getattr(self._timeline, "media_sources", None) if self._timeline is not None else None
+        try:
+            resolved = resolve_source_path(sid, sources, default_path=source_path) or source_path
+        except Exception:
+            resolved = source_path
+        missing = not (resolved and os.path.isfile(resolved))
+        label = str(getattr(layer, "name", "") or "").strip()
+        if label:
+            base = os.path.basename(label)
+            if base:
+                label = base
+        if not label:
+            label = os.path.basename(source_path)
+        if missing:
+            label = f"[Missing] {label}".strip()
+        rect = QRectF(x, y, max(1, w), h)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 4, 4)
+        painter.save()
+        painter.fillPath(path, QColor(56, 189, 248, 55))
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor("#ef4444") if missing else QColor("#38bdf8"), 2 if missing else 1))
+        painter.drawPath(path)
+        if w > 4 and h > 4:
+            painter.setPen(QColor("#fecaca") if missing else QColor("#e0f2fe"))
+            painter.setFont(self._font_bar_label)
+            text_rect = QRectF(x + 5, y, max(1, w - 10), h)
+            elided = painter.fontMetrics().elidedText(label, Qt.ElideRight, int(text_rect.width()))
+            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+        painter.restore()
 
     def _draw_waveform(self, painter: QPainter, *args, **kwargs) -> None:
         if len(args) == 6:
@@ -3357,6 +3494,11 @@ class EditorTimeline(QGraphicsView):
                 if source_track:
                     _, lx, lw = self._source_bar_geometry(layer.start, layer.duration, source_plan)
                     if lx <= pos.x() + scroll_x < lx + lw:
+                        dx = pos.x() + scroll_x - lx
+                        if dx <= self.HANDLE_W:
+                            return "left", layer.id
+                        if 0 <= lw - dx <= self.HANDLE_W:
+                            return "right", layer.id
                         return "body", layer.id
                     continue
                 lx = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
@@ -3483,6 +3625,21 @@ class EditorTimeline(QGraphicsView):
                 if track.name in self.SOURCE_TRACK_NAMES:
                     self.select_layer(lid)
                     self.layerSelected.emit(lid)
+                    if edge in ("left", "right"):
+                        if not layer.locked:
+                            self._drag_state = {
+                                "type": f"source_resize_{edge}",
+                                "layer_id": lid,
+                                "track_id": track.id,
+                                "layer": layer,
+                                "edge": edge,
+                                "anchor_x": pos.x() + scroll_x,
+                                "start_time": layer.start,
+                                "end_time": layer.end,
+                                "preview_time": layer.start if edge == "left" else layer.end,
+                            }
+                        event.accept()
+                        return
                     if not layer.locked:
                         self._drag_state = {
                             "type": "source_move",
@@ -3640,6 +3797,19 @@ class EditorTimeline(QGraphicsView):
                     self.sourceMoveRequested.emit(lid, start)
                 event.accept()
                 return
+            if drag["type"] in ("source_resize_left", "source_resize_right"):
+                self._invalidate_viewport_cache()
+                self.viewport().update()
+                edge = drag.get("edge") or ("left" if drag["type"].endswith("left") else "right")
+                orig_edge = drag.get("start_time") if edge == "left" else drag.get("end_time")
+                new_time = drag.get("preview_time", orig_edge)
+                if (new_time is not None and orig_edge is not None and not self._playing
+                        and layer is not None and layer is drag["layer"]
+                        and track is not None and not track.locked and not layer.locked
+                        and abs(float(new_time) - float(orig_edge)) > 0.001):
+                    self.sourceTrimRequested.emit(lid, edge, float(new_time))
+                event.accept()
+                return
             if layer and str(getattr(track, "id", "") or "") == str(drag.get("track_id", "") or ""):
                 start = float(layer.start)
                 end = float(self._get_effective_layer_end(layer))
@@ -3723,6 +3893,17 @@ class EditorTimeline(QGraphicsView):
             if drag["type"] == "source_move":
                 drag["preview_start"] = self._source_drag_start(drag, pos.x(), scroll_x)
                 self._set_cursor_if_changed(Qt.SizeAllCursor)
+                self.viewport().update()
+                event.accept()
+                return
+            if drag["type"] in ("source_resize_left", "source_resize_right"):
+                target_time = self._pos_to_time(pos.x(), scroll_x)
+                if self._video_time_warps:
+                    target_time = TimeWarpService.timeline_to_media_time(
+                        target_time, self._video_time_warps
+                    )
+                drag["preview_time"] = float(target_time)
+                self._set_cursor_if_changed(Qt.SizeHorCursor)
                 self.viewport().update()
                 event.accept()
                 return

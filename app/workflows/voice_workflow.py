@@ -170,7 +170,27 @@ class VoiceWorkflow:
             return ""
 
     def _measure_audio_loudness_db(self, audio_path: str) -> float:
-        """Measure mean loudness in dBFS using pydub."""
+        """Measure mean loudness in dBFS using bounded-memory streaming."""
+        try:
+            import math
+            import numpy as np
+            import soundfile as sf
+            sum_sq = 0.0
+            total_samples = 0
+            for block in sf.blocks(audio_path, blocksize=65536, dtype="float64", always_2d=False):
+                if block is None or block.size == 0:
+                    continue
+                block_arr = np.asarray(block, dtype=np.float64)
+                sum_sq += float(np.sum(np.square(block_arr, dtype=np.float64)))
+                total_samples += int(block_arr.size)
+            if total_samples <= 0:
+                return float("-inf")
+            rms = math.sqrt(sum_sq / total_samples)
+            if rms <= 0.0:
+                return float("-inf")
+            return float(20.0 * math.log10(rms))
+        except Exception:
+            pass
         try:
             from pydub import AudioSegment
             audio = AudioSegment.from_file(audio_path)
@@ -808,6 +828,21 @@ class VoiceWorkflow:
         ratio = (actual_duration / target_duration) if target_duration > 0 else 0.0
         return base_path, ratio
 
+    @staticmethod
+    def _fallback_tts_text_for_retry(text: str) -> str:
+        original = str(text or "").strip()
+        if not original:
+            return ""
+        value = re.sub(r"\.{2,}|…+", " ", original)
+        value = re.sub(r"([!?;:,\-—–])\1+", r"\1", value)
+        value = re.sub(r"\s+", " ", value)
+        strip_chars = ".,;:!?…—–-~\"'“”‘’()[]"
+        value = value.strip(strip_chars + " \t\r\n")
+        value = re.sub(r"\s+", " ", value).strip()
+        if not value or value == original:
+            return ""
+        return value
+
     def _make_retry_tts_text(self, current_text: str, *, source_text: str, duration_sec: float, ratio: float, max_words_vi: int) -> str:
         current_value = " ".join(str(current_text or "").replace("\n", " ").split()).strip()
         source_value = " ".join(str(source_text or "").replace("\n", " ").split()).strip()
@@ -1362,6 +1397,8 @@ class VoiceWorkflow:
             if target_duration <= 0.05:
                 synced_wavs.append(wav_path)
                 continue
+            if 0.05 < target_duration < 0.25:
+                print(f"[Timeline Fit] Segment #{idx + 1} has a very short window ({target_duration:.3f}s); speeding up before fitting.")
             synced_path = os.path.join(tmp_dir, f"seg_{idx:04d}_timelinefit.wav")
             fitted_path = self.engine_runtime.fit_wav_to_duration(
                 input_wav_path=wav_path,
@@ -1573,13 +1610,13 @@ class VoiceWorkflow:
                 worker_count = max(1, min(el_workers, len(pending_jobs)))
             elif pending_providers == {"capcut"}:
                 try:
-                    capcut_workers = max(1, int(os.getenv("CAPCUT_TTS_WORKERS", "30")))
+                    capcut_workers = max(1, int(os.getenv("CAPCUT_TTS_WORKERS", "6")))
                 except (TypeError, ValueError):
-                    capcut_workers = 30
+                    capcut_workers = 6
                 try:
-                    capcut_batch_size = max(1, int(os.getenv("CAPCUT_TTS_BATCH_SIZE", "30")))
+                    capcut_batch_size = max(1, int(os.getenv("CAPCUT_TTS_BATCH_SIZE", "20")))
                 except (TypeError, ValueError):
-                    capcut_batch_size = 30
+                    capcut_batch_size = 20
                 worker_count = max(1, min(capcut_workers, len(pending_jobs)))
             else:
                 capcut_batch_size = 1
@@ -1724,6 +1761,28 @@ class VoiceWorkflow:
             segments[int(job["idx"])].pop("_tts_failed", None)
             _record_job_result(job)
 
+        def _finalize_capcut_batch_job(job):
+            idx = int(job["idx"])
+            seg_wav = str(job["wav_path"])
+            if not is_valid_non_silent_wav(seg_wav):
+                if not _is_stopped():
+                    retry_text = self._fallback_tts_text_for_retry(job["text"]) or str(job["text"]).strip()
+                    try:
+                        _run_synthesis_job(dict(job, text=retry_text))
+                    except Exception as retry_exc:
+                        print(f"[Voice Workflow] Isolated retry failed for segment {idx + 1}: {retry_exc}")
+            if not is_valid_non_silent_wav(seg_wav):
+                target_duration = max(
+                    0.2,
+                    float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
+                )
+                self._write_silence_wav(seg_wav, target_duration)
+                failed_indices.add(idx + 1)
+                segments[idx]["_tts_failed"] = True
+            else:
+                segments[idx].pop("_tts_failed", None)
+            _record_job_result(job)
+
         if pending_providers == {"capcut"} and capcut_batch_size > 1:
             from collections import defaultdict
             try:
@@ -1784,35 +1843,11 @@ class VoiceWorkflow:
                     try:
                         future.result()
                         for job in batch:
-                            idx = int(job["idx"])
-                            seg_wav = str(job["wav_path"])
-                            if not is_valid_non_silent_wav(seg_wav):
-                                target_duration = max(
-                                    0.2,
-                                    float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
-                                )
-                                self._write_silence_wav(seg_wav, target_duration)
-                                failed_indices.add(idx + 1)
-                                segments[idx]["_tts_failed"] = True
-                            else:
-                                segments[idx].pop("_tts_failed", None)
-                            _record_job_result(job)
+                            _finalize_capcut_batch_job(job)
                     except Exception as exc:
                         print(f"[Voice Workflow] CapCut batch execution exception: {exc}")
                         for job in batch:
-                            idx = int(job["idx"])
-                            seg_wav = str(job["wav_path"])
-                            if not is_valid_non_silent_wav(seg_wav):
-                                target_duration = max(
-                                    0.2,
-                                    float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
-                                )
-                                self._write_silence_wav(seg_wav, target_duration)
-                                failed_indices.add(idx + 1)
-                                segments[idx]["_tts_failed"] = True
-                            else:
-                                segments[idx].pop("_tts_failed", None)
-                            _record_job_result(job)
+                            _finalize_capcut_batch_job(job)
 
                     completed_segments += len(batch)
                     total_segments = len(segments)
@@ -1919,22 +1954,34 @@ class VoiceWorkflow:
                                 f"ElevenLabs synthesis failed for subtitle segment {idx + 1}. "
                                 f"Check the API key, model, and target language: {exc}"
                             ) from exc
-                        preview = " ".join(txt.split())
-                        if len(preview) > 120:
-                            preview = preview[:117] + "..."
-                        if on_progress:
-                            on_progress(f"[TTS Warning] Segment {idx + 1} failed, using silence placeholder.")
-                        target_duration = max(
-                            0.2,
-                            float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
-                        )
-                        self._write_silence_wav(seg_wav, target_duration)
-                        failed_indices.add(idx + 1)
-                        segments[idx]["_tts_failed"] = True
-                        print(
-                            f"[Voice Workflow] TTS failed at subtitle segment {idx + 1}: "
-                            f"\"{preview}\". Using silence placeholder. Error: {exc}"
-                        )
+                        rescued = False
+                        retry_text = self._fallback_tts_text_for_retry(txt) if not _is_stopped() else ""
+                        if retry_text:
+                            try:
+                                _run_synthesis_job(dict(job, text=retry_text))
+                            except Exception as retry_exc:
+                                print(f"[Voice Workflow] Isolated retry failed for segment {idx + 1}: {retry_exc}")
+                            if is_valid_non_silent_wav(seg_wav):
+                                segments[idx].pop("_tts_failed", None)
+                                print(f"[Voice Workflow] Rescued segment {idx + 1} via punctuation-stripped retry.")
+                                rescued = True
+                        if not rescued:
+                            preview = " ".join(txt.split())
+                            if len(preview) > 120:
+                                preview = preview[:117] + "..."
+                            if on_progress:
+                                on_progress(f"[TTS Warning] Segment {idx + 1} failed, using silence placeholder.")
+                            target_duration = max(
+                                0.2,
+                                float(segments[idx].get("end", 0.0)) - float(segments[idx].get("start", 0.0)),
+                            )
+                            self._write_silence_wav(seg_wav, target_duration)
+                            failed_indices.add(idx + 1)
+                            segments[idx]["_tts_failed"] = True
+                            print(
+                                f"[Voice Workflow] TTS failed at subtitle segment {idx + 1}: "
+                                f"\"{preview}\". Using silence placeholder. Error: {exc}"
+                            )
 
                     _record_job_result(job)
                     completed_count += 1

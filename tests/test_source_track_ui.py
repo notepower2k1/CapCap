@@ -63,20 +63,39 @@ class SourceTrackUiTests(unittest.TestCase):
         self.assertEqual(self.audio.layers, [])
         self.assertEqual((music.start, music.end), (1, 3))
 
-    def test_drag_from_source_edge_emits_move_only_on_release(self):
+    def test_drag_from_source_body_emits_move_only_on_release(self):
         viewport = self.timeline.viewport()
         clip = self.video.layers[0]
         moved, trimmed = [], []
         self.timeline.sourceMoveRequested.connect(lambda *args: moved.append(args))
         self.timeline.layerTimingChanged.connect(lambda *args: trimmed.append(args))
-        QTest.mousePress(viewport, Qt.LeftButton, pos=self._point(0.01, self.video))
-        QTest.mouseMove(viewport, self._point(1.01, self.video))
+        QTest.mousePress(viewport, Qt.LeftButton, pos=self._point(2.0, self.video))
+        QTest.mouseMove(viewport, self._point(3.0, self.video))
         self.assertEqual(moved, [])
         self.assertEqual((clip.start, clip.end), (0, 8))
-        QTest.mouseRelease(viewport, Qt.LeftButton, pos=self._point(1.01, self.video))
+        QTest.mouseRelease(viewport, Qt.LeftButton, pos=self._point(3.0, self.video))
 
         self.assertEqual(moved, [(clip.id, 1.0)])
         self.assertEqual(trimmed, [])
+        self.assertEqual(self.timeline._selected_layer_id, clip.id)
+
+    def test_drag_from_source_edge_emits_trim_only_on_release(self):
+        viewport = self.timeline.viewport()
+        clip = self.video.layers[0]
+        moved, source_trimmed = [], []
+        self.timeline.sourceMoveRequested.connect(lambda *args: moved.append(args))
+        self.timeline.sourceTrimRequested.connect(lambda *args: source_trimmed.append(args))
+        QTest.mousePress(viewport, Qt.LeftButton, pos=self._point(0.01, self.video))
+        QTest.mouseMove(viewport, self._point(1.01, self.video))
+        self.assertEqual(source_trimmed, [])
+        self.assertEqual((clip.start, clip.end), (0, 8))
+        QTest.mouseRelease(viewport, Qt.LeftButton, pos=self._point(1.01, self.video))
+
+        self.assertEqual(moved, [])
+        self.assertEqual(len(source_trimmed), 1)
+        self.assertEqual(source_trimmed[0][0], clip.id)
+        self.assertEqual(source_trimmed[0][1], "left")
+        self.assertAlmostEqual(source_trimmed[0][2], 1.01, delta=0.05)
         self.assertEqual(self.timeline._selected_layer_id, clip.id)
 
     def test_warped_clip_hit_and_move_use_source_seconds(self):
