@@ -1609,7 +1609,11 @@ class SourceEdits(QObject):
                 keyframes=keyframe_tracks,
             ),
             filters={"crop": dict(crop)} if crop else {},
-            metadata={"source_path": path, "normalized": True},
+            metadata={
+                "source_path": path,
+                "normalized": True,
+                "has_audio": bool(info.get("has_audio")),
+            },
         )
         aux_after = deepcopy(aux_before) + [new_pip]
         entry = dict(
@@ -1822,6 +1826,7 @@ def layer_editable(gui, track, layer):
     kind = getattr(layer.type, "value", layer.type)
     return (kind in {"dub_subtitle", "subtitle", "blur", "mask", "text", "background"}
             or (kind == "image" and track.name == "L1 Logo")
+            or (kind == "video" and track.name == "P1 PiP")
             or (kind == "audio" and gui._is_music_layer_track(track)))
 
 

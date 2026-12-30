@@ -16,6 +16,79 @@ _MAX_FRAME_CACHE = 32
 _MAX_CONTAINERS = 4
 
 
+def apply_chroma_key_to_image(image: QImage, chroma_key: dict | None) -> QImage:
+    """Return a chroma-keyed copy of ``image`` matching FFmpeg ``colorkey``."""
+    if image is None or getattr(image, "isNull", lambda: True)():
+        return image
+    if not (isinstance(chroma_key, dict) and chroma_key.get("enabled")):
+        return image
+    try:
+        import numpy as np
+    except Exception:
+        return image
+
+    mode = str(chroma_key.get("mode") or "green").strip().lower()
+    if mode == "black":
+        kr, kg, kb = 0.0, 0.0, 0.0
+    elif mode == "custom":
+        raw = str(chroma_key.get("color") or "#00ff00").strip()
+        if raw.lower().startswith("0x"):
+            raw = raw[2:]
+        elif raw.startswith("#"):
+            raw = raw[1:]
+        if len(raw) != 6:
+            raw = "00FF00"
+        try:
+            value = int(raw, 16)
+        except ValueError:
+            value = 0x00FF00
+        kr = ((value >> 16) & 0xFF) / 255.0
+        kg = ((value >> 8) & 0xFF) / 255.0
+        kb = (value & 0xFF) / 255.0
+    else:
+        kr, kg, kb = 0.0, 1.0, 0.0
+
+    try:
+        similarity = float(chroma_key.get("similarity", 0.18))
+    except (TypeError, ValueError):
+        similarity = 0.18
+    try:
+        blend = float(chroma_key.get("blend", 0.08))
+    except (TypeError, ValueError):
+        blend = 0.08
+    similarity = max(0.01, min(0.50, similarity))
+    blend = max(0.0, min(0.30, blend))
+
+    rgba_img = image.convertToFormat(QImage.Format_RGBA8888)
+    width = int(rgba_img.width())
+    height = int(rgba_img.height())
+    if width <= 0 or height <= 0:
+        return image
+    bytes_per_line = int(rgba_img.bytesPerLine())
+    buffer = np.frombuffer(
+        rgba_img.constBits(), dtype=np.uint8, count=bytes_per_line * height
+    ).reshape(height, bytes_per_line)
+    pixels = buffer[:, : width * 4].reshape(height, width, 4).astype(np.float32)
+
+    r = pixels[..., 0] / 255.0
+    g = pixels[..., 1] / 255.0
+    b = pixels[..., 2] / 255.0
+    dist = np.sqrt(((r - kr) ** 2 + (g - kg) ** 2 + (b - kb) ** 2) / 3.0)
+
+    multiplier = np.ones_like(dist)
+    multiplier[dist <= similarity] = 0.0
+    if blend > 1e-4:
+        band = (dist > similarity) & (dist < similarity + blend)
+        multiplier[band] = (dist[band] - similarity) / blend
+
+    out = pixels.astype(np.uint8)
+    out[..., 3] = np.clip(pixels[..., 3] * multiplier, 0.0, 255.0).astype(np.uint8)
+    out = np.ascontiguousarray(out)
+    return QImage(
+        out.data, width, height, width * 4, QImage.Format_RGBA8888
+    ).copy()
+
+
 class PipFrameDecoder(QObject):
     """Decode PiP preview frames away from the GUI thread.
 

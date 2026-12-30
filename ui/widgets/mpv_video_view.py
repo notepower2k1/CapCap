@@ -2536,6 +2536,9 @@ class _TextLayerOverlayWindow(QWidget):
 class _PipLayerOverlayWindow(QWidget):
     """Read-only translucent overlay that paints live PiP frames."""
 
+    pipRectChanged = Signal(str, float, float, float, float)
+    pipEditFinished = Signal(str)
+
     def __init__(self, parent=None):
         window_flags = Qt.Widget if parent is not None else (
             Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
@@ -2554,6 +2557,13 @@ class _PipLayerOverlayWindow(QWidget):
         self._logical_visible = True
         self._suspended = False
         self._main_window = None
+        self._active_id = ""
+        self._editable = False
+        self._drag_mode = None
+        self._drag_start_pos = None
+        self._drag_start_rect = None
+        self._drag_start_values = None
+        self._last_bounds = QRectF()
         self.hide()
 
     def attach_to_view(self, view):
@@ -2607,19 +2617,39 @@ class _PipLayerOverlayWindow(QWidget):
         else:
             self.sync_to_view()
 
-    def set_items(self, items):
+    def set_items(self, items: list[dict], *, active_id: str = "", editable: bool = False):
         self._items = [dict(item) for item in (items or []) if isinstance(item, dict)]
+        self._active_id = str(active_id or "")
+        self._editable = bool(editable and self._active_id)
+        self._drag_mode = None
+        self._drag_start_pos = None
+        self._drag_start_rect = None
+        self._drag_start_values = None
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, not self._editable)
+        self.setCursor(Qt.OpenHandCursor if self._editable else Qt.ArrowCursor)
         if not self._items:
             self.hide()
             self.update()
-            return
-        self.sync_to_view()
-        self.update()
+        else:
+            self.sync_to_view()
+            self.update()
+        host = _overlay_host_for(self)
+        if host is not None:
+            host.update_visibility_and_input(sync_geometry=False)
 
     def clear_items(self):
         self._items = []
+        self._drag_mode = None
+        self._drag_start_pos = None
+        self._drag_start_rect = None
+        self._drag_start_values = None
+        self._editable = False
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.hide()
         self.update()
+        host = _overlay_host_for(self)
+        if host is not None:
+            host.update_visibility_and_input(sync_geometry=False)
 
     def _on_sync_timer(self):
         self.sync_to_view()
@@ -2697,6 +2727,183 @@ class _PipLayerOverlayWindow(QWidget):
             self.raise_()
         self.update()
 
+    def _item_target_rect(self, item: dict, bounds: QRectF) -> QRectF:
+        try:
+            x = float(item.get("x", 0.0))
+            y = float(item.get("y", 0.0))
+            scale_x = float(item.get("scale_x", 0.3))
+            scale_y = float(item.get("scale_y", 0.3))
+        except (TypeError, ValueError):
+            return None
+        if item.get("normalized", True):
+            rx = bounds.x() + x * bounds.width()
+            ry = bounds.y() + y * bounds.height()
+            rw = scale_x * bounds.width()
+            rh = scale_y * bounds.height()
+        else:
+            try:
+                source_w = float(getattr(self._target_view, "video_source_width", 0.0) or 0.0)
+                source_h = float(getattr(self._target_view, "video_source_height", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                source_w = source_h = 0.0
+            if source_w > 0.0 and source_h > 0.0:
+                factor_x = bounds.width() / source_w
+                factor_y = bounds.height() / source_h
+                rx = bounds.x() + x * factor_x
+                ry = bounds.y() + y * factor_y
+                rw = scale_x * factor_x
+                rh = scale_y * factor_y
+            else:
+                rx = bounds.x() + x
+                ry = bounds.y() + y
+                rw = scale_x
+                rh = scale_y
+        return QRectF(rx, ry, max(1.0, rw), max(1.0, rh))
+
+    def _active_item(self) -> dict | None:
+        if not self._active_id:
+            return None
+        for item in self._items:
+            if str(item.get("id", "") or "") == self._active_id:
+                return item
+        return None
+
+    def _draw_pip_edit_frame(self, painter: QPainter, target_rect: QRectF) -> None:
+        painter.save()
+        painter.setOpacity(1.0)
+        pen = QPen(QColor("#38bdf8"), 1.5, Qt.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(target_rect)
+        corners = (
+            target_rect.topLeft(),
+            target_rect.topRight(),
+            target_rect.bottomLeft(),
+            target_rect.bottomRight(),
+        )
+        painter.setPen(QPen(QColor("#0f172a"), 1))
+        painter.setBrush(QColor("#38bdf8"))
+        for point in corners:
+            handle_rect = QRectF(point.x() - 5.0, point.y() - 5.0, 10.0, 10.0)
+            painter.drawRect(handle_rect)
+        _draw_layer_badge(painter, target_rect, "PiP", QColor("#38bdf8"), active=True)
+        painter.restore()
+
+    def mousePressEvent(self, event):
+        if not self._editable or event.button() != Qt.LeftButton:
+            event.ignore()
+            return
+        item = self._active_item()
+        if item is None:
+            event.ignore()
+            return
+        target_rect = self._item_target_rect(item, self._last_bounds)
+        if target_rect is None:
+            event.ignore()
+            return
+        pos = QPointF(event.position())
+        corners = (
+            ("tl", target_rect.topLeft()),
+            ("tr", target_rect.topRight()),
+            ("bl", target_rect.bottomLeft()),
+            ("br", target_rect.bottomRight()),
+        )
+        mode = None
+        for name, point in corners:
+            if abs(pos.x() - point.x()) <= 14.0 and abs(pos.y() - point.y()) <= 14.0:
+                mode = name
+                break
+        if mode is None and target_rect.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pos):
+            mode = "move"
+        if mode is None:
+            event.ignore()
+            return
+        self._drag_mode = mode
+        self._drag_start_pos = pos
+        self._drag_start_rect = QRectF(target_rect)
+        self._drag_start_values = (
+            float(item.get("x", 0.0)),
+            float(item.get("y", 0.0)),
+            float(item.get("scale_x", 0.3)),
+            float(item.get("scale_y", 0.3)),
+        )
+        try:
+            self.grabMouse()
+        except Exception:
+            pass
+        self.setCursor(Qt.ClosedHandCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if not self._editable or self._drag_mode is None:
+            event.ignore()
+            return
+        item = self._active_item()
+        if item is None or self._drag_start_pos is None or self._drag_start_values is None:
+            event.ignore()
+            return
+        bounds = self._last_bounds
+        bw = float(bounds.width())
+        bh = float(bounds.height())
+        if bw <= 1e-6 or bh <= 1e-6:
+            event.ignore()
+            return
+        pos = QPointF(event.position())
+        dx = (pos.x() - self._drag_start_pos.x()) / bw
+        dy = (pos.y() - self._drag_start_pos.y()) / bh
+        x0, y0, sx0, sy0 = self._drag_start_values
+        x, y, sx, sy = x0, y0, sx0, sy0
+        mode = self._drag_mode
+        if mode == "move":
+            x = x0 + dx
+            y = y0 + dy
+        elif mode == "tl":
+            x = x0 + dx
+            y = y0 + dy
+            sx = sx0 - dx
+            sy = sy0 - dy
+        elif mode == "tr":
+            y = y0 + dy
+            sx = sx0 + dx
+            sy = sy0 - dy
+        elif mode == "bl":
+            x = x0 + dx
+            sx = sx0 - dx
+            sy = sy0 + dy
+        elif mode == "br":
+            sx = sx0 + dx
+            sy = sy0 + dy
+        sx = max(0.05, min(1.0, sx))
+        sy = max(0.05, min(1.0, sy))
+        x = max(-0.5, min(0.95, x))
+        y = max(-0.5, min(0.95, y))
+        item["x"] = x
+        item["y"] = y
+        item["scale_x"] = sx
+        item["scale_y"] = sy
+        self.update()
+        self.pipRectChanged.emit(self._active_id, x, y, sx, sy)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_mode is None or event.button() != Qt.LeftButton:
+            event.ignore()
+            return
+        try:
+            if self.mouseGrabber() is self:
+                self.releaseMouse()
+        except Exception:
+            pass
+        self._drag_mode = None
+        self._drag_start_pos = None
+        self._drag_start_rect = None
+        self._drag_start_values = None
+        self.setCursor(Qt.OpenHandCursor if self._editable else Qt.ArrowCursor)
+        self.update()
+        if self._active_id:
+            self.pipEditFinished.emit(self._active_id)
+        event.accept()
+
     def paintEvent(self, event):
         if not _is_valid_qobject(self._target_view):
             return
@@ -2710,6 +2917,7 @@ class _PipLayerOverlayWindow(QWidget):
         elif not isinstance(bounds, QRectF):
             bounds = QRectF(bounds)
         bounds = bounds.translated(self._offset_x, self._offset_y)
+        self._last_bounds = QRectF(bounds)
         painter = QPainter(self)
         if self.parentWidget() is None:
             painter.setCompositionMode(QPainter.CompositionMode_Source)
@@ -2717,37 +2925,9 @@ class _PipLayerOverlayWindow(QWidget):
             painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         for item in sorted(self._items, key=lambda it: int(it.get("z_index", 0))):
-            try:
-                x = float(item.get("x", 0.0))
-                y = float(item.get("y", 0.0))
-                scale_x = float(item.get("scale_x", 0.3))
-                scale_y = float(item.get("scale_y", 0.3))
-            except (TypeError, ValueError):
+            target_rect = self._item_target_rect(item, bounds)
+            if target_rect is None:
                 continue
-            if item.get("normalized", True):
-                rx = bounds.x() + x * bounds.width()
-                ry = bounds.y() + y * bounds.height()
-                rw = scale_x * bounds.width()
-                rh = scale_y * bounds.height()
-            else:
-                try:
-                    source_w = float(getattr(self._target_view, "video_source_width", 0.0) or 0.0)
-                    source_h = float(getattr(self._target_view, "video_source_height", 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    source_w = source_h = 0.0
-                if source_w > 0.0 and source_h > 0.0:
-                    factor_x = bounds.width() / source_w
-                    factor_y = bounds.height() / source_h
-                    rx = bounds.x() + x * factor_x
-                    ry = bounds.y() + y * factor_y
-                    rw = scale_x * factor_x
-                    rh = scale_y * factor_y
-                else:
-                    rx = bounds.x() + x
-                    ry = bounds.y() + y
-                    rw = scale_x
-                    rh = scale_y
-            target_rect = QRectF(rx, ry, max(1.0, rw), max(1.0, rh))
             painter.save()
             try:
                 opacity = float(item.get("opacity", 1.0))
@@ -2783,6 +2963,8 @@ class _PipLayerOverlayWindow(QWidget):
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRect(target_rect)
             painter.restore()
+            if self._editable and str(item.get("id", "") or "") == self._active_id:
+                self._draw_pip_edit_frame(painter, target_rect)
 
 
 class MpvVideoView(QWidget):
@@ -2805,6 +2987,8 @@ class MpvVideoView(QWidget):
     cropEditFinished = Signal()
     textLayerSelected = Signal(str)
     textLayerMoved = Signal(str, float, float)
+    pipRectChanged = Signal(str, float, float, float, float)
+    pipEditFinished = Signal(str)
 
     def __init__(self, parent=None, *, native_surface=True):
         super().__init__(parent)
@@ -3065,7 +3249,7 @@ class MpvVideoView(QWidget):
         self.text_overlay.set_items(layers, active_id)
         self._sync_overlay_stack_order()
 
-    def set_pip_items(self, items: list[dict]):
+    def set_pip_items(self, items: list[dict], *, active_id: str = "", editable: bool = False):
         """Show live PiP frames; create the overlay only when needed."""
         if not items:
             self.clear_pip()
@@ -3078,7 +3262,9 @@ class MpvVideoView(QWidget):
                 host.attach_child(overlay)
             self.pip_overlay = overlay
             overlay.attach_to_view(self)
-        overlay.set_items(items)
+            overlay.pipRectChanged.connect(self.pipRectChanged.emit)
+            overlay.pipEditFinished.connect(self.pipEditFinished.emit)
+        overlay.set_items(items, active_id=active_id, editable=editable)
         self._sync_overlay_stack_order()
 
     def clear_pip(self):

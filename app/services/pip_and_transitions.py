@@ -156,6 +156,95 @@ def _extract_crop(layer, filters: dict, metadata: dict) -> dict | None:
         return None
 
 
+def _extract_chroma_key(layer, filters: dict, metadata: dict) -> dict:
+    raw = (filters or {}).get("chroma_key") or (metadata or {}).get("chroma_key") or {}
+    if not isinstance(raw, dict):
+        raw = {}
+    enabled = bool(raw.get("enabled", False))
+    mode = str(raw.get("mode") or "green").strip().lower()
+    if mode not in {"green", "black", "custom"}:
+        mode = "green"
+    color = str(raw.get("color") or "#00ff00").strip()
+    similarity = max(0.01, min(0.50, _float_value(raw.get("similarity", 0.18), 0.18)))
+    blend = max(0.0, min(0.30, _float_value(raw.get("blend", 0.08), 0.08)))
+    return {
+        "enabled": enabled,
+        "mode": mode,
+        "color": color,
+        "similarity": similarity,
+        "blend": blend,
+    }
+
+
+def _chroma_key_hex(chroma_key: dict) -> str:
+    mode = str((chroma_key or {}).get("mode") or "green").lower()
+    if mode == "black":
+        return "0x000000"
+    if mode == "green":
+        return "0x00FF00"
+    raw = str((chroma_key or {}).get("color") or "00ff00").strip()
+    if raw.lower().startswith("0x"):
+        raw = raw[2:]
+    elif raw.startswith("#"):
+        raw = raw[1:]
+    if len(raw) != 6:
+        raw = "00FF00"
+    try:
+        int(raw, 16)
+    except ValueError:
+        raw = "00FF00"
+    return f"0x{raw.upper()}"
+
+
+def _has_audio_stream(path: str) -> bool:
+    command = [
+        _ff_binary("ffprobe"),
+        "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_type",
+        "-of", "json",
+        str(path),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_hidden_kwargs(),
+        )
+        data = json.loads(result.stdout or "{}")
+        return bool(data.get("streams"))
+    except Exception:
+        return False
+
+
+def _probe_duration(path: str) -> float:
+    command = [
+        _ff_binary("ffprobe"),
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "json",
+        str(path),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_hidden_kwargs(),
+        )
+        data = json.loads(result.stdout or "{}")
+        return float((data.get("format") or {}).get("duration") or 0.0)
+    except Exception:
+        return 0.0
+
+
 def extract_pip_layers(timeline_or_dict) -> list[dict]:
     """Extract visible PiP layers from the dedicated PiP track."""
     if timeline_or_dict is None:
@@ -218,6 +307,9 @@ def extract_pip_layers(timeline_or_dict) -> list[dict]:
                 "scale_y": scale_y,
                 "normalized": metadata.get("normalized") is not False,
                 "keyframes": _extract_keyframes(transform),
+                "chroma_key": _extract_chroma_key(layer, filters, metadata),
+                "volume": max(0.0, min(2.0, _float_value(_field(layer, "volume", 1.0), 1.0))),
+                "muted": bool(_field(layer, "muted", False)),
             }
             crop = _extract_crop(layer, filters, metadata)
             if crop is not None:
@@ -401,6 +493,9 @@ def evaluate_pip_at_time(pip: dict, time_seconds: float) -> dict | None:
         "opacity": opacity,
         "crop": dict(crop) if isinstance(crop, dict) else crop,
         "z_index": int(_float_value(pip.get("z_index", 0), 0)),
+        "chroma_key": _extract_chroma_key({}, {}, pip) if isinstance(pip.get("chroma_key"), dict) else _extract_chroma_key({}, {}, {}),
+        "volume": max(0.0, min(2.0, _float_value(pip.get("volume", 1.0), 1.0))),
+        "muted": bool(pip.get("muted", False)),
     }
 
 
@@ -440,6 +535,7 @@ def apply_pip_layers(
     command = [_ff_binary("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(base_video_path)]
     chains: list[str] = []
     prev_label = "[0:v]"
+    audio_pips: list[tuple[int, float, float, float]] = []
 
     for index, pip in enumerate(active):
         pip_start = float(pip.get("start", 0.0))
@@ -478,6 +574,17 @@ def apply_pip_layers(
                         f"crop={int(cw)}:{int(ch)}:{int(cx)}:{int(cy)}"
                     )
 
+        chroma_key = (
+            _extract_chroma_key({}, {}, pip)
+            if isinstance(pip.get("chroma_key"), dict)
+            else _extract_chroma_key({}, {}, {})
+        )
+        if chroma_key.get("enabled"):
+            filters.append(
+                f"format=rgba,colorkey={_chroma_key_hex(chroma_key)}:"
+                f"{chroma_key['similarity']:.3f}:{chroma_key['blend']:.3f}"
+            )
+
         scale_x = _float_value(pip.get("scale_x", 0.3), 0.3)
         scale_y = _float_value(pip.get("scale_y", 0.3), 0.3)
         tw = max(2, int(round(base_w * scale_x)) // 2 * 2)
@@ -489,6 +596,11 @@ def apply_pip_layers(
             filters.append(f"format=rgba,colorchannelmixer=aa={opacity:.4f}")
         filters.append(f"setpts=PTS-STARTPTS+{rel_start:.6f}/TB")
         chains.append(f"[{index + 1}:v]{','.join(filters)}[pip{index}]")
+
+        pip_vol = max(0.0, min(2.0, _float_value(pip.get("volume", 1.0), 1.0)))
+        pip_muted = bool(pip.get("muted", False))
+        if not pip_muted and pip_vol > 1e-4 and _has_audio_stream(pip["source"]):
+            audio_pips.append((index + 1, rel_start, pip_dur, pip_vol))
 
         normalized = bool(pip.get("normalized", True))
         time_offset = window_start - pip_start
@@ -516,16 +628,49 @@ def apply_pip_layers(
         prev_label = out_label
 
     last = len(active) - 1
-    command += [
-        "-filter_complex", ";".join(chains),
-        "-map", f"[ov{last}]",
-        "-map", "0:a?",
-        "-c:a", "copy",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "18",
-        "-pix_fmt", "yuv420p",
-    ]
+    if audio_pips:
+        base_has_audio = _has_audio_stream(base_video_path)
+        for k, (in_idx, rel_s, p_dur, p_vol) in enumerate(audio_pips):
+            delay_ms = max(0, int(round(rel_s * 1000.0)))
+            delay_part = f",adelay={delay_ms}|{delay_ms}" if delay_ms > 0 else ""
+            chains.append(
+                f"[{in_idx}:a]atrim=duration={p_dur:.6f},"
+                f"asetpts=PTS-STARTPTS,aresample=48000,"
+                f"aformat=channel_layouts=stereo,"
+                f"volume={p_vol:.4f}{delay_part}[pipa{k}]"
+            )
+        if base_has_audio:
+            chains.append("[0:a]aresample=48000,aformat=channel_layouts=stereo[abase]")
+        else:
+            base_dur = max(0.1, _probe_duration(base_video_path))
+            chains.append(f"anullsrc=r=48000:cl=stereo:d={base_dur:.6f}[abase]")
+        mix_inputs = "[abase]" + "".join(f"[pipa{k}]" for k in range(len(audio_pips)))
+        chains.append(
+            f"{mix_inputs}amix=inputs={1 + len(audio_pips)}:"
+            f"duration=first:dropout_transition=0:normalize=0[aout]"
+        )
+        command += [
+            "-filter_complex", ";".join(chains),
+            "-map", f"[ov{last}]",
+            "-map", "[aout]",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+        ]
+    else:
+        command += [
+            "-filter_complex", ";".join(chains),
+            "-map", f"[ov{last}]",
+            "-map", "0:a?",
+            "-c:a", "copy",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+        ]
     if threads:
         command += ["-threads", str(max(1, int(threads)))]
     command.append(str(output_path))

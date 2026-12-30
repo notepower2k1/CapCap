@@ -205,6 +205,28 @@ def _to_media_source(path: str):
     return path if isinstance(path, str) and path.startswith("edl://") else QUrl.fromLocalFile(path)
 
 
+def _has_audio_stream(path: str) -> bool:
+    """Probe whether ``path`` contains an audio stream for PiP preview audio."""
+    try:
+        from video_processor import _has_audio_stream as _probe
+    except Exception:
+        try:
+            from app.video_processor import _has_audio_stream as _probe
+        except Exception:
+            _probe = None
+    if callable(_probe):
+        try:
+            return bool(_probe(path))
+        except Exception:
+            return False
+    try:
+        from app.media_decode import has_audio_stream
+        result = has_audio_stream(path)
+        return bool(result) if result is not None else False
+    except Exception:
+        return False
+
+
 def _segment_is_locked_with(gui, index: int) -> bool:
     """Safe lock check for GUI stubs used in tests."""
     checker = getattr(gui, "_is_segment_locked", None)
@@ -3553,6 +3575,70 @@ class VideoTranslatorGUI(QMainWindow):
                     if not is_dubbed_mode:
                         m_copy["muted"] = True
                     tracks_snapshot.append(m_copy)
+
+                pip_model = getattr(
+                    getattr(self, "timeline", None), "_timeline", None
+                )
+                pips = []
+                if pip_model is not None:
+                    try:
+                        from app.services.pip_and_transitions import (
+                            PIP_TRACK_NAME,
+                            extract_pip_layers,
+                        )
+                        pips = extract_pip_layers(pip_model) or []
+                    except Exception:
+                        pips = []
+                if pips:
+                    probe_cache = getattr(self, "_pip_audio_probe_cache", None)
+                    if not isinstance(probe_cache, dict):
+                        probe_cache = {}
+                        self._pip_audio_probe_cache = probe_cache
+                    pip_metadata_by_id = {}
+                    for pip_track in getattr(pip_model, "tracks", []) or []:
+                        if str(getattr(pip_track, "name", "")) != PIP_TRACK_NAME:
+                            continue
+                        for pip_layer in getattr(pip_track, "layers", []) or []:
+                            meta = getattr(pip_layer, "metadata", None)
+                            pip_metadata_by_id[str(getattr(pip_layer, "id", ""))] = (
+                                meta if isinstance(meta, dict) else {}
+                            )
+                    for pip in pips:
+                        if not isinstance(pip, dict):
+                            continue
+                        if bool(pip.get("muted", False)):
+                            continue
+                        try:
+                            pip_volume = float(pip.get("volume", 1.0))
+                        except (TypeError, ValueError):
+                            pip_volume = 1.0
+                        if pip_volume <= 1e-4:
+                            continue
+                        src = str(pip.get("source") or "")
+                        if not src or not os.path.isfile(src):
+                            continue
+                        meta = pip_metadata_by_id.get(str(pip.get("id") or ""), {})
+                        raw_has_audio = meta.get("has_audio") if isinstance(meta, dict) else None
+                        if raw_has_audio is None:
+                            if src in probe_cache:
+                                has_audio = bool(probe_cache[src])
+                            else:
+                                has_audio = bool(_has_audio_stream(src))
+                                probe_cache[src] = has_audio
+                        else:
+                            has_audio = bool(raw_has_audio)
+                        if not has_audio:
+                            continue
+                        tracks_snapshot.append({
+                            "id": f"pip:{pip['id']}",
+                            "path": src,
+                            "start": float(pip["start"]),
+                            "end": float(pip["end"]),
+                            "source_start": float(pip.get("source_start", 0.0)),
+                            "volume": pip_volume * 100.0,
+                            "muted": False,
+                            "is_original_video": False,
+                        })
 
                 warps = list(getattr(self, "video_time_warps", []) or [])
                 self.media_player.set_audio_tracks_snapshot(tracks_snapshot, warps)
@@ -9030,6 +9116,60 @@ class VideoTranslatorGUI(QMainWindow):
             t_sec = float(time_seconds) if time_seconds is not None else VideoTranslatorGUI._preview_layer_time(self)
             fn(t_sec)
 
+    def _ensure_pip_overlay_signals_connected(self) -> None:
+        video_view = getattr(self, "video_view", None)
+        if video_view is None:
+            return
+        if (
+            getattr(self, "_pip_overlay_signals_connected", False)
+            and getattr(self, "_pip_overlay_signals_target", None) is video_view
+        ):
+            return
+        rect_signal = getattr(video_view, "pipRectChanged", None)
+        finish_signal = getattr(video_view, "pipEditFinished", None)
+        if rect_signal is None and finish_signal is None:
+            return
+
+        def _rect_handler(layer_id, x, y, scale_x, scale_y):
+            try:
+                from ui.controllers.pip_inspector_controller import (
+                    controller as pip_controller,
+                )
+                pip_controller(self).sync_from_preview_drag(
+                    layer_id, x, y, scale_x, scale_y
+                )
+            except Exception:
+                pass
+
+        def _finished_handler(_layer_id=""):
+            persist = getattr(self, "persist_current_timeline_project_data", None)
+            if not callable(persist):
+                return
+            try:
+                persist(include_segments=False)
+            except TypeError:
+                try:
+                    persist()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        if rect_signal is not None:
+            try:
+                rect_signal.connect(_rect_handler)
+            except Exception:
+                pass
+        if finish_signal is not None:
+            try:
+                finish_signal.connect(_finished_handler)
+            except Exception:
+                pass
+        self._pip_rect_changed_handler = _rect_handler
+        self._pip_edit_finished_handler = _finished_handler
+        self._pip_overlay_signals_target = video_view
+        self._pip_overlay_signals_connected = True
+
     def _update_live_pip_preview(self, time_seconds: float | None = None) -> None:
         """Paint active PiP layers over the preview using cached/background frames."""
         video_view = getattr(self, "video_view", None)
@@ -9081,9 +9221,16 @@ class VideoTranslatorGUI(QMainWindow):
                 decoder = PipFrameDecoder()
             decoder.frameReady.connect(self._on_pip_frame_ready)
             self._pip_frame_decoder = decoder
+        if not isinstance(getattr(self, "_pip_raw_images", None), dict):
+            self._pip_raw_images = {}
         if not isinstance(getattr(self, "_pip_last_pixmaps", None), dict):
             self._pip_last_pixmaps = {}
+        raw_images = self._pip_raw_images
         last_pixmaps = self._pip_last_pixmaps
+        try:
+            from ui.utils.pip_frame_decoder import apply_chroma_key_to_image
+        except ImportError:
+            apply_chroma_key_to_image = None
         items = []
         for entry in active_entries:
             src = entry.get("source", "")
@@ -9091,22 +9238,98 @@ class VideoTranslatorGUI(QMainWindow):
                 norm_path = os.path.normcase(os.path.abspath(src))
             except Exception:
                 norm_path = str(src)
-            image = decoder.request_frame(
+            decoded = decoder.request_frame(
                 src, entry.get("media_time", 0.0), max_width=420
             )
+            raw_img = raw_images.get(norm_path)
+            if decoded is not None and not getattr(decoded, "isNull", lambda: True)():
+                if raw_img is not decoded:
+                    for stale_key in [
+                        key for key in last_pixmaps
+                        if isinstance(key, tuple) and key and key[0] == norm_path
+                    ]:
+                        last_pixmaps.pop(stale_key, None)
+                raw_images[norm_path] = decoded
+                raw_img = decoded
+            ck = entry.get("chroma_key")
+            if not isinstance(ck, dict):
+                ck = {}
+            ck_enabled = bool(ck.get("enabled", False))
+            ck_mode = str(ck.get("mode") or "green")
+            ck_color = str(ck.get("color") or "#00ff00")
+            try:
+                ck_similarity = float(ck.get("similarity", 0.18))
+            except (TypeError, ValueError):
+                ck_similarity = 0.18
+            try:
+                ck_blend = float(ck.get("blend", 0.08))
+            except (TypeError, ValueError):
+                ck_blend = 0.08
+            chroma_sig = (
+                ck_enabled,
+                ck_mode,
+                ck_color,
+                round(ck_similarity, 3),
+                round(ck_blend, 3),
+            )
             pix = None
-            if image is not None and not getattr(image, "isNull", lambda: True)():
-                loaded = QPixmap.fromImage(image)
-                if loaded is not None and not loaded.isNull():
-                    last_pixmaps[norm_path] = loaded
-                    pix = loaded
+            if raw_img is not None and not getattr(raw_img, "isNull", lambda: True)():
+                cache_key = (norm_path, chroma_sig)
+                cached = last_pixmaps.get(cache_key)
+                if cached is not None and not getattr(cached, "isNull", lambda: True)():
+                    pix = cached
+                else:
+                    processed = raw_img
+                    if apply_chroma_key_to_image is not None:
+                        try:
+                            keyed = apply_chroma_key_to_image(raw_img, ck or None)
+                            if keyed is not None and not getattr(
+                                keyed, "isNull", lambda: True
+                            )():
+                                processed = keyed
+                        except Exception:
+                            processed = raw_img
+                    loaded = QPixmap.fromImage(processed)
+                    if loaded is not None and not loaded.isNull():
+                        last_pixmaps[cache_key] = loaded
+                        pix = loaded
             if pix is None:
-                pix = last_pixmaps.get(norm_path)
+                for cache_key, cached in reversed(list(last_pixmaps.items())):
+                    if (
+                        isinstance(cache_key, tuple)
+                        and cache_key
+                        and cache_key[0] == norm_path
+                    ):
+                        pix = cached
+                        break
             items.append(dict(entry, pixmap=pix))
+        selected_id = str(
+            getattr(getattr(self, "timeline", None), "_selected_layer_id", "") or ""
+        )
+        try:
+            playing = bool(self._preview_is_playing())
+        except Exception:
+            playing = False
+        is_editing_pip = bool(
+            selected_id
+            and selected_id == str(getattr(self, "_preview_edit_layer_id", "") or "")
+            and not playing
+            and any(str(it.get("id", "")) == selected_id for it in items)
+        )
+        self._ensure_pip_overlay_signals_connected()
         set_items = getattr(video_view, "set_pip_items", None)
         if callable(set_items):
             try:
-                set_items(items)
+                set_items(
+                    items,
+                    active_id=selected_id if is_editing_pip else "",
+                    editable=is_editing_pip,
+                )
+            except TypeError:
+                try:
+                    set_items(items)
+                except RuntimeError:
+                    pass
             except RuntimeError:
                 pass
 
@@ -9118,11 +9341,17 @@ class VideoTranslatorGUI(QMainWindow):
             if callable(is_visible) and not is_visible():
                 return
             if image is not None and not getattr(image, "isNull", lambda: True)():
-                if not isinstance(getattr(self, "_pip_last_pixmaps", None), dict):
-                    self._pip_last_pixmaps = {}
-                pix = QPixmap.fromImage(image)
-                if pix is not None and not pix.isNull():
-                    self._pip_last_pixmaps[norm_path] = pix
+                if not isinstance(getattr(self, "_pip_raw_images", None), dict):
+                    self._pip_raw_images = {}
+                self._pip_raw_images[norm_path] = image
+                pixmaps = getattr(self, "_pip_last_pixmaps", None)
+                if isinstance(pixmaps, dict):
+                    for stale_key in [
+                        key for key in pixmaps
+                        if isinstance(key, tuple) and key and key[0] == norm_path
+                    ]:
+                        pixmaps.pop(stale_key, None)
+                    pixmaps.pop(norm_path, None)
             self._update_live_pip_preview()
         except (RuntimeError, ReferenceError, AttributeError):
             return
@@ -9143,6 +9372,9 @@ class VideoTranslatorGUI(QMainWindow):
         pixmaps = getattr(self, "_pip_last_pixmaps", None)
         if isinstance(pixmaps, dict):
             pixmaps.clear()
+        raw_images = getattr(self, "_pip_raw_images", None)
+        if isinstance(raw_images, dict):
+            raw_images.clear()
         video_view = getattr(self, "video_view", None)
         clear_fn = getattr(video_view, "clear_pip", None)
         if callable(clear_fn):
@@ -9588,6 +9820,9 @@ class VideoTranslatorGUI(QMainWindow):
                 self._show_audio_inspector_for_track(track, layer)
         elif layer_type == "blur":
             self._show_blur_inspector_for_track(track, layer)
+        elif str(getattr(track, "name", "")) == "P1 PiP":
+            from ui.controllers.pip_inspector_controller import controller as pip_controller
+            pip_controller(self).show(layer)
         elif layer_type == "video":
             self._show_video_inspector_for_track(track, layer)
         elif layer_type == "image" and str(getattr(track, "name", "")) == "L1 Logo":
@@ -12310,7 +12545,7 @@ class VideoTranslatorGUI(QMainWindow):
 
         video_path = self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else ""
         v_ok = bool(video_path and os.path.exists(video_path))
-        if layer_type in {"blur", "logo", "mask", "text", "image", "sticker", "background"} and not v_ok:
+        if layer_type in {"blur", "logo", "mask", "text", "image", "sticker", "background", "pip"} and not v_ok:
             QMessageBox.warning(
                 self,
                 t("Error"),
@@ -12339,6 +12574,9 @@ class VideoTranslatorGUI(QMainWindow):
             from ui.controllers.background_controller import controller
             controller(self).add()
             return
+
+        if layer_type == "pip":
+            return self.add_pip_clip_to_timeline()
 
         if layer_type == "subtitle":
             # TS1 is driven from the segment lists, not the legacy Subtitle
@@ -13634,7 +13872,12 @@ class VideoTranslatorGUI(QMainWindow):
         )
         if not file_path:
             return False
-        return self.source_edits.add_pip_clip(file_path)
+        added = self.source_edits.add_pip_clip(file_path)
+        if added:
+            selected = getattr(self.timeline, "_selected_layer_id", "")
+            if selected:
+                self.on_timeline_layer_selected(selected)
+        return added
 
     def split_selected_timeline_segment(self):
         if self._preview_is_playing():
@@ -14481,6 +14724,10 @@ class VideoTranslatorGUI(QMainWindow):
         if selected and hasattr(tl, "_find_layer_by_id"):
             track, clip = tl._find_layer_by_id(selected)
             if not clip:
+                return
+            if str(getattr(track, "name", "")) == "P1 PiP":
+                from ui.controllers.pip_inspector_controller import controller as pip_controller
+                pip_controller(self).delete_layer(clip.id)
                 return
             if track.name in SOURCE_TRACKS:
                 return self.source_edits.edit("delete", {selected})
@@ -20397,7 +20644,7 @@ class VideoTranslatorGUI(QMainWindow):
             # Mode is active or a voice/render worker is running.
             source_video = self._resolve_preview_original_video_path()
             self.add_music_layer_btn.setEnabled(bool(source_video) and not review_mode and not voice_running)
-        for button_name in ("blur_add_btn", "add_logo_btn", "add_mask_btn", "add_text_btn"):
+        for button_name in ("blur_add_btn", "add_logo_btn", "add_pip_btn", "add_mask_btn", "add_text_btn"):
             button = getattr(self, button_name, None)
             if button is not None:
                 button.setEnabled(self._optional_layer_controls_ready)

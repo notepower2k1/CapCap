@@ -103,6 +103,7 @@ class EvaluatePipAtTimeTests(unittest.TestCase):
             {
                 "id", "source", "media_time", "x", "y", "scale_x", "scale_y",
                 "normalized", "opacity", "crop", "z_index",
+                "chroma_key", "volume", "muted",
             },
         )
         self.assertEqual(mid["id"], "pip_1")

@@ -1421,6 +1421,16 @@ def build_preview_panel(gui):
     gui.add_logo_btn.clicked.connect(
         lambda: gui.on_add_timeline_layer("logo") if hasattr(gui, "on_add_timeline_layer") else None
     )
+    gui.add_pip_btn = QPushButton("PiP")
+    gui.add_pip_btn.setFixedSize(50, 38)
+    gui.add_pip_btn.setEnabled(False)
+    gui.add_pip_btn.setStyleSheet(
+        "QPushButton { color: #38bdf8; font-weight: bold; font-size: 13px; padding: 0; }"
+    )
+    gui.add_pip_btn.setToolTip(t("Add a video overlay (PiP) on top of the video"))
+    gui.add_pip_btn.clicked.connect(
+        lambda: gui.on_add_timeline_layer("pip") if hasattr(gui, "on_add_timeline_layer") else None
+    )
     # Dedicated Mask button (beside the Logo button). Adds a new
     # rectangular mask to the M1 track.
     gui.add_mask_btn = QPushButton("Mask")
@@ -1451,6 +1461,7 @@ def build_preview_panel(gui):
     gui.add_background_btn.clicked.connect(lambda: gui.on_add_timeline_layer('background'))
     blur_group.addWidget(gui.blur_add_btn)
     blur_group.addWidget(gui.add_logo_btn)
+    blur_group.addWidget(gui.add_pip_btn)
     blur_group.addWidget(gui.add_mask_btn)
     blur_group.addWidget(gui.add_text_btn)
     blur_group.addWidget(gui.add_background_btn)
@@ -1474,6 +1485,8 @@ def build_preview_panel(gui):
 
     gui.vertical_text_btn = _make_vertical_layer_btn("T", "#c084fc", "Add editable text to the video")
     gui.vertical_logo_btn = _make_vertical_layer_btn("Logo", "#6ee7d6", "Add a logo or watermark image to the video")
+    gui.vertical_pip_btn = _make_vertical_layer_btn("PiP", "#38bdf8", t("Add a video overlay (PiP) on top of the video"))
+    gui.vertical_pip_btn.clicked.connect(lambda: gui.add_pip_btn.click() if hasattr(gui, "add_pip_btn") else None)
     gui.vertical_blur_btn = _make_vertical_layer_btn("Blur", "#ffc15e", "Add a blur region")
     gui.vertical_mask_btn = _make_vertical_layer_btn("Mask", "#c98c5a", "Add a rectangular mask to the video")
     gui.vertical_background_btn = _make_vertical_layer_btn('BG','#9ec9ef',t('Add a background behind the video'))
@@ -1488,6 +1501,7 @@ def build_preview_panel(gui):
 
     _sync_button_state(gui.add_text_btn, gui.vertical_text_btn)
     _sync_button_state(gui.add_logo_btn, gui.vertical_logo_btn)
+    _sync_button_state(gui.add_pip_btn, gui.vertical_pip_btn)
     _sync_button_state(gui.blur_add_btn, gui.vertical_blur_btn)
     _sync_button_state(gui.add_mask_btn, gui.vertical_mask_btn)
     _sync_button_state(gui.add_background_btn, gui.vertical_background_btn)
@@ -1498,6 +1512,7 @@ def build_preview_panel(gui):
 
     v_toolbar_layout.addWidget(gui.vertical_text_btn)
     v_toolbar_layout.addWidget(gui.vertical_logo_btn)
+    v_toolbar_layout.addWidget(gui.vertical_pip_btn)
     v_toolbar_layout.addWidget(gui.vertical_blur_btn)
     v_toolbar_layout.addWidget(gui.vertical_mask_btn)
     v_toolbar_layout.addWidget(gui.vertical_background_btn)
@@ -1721,6 +1736,9 @@ def build_preview_panel(gui):
     )
     gui._layer_menu.addAction("Text", lambda: gui.on_add_timeline_layer("text"))
     gui._layer_menu.addAction("Logo / Watermark", lambda: gui.on_add_timeline_layer("logo"))
+    gui._layer_menu.addAction(
+        t("Video Overlay (PiP)"), lambda: gui.on_add_timeline_layer("pip")
+    )
     gui._layer_menu.addAction("Blur", lambda: gui.on_add_timeline_layer("blur"))
     gui._layer_menu.addAction("Mask", lambda: gui.on_add_timeline_layer("mask"))
     gui._layer_menu.addAction(t('Background'),lambda:gui.on_add_timeline_layer('background'))
@@ -3201,6 +3219,7 @@ def build_preview_panel(gui):
     bind_help(gui.preview_blur_group_widget, "editor.preview_tools")
     bind_help(gui.blur_add_btn, "editor.preview_tools")
     bind_help(gui.add_logo_btn, "editor.preview_tools")
+    bind_help(gui.add_pip_btn, "editor.preview_tools")
     bind_help(gui.add_mask_btn, "editor.preview_tools")
     bind_help(gui.add_text_btn, "editor.preview_tools")
     bind_help(gui.add_background_btn, "editor.preview_tools")
