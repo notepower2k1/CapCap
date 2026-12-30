@@ -296,6 +296,114 @@ def compile_keyframe_expr(keyframes, prop, default_val, *, time_offset=0.0, scal
     return expr
 
 
+def _eval_keyframe_value(keyframes, prop, default_val, local_t) -> float:
+    """Evaluate a keyframe track at layer-local time ``local_t``."""
+    default_val = float(default_val)
+    match = None
+    for entry in keyframes or []:
+        if isinstance(entry, dict):
+            name = entry.get("property")
+            if name is None:
+                name = entry.get("property_name")
+        else:
+            name = getattr(entry, "property_name", getattr(entry, "property", None))
+        if name == prop:
+            match = entry
+            break
+
+    raw_keyframes = []
+    if match is not None:
+        if isinstance(match, dict):
+            raw_keyframes = match.get("keyframes", []) or []
+        else:
+            raw_keyframes = getattr(match, "keyframes", []) or []
+
+    points: list[tuple[float, float]] = []
+    for keyframe in raw_keyframes:
+        if isinstance(keyframe, dict):
+            raw_time = keyframe.get("time", 0.0)
+            raw_value = keyframe.get("value", default_val)
+        else:
+            raw_time = getattr(keyframe, "time", 0.0)
+            raw_value = getattr(keyframe, "value", default_val)
+        try:
+            t = float(raw_time)
+            v = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(t) and math.isfinite(v):
+            points.append((t, v))
+    points.sort(key=lambda item: item[0])
+
+    if not points:
+        return float(default_val)
+    if local_t <= points[0][0]:
+        return float(points[0][1])
+    if local_t >= points[-1][0]:
+        return float(points[-1][1])
+    for index in range(len(points) - 1):
+        t0, v0 = points[index]
+        t1, v1 = points[index + 1]
+        if t0 <= local_t <= t1:
+            if abs(t1 - t0) <= 1e-12:
+                return float(v1)
+            ratio = (local_t - t0) / (t1 - t0)
+            return float(v0 + (v1 - v0) * ratio)
+    return float(points[-1][1])
+
+
+def evaluate_pip_at_time(pip: dict, time_seconds: float) -> dict | None:
+    """Return the evaluated PiP layer payload at timeline ``time_seconds``."""
+    if not isinstance(pip, dict):
+        return None
+    source = str(pip.get("source") or "").strip()
+    if not source:
+        return None
+    try:
+        start = float(pip.get("start", 0.0))
+        end = float(pip.get("end", 0.0))
+        t = float(time_seconds)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(start) and math.isfinite(end) and end > start):
+        return None
+    if not math.isfinite(t):
+        return None
+    if t < start or t >= end:
+        return None
+    local_t = max(0.0, t - start)
+    media_time = max(
+        0.0,
+        _float_value(pip.get("source_start", 0.0), 0.0) + local_t,
+    )
+    keyframes = pip.get("keyframes") or []
+    x = _eval_keyframe_value(keyframes, "x", _float_value(pip.get("x", 0.0), 0.0), local_t)
+    y = _eval_keyframe_value(keyframes, "y", _float_value(pip.get("y", 0.0), 0.0), local_t)
+    scale_x = _eval_keyframe_value(
+        keyframes, "scale_x", _float_value(pip.get("scale_x", 0.3), 0.3), local_t
+    )
+    scale_y = _eval_keyframe_value(
+        keyframes, "scale_y", _float_value(pip.get("scale_y", 0.3), 0.3), local_t
+    )
+    opacity = _eval_keyframe_value(
+        keyframes, "opacity", _float_value(pip.get("opacity", 1.0), 1.0), local_t
+    )
+    crop = pip.get("crop")
+    return {
+        "id": str(pip.get("id", "") or ""),
+        "source": source,
+        "media_time": media_time,
+        "x": x,
+        "y": y,
+        "scale_x": scale_x,
+        "scale_y": scale_y,
+        "normalized": bool(pip.get("normalized", True)),
+        "opacity": opacity,
+        "crop": dict(crop) if isinstance(crop, dict) else crop,
+        "z_index": int(_float_value(pip.get("z_index", 0), 0)),
+    }
+
+
 def apply_pip_layers(
     base_video_path,
     pip_layers,

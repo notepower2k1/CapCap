@@ -1,7 +1,7 @@
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
     QProgressBar, QFrame, QScrollArea, QWidget, 
-    QGraphicsDropShadowEffect, QPushButton, QProgressDialog
+    QGraphicsDropShadowEffect, QPushButton, QProgressDialog, QApplication
 )
 import time
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -120,7 +120,34 @@ class ExportProgressDialog(QDialog):
             return f"{hours:02d}:{minutes:02d}:{secs:02d}"
         return f"{minutes:02d}:{secs:02d}"
 
+    def _recenter_on_parent_or_screen(self) -> None:
+        self.adjustSize()
+        parent = self.parentWidget()
+        if parent is not None:
+            anchor = parent.window() or parent
+            center = anchor.frameGeometry().center()
+            screen = anchor.screen() or self.screen() or QApplication.primaryScreen()
+        else:
+            screen = self.screen() or QApplication.primaryScreen()
+            center = (
+                screen.availableGeometry().center()
+                if screen is not None
+                else self.frameGeometry().center()
+            )
+        avail = screen.availableGeometry() if screen is not None else None
+        w = max(self.width(), self.sizeHint().width())
+        h = max(self.height(), self.sizeHint().height())
+        x = center.x() - w // 2
+        y = center.y() - h // 2
+        if avail is not None and avail.isValid():
+            x = max(avail.left(), min(x, max(avail.left(), avail.right() - w + 1)))
+            y = max(avail.top(), min(y, max(avail.top(), avail.bottom() - h + 1)))
+        self.move(int(x), int(y))
+
     def _toggle_live_preview(self):
+        was_visible = bool(
+            self.live_preview_container.isVisible() and self.live_preview_image_label.isVisible()
+        )
         self._preview_user_hidden = not self._preview_user_hidden
         if self._preview_user_hidden:
             self.live_preview_image_label.hide()
@@ -129,6 +156,10 @@ class ExportProgressDialog(QDialog):
             if self._has_live_frame:
                 self.live_preview_image_label.show()
             self.toggle_preview_btn.setText(t("Hide preview"))
+        if bool(
+            self.live_preview_container.isVisible() and self.live_preview_image_label.isVisible()
+        ) != was_visible:
+            self._recenter_on_parent_or_screen()
 
     def set_live_preview_frame(self, jpg_bytes: bytes, current_sec: float = 0.0, total_sec: float = 0.0) -> bool:
         if not jpg_bytes:
@@ -141,6 +172,9 @@ class ExportProgressDialog(QDialog):
         if not loaded or pixmap.isNull():
             return False
 
+        was_preview_visible = bool(
+            self.live_preview_container.isVisible() and self.live_preview_image_label.isVisible()
+        )
         self._live_preview_pixmap = pixmap
         self._has_live_frame = True
         self.live_preview_container.show()
@@ -173,6 +207,11 @@ class ExportProgressDialog(QDialog):
             self.live_preview_image_label.setPixmap(scaled)
         else:
             self.live_preview_image_label.hide()
+        now_preview_visible = bool(
+            self.live_preview_container.isVisible() and self.live_preview_image_label.isVisible()
+        )
+        if now_preview_visible != was_preview_visible:
+            self._recenter_on_parent_or_screen()
         return True
 
     def is_hidden_to_background(self) -> bool:

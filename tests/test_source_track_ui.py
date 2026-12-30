@@ -13,7 +13,7 @@ for folder in (ROOT, ROOT / "app", ROOT / "ui", ROOT / "tests"):
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu
 
 from app.layers.audio import AudioLayer
 from app.layers.base import LayerType
@@ -265,3 +265,45 @@ class SourceTrackUiTests(unittest.TestCase):
         # Clamped flush before locked t2 at 2.5
         self.assertEqual((round(text_track.layers[0].start, 3), round(text_track.layers[0].end, 3)), (1.5, 2.5))
         self.assertEqual((round(text_track.layers[1].start, 3), round(text_track.layers[1].end, 3)), (2.5, 3.5))
+
+    def test_context_menus_keep_scoped_view_style_and_highlight_active_item(self):
+        stylesheet = self.timeline.styleSheet()
+        self.assertIn("QGraphicsView {", stylesheet)
+        self.assertFalse(stylesheet.strip().startswith("background-color"))
+
+        source_menu = self.timeline._build_source_track_context_menu()
+        self.addCleanup(source_menu.close)
+        self.assertIsInstance(source_menu, QMenu)
+        self.assertEqual(source_menu.objectName(), "timelineContextMenu")
+        self.assertIn("QMenu::item:selected", source_menu.styleSheet())
+
+        self.timeline.set_selection_range(1.0, 3.0)
+        range_menu = self.timeline._build_range_context_menu()
+        self.addCleanup(range_menu.close)
+        self.assertIsInstance(range_menu, QMenu)
+        self.assertEqual(range_menu.objectName(), "timelineContextMenu")
+        self.assertIn("QMenu::item:selected", range_menu.styleSheet())
+
+        source_menu.show()
+        self.app.processEvents()
+        enabled_actions = [
+            action
+            for action in source_menu.actions()
+            if not action.isSeparator() and action.isEnabled()
+        ]
+        self.assertGreaterEqual(len(enabled_actions), 2)
+        first_action, second_action = enabled_actions[:2]
+
+        source_menu.setActiveAction(first_action)
+        self.app.processEvents()
+        image = source_menu.grab().toImage()
+
+        first_rect = source_menu.actionGeometry(first_action)
+        second_rect = source_menu.actionGeometry(second_action)
+        active_color = QColor(image.pixel(first_rect.right() - 8, first_rect.center().y()))
+        inactive_color = QColor(image.pixel(second_rect.right() - 8, second_rect.center().y()))
+        self.assertGreater(active_color.blue(), inactive_color.blue() + 20)
+        self.assertGreater(
+            active_color.red() + active_color.green() + active_color.blue(),
+            inactive_color.red() + inactive_color.green() + inactive_color.blue(),
+        )

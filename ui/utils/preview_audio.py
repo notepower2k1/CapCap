@@ -236,22 +236,41 @@ class _PreviewAudioWorker(QObject):
             track_id = str(raw.get("id") or path)
             needed_paths.add(path)
 
+            start_ms = max(0, round(float(raw.get("start", 0.0)) * 1000.0)) if raw.get("start") is not None else int(raw.get("start_ms", 0) or 0)
             vol = float(raw.get("volume", 100.0))
             muted = bool(raw.get("muted", False))
-            target_gain = 0.0 if muted else max(0.0, min(2.0, vol / 100.0))
+            raw_clip_gain = raw.get("clip_gain", 1.0)
+            try:
+                clip_gain = max(0.0, float(1.0 if raw_clip_gain is None else raw_clip_gain))
+            except (TypeError, ValueError):
+                clip_gain = 1.0
+            clip_muted = bool(raw.get("clip_muted", False))
+            target_gain = 0.0 if (muted or clip_muted) else max(0.0, min(2.0, (vol / 100.0) * clip_gain))
 
             # Maintain existing smooth gain if track was already present
-            existing = next((t for t in self._tracks if t["id"] == track_id), None)
+            existing = next(
+                (
+                    t for t in self._tracks
+                    if t.get("id") == track_id
+                    and t.get("path") == path
+                    and t.get("start_ms") == start_ms
+                ),
+                None,
+            )
+            if existing is None:
+                existing = next((t for t in self._tracks if t.get("id") == track_id), None)
             cur_gain = existing["current_gain"] if existing else target_gain
 
             new_tracks.append({
                 "id": track_id,
                 "path": path,
-                "start_ms": max(0, round(float(raw.get("start", 0.0)) * 1000.0)) if raw.get("start") is not None else int(raw.get("start_ms", 0) or 0),
+                "start_ms": start_ms,
                 "end_ms": max(0, round(float(raw.get("end", 0.0)) * 1000.0)) if raw.get("end") is not None else int(raw.get("end_ms", 0) or 0),
                 "source_start_ms": max(0, round(float(raw.get("source_start", 0.0)) * 1000.0)) if raw.get("source_start") is not None else int(raw.get("source_start_ms", 0) or 0),
                 "volume": vol,
                 "muted": muted,
+                "clip_gain": clip_gain,
+                "clip_muted": clip_muted,
                 "target_gain": target_gain,
                 "current_gain": cur_gain,
                 "loop": bool(raw.get("loop", False)),
@@ -313,9 +332,11 @@ class _PreviewAudioWorker(QObject):
         """Update gain and mute state for a track with smooth 5ms ramping."""
         for t in self._tracks:
             if t["id"] == track_id or t["path"] == track_id:
-                t["muted"] = muted
+                eff_muted = bool(muted or t.get("clip_muted", False))
+                clip_gain = float(t.get("clip_gain", 1.0))
+                t["muted"] = bool(muted)
                 t["volume"] = gain * 100.0
-                t["target_gain"] = 0.0 if muted else max(0.0, min(2.0, gain))
+                t["target_gain"] = 0.0 if eff_muted else max(0.0, min(2.0, gain * clip_gain))
 
     @Slot(int)
     def seek(self, timeline_ms: int) -> None:

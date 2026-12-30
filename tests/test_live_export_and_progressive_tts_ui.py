@@ -252,6 +252,73 @@ class LiveExportAndProgressiveTtsUiTests(unittest.TestCase):
         dlg.close()
         dlg.deleteLater()
 
+    def test_export_progress_dialog_recenters_when_live_preview_appears_or_toggles(self):
+        jpg_bytes = _make_jpeg_bytes()
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry()
+
+        parent = QWidget()
+        parent.resize(1280, 800)
+        parent.move(avail.center().x() - 640, avail.center().y() - 400)
+        parent.show()
+        self.app.processEvents()
+
+        dlg = ExportProgressDialog("Exporting", t("Hide"), parent=parent)
+        dlg.show()
+        self.app.processEvents()
+        dlg.move(
+            parent.frameGeometry().center().x() - dlg.width() // 2,
+            parent.frameGeometry().center().y() - dlg.height() // 2,
+        )
+        self.app.processEvents()
+
+        parent_center = parent.frameGeometry().center()
+        height_before = dlg.height()
+
+        self.assertTrue(dlg.set_live_preview_frame(jpg_bytes, 5.0, 30.0))
+        self.app.processEvents()
+        self.assertGreater(dlg.height(), height_before)
+        center_after = dlg.frameGeometry().center()
+        self.assertLessEqual(
+            abs(center_after.y() - parent_center.y()),
+            25,
+            msg=f"Dialog shifted vertically: center={center_after}, parent_center={parent_center}",
+        )
+        self.assertLessEqual(abs(center_after.x() - parent_center.x()), 25)
+        self.assertTrue(avail.contains(center_after))
+        self.assertGreaterEqual(dlg.frameGeometry().top(), avail.top())
+        self.assertGreaterEqual(dlg.frameGeometry().left(), avail.left())
+
+        # Subsequent frames must not yank a dialog the user dragged.
+        dlg.move(dlg.x() + 80, dlg.y() + 60)
+        self.app.processEvents()
+        moved_pos = dlg.pos()
+        self.assertTrue(dlg.set_live_preview_frame(jpg_bytes, 6.0, 30.0))
+        self.app.processEvents()
+        self.assertEqual(dlg.pos(), moved_pos)
+
+        # Hiding the preview shrinks and recenters; showing it grows and recenters.
+        height_with_preview = dlg.height()
+        dlg._toggle_live_preview()
+        self.app.processEvents()
+        self.assertLess(dlg.height(), height_with_preview)
+        hidden_center = dlg.frameGeometry().center()
+        self.assertLessEqual(abs(hidden_center.y() - parent_center.y()), 25)
+        self.assertLessEqual(abs(hidden_center.x() - parent_center.x()), 25)
+
+        dlg._toggle_live_preview()
+        self.app.processEvents()
+        self.assertGreater(dlg.height(), height_with_preview - 1)
+        shown_center = dlg.frameGeometry().center()
+        self.assertLessEqual(abs(shown_center.y() - parent_center.y()), 25)
+        self.assertLessEqual(abs(shown_center.x() - parent_center.x()), 25)
+        self.assertTrue(avail.contains(shown_center))
+
+        dlg.close()
+        dlg.deleteLater()
+        parent.close()
+        parent.deleteLater()
+
     def test_export_final_video_disk_space_warning_cancel_and_continue(self):
         for proceed in (False, True):
             with self.subTest(proceed=proceed), tempfile.TemporaryDirectory() as tmp:

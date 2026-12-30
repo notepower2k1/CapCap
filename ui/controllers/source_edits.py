@@ -1799,7 +1799,12 @@ class SourceEdits(QObject):
         self._update_plan(self.duration())
         if self._plan != plan_before:
             gui.schedule_viewport_waveform_refresh()
+        if self._plan != plan_before or "aux_after" in entry:
             gui.schedule_viewport_thumbnail_refresh()
+        if "aux_after" in entry:
+            refresh_timed = getattr(gui, "refresh_timed_layer_preview", None)
+            if callable(refresh_timed):
+                refresh_timed()
         gui.on_timeline_layer_selected(tl._selected_layer_id)
         gui.persist_current_timeline_project_data(include_segments="segs_after" in entry)
         gui.refresh_ui_state()

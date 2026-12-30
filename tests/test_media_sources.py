@@ -496,7 +496,27 @@ class UnifiedClockTests(unittest.TestCase):
 
 
 class MpvEdlFallbackTests(unittest.TestCase):
-    def test_multi_source_plan_disables_edl_while_primary_plan_keeps_it(self):
+    def test_multi_source_plan_builds_edl_with_all_resolved_sources(self):
+        with tempfile.TemporaryDirectory() as cache:
+            multi = {
+                "duration": 4.0,
+                "video": [
+                    {"start": 0.0, "end": 2.0, "source_start": 0.5},
+                    {"start": 2.0, "end": 4.0, "source_start": 0.25, "source_id": "src_b"},
+                ],
+                "audio": [],
+                "sources": {"primary": "source.mp4", "src_b": "clip_b.mp4"},
+            }
+            edl = sr.build_mpv_edl("source.mp4", multi, cache)
+            self.assertTrue(edl.startswith("edl://!no_chapters;"))
+            entries = edl.split(";", 1)[1].split(";")
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(entries[0], f"%{len('source.mp4')}%source.mp4,0.500000,2.000000")
+            self.assertEqual(entries[1], f"%{len('clip_b.mp4')}%clip_b.mp4,0.250000,2.000000")
+            self.assertIn("source.mp4", edl)
+            self.assertIn("clip_b.mp4", edl)
+
+    def test_multi_source_plan_with_unresolvable_source_returns_empty(self):
         with tempfile.TemporaryDirectory() as cache:
             multi = {
                 "duration": 4.0,
@@ -505,9 +525,15 @@ class MpvEdlFallbackTests(unittest.TestCase):
                     {"start": 2.0, "end": 4.0, "source_start": 0.0, "source_id": "src_b"},
                 ],
                 "audio": [],
+                "sources": {"primary": "source.mp4"},
             }
             self.assertEqual(sr.build_mpv_edl("source.mp4", multi, cache), "")
+            missing_sources_key = dict(multi)
+            missing_sources_key.pop("sources")
+            self.assertEqual(sr.build_mpv_edl("source.mp4", missing_sources_key, cache), "")
 
+    def test_primary_only_plan_keeps_working(self):
+        with tempfile.TemporaryDirectory() as cache:
             primary_only = {
                 "duration": 4.0,
                 "video": [

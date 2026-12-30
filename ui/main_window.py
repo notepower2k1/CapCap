@@ -3485,20 +3485,45 @@ class VideoTranslatorGUI(QMainWindow):
                 edits = getattr(self, "source_edits", None)
                 edit_plan = getattr(edits, "_plan", None) if (edits is not None and getattr(edits, "direct_preview", False)) else None
                 if isinstance(edit_plan, dict) and "audio" in edit_plan:
-                    if orig_path and os.path.exists(orig_path):
-                        for clip in edit_plan["audio"]:
-                            tracks_snapshot.append({
-                                "id": "A1 Audio",
-                                "path": orig_path,
-                                "start": float(clip["start"]),
-                                "end": float(clip["end"]),
-                                "source_start": float(clip.get("source_start", 0.0)),
-                                "volume": orig_vol,
-                                "muted": orig_muted,
-                                "is_original_video": True,
-                                "source_edit": True,
-                                "timeline_end": self._audio_total_duration_ms() / 1000.0,
-                            })
+                    from app.services.media_sources import (
+                        PRIMARY_SOURCE_ID,
+                        normalize_source_id,
+                        resolve_source_path,
+                    )
+                    raw_plan_sources = edit_plan.get("sources")
+                    plan_sources = raw_plan_sources if isinstance(raw_plan_sources, dict) else None
+                    timeline_end_s = self._audio_total_duration_ms() / 1000.0
+                    for clip in edit_plan["audio"]:
+                        if not isinstance(clip, dict):
+                            continue
+                        sid = normalize_source_id(clip.get("source_id"))
+                        clip_path = (
+                            orig_path
+                            if sid == PRIMARY_SOURCE_ID
+                            else resolve_source_path(sid, plan_sources, default_path="")
+                        )
+                        if not clip_path or not os.path.exists(clip_path):
+                            continue
+                        raw_clip_gain = clip.get("volume", 1.0)
+                        try:
+                            clip_gain = max(0.0, float(1.0 if raw_clip_gain is None else raw_clip_gain))
+                        except (TypeError, ValueError):
+                            clip_gain = 1.0
+                        clip_muted = bool(clip.get("muted", False) or clip.get("freeze", False))
+                        tracks_snapshot.append({
+                            "id": "A1 Audio",
+                            "path": clip_path,
+                            "start": float(clip["start"]),
+                            "end": float(clip["end"]),
+                            "source_start": float(clip.get("source_start", 0.0)),
+                            "volume": orig_vol,
+                            "muted": orig_muted,
+                            "clip_gain": clip_gain,
+                            "clip_muted": clip_muted,
+                            "is_original_video": True,
+                            "source_edit": True,
+                            "timeline_end": timeline_end_s,
+                        })
                 elif orig_path and os.path.exists(orig_path):
                     tracks_snapshot.append({
                         "id": "A1 Audio",
@@ -3658,6 +3683,10 @@ class VideoTranslatorGUI(QMainWindow):
     def _timeline_thumbnail_request_signature(self):
         video_path = self._normalize_local_file_path(self.video_path_edit.text().strip() if hasattr(self, "video_path_edit") else "")
         duration_s = max(0.0, float(getattr(self.timeline, "duration", 0) or 0) / 1000.0) if hasattr(self, "timeline") else 0.0
+        if hasattr(self, "timeline") and getattr(self.timeline, "source_tracks_edited", False) is True:
+            base_duration = float(getattr(self.timeline, "_base_video_duration", 0.0) or 0.0)
+            if base_duration > 0.0:
+                duration_s = base_duration
         if not video_path or not os.path.exists(video_path) or duration_s <= 0.0:
             return None
         try:
@@ -4123,6 +4152,9 @@ class VideoTranslatorGUI(QMainWindow):
                 vp_worker.requestInterruption()
             except Exception:
                 pass
+        reset_pip = getattr(self, "_reset_live_pip_preview", None)
+        if callable(reset_pip):
+            reset_pip()
 
     def _merged_timeline_thumbnails(self) -> list:
         cache = getattr(self, "_timeline_viewport_thumb_cache", None)
@@ -8998,6 +9030,127 @@ class VideoTranslatorGUI(QMainWindow):
             t_sec = float(time_seconds) if time_seconds is not None else VideoTranslatorGUI._preview_layer_time(self)
             fn(t_sec)
 
+    def _update_live_pip_preview(self, time_seconds: float | None = None) -> None:
+        """Paint active PiP layers over the preview using cached/background frames."""
+        video_view = getattr(self, "video_view", None)
+        tl = getattr(getattr(self, "timeline", None), "_timeline", None)
+        if video_view is None or tl is None:
+            return
+        try:
+            from app.services.pip_and_transitions import (
+                evaluate_pip_at_time,
+                extract_pip_layers,
+            )
+        except Exception:
+            return
+        try:
+            pips = extract_pip_layers(tl)
+        except Exception:
+            pips = []
+        if not pips:
+            if getattr(video_view, "pip_overlay", None) is not None:
+                clear_fn = getattr(video_view, "clear_pip", None)
+                if callable(clear_fn):
+                    clear_fn()
+            return
+        if time_seconds is None:
+            try:
+                time_seconds = VideoTranslatorGUI._preview_layer_time(self)
+            except Exception:
+                time_seconds = 0.0
+        try:
+            current_time = float(time_seconds)
+        except (TypeError, ValueError):
+            current_time = 0.0
+        active_entries = []
+        for pip in pips:
+            entry = evaluate_pip_at_time(pip, current_time)
+            if entry is not None:
+                active_entries.append(entry)
+        if not active_entries:
+            clear_fn = getattr(video_view, "clear_pip", None)
+            if callable(clear_fn):
+                clear_fn()
+            return
+        decoder = getattr(self, "_pip_frame_decoder", None)
+        if decoder is None:
+            from ui.utils.pip_frame_decoder import PipFrameDecoder
+            try:
+                decoder = PipFrameDecoder(self)
+            except TypeError:
+                decoder = PipFrameDecoder()
+            decoder.frameReady.connect(self._on_pip_frame_ready)
+            self._pip_frame_decoder = decoder
+        if not isinstance(getattr(self, "_pip_last_pixmaps", None), dict):
+            self._pip_last_pixmaps = {}
+        last_pixmaps = self._pip_last_pixmaps
+        items = []
+        for entry in active_entries:
+            src = entry.get("source", "")
+            try:
+                norm_path = os.path.normcase(os.path.abspath(src))
+            except Exception:
+                norm_path = str(src)
+            image = decoder.request_frame(
+                src, entry.get("media_time", 0.0), max_width=420
+            )
+            pix = None
+            if image is not None and not getattr(image, "isNull", lambda: True)():
+                loaded = QPixmap.fromImage(image)
+                if loaded is not None and not loaded.isNull():
+                    last_pixmaps[norm_path] = loaded
+                    pix = loaded
+            if pix is None:
+                pix = last_pixmaps.get(norm_path)
+            items.append(dict(entry, pixmap=pix))
+        set_items = getattr(video_view, "set_pip_items", None)
+        if callable(set_items):
+            try:
+                set_items(items)
+            except RuntimeError:
+                pass
+
+    def _on_pip_frame_ready(self, norm_path: str, quant_bucket: int, image) -> None:
+        try:
+            if getattr(self, "_pip_frame_decoder", None) is None:
+                return
+            is_visible = getattr(self, "isVisible", None)
+            if callable(is_visible) and not is_visible():
+                return
+            if image is not None and not getattr(image, "isNull", lambda: True)():
+                if not isinstance(getattr(self, "_pip_last_pixmaps", None), dict):
+                    self._pip_last_pixmaps = {}
+                pix = QPixmap.fromImage(image)
+                if pix is not None and not pix.isNull():
+                    self._pip_last_pixmaps[norm_path] = pix
+            self._update_live_pip_preview()
+        except (RuntimeError, ReferenceError, AttributeError):
+            return
+
+    def _reset_live_pip_preview(self) -> None:
+        """Stop the PiP frame decoder and remove its overlay safely."""
+        decoder = getattr(self, "_pip_frame_decoder", None)
+        self._pip_frame_decoder = None
+        if decoder is not None:
+            try:
+                decoder.frameReady.disconnect(self._on_pip_frame_ready)
+            except Exception:
+                pass
+            try:
+                decoder.close()
+            except Exception:
+                pass
+        pixmaps = getattr(self, "_pip_last_pixmaps", None)
+        if isinstance(pixmaps, dict):
+            pixmaps.clear()
+        video_view = getattr(self, "video_view", None)
+        clear_fn = getattr(video_view, "clear_pip", None)
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except Exception:
+                pass
+
     def refresh_timed_layer_preview(self, position_ms=None) -> None:
         """Show only overlay layers whose timeline interval contains the playhead."""
         if not hasattr(self, "timeline") or not self.timeline._timeline:
@@ -9028,6 +9181,7 @@ class VideoTranslatorGUI(QMainWindow):
             update_text_fn = getattr(self, "_update_animated_text_preview", None)
             if callable(update_text_fn):
                 update_text_fn(time_seconds)
+            self._update_live_pip_preview(time_seconds)
             return
         tracked = []
         stable_start = 0.0
@@ -9037,12 +9191,12 @@ class VideoTranslatorGUI(QMainWindow):
             track_name = str(getattr(track, "name", "") or "")
             if track_type in {"subtitle", "dub_subtitle", "audio"}:
                 continue
-            if track_type == "video" and not track_name.startswith(("L1", "B1", "M1", "T1")):
+            if track_type == "video" and not track_name.startswith(("L1", "B1", "M1", "T1", "P1")):
                 continue
             for layer in track.layers:
                 layer_type = str(getattr(getattr(layer, "type", ""), "value", getattr(layer, "type", ""))).lower()
                 is_logo = layer_type == "image" and str(getattr(track, "name", "")) == "L1 Logo"
-                if layer_type in {"blur", "mask", "text", "background"} or is_logo:
+                if layer_type in {"blur", "mask", "text", "background"} or is_logo or track_name.startswith("P1"):
                     tracked.append((layer.id, self._layer_is_active_at_preview_time(layer, time_seconds)))
                     try:
                         start_raw = getattr(layer, "start", None)
@@ -9078,6 +9232,7 @@ class VideoTranslatorGUI(QMainWindow):
             update_text_fn = getattr(self, "_update_animated_text_preview", None)
             if callable(update_text_fn):
                 update_text_fn(time_seconds)
+            self._update_live_pip_preview(time_seconds)
             self._timed_layer_preview_interval = interval_entry
             return
         self._timed_layer_preview_signature = signature
@@ -9192,6 +9347,7 @@ class VideoTranslatorGUI(QMainWindow):
         # Apply each effect once, including empty lists when a track disappears.
         self._apply_mask_to_preview(regions=mask_effect_regions)
         self.apply_preview_blur_region(regions=blur_effect_regions)
+        self._update_live_pip_preview(time_seconds)
 
     def _wire_layer_timing_controls(self, prefix: str) -> None:
         """Wire one inspector's common Start/End controls once."""
@@ -22204,6 +22360,9 @@ class VideoTranslatorGUI(QMainWindow):
             self.live_subtitle_preview_timer.stop()
         if hasattr(self, "subtitle_ass_debounce_timer"):
             self.subtitle_ass_debounce_timer.stop()
+        reset_pip = getattr(self, "_reset_live_pip_preview", None)
+        if callable(reset_pip):
+            reset_pip()
 
         if not hasattr(self, "_retiring_workers"):
             self._retiring_workers = []
@@ -22632,6 +22791,9 @@ class VideoTranslatorGUI(QMainWindow):
                 self.auto_frame_preview_timer.stop()
             if hasattr(self, "seek_frame_preview_timer"):
                 self.seek_frame_preview_timer.stop()
+            reset_pip = getattr(self, "_reset_live_pip_preview", None)
+            if callable(reset_pip):
+                reset_pip()
             if hasattr(self, "video_view"):
                 try:
                     blocked = self.video_view.blockSignals(True)

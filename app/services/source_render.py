@@ -680,8 +680,6 @@ def build_mpv_edl(path, plan, cache_dir):
     parts = _edited_parts(plan, "video")
     if not parts:
         return ""
-    if any(part.source_id != PRIMARY_SOURCE_ID for part in parts):
-        return ""
     if any(abs(part.speed - 1.0) > PLAN_EPS for part in parts):
         return ""
     if any(part.freeze or part.transform is not None or part.transition is not None for part in parts):
@@ -691,7 +689,8 @@ def build_mpv_edl(path, plan, cache_dir):
         filler = ensure_black_filler(path, cache_dir)
         if not filler:
             return ""
-    src_enc = _edl_encode(path)
+    plan_sources = plan.get("sources") if isinstance(plan, dict) else None
+    encoded_paths: dict[str, str] = {}
     filler_enc = _edl_encode(filler) if filler else ""
     entries = []
     for part in parts:
@@ -705,7 +704,17 @@ def build_mpv_edl(path, plan, cache_dir):
                 entries.append(f"{filler_enc},0,{chunk:.6f}")
                 remaining -= chunk
         else:
-            entries.append(f"{src_enc},{part.source_start:.6f},{dur:.6f}")
+            if part.source_id == PRIMARY_SOURCE_ID:
+                clip_path = path
+            else:
+                clip_path = resolve_source_path(part.source_id, plan_sources, default_path="")
+            if not clip_path:
+                return ""
+            encoded = encoded_paths.get(clip_path)
+            if encoded is None:
+                encoded = _edl_encode(clip_path)
+                encoded_paths[clip_path] = encoded
+            entries.append(f"{encoded},{part.source_start:.6f},{dur:.6f}")
     if not entries:
         return ""
     return "edl://!no_chapters;" + ";".join(entries)
