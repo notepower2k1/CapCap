@@ -29,6 +29,14 @@ from services.gui_project_bridge import uses_original_subtitles
 from worker_adapters import ExactFramePreviewWorker, FinalExportWorker, PreviewMuxWorker, QuickPreviewWorker
 
 try:
+    from app.services.export_disk_space import estimate_export_disk_requirements
+except ImportError:
+    try:
+        from services.export_disk_space import estimate_export_disk_requirements
+    except ImportError:
+        estimate_export_disk_requirements = None
+
+try:
     from i18n import current_source_text, t
 except ImportError:
     from ui.i18n import current_source_text, t
@@ -1693,6 +1701,47 @@ class PreviewController:
         subtitle_style = self._source_render_options(self.gui.get_subtitle_export_style(segments=active_segments))
         if plan["no_subtitles"]:
             subtitle_style = self._render_style_without_subtitles(subtitle_style)
+
+        if callable(estimate_export_disk_requirements):
+            try:
+                try:
+                    duration_s = int(self.gui._audio_total_duration_ms() or 0) / 1000.0
+                except (TypeError, ValueError):
+                    duration_s = 0.0
+                disk_info = estimate_export_disk_requirements(
+                    video_path=video_path,
+                    output_path=output_path,
+                    temp_dir=self.gui.get_project_temp_dir("export"),
+                    duration_s=duration_s,
+                    video_quality=chosen_quality,
+                    output_quality=self.gui.get_output_quality_key(),
+                    needs_audio_mix=(audio_mix_job is not None),
+                    has_time_warps=bool(getattr(self.gui, "video_time_warps", None)),
+                    has_pip=bool((subtitle_style or {}).get("pip_layers")),
+                )
+            except Exception as exc:
+                try:
+                    self.gui.log(f"[Export] Disk space check skipped: {exc}")
+                except Exception:
+                    pass
+                disk_info = None
+            if isinstance(disk_info, dict) and disk_info.get("ok") is False:
+                box = QMessageBox(self.gui)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle(t("Low Disk Space"))
+                box.setText(
+                    str(
+                        disk_info.get("warning_summary")
+                        or t("Available disk space may be insufficient for this export.")
+                    )
+                )
+                continue_btn = box.addButton(t("Continue Anyway"), QMessageBox.AcceptRole)
+                cancel_btn = box.addButton(t("Cancel"), QMessageBox.RejectRole)
+                box.setDefaultButton(cancel_btn)
+                box.exec()
+                if box.clickedButton() is not continue_btn:
+                    return
+
         options = dict(
             workspace_root=self.gui.workspace_root,
             video_path=video_path,
@@ -1724,6 +1773,12 @@ class PreviewController:
         self.gui.update_project_step("export", "running")
         self.gui._export_progress_messages = [t("Preparing final export...")]
         self.gui._export_cancel_requested = False
+        dlg = getattr(self.gui, "export_progress_dialog", None)
+        if dlg is not None and hasattr(dlg, "reset_background_hidden"):
+            try:
+                dlg.reset_background_hidden()
+            except Exception:
+                pass
         self.gui.on_export_progress(5, t("Preparing final export..."))
         button = getattr(self.gui, "_export_cancel_button", None)
         if button is not None:
@@ -1732,6 +1787,10 @@ class PreviewController:
 
         self.gui.export_thread = FinalExportWorker(output_path=output_path, parent=self.gui, **options)
         self.gui.export_thread.progress.connect(self.gui.on_export_progress)
+        live_sig = getattr(self.gui.export_thread, "live_frame", None)
+        live_slot = getattr(self.gui, "on_export_live_frame", None)
+        if live_sig is not None and callable(live_slot) and callable(getattr(live_sig, "connect", None)):
+            live_sig.connect(live_slot)
         self.gui.export_thread.finished.connect(self.gui.on_export_finished)
         self.gui.export_thread.start()
 

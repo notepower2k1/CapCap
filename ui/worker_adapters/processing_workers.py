@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import traceback
+from contextlib import nullcontext
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
@@ -1400,6 +1401,7 @@ class PrepareWorkflowWorker(QThread):
 class VoiceOverWorker(QThread):
     finished = Signal(str, str, object, str)
     progress = Signal(str)  # New signal for progress messages
+    segment_ready = Signal(int, str, int)
 
     def __init__(self, workspace_root, segments, output_dir, background_path, audio_handling_mode, voice_name, voice_speed, timing_sync_mode, original_volume, dub_volume, project_state_path="", project_temp_dir="", ai_rewrite_dubbing=False, dubbing_style_instruction="", source_language="auto", elevenlabs_model_id=None, target_language=None, balance_loudness=True):
         super().__init__()
@@ -1508,6 +1510,7 @@ class VoiceOverWorker(QThread):
                     source_language=self.source_language,
                     balance_loudness=self.balance_loudness,
                     on_progress=self.progress.emit,
+                    on_segment_ready=self.segment_ready.emit,
                     is_cancelled=lambda: getattr(self, "_is_cancelled", False),
                 )
                 if uses_elevenlabs:
@@ -1550,8 +1553,9 @@ class VoiceOverWorker(QThread):
 class FinalExportWorker(QThread):
     finished = Signal(str, str)
     progress = Signal(int, str)
+    live_frame = Signal(bytes, float, float)
 
-    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None, strip_source_metadata: bool = False, trailer_dub_path: str = "", audio_mix_job=None):
+    def __init__(self, workspace_root, video_path, output_path, mode, srt_path="", ass_path="", audio_path="", subtitle_style=None, output_quality="source", output_fps="source", output_ratio="source", output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, project_state_path="", project_temp_dir="", video_quality="medium", parent=None, *, audio_quality=None, strip_source_metadata: bool = False, trailer_dub_path: str = "", audio_mix_job=None, enable_live_preview: bool = True):
         super().__init__(parent)
         self.workspace_root = workspace_root
         self.video_path = video_path
@@ -1576,6 +1580,7 @@ class FinalExportWorker(QThread):
         self.strip_source_metadata = bool(strip_source_metadata)
         self.trailer_dub_path = str(trailer_dub_path or "")
         self.audio_mix_job = audio_mix_job
+        self.enable_live_preview = bool(enable_live_preview)
         self.was_canceled = False
 
     def run(self):
@@ -1632,31 +1637,45 @@ class FinalExportWorker(QThread):
             else:
                 from workflows.export_workflow import ExportWorkflow
                 workflow = ExportWorkflow(self.workspace_root)
-                output_path = workflow.run(
-                    video_path=self.video_path,
-                    output_path=self.output_path,
-                    mode=self.mode,
-                    srt_path=self.srt_path,
-                    ass_path=self.ass_path,
-                    audio_path=self.audio_path,
-                    subtitle_style=self.subtitle_style,
-                    output_quality=self.output_quality,
-                    output_fps=self.output_fps,
-                    output_ratio=self.output_ratio,
-                    output_scale_mode=self.output_scale_mode,
-                    output_fill_focus_x=self.output_fill_focus_x,
-                    output_fill_focus_y=self.output_fill_focus_y,
-                    video_filter_state=self.video_filter_state,
-                    original_audio_gain_db=self.original_audio_gain_db,
-                    project_state_path=self.project_state_path,
-                    project_temp_dir=self.project_temp_dir,
-                    on_progress=self.progress.emit,
-                    video_quality=self.video_quality,
-                    audio_quality=self.audio_quality,
-                    strip_source_metadata=self.strip_source_metadata,
-                    is_canceled=self.isInterruptionRequested,
-                    trailer_dub_path=self.trailer_dub_path,
+                try:
+                    from video_processor import export_live_preview_scope
+                except ImportError:
+                    try:
+                        from app.video_processor import export_live_preview_scope
+                    except ImportError:
+                        export_live_preview_scope = None
+                live_callback = self.live_frame.emit if self.enable_live_preview else None
+                live_scope = (
+                    export_live_preview_scope(live_callback)
+                    if callable(export_live_preview_scope)
+                    else nullcontext()
                 )
+                with live_scope:
+                    output_path = workflow.run(
+                        video_path=self.video_path,
+                        output_path=self.output_path,
+                        mode=self.mode,
+                        srt_path=self.srt_path,
+                        ass_path=self.ass_path,
+                        audio_path=self.audio_path,
+                        subtitle_style=self.subtitle_style,
+                        output_quality=self.output_quality,
+                        output_fps=self.output_fps,
+                        output_ratio=self.output_ratio,
+                        output_scale_mode=self.output_scale_mode,
+                        output_fill_focus_x=self.output_fill_focus_x,
+                        output_fill_focus_y=self.output_fill_focus_y,
+                        video_filter_state=self.video_filter_state,
+                        original_audio_gain_db=self.original_audio_gain_db,
+                        project_state_path=self.project_state_path,
+                        project_temp_dir=self.project_temp_dir,
+                        on_progress=self.progress.emit,
+                        video_quality=self.video_quality,
+                        audio_quality=self.audio_quality,
+                        strip_source_metadata=self.strip_source_metadata,
+                        is_canceled=self.isInterruptionRequested,
+                        trailer_dub_path=self.trailer_dub_path,
+                    )
                 self.finished.emit(output_path, "")
         except InterruptedError:
             self.was_canceled = True

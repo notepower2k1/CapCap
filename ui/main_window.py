@@ -396,6 +396,12 @@ class VideoTranslatorGUI(QMainWindow):
         self._blur_region_signal_bound = False
         self._blur_edit_finished_signal_bound = False
         self._preview_audio_signals_bound = False
+        self._progressive_voice_ready_map = {}
+        self._progressive_voice_total = 0
+        self._progressive_voice_seq_active = False
+        self._progressive_voice_seq_index = -1
+        self._progressive_voice_bar = None
+        self._progressive_voice_media_status_bound = False
         self.media_player = _BootstrapMediaBackend()
         self.voice_preview_dialog = None
         self._voice_preview_row_buttons = {}
@@ -17985,9 +17991,323 @@ class VideoTranslatorGUI(QMainWindow):
                     self.set_voice_combo_value(self.free_voice_combo, voice_id)
                 self.log(f"[Voice Clone] Added new cloned voice: {entry.get('name', voice_id)}")
 
+    def _progressive_voice_ready_keys(self):
+        ready_map = getattr(self, "_progressive_voice_ready_map", None) or {}
+        keys = []
+        if isinstance(ready_map, dict):
+            for key, path in ready_map.items():
+                try:
+                    idx = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(path, str) and path and os.path.exists(path):
+                    keys.append(idx)
+        return sorted(set(keys))
+
+    def _ensure_progressive_voice_bar(self):
+        existing = getattr(self, "_progressive_voice_bar", None)
+        if existing is not None:
+            return existing
+        try:
+            parent = self if isinstance(self, QWidget) else None
+            bar = QFrame(parent)
+            bar.setObjectName("progressiveVoiceBar")
+            bar.setStyleSheet(
+                "QFrame#progressiveVoiceBar { background-color: #101b2b; border: 1px solid #2b425e; "
+                "border-radius: 8px; }"
+                "QLabel { color: #cfe2f7; font-size: 12px; font-weight: 600; }"
+                "QPushButton { background-color: #1b3048; color: #e6f2ff; border: 1px solid #35557a; "
+                "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+                "QPushButton:hover:enabled { background-color: #26435f; border-color: #4ed0b3; }"
+                "QPushButton:disabled { color: #7b8da3; background-color: #142235; border-color: #24364c; }"
+            )
+            bar_layout = QHBoxLayout(bar)
+            bar_layout.setContentsMargins(8, 6, 8, 6)
+            bar_layout.setSpacing(6)
+            self._progressive_voice_status_label = QLabel(
+                t("Ready to listen: {ready}/{total}", ready=0, total=0),
+                bar,
+            )
+            bar_layout.addWidget(self._progressive_voice_status_label, 1)
+            self._progressive_play_ready_btn = QPushButton(t("Play Ready"), bar)
+            self._progressive_play_ready_btn.clicked.connect(
+                lambda _checked=False: self.start_progressive_voice_sequence()
+            )
+            bar_layout.addWidget(self._progressive_play_ready_btn)
+            self._progressive_play_selected_btn = QPushButton(t("Play Selected"), bar)
+            self._progressive_play_selected_btn.clicked.connect(
+                lambda _checked=False: self.play_ready_voice_segment(-1)
+            )
+            bar_layout.addWidget(self._progressive_play_selected_btn)
+            self._progressive_stop_btn = QPushButton(t("Stop"), bar)
+            self._progressive_stop_btn.clicked.connect(
+                lambda _checked=False: self.stop_progressive_voice_sequence()
+            )
+            bar_layout.addWidget(self._progressive_stop_btn)
+
+            inserted = False
+            for attr in ("segment_editor_layout", "subtitle_editor_layout"):
+                target_layout = getattr(self, attr, None)
+                if isinstance(target_layout, QLayout):
+                    try:
+                        target_layout.insertWidget(0, bar)
+                        inserted = True
+                        break
+                    except Exception:
+                        pass
+            if not inserted:
+                tab = getattr(self, "subtitle_edit_tab", None)
+                if isinstance(tab, QWidget):
+                    content = tab.widget() if hasattr(tab, "widget") else None
+                    target_layout = content.layout() if content is not None and hasattr(content, "layout") else None
+                    if isinstance(target_layout, QLayout):
+                        try:
+                            target_layout.insertWidget(0, bar)
+                            inserted = True
+                        except Exception:
+                            pass
+            if not inserted and isinstance(self, QWidget):
+                bar.setParent(self)
+                bar.move(24, 24)
+                bar.adjustSize()
+            bar.hide()
+            self._progressive_voice_bar = bar
+            return bar
+        except Exception:
+            return None
+
+    def _update_progressive_voice_bar(self):
+        bar = getattr(self, "_progressive_voice_bar", None)
+        if bar is None:
+            return
+        valid_keys = self._progressive_voice_ready_keys()
+        ready = len(valid_keys)
+        total = max(int(getattr(self, "_progressive_voice_total", 0) or 0), ready)
+        label = getattr(self, "_progressive_voice_status_label", None)
+        if label is not None:
+            seq_active = bool(getattr(self, "_progressive_voice_seq_active", False))
+            try:
+                seq_index = int(getattr(self, "_progressive_voice_seq_index", -1))
+            except (TypeError, ValueError):
+                seq_index = -1
+            if seq_active and seq_index >= 0:
+                label.setText(t("Playing cue #{index}", index=seq_index + 1))
+            else:
+                label.setText(t("Ready to listen: {ready}/{total}", ready=ready, total=total))
+        play_ready_btn = getattr(self, "_progressive_play_ready_btn", None)
+        if play_ready_btn is not None:
+            play_ready_btn.setEnabled(ready > 0)
+        play_selected_btn = getattr(self, "_progressive_play_selected_btn", None)
+        if play_selected_btn is not None:
+            play_selected_btn.setEnabled(ready > 0)
+        stop_btn = getattr(self, "_progressive_stop_btn", None)
+        if stop_btn is not None:
+            stop_btn.setEnabled(bool(getattr(self, "_progressive_voice_seq_active", False)))
+
+    def open_progressive_voice_preview(self):
+        stack = getattr(self, "inspector_stack", None)
+        if stack is not None and hasattr(stack, "setCurrentIndex"):
+            try:
+                stack.setCurrentIndex(0)
+            except Exception:
+                pass
+        tabs = getattr(self, "subtitle_inspector_tabs", None)
+        if tabs is not None and hasattr(tabs, "setCurrentIndex"):
+            try:
+                if not hasattr(tabs, "count") or tabs.count() > 1:
+                    tabs.setCurrentIndex(1)
+            except Exception:
+                pass
+        bar = self._ensure_progressive_voice_bar()
+        if bar is None:
+            return
+        self._update_progressive_voice_bar()
+        try:
+            bar.show()
+            bar.raise_()
+        except Exception:
+            pass
+
+    def _on_voice_segment_ready(self, idx: int, wav_path: str, total: int):
+        if not isinstance(wav_path, str) or not wav_path or not os.path.exists(wav_path):
+            return
+        try:
+            idx_int = int(idx)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(getattr(self, "_progressive_voice_ready_map", None), dict):
+            self._progressive_voice_ready_map = {}
+        self._progressive_voice_ready_map[idx_int] = wav_path
+        try:
+            total_int = int(total or 0)
+        except (TypeError, ValueError):
+            total_int = 0
+        current_total = int(getattr(self, "_progressive_voice_total", 0) or 0)
+        self._progressive_voice_total = max(total_int, current_total)
+        segments = getattr(self, "current_translated_segments", None)
+        if isinstance(segments, list) and 0 <= idx_int < len(segments) and isinstance(segments[idx_int], dict):
+            segments[idx_int]["_wav_path"] = wav_path
+        pipe_ctrl = getattr(self, "pipeline_controller", None)
+        dlg = getattr(pipe_ctrl, "progress_dialog", None) if pipe_ctrl is not None else None
+        if dlg is not None and hasattr(dlg, "set_voice_ready_count"):
+            try:
+                dlg.set_voice_ready_count(
+                    len(self._progressive_voice_ready_map),
+                    self._progressive_voice_total,
+                )
+            except Exception:
+                pass
+        self._update_progressive_voice_bar()
+
+    def play_ready_voice_segment(self, index: int = -1) -> bool:
+        ready_map = getattr(self, "_progressive_voice_ready_map", None) or {}
+        if not isinstance(ready_map, dict):
+            return False
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            idx = -1
+        if idx < 0:
+            try:
+                selected = int(getattr(self, "_selected_segment_index", -1))
+            except (TypeError, ValueError):
+                selected = -1
+            if selected in ready_map:
+                idx = selected
+            else:
+                keys = sorted(ready_map.keys())
+                if not keys:
+                    return False
+                idx = keys[0]
+        wav_path = ready_map.get(idx)
+        if not isinstance(wav_path, str) or not wav_path or not os.path.exists(wav_path):
+            return False
+        if getattr(self, "_progressive_voice_seq_active", False):
+            self.stop_progressive_voice_sequence()
+        try:
+            self.play_audio_preview_file(wav_path)
+        except Exception:
+            return False
+        return True
+
+    def _play_progressive_voice_index(self, index: int, player=None) -> bool:
+        ready_map = getattr(self, "_progressive_voice_ready_map", None) or {}
+        if not isinstance(ready_map, dict):
+            return False
+        wav_path = ready_map.get(index)
+        if not isinstance(wav_path, str) or not wav_path or not os.path.exists(wav_path):
+            return False
+        player = player if player is not None else getattr(self, "audio_preview_player", None)
+        if player is None:
+            return False
+        try:
+            player.stop()
+        except Exception:
+            pass
+        try:
+            player.setSource(QUrl.fromLocalFile(os.path.abspath(wav_path)))
+            player.play()
+            return True
+        except Exception:
+            return False
+
+    def start_progressive_voice_sequence(self) -> bool:
+        keys = self._progressive_voice_ready_keys()
+        if not keys:
+            return False
+        player = getattr(self, "audio_preview_player", None)
+        if player is None:
+            setup = getattr(self, "setup_audio_preview_player", None)
+            if callable(setup):
+                try:
+                    setup()
+                except Exception:
+                    pass
+            player = getattr(self, "audio_preview_player", None)
+        if player is None:
+            return False
+        if not getattr(self, "_progressive_voice_media_status_bound", False):
+            media_status_signal = getattr(player, "mediaStatusChanged", None)
+            if media_status_signal is not None and callable(getattr(media_status_signal, "connect", None)):
+                try:
+                    media_status_signal.connect(self._on_progressive_voice_media_status_changed)
+                    self._progressive_voice_media_status_bound = True
+                except Exception:
+                    pass
+        try:
+            selected = int(getattr(self, "_selected_segment_index", -1))
+        except (TypeError, ValueError):
+            selected = -1
+        start_index = selected if selected in keys else keys[0]
+        self._progressive_voice_seq_active = True
+        self._progressive_voice_seq_index = start_index
+        if not self._play_progressive_voice_index(start_index, player):
+            self._progressive_voice_seq_active = False
+            self._progressive_voice_seq_index = -1
+            self._update_progressive_voice_bar()
+            return False
+        self._update_progressive_voice_bar()
+        return True
+
+    def _on_progressive_voice_media_status_changed(self, status):
+        end_status = getattr(QMediaPlayer, "EndOfMedia", None)
+        if end_status is None:
+            end_status = getattr(getattr(QMediaPlayer, "MediaStatus", None), "EndOfMedia", None)
+        if status != end_status:
+            return
+        if not getattr(self, "_progressive_voice_seq_active", False):
+            return
+        keys = self._progressive_voice_ready_keys()
+        if not keys:
+            self.stop_progressive_voice_sequence()
+            return
+        try:
+            current = int(getattr(self, "_progressive_voice_seq_index", -1))
+        except (TypeError, ValueError):
+            current = -1
+        next_index = next((idx for idx in keys if idx > current), None)
+        if next_index is None:
+            self.stop_progressive_voice_sequence()
+            return
+        player = getattr(self, "audio_preview_player", None)
+        if player is None or not self._play_progressive_voice_index(next_index, player):
+            self.stop_progressive_voice_sequence()
+            return
+        self._progressive_voice_seq_index = next_index
+        self._update_progressive_voice_bar()
+
+    def stop_progressive_voice_sequence(self):
+        self._progressive_voice_seq_active = False
+        self._progressive_voice_seq_index = -1
+        player = getattr(self, "audio_preview_player", None)
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
+        self._update_progressive_voice_bar()
+
     def preview_segment_audio(self, index: int):
         if index < 0 or index >= len(self.current_translated_segments or self.current_segments):
             QMessageBox.warning(self, t("Missing Subtitle"), t("This subtitle line is not ready yet."))
+            return
+
+        voice_thread = getattr(self, "voice_thread", None)
+        voice_running = False
+        if voice_thread is not None and hasattr(voice_thread, "isRunning"):
+            try:
+                voice_running = bool(voice_thread.isRunning())
+            except Exception:
+                voice_running = False
+        ready_map = getattr(self, "_progressive_voice_ready_map", None) or {}
+        if (
+            voice_running
+            and isinstance(ready_map, dict)
+            and index in ready_map
+            and isinstance(ready_map.get(index), str)
+            and os.path.exists(ready_map.get(index))
+        ):
+            self.play_ready_voice_segment(index)
             return
 
         source_segments = self.current_translated_segments or self.current_segments
@@ -20016,6 +20336,11 @@ class VideoTranslatorGUI(QMainWindow):
                     history.append(message)
                 self._export_progress_messages = history[-4:]
                 dlg.setLabelText(t("Exporting final video...") + "\n\n" + "\n".join(self._export_progress_messages))
+                if hasattr(dlg, "reset_background_hidden"):
+                    try:
+                        dlg.reset_background_hidden()
+                    except Exception:
+                        pass
                 dlg.show()
         return requested
 
@@ -20077,7 +20402,16 @@ class VideoTranslatorGUI(QMainWindow):
                 self.progress_bar.setValue(value)
             except Exception:
                 pass
-        dlg.show()
+        if not (hasattr(dlg, "is_hidden_to_background") and dlg.is_hidden_to_background()):
+            dlg.show()
+
+    def on_export_live_frame(self, jpg_bytes: bytes, current_sec: float = 0.0, total_sec: float = 0.0):
+        dlg = getattr(self, "export_progress_dialog", None)
+        if dlg is not None and hasattr(dlg, "set_live_preview_frame"):
+            try:
+                dlg.set_live_preview_frame(jpg_bytes, current_sec, total_sec)
+            except Exception:
+                pass
 
     def get_whisper_model_name(self) -> str:
         selected = str(getattr(self, "selected_whisper_model_name", "auto") or "auto").strip().lower()
@@ -20514,6 +20848,15 @@ class VideoTranslatorGUI(QMainWindow):
         self._pending_voice_signature = voice_signature
 
         project_state_path = self.project_service.project_file(self.current_project_state.project_root) if self.current_project_state else ""
+        self._progressive_voice_ready_map = {}
+        self._progressive_voice_total = 0
+        self._progressive_voice_seq_active = False
+        self._progressive_voice_seq_index = -1
+        try:
+            self.stop_progressive_voice_sequence()
+        except Exception:
+            pass
+        self._update_progressive_voice_bar()
         self.voice_thread = VoiceOverWorker(
             self.workspace_root,
             segments,
@@ -20542,6 +20885,11 @@ class VideoTranslatorGUI(QMainWindow):
                 "auto_extend": self.voice_rhythm_extend_cb.isChecked(),
             }
         self.voice_thread.progress.connect(self._on_voiceover_progress)
+        if hasattr(self.voice_thread, "segment_ready"):
+            try:
+                self.voice_thread.segment_ready.connect(self._on_voice_segment_ready)
+            except Exception:
+                pass
         self.voice_thread.finished.connect(self.on_voiceover_finished)
         self.voice_thread.start()
 
@@ -20644,6 +20992,31 @@ class VideoTranslatorGUI(QMainWindow):
                 pass
 
     def on_voiceover_finished(self, voice_track, mixed, voice_segments, error):
+        try:
+            self.stop_progressive_voice_sequence()
+        except Exception:
+            pass
+        bar = getattr(self, "_progressive_voice_bar", None)
+        if bar is not None:
+            try:
+                bar.hide()
+            except Exception:
+                pass
+        pipe_ctrl = getattr(self, "pipeline_controller", None)
+        dlg = getattr(pipe_ctrl, "progress_dialog", None) if pipe_ctrl is not None else None
+        if dlg is not None:
+            listen_btn = getattr(dlg, "listen_ready_btn", None)
+            if listen_btn is not None:
+                try:
+                    listen_btn.hide()
+                except Exception:
+                    pass
+            if hasattr(dlg, "set_voice_ready_count"):
+                try:
+                    dlg.set_voice_ready_count(0, 0)
+                except Exception:
+                    pass
+
         if hasattr(self, "voiceover_btn"):
             self.voiceover_btn.setEnabled(True)
             self.voiceover_btn.setText(t("Generate Voice / Mix"))

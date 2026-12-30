@@ -68,6 +68,7 @@ def _ffmpeg_subprocess_kwargs(low_priority: bool = False) -> dict:
 
 
 _cancel_encoding = ContextVar("cancel_encoding", default=None)
+_live_preview_callback = ContextVar("_live_preview_callback", default=None)
 
 
 @contextmanager
@@ -78,6 +79,16 @@ def cancelable_encoding(is_canceled):
         yield
     finally:
         _cancel_encoding.reset(token)
+
+
+@contextmanager
+def export_live_preview_scope(callback):
+    """Scope a live export preview callback (jpg_bytes, current_sec, total_sec)."""
+    token = _live_preview_callback.set(callback)
+    try:
+        yield
+    finally:
+        _live_preview_callback.reset(token)
 
 
 def encoding_canceled() -> bool:
@@ -97,25 +108,94 @@ class _CompletedProcess:
         self.stderr = stderr
 
 
+def _attach_live_preview_output(command: list, preview_jpg_path: str) -> tuple[list, bool]:
+    """Return a copy of an FFmpeg command that also emits a ~1 fps MJPEG preview.
+
+    The original command list is never mutated. When the command does not have a
+    compatible final video filter pad, the copied command is returned unchanged
+    with ``False``.
+    """
+    cmd = list(command)
+    if not preview_jpg_path:
+        return cmd, False
+    if "-c:v" not in cmd:
+        return cmd, False
+    encoder_index = cmd.index("-c:v")
+    if encoder_index + 1 >= len(cmd) or str(cmd[encoder_index + 1]).strip().lower() == "copy":
+        return cmd, False
+    if "-filter_complex" not in cmd:
+        return cmd, False
+    filter_index = cmd.index("-filter_complex")
+    if filter_index + 1 >= len(cmd):
+        return cmd, False
+    filter_complex = str(cmd[filter_index + 1])
+    vid_pad = ""
+    for i, token in enumerate(cmd):
+        if token != "-map" or i + 1 >= len(cmd):
+            continue
+        candidate = str(cmd[i + 1])
+        if candidate in ("[out]", "[final]") and candidate in filter_complex:
+            vid_pad = candidate
+            break
+    if not vid_pad:
+        return cmd, False
+
+    live_chain = (
+        f";{vid_pad}split=2[_capcap_vmain][_capcap_vmon];"
+        "[_capcap_vmon]fps=1,"
+        "scale='min(480,iw)':'min(360,ih)':force_original_aspect_ratio=decrease:"
+        "force_divisible_by=2,format=yuvj420p[_capcap_vlive]"
+    )
+    cmd[filter_index + 1] = filter_complex + live_chain
+    for i, token in enumerate(cmd):
+        if token == "-map" and i + 1 < len(cmd) and str(cmd[i + 1]) == vid_pad:
+            cmd[i + 1] = "[_capcap_vmain]"
+            break
+    cmd += [
+        "-map", "[_capcap_vlive]",
+        "-an", "-sn", "-dn",
+        "-c:v", "mjpeg", "-q:v", "6",
+        "-f", "image2", "-update", "1", "-atomic_writing", "1",
+        preview_jpg_path,
+    ]
+    return cmd, True
+
+
 def _run_ffmpeg_command_with_progress(
     command: list,
     total_duration: float = None,
     on_progress=None,
     low_priority: bool = False,
 ):
-    # Long Fit Voice projects can exceed Windows' 32767-character process
-    # command-line limit. Keep the graph in a scoped UTF-8 file instead.
     cmd = list(command)
     extra = {"low_priority": True} if low_priority else {}
-    if "-filter_complex" in cmd and len(subprocess.list2cmdline([str(x) for x in cmd])) > 24000:
-        index = cmd.index("-filter_complex")
-        with tempfile.TemporaryDirectory(prefix="capcap-ffgraph-") as directory:
-            graph_path = os.path.join(directory, "filters.ffgraph")
-            with open(graph_path, "w", encoding="utf-8") as graph:
-                graph.write(str(cmd[index + 1]))
-            cmd[index:index + 2] = ["-filter_complex_script", graph_path]
-            return _run_ffmpeg_command_with_progress_impl(cmd, total_duration, on_progress, **extra)
-    return _run_ffmpeg_command_with_progress_impl(cmd, total_duration, on_progress, **extra)
+
+    def _dispatch(target_cmd, dispatch_extra):
+        # Long Fit Voice projects can exceed Windows' 32767-character process
+        # command-line limit. Keep the graph in a scoped UTF-8 file instead.
+        if "-filter_complex" in target_cmd and len(subprocess.list2cmdline([str(x) for x in target_cmd])) > 24000:
+            index = target_cmd.index("-filter_complex")
+            with tempfile.TemporaryDirectory(prefix="capcap-ffgraph-") as directory:
+                graph_path = os.path.join(directory, "filters.ffgraph")
+                with open(graph_path, "w", encoding="utf-8") as graph:
+                    graph.write(str(target_cmd[index + 1]))
+                target_cmd[index:index + 2] = ["-filter_complex_script", graph_path]
+                return _run_ffmpeg_command_with_progress_impl(
+                    target_cmd, total_duration, on_progress, **dispatch_extra
+                )
+        return _run_ffmpeg_command_with_progress_impl(
+            target_cmd, total_duration, on_progress, **dispatch_extra
+        )
+
+    live_cb = _live_preview_callback.get()
+    if callable(live_cb):
+        with tempfile.TemporaryDirectory(prefix="capcap-liveprev-") as preview_dir:
+            preview_jpg_path = os.path.join(preview_dir, "live.jpg")
+            cmd, attached = _attach_live_preview_output(cmd, preview_jpg_path)
+            if attached:
+                extra["live_preview_path"] = preview_jpg_path
+            return _dispatch(cmd, extra)
+    return _dispatch(cmd, extra)
 
 
 def _run_ffmpeg_command_with_progress_impl(
@@ -123,6 +203,7 @@ def _run_ffmpeg_command_with_progress_impl(
     total_duration: float = None,
     on_progress=None,
     low_priority: bool = False,
+    live_preview_path: str = "",
 ):
     """Run an FFmpeg command with optional live progress parsing via `-progress pipe:1`.
 
@@ -133,8 +214,10 @@ def _run_ffmpeg_command_with_progress_impl(
     if canceled and canceled():
         raise InterruptedError()
     report = bool(on_progress and total_duration and total_duration > 0)
+    live_cb = _live_preview_callback.get() if live_preview_path else None
+    live_enabled = bool(live_preview_path and callable(live_cb))
     subprocess_kwargs = _ffmpeg_subprocess_kwargs(low_priority)
-    if not report and not canceled:
+    if not report and not canceled and not live_enabled:
         return subprocess.run(command, capture_output=True, check=True, **subprocess_kwargs)
 
     cmd = list(command)
@@ -178,32 +261,68 @@ def _run_ffmpeg_command_with_progress_impl(
     last_pct = -1
     last_report_t = 0.0
     current_speed = ""
+    cur_sec = 0.0
+    last_mtime_ns = None
+    last_emit_t = 0.0
+    emitted_any = False
+
+    def _maybe_emit_live_frame(current_sec: float, force: bool = False):
+        nonlocal last_mtime_ns, last_emit_t, emitted_any
+        if not live_enabled:
+            return
+        try:
+            stat_result = os.stat(live_preview_path)
+        except OSError:
+            return
+        if last_mtime_ns is not None and stat_result.st_mtime_ns == last_mtime_ns:
+            return
+        now = time.time()
+        if not force and last_emit_t and (now - last_emit_t) < 0.45:
+            return
+        try:
+            with open(live_preview_path, "rb") as handle:
+                data = handle.read()
+        except OSError:
+            return
+        if not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")):
+            return
+        last_mtime_ns = stat_result.st_mtime_ns
+        last_emit_t = now
+        emitted_any = True
+        try:
+            live_cb(data, float(current_sec or 0.0), float(total_duration or 0.0))
+        except Exception:
+            pass
 
     try:
         for line in proc.stdout:
             line = line.strip()
             if line.startswith("speed="):
                 current_speed = line.split("=", 1)[1].strip()
-            elif report and line.startswith("out_time_us="):
+            elif line.startswith("out_time_us="):
                 try:
                     us = int(line.split("=", 1)[1].strip())
                     cur_sec = us / 1_000_000.0
-                    pct = min(99, max(0, int(cur_sec / total_duration * 100)))
-                    now = time.time()
-                    if pct != last_pct or (now - last_report_t) >= 0.5:
-                        last_pct = pct
-                        last_report_t = now
-                        cur_hms = time.strftime("%H:%M:%S", time.gmtime(max(0, cur_sec)))
-                        tot_hms = time.strftime("%H:%M:%S", time.gmtime(max(0, total_duration)))
-                        speed_str = f" [{current_speed}]" if current_speed else ""
-                        msg = f"Encoding video: {pct}% ({cur_hms} / {tot_hms}){speed_str}"
-                        on_progress(pct, msg)
+                    if report:
+                        pct = min(99, max(0, int(cur_sec / total_duration * 100)))
+                        now = time.time()
+                        if pct != last_pct or (now - last_report_t) >= 0.5:
+                            last_pct = pct
+                            last_report_t = now
+                            cur_hms = time.strftime("%H:%M:%S", time.gmtime(max(0, cur_sec)))
+                            tot_hms = time.strftime("%H:%M:%S", time.gmtime(max(0, total_duration)))
+                            speed_str = f" [{current_speed}]" if current_speed else ""
+                            msg = f"Encoding video: {pct}% ({cur_hms} / {tot_hms}){speed_str}"
+                            on_progress(pct, msg)
                 except Exception:
                     pass
+            _maybe_emit_live_frame(cur_sec)
     except Exception:
         pass
 
     proc.wait()
+    if not emitted_any:
+        _maybe_emit_live_frame(cur_sec, force=True)
     t_err.join(timeout=2.0)
     proc.stdout.close()
     proc.stderr.close()

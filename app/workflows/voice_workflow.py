@@ -1455,6 +1455,7 @@ class VoiceWorkflow:
         is_cancelled: callable = None,
         language_code: str | None = None,
         model_id: str | None = None,
+        on_segment_ready: callable = None,
     ):
         segments = list(segments or [])
         self._last_failed_segment_indices = []
@@ -1469,6 +1470,22 @@ class VoiceWorkflow:
         pending_jobs = []
         cache_hits = 0
         validated_voices = set()
+        total_segment_count = len(segments)
+
+        def _emit_segment_ready(idx, wav_path, total):
+            if not callable(on_segment_ready):
+                return
+            if not wav_path or not os.path.exists(str(wav_path)):
+                return
+            try:
+                if not is_valid_non_silent_wav(str(wav_path)):
+                    return
+            except Exception:
+                return
+            try:
+                on_segment_ready(int(idx), str(wav_path), int(total))
+            except Exception:
+                pass
 
         for idx, seg in enumerate(segments):
             global_idx = int(index_offset) + idx
@@ -1539,6 +1556,7 @@ class VoiceWorkflow:
                 manifest_segments[str(global_idx)] = manifest_entry
                 manifest_by_cache_key[cache_key] = dict(manifest_segments[str(global_idx)])
                 cache_hits += 1
+                _emit_segment_ready(idx, cached_wav, total_segment_count)
                 continue
             pending_jobs.append(
                 {
@@ -1594,6 +1612,11 @@ class VoiceWorkflow:
                     manifest_by_cache_key[str(pending_jobs[0]["cache_key"])] = dict(manifest_segments[str(pending_jobs[0]["global_idx"])])
                     segments[int(pending_jobs[0]["idx"])].pop("_tts_failed", None)
                     wavs[int(pending_jobs[0]["idx"])] = str(pending_jobs[0]["wav_path"])
+                    _emit_segment_ready(
+                        int(pending_jobs[0]["idx"]),
+                        str(pending_jobs[0]["wav_path"]),
+                        total_segment_count,
+                    )
                     pending_jobs = pending_jobs[1:]
                     cache_hits += 1
                 except Exception:
@@ -1748,6 +1771,8 @@ class VoiceWorkflow:
             else:
                 manifest_by_cache_key.pop(str(job["cache_key"]), None)
             wavs[int(job["idx"])] = str(job["wav_path"])
+            if succeeded:
+                _emit_segment_ready(job["idx"], str(job["wav_path"]), total_segment_count)
             _checkpoint()
 
         def _retain_completed_audio(job):
@@ -2077,6 +2102,7 @@ class VoiceWorkflow:
         elevenlabs_model_id: str | None = None,
         target_language: str | None = None,
         balance_loudness: bool | None = None,
+        on_segment_ready: callable = None,
     ):
         workflow_started = time.perf_counter()
         effective_model_id = self._effective_elevenlabs_model_id(elevenlabs_model_id)
@@ -2150,6 +2176,7 @@ class VoiceWorkflow:
             is_cancelled=is_cancelled,
             language_code=language_code,
             model_id=effective_model_id,
+            on_segment_ready=on_segment_ready,
         )
         if self._cancelled or (is_cancelled and is_cancelled()):
             return {"voice_track": "", "mixed_path": "", "segments": [], "failed_segments": []}

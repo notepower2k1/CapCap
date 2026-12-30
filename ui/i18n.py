@@ -3029,6 +3029,18 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Detected {count} embedded subtitle track(s) in this video. Use Generate → Step-by-Step → Run to Transcript → Extract Embedded Subtitle… to import.": "Phát hiện {count} track phụ đề nhúng trong video. Vào Tạo → Từng bước → Tới bước Tách phụ đề → Tách phụ đề nhúng… để nhập.",
     "Invalid or Corrupted Video": "Video không hợp lệ hoặc bị hỏng",
     "The selected video file cannot be read or is corrupted. Please convert it to a standard MP4 file before opening.\n\nDetails: {reason}": "Không thể đọc tệp video đã chọn hoặc tệp bị hỏng. Vui lòng chuyển đổi sang định dạng MP4 chuẩn trước khi mở.\n\nChi tiết: {reason}",
+    "Hide preview": "Ẩn xem trước",
+    "Show preview": "Hiện xem trước",
+    "Low Disk Space": "Dung lượng ổ đĩa thấp",
+    "Continue Anyway": "Vẫn tiếp tục",
+    "Listen ready ({ready}/{total})": "Nghe phần đã sẵn sàng ({ready}/{total})",
+    "Listen ready ({ready})": "Nghe phần đã sẵn sàng ({ready})",
+    "Listen ready (0)": "Nghe phần đã sẵn sàng (0)",
+    "Ready to listen: {ready}/{total}": "Sẵn sàng nghe: {ready}/{total}",
+    "Play Ready": "Phát phần sẵn sàng",
+    "Play Selected": "Phát câu đã chọn",
+    "Playing cue #{index}": "Đang phát câu #{index}",
+    "Available disk space may be insufficient for this export.": "Dung lượng ổ đĩa trống có thể không đủ cho lần xuất này.",
 }
 
 

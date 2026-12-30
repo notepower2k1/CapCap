@@ -369,6 +369,11 @@ class PipelineController:
                     pass
 
     def _on_pipeline_stop(self):
+        if hasattr(self.gui, "stop_progressive_voice_sequence"):
+            try:
+                self.gui.stop_progressive_voice_sequence()
+            except Exception:
+                pass
         if self.progress_dialog:
             reply = QMessageBox.question(
                 self.progress_dialog,
@@ -485,11 +490,20 @@ class PipelineController:
                 self.progress_dialog.stop_requested.disconnect(self._on_pipeline_stop)
             except (RuntimeError, TypeError):
                 pass
+            try:
+                self.progress_dialog.listen_ready_requested.disconnect()
+            except Exception:
+                pass
             self.progress_dialog.hide()
             self.progress_dialog.deleteLater()
             self.progress_dialog = None
         self.progress_dialog = PipelineProgressDialog(self.gui)
         self.progress_dialog.stop_requested.connect(self._on_pipeline_stop)
+        if hasattr(self.gui, "open_progressive_voice_preview"):
+            try:
+                self.progress_dialog.listen_ready_requested.connect(self.gui.open_progressive_voice_preview)
+            except Exception:
+                pass
         if hasattr(self.gui, "_register_progress_dialog"):
             self.gui._register_progress_dialog(self.progress_dialog)
         from runtime_profile import is_remote_profile
@@ -916,6 +930,11 @@ class PipelineController:
 
     def pipeline_fail(self, reason: str):
         """Safely stops the pipeline and restores UI state on failure."""
+        if hasattr(self.gui, "stop_progressive_voice_sequence"):
+            try:
+                self.gui.stop_progressive_voice_sequence()
+            except Exception:
+                pass
         self.gui._pipeline_active = False
         self._stop_prepare_status_polling()
         self._stop_local_worker_server()
