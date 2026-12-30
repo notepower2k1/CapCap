@@ -13,13 +13,21 @@ for path in (ROOT, ROOT / "app", ROOT / "ui"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from PySide6.QtCore import QBuffer, QIODevice, Qt
+from PySide6.QtCore import QBuffer, QCoreApplication, QEvent, QIODevice, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ui.controllers.preview_controller import PreviewController
-from ui.i18n import t
+from ui.i18n import VI_TRANSLATIONS, t
 from ui.main_window import VideoTranslatorGUI
 from ui.widgets.progress_dialog import ExportProgressDialog, PipelineProgressDialog
 
@@ -54,6 +62,8 @@ class _FakeMediaPlayer:
 
 
 class _ProgressiveHost:
+    _is_qt_object_valid = staticmethod(VideoTranslatorGUI._is_qt_object_valid)
+    _clear_progressive_voice_bar_refs = VideoTranslatorGUI._clear_progressive_voice_bar_refs
     _progressive_voice_ready_keys = VideoTranslatorGUI._progressive_voice_ready_keys
     _ensure_progressive_voice_bar = VideoTranslatorGUI._ensure_progressive_voice_bar
     _update_progressive_voice_bar = VideoTranslatorGUI._update_progressive_voice_bar
@@ -171,8 +181,10 @@ class LiveExportAndProgressiveTtsUiTests(unittest.TestCase):
         dlg.add_step("preview", "Preparing Video Preview")
         dlg.start_step("voiceover")
 
-        self.assertIn("Stage 2/3", dlg.current_step_label.text())
-        self.assertIn("Synthesizing AI Voiceover", dlg.current_step_label.text())
+        self.assertIn(
+            t("Stage {index}/{total}: {name}", index=2, total=3, name="Synthesizing AI Voiceover"),
+            dlg.current_step_label.text(),
+        )
         self.assertEqual(dlg.steps["voiceover"].status_label.text(), t("Processing"))
         self.assertGreaterEqual(dlg.overall_progress.value(), 33)
         self.assertTrue(dlg.footer.text())
@@ -334,6 +346,134 @@ class LiveExportAndProgressiveTtsUiTests(unittest.TestCase):
             if host._progressive_voice_bar is not None:
                 host._progressive_voice_bar.deleteLater()
             dlg.deleteLater()
+
+    def test_progressive_voice_bar_is_two_row_and_fits_320px_inspector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = _ProgressiveHost(Path(tmp))
+            bar = host._ensure_progressive_voice_bar()
+            self.assertIsNotNone(bar)
+
+            outer_layout = bar.layout()
+            self.assertIsInstance(outer_layout, QVBoxLayout)
+            self.assertEqual(outer_layout.count(), 2)
+            self.assertIs(outer_layout.itemAt(0).widget(), host._progressive_voice_status_label)
+            self.assertTrue(host._progressive_voice_status_label.wordWrap())
+            button_row = outer_layout.itemAt(1).layout()
+            self.assertIsInstance(button_row, QHBoxLayout)
+            self.assertEqual(button_row.count(), 3)
+            self.assertEqual(button_row.spacing(), 4)
+
+            self.assertEqual(VI_TRANSLATIONS["Play Ready"], "Nghe tiếp")
+            self.assertEqual(VI_TRANSLATIONS["Play Selected"], "Câu chọn")
+            self.assertEqual(VI_TRANSLATIONS["Stop"], "Dừng")
+            host._progressive_voice_status_label.setText(
+                VI_TRANSLATIONS["Ready to listen: {ready}/{total}"].format(ready=120, total=120)
+            )
+            host._progressive_play_ready_btn.setText(VI_TRANSLATIONS["Play Ready"])
+            host._progressive_play_selected_btn.setText(VI_TRANSLATIONS["Play Selected"])
+            host._progressive_stop_btn.setText(VI_TRANSLATIONS["Stop"])
+
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFixedWidth(250)
+            content = QWidget()
+            content_layout = QVBoxLayout(content)
+            content_layout.setContentsMargins(0, 0, 0, 0)
+            content_layout.addWidget(bar)
+            scroll.setWidget(content)
+            scroll.show()
+            bar.show()
+            self.app.processEvents()
+
+            self.assertLessEqual(bar.minimumSizeHint().width(), 250)
+            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+            viewport_width = scroll.viewport().width()
+            buttons = (
+                host._progressive_play_ready_btn,
+                host._progressive_play_selected_btn,
+                host._progressive_stop_btn,
+            )
+            for button in buttons:
+                self.assertTrue(button.isVisible())
+                self.assertGreaterEqual(button.geometry().left(), 0)
+                self.assertLessEqual(
+                    button.geometry().right(),
+                    viewport_width,
+                    msg=f"{button.text()} overflows 250px scroll viewport: {button.geometry()}",
+                )
+            for left_button, right_button in zip(buttons, buttons[1:]):
+                self.assertLessEqual(left_button.geometry().right(), right_button.geometry().left())
+
+            scroll.close()
+            bar.deleteLater()
+            scroll.deleteLater()
+
+    def test_progressive_voice_bar_survives_segment_editor_clear_and_recovers_deleted_objects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = _ProgressiveHost(Path(tmp))
+
+            edit_page = QWidget()
+            edit_page_layout = QVBoxLayout(edit_page)
+            segment_container = QWidget(edit_page)
+            segment_layout = QVBoxLayout(segment_container)
+            stale_row = QLabel("old row", segment_container)
+            segment_layout.addWidget(stale_row)
+            edit_page_layout.addWidget(segment_container, 0)
+            edit_page_layout.addStretch(1)
+            host.segment_editor_container = segment_container
+            host.segment_editor_layout = segment_layout
+            edit_page.show()
+            self.app.processEvents()
+
+            bar = host._ensure_progressive_voice_bar()
+            self.assertIsNotNone(bar)
+            self.assertIs(bar.parentWidget(), edit_page)
+            self.assertEqual(segment_layout.indexOf(bar), -1)
+            self.assertGreaterEqual(edit_page_layout.indexOf(bar), 0)
+
+            # Simulate clear_segment_editor_rows(): the row container is wiped,
+            # but the bar lives in the persistent parent layout and stays valid.
+            while segment_layout.count():
+                item = segment_layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+            self.app.processEvents()
+            self.assertTrue(host._is_qt_object_valid(bar))
+            self.assertTrue(host._is_qt_object_valid(host._progressive_voice_status_label))
+            host._update_progressive_voice_bar()
+            self.assertIs(host._progressive_voice_bar, bar)
+
+            # Deleted bar must not raise from updates and must be recreated.
+            bar.deleteLater()
+            self.app.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            self.app.processEvents()
+            self.assertFalse(host._is_qt_object_valid(bar))
+            host._update_progressive_voice_bar()
+            self.assertIsNone(host._progressive_voice_bar)
+            self.assertIsNone(host._progressive_voice_status_label)
+            recreated = host._ensure_progressive_voice_bar()
+            self.assertTrue(host._is_qt_object_valid(recreated))
+            self.assertIsNot(recreated, bar)
+            self.assertTrue(host._is_qt_object_valid(host._progressive_voice_status_label))
+
+            # Deleted status label is also detected and recovered cleanly.
+            stale_label = host._progressive_voice_status_label
+            stale_label.deleteLater()
+            self.app.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            self.app.processEvents()
+            self.assertFalse(host._is_qt_object_valid(stale_label))
+            host._update_progressive_voice_bar()
+            self.assertIsNone(host._progressive_voice_bar)
+            recreated_again = host._ensure_progressive_voice_bar()
+            self.assertTrue(host._is_qt_object_valid(recreated_again))
+            self.assertIsNot(recreated_again, recreated)
+            self.assertTrue(host._is_qt_object_valid(host._progressive_voice_status_label))
+
+            edit_page.close()
+            edit_page.deleteLater()
 
 
 if __name__ == "__main__":

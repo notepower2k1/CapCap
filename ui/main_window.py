@@ -426,6 +426,8 @@ class VideoTranslatorGUI(QMainWindow):
         self._timeline_overview_thumbnails = []
         self._timeline_viewport_thumb_cache = OrderedDict()
         self._timeline_viewport_thumb_max_entries = 160
+        self._timeline_secondary_thumb_caches = OrderedDict()
+        self._timeline_secondary_thumb_failures = set()
         self._timeline_thumbnail_worker = None
         self._timeline_viewport_thumbnail_worker = None
         self._desired_timeline_thumbnail_request = None
@@ -4101,6 +4103,13 @@ class VideoTranslatorGUI(QMainWindow):
         cache = getattr(self, "_timeline_viewport_thumb_cache", None)
         if cache is not None:
             cache.clear()
+        sec_caches = getattr(self, "_timeline_secondary_thumb_caches", None)
+        if hasattr(sec_caches, "clear"):
+            sec_caches.clear()
+        self._timeline_secondary_thumb_failures = set()
+        clear_fn = getattr(getattr(self, "timeline", None), "clear_source_video_thumbnails", None)
+        if callable(clear_fn):
+            clear_fn()
         self._desired_viewport_thumb_request = None
         timer = getattr(self, "_timeline_viewport_thumb_timer", None)
         if timer is not None:
@@ -4395,19 +4404,158 @@ class VideoTranslatorGUI(QMainWindow):
             missing.append(ts)
         return (missing, step)
 
+    def _compute_secondary_viewport_thumbnail_request(self, *, ahead: bool = False):
+        if not hasattr(self, "timeline"):
+            return None
+        fn = getattr(self.timeline, "visible_secondary_video_ranges", None)
+        if not callable(fn):
+            return None
+        entries = fn(ahead=ahead)
+        if not isinstance(entries, (list, tuple)) or not entries:
+            return None
+        vis_start, vis_end, pps = self.timeline.visible_time_range()
+        raw_step = 110.0 / max(0.001, pps)
+        grid_steps = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 120.0, 240.0)
+        step = 0.25
+        for s in grid_steps:
+            if s <= raw_step:
+                step = s
+            else:
+                break
+        max_visual_dur = float(os.environ.get("CAPCAP_TIMELINE_VISUALS_MAX_DURATION", 28800.0))
+        sec_caches = getattr(self, "_timeline_secondary_thumb_caches", None)
+        if sec_caches is None:
+            sec_caches = OrderedDict()
+            self._timeline_secondary_thumb_caches = sec_caches
+        sec_failures = getattr(self, "_timeline_secondary_thumb_failures", None)
+        if sec_failures is None:
+            sec_failures = set()
+            self._timeline_secondary_thumb_failures = sec_failures
+        for entry in entries:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+                continue
+            sid, resolved_path, src_duration, ranges = entry
+            if not resolved_path or not os.path.isfile(str(resolved_path)):
+                continue
+            if not isinstance(ranges, (list, tuple)) or not ranges:
+                continue
+            norm_fn = getattr(self.timeline, "_normalize_thumb_source_key", None)
+            if callable(norm_fn):
+                norm_path = norm_fn(resolved_path)
+            else:
+                norm_path = os.path.normcase(os.path.abspath(str(resolved_path)))
+            if not norm_path:
+                continue
+            duration_s = float(src_duration or 0.0)
+            if duration_s <= 0.0:
+                duration_s = max((float(b) for _, b in ranges), default=0.0)
+            if duration_s <= 0.0 or duration_s > max_visual_dur:
+                continue
+            max_ts = max(0.0, duration_s - 0.05)
+            candidates = set()
+            for start, end in ranges:
+                t = max(0.0, math.floor(float(start) / step) * step)
+                end_limit = min(max_ts, float(end) + step)
+                while t <= end_limit + 1e-6 and len(candidates) < (36 if ahead else 18):
+                    candidates.add(min(max_ts, round(t, 3)))
+                    t += step
+            if ranges and not candidates:
+                candidates.add(min(max_ts, max(0.0, round(max(0.0, float(ranges[0][0])), 3))))
+            candidates = [ts for ts in sorted(candidates) if (norm_path, ts) not in sec_failures]
+            cache = sec_caches.get(norm_path)
+            if cache:
+                cached_keys = sorted(cache.keys())
+                tol = step * 0.45
+                missing = []
+                for ts in candidates:
+                    idx = bisect_left(cached_keys, ts)
+                    if idx < len(cached_keys) and abs(cached_keys[idx] - ts) <= tol:
+                        continue
+                    if idx > 0 and abs(cached_keys[idx - 1] - ts) <= tol:
+                        continue
+                    missing.append(ts)
+            else:
+                missing = candidates
+            if missing:
+                return (norm_path, resolved_path, duration_s, missing, step)
+        return None
+
     def _refresh_viewport_video_thumbnails(self) -> None:
         base_sig = self._timeline_thumbnail_request_signature()
         if base_sig is None:
             return
         missing, step = self._compute_viewport_thumbnail_timestamps()
-        if not missing and not getattr(self, "_project_loading_in_progress", False):
+        sec_req = None
+        compute_secondary = getattr(self, "_compute_secondary_viewport_thumbnail_request", None)
+        if not missing and callable(compute_secondary):
+            sec_req = compute_secondary(ahead=False)
+        if not missing and sec_req is None and not getattr(self, "_project_loading_in_progress", False):
             missing, step = self._compute_viewport_thumbnail_timestamps(ahead=True)
-        if not missing:
+        if (
+            not missing
+            and sec_req is None
+            and not getattr(self, "_project_loading_in_progress", False)
+            and callable(compute_secondary)
+        ):
+            sec_req = compute_secondary(ahead=True)
+        if not missing and sec_req is None:
+            self._desired_viewport_thumb_request = None
             return
+
+        worker = getattr(self, "_timeline_viewport_thumbnail_worker", None)
+        if sec_req is not None:
+            norm_path, target_path, target_duration_s, sec_missing, sec_step = sec_req
+            vp_sig = (
+                "secondary",
+                base_sig,
+                norm_path,
+                round(sec_step, 3),
+                round(sec_missing[0], 2),
+                round(sec_missing[-1], 2),
+                len(sec_missing),
+            )
+            self._desired_viewport_thumb_request = vp_sig
+            if worker is not None and worker.isRunning():
+                pending = getattr(worker, "request_signature", None)
+                if pending == vp_sig:
+                    return
+                if (
+                    isinstance(pending, tuple)
+                    and len(pending) == 7
+                    and pending[0] == "secondary"
+                    and pending[1] == base_sig
+                    and pending[2] == norm_path
+                    and abs(float(pending[3]) - sec_step) <= 0.001
+                    and not (pending[5] < sec_missing[0] or pending[4] > sec_missing[-1])
+                ):
+                    return
+                try:
+                    worker.requestInterruption()
+                except Exception:
+                    pass
+                return
+            viewport_only_dur = float(os.environ.get("CAPCAP_VIEWPORT_ONLY_VISUALS_DURATION", 600.0))
+            thumb_dir = os.path.join(self.get_workspace_temp_root(create=True), "timeline_thumbnails")
+            worker = TimelineThumbnailWorker(
+                vp_sig,
+                target_path,
+                target_duration_s,
+                thumb_dir,
+                timestamps=sec_missing,
+                width=160,
+                keyframe_only=(target_duration_s > viewport_only_dur),
+            )
+            worker.setParent(self)
+            worker.completed.connect(self._on_viewport_video_thumbnails_ready)
+            worker.finished.connect(lambda w=worker: self._on_viewport_thumbnail_worker_finished(w))
+            self._timeline_viewport_thumbnail_worker = worker
+            self._timeline_viewport_thumb_attempt = (vp_sig, tuple(sec_missing))
+            worker.start(QThread.LowPriority)
+            return
+
         vp_sig = (base_sig, round(step, 3), round(missing[0], 2), round(missing[-1], 2), len(missing))
         self._desired_viewport_thumb_request = vp_sig
 
-        worker = getattr(self, "_timeline_viewport_thumbnail_worker", None)
         if worker is not None and worker.isRunning():
             pending = getattr(worker, "request_signature", None)
             vis_start, vis_end, _ = self.timeline.visible_time_range()
@@ -4448,6 +4596,50 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _on_viewport_video_thumbnails_ready(self, request_signature, thumbnails, error):
         base_sig = self._timeline_thumbnail_request_signature()
+        is_secondary = (
+            isinstance(request_signature, tuple)
+            and len(request_signature) == 7
+            and request_signature[0] == "secondary"
+        )
+        if is_secondary:
+            if request_signature[1] != base_sig:
+                return
+            norm_path = request_signature[2]
+            step = float(request_signature[3])
+            pixmaps = self._convert_thumbnail_items_to_pixmaps(thumbnails) if not error else []
+            attempt = getattr(self, "_timeline_viewport_thumb_attempt", None)
+            if attempt and attempt[0] == request_signature and error != "interrupted":
+                returned = [float(ts) for ts, _ in pixmaps]
+                tolerance = max(.05, step * .45)
+                failed = [ts for ts in attempt[1] if not any(abs(ts - r) <= tolerance for r in returned)]
+                if failed:
+                    if not hasattr(self, "_timeline_secondary_thumb_failures"):
+                        self._timeline_secondary_thumb_failures = set()
+                    self._timeline_secondary_thumb_failures.update((norm_path, ts) for ts in failed)
+                    print(f"[Timeline] {len(failed)} secondary viewport thumbnails unavailable: {error or 'empty decode result'}")
+            if not error and pixmaps:
+                caches = getattr(self, "_timeline_secondary_thumb_caches", None)
+                if not isinstance(caches, OrderedDict):
+                    caches = OrderedDict()
+                    self._timeline_secondary_thumb_caches = caches
+                cache = caches.setdefault(norm_path, OrderedDict())
+                for ts, pix in pixmaps:
+                    key = round(float(ts), 2)
+                    cache[key] = pix
+                    cache.move_to_end(key)
+                while len(cache) > 64:
+                    cache.popitem(last=False)
+                caches.move_to_end(norm_path)
+                while len(caches) > 12:
+                    evicted_path, _ = caches.popitem(last=False)
+                    clear_fn = getattr(self.timeline, "set_source_video_thumbnails", None)
+                    if callable(clear_fn):
+                        clear_fn(evicted_path, [])
+                items = sorted(cache.items(), key=lambda item: item[0])
+                set_fn = getattr(self.timeline, "set_source_video_thumbnails", None)
+                if callable(set_fn):
+                    set_fn(norm_path, items)
+            return
         if (
             not isinstance(request_signature, tuple)
             or len(request_signature) < 1
@@ -17991,6 +18183,28 @@ class VideoTranslatorGUI(QMainWindow):
                     self.set_voice_combo_value(self.free_voice_combo, voice_id)
                 self.log(f"[Voice Clone] Added new cloned voice: {entry.get('name', voice_id)}")
 
+    @staticmethod
+    def _is_qt_object_valid(obj) -> bool:
+        if obj is None:
+            return False
+        try:
+            import shiboken6
+        except ImportError:
+            return True
+        try:
+            return bool(shiboken6.isValid(obj))
+        except TypeError:
+            return True
+        except Exception:
+            return True
+
+    def _clear_progressive_voice_bar_refs(self):
+        self._progressive_voice_bar = None
+        self._progressive_voice_status_label = None
+        self._progressive_play_ready_btn = None
+        self._progressive_play_selected_btn = None
+        self._progressive_stop_btn = None
+
     def _progressive_voice_ready_keys(self):
         ready_map = getattr(self, "_progressive_voice_ready_map", None) or {}
         keys = []
@@ -18006,66 +18220,106 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _ensure_progressive_voice_bar(self):
         existing = getattr(self, "_progressive_voice_bar", None)
-        if existing is not None:
+        existing_label = getattr(self, "_progressive_voice_status_label", None)
+        if self._is_qt_object_valid(existing) and self._is_qt_object_valid(existing_label):
             return existing
+        self._clear_progressive_voice_bar_refs()
         try:
             parent = self if isinstance(self, QWidget) else None
             bar = QFrame(parent)
             bar.setObjectName("progressiveVoiceBar")
+            bar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
             bar.setStyleSheet(
                 "QFrame#progressiveVoiceBar { background-color: #101b2b; border: 1px solid #2b425e; "
                 "border-radius: 8px; }"
                 "QLabel { color: #cfe2f7; font-size: 12px; font-weight: 600; }"
                 "QPushButton { background-color: #1b3048; color: #e6f2ff; border: 1px solid #35557a; "
-                "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+                "border-radius: 6px; padding: 4px 6px; font-size: 11px; font-weight: 600; }"
                 "QPushButton:hover:enabled { background-color: #26435f; border-color: #4ed0b3; }"
                 "QPushButton:disabled { color: #7b8da3; background-color: #142235; border-color: #24364c; }"
             )
-            bar_layout = QHBoxLayout(bar)
+            bar_layout = QVBoxLayout(bar)
             bar_layout.setContentsMargins(8, 6, 8, 6)
-            bar_layout.setSpacing(6)
+            bar_layout.setSpacing(5)
             self._progressive_voice_status_label = QLabel(
                 t("Ready to listen: {ready}/{total}", ready=0, total=0),
                 bar,
             )
-            bar_layout.addWidget(self._progressive_voice_status_label, 1)
+            self._progressive_voice_status_label.setWordWrap(True)
+            bar_layout.addWidget(self._progressive_voice_status_label)
+
+            button_row = QHBoxLayout()
+            button_row.setContentsMargins(0, 0, 0, 0)
+            button_row.setSpacing(4)
             self._progressive_play_ready_btn = QPushButton(t("Play Ready"), bar)
             self._progressive_play_ready_btn.clicked.connect(
                 lambda _checked=False: self.start_progressive_voice_sequence()
             )
-            bar_layout.addWidget(self._progressive_play_ready_btn)
+            self._progressive_play_ready_btn.setMinimumWidth(0)
+            self._progressive_play_ready_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            button_row.addWidget(self._progressive_play_ready_btn)
             self._progressive_play_selected_btn = QPushButton(t("Play Selected"), bar)
             self._progressive_play_selected_btn.clicked.connect(
                 lambda _checked=False: self.play_ready_voice_segment(-1)
             )
-            bar_layout.addWidget(self._progressive_play_selected_btn)
+            self._progressive_play_selected_btn.setMinimumWidth(0)
+            self._progressive_play_selected_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            button_row.addWidget(self._progressive_play_selected_btn)
             self._progressive_stop_btn = QPushButton(t("Stop"), bar)
             self._progressive_stop_btn.clicked.connect(
                 lambda _checked=False: self.stop_progressive_voice_sequence()
             )
-            bar_layout.addWidget(self._progressive_stop_btn)
+            self._progressive_stop_btn.setMinimumWidth(0)
+            self._progressive_stop_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            button_row.addWidget(self._progressive_stop_btn)
+            bar_layout.addLayout(button_row)
 
             inserted = False
-            for attr in ("segment_editor_layout", "subtitle_editor_layout"):
-                target_layout = getattr(self, attr, None)
-                if isinstance(target_layout, QLayout):
+            container = getattr(self, "segment_editor_container", None)
+            if self._is_qt_object_valid(container):
+                try:
+                    parent_widget = container.parentWidget() if hasattr(container, "parentWidget") else None
+                except RuntimeError:
+                    parent_widget = None
+                if self._is_qt_object_valid(parent_widget):
                     try:
-                        target_layout.insertWidget(0, bar)
-                        inserted = True
-                        break
-                    except Exception:
-                        pass
-            if not inserted:
-                tab = getattr(self, "subtitle_edit_tab", None)
-                if isinstance(tab, QWidget):
-                    content = tab.widget() if hasattr(tab, "widget") else None
-                    target_layout = content.layout() if content is not None and hasattr(content, "layout") else None
-                    if isinstance(target_layout, QLayout):
+                        parent_layout = parent_widget.layout() if hasattr(parent_widget, "layout") else None
+                    except RuntimeError:
+                        parent_layout = None
+                    if isinstance(parent_layout, QLayout):
                         try:
-                            target_layout.insertWidget(0, bar)
+                            idx = parent_layout.indexOf(container)
+                            parent_layout.insertWidget(idx if idx >= 0 else 0, bar)
                             inserted = True
                         except Exception:
                             pass
+            if not inserted:
+                tab = getattr(self, "subtitle_edit_tab", None)
+                if self._is_qt_object_valid(tab):
+                    try:
+                        content = tab.widget() if hasattr(tab, "widget") else tab
+                    except RuntimeError:
+                        content = None
+                    if self._is_qt_object_valid(content):
+                        try:
+                            target_layout = content.layout() if hasattr(content, "layout") else None
+                        except RuntimeError:
+                            target_layout = None
+                        if isinstance(target_layout, QLayout):
+                            try:
+                                target_layout.insertWidget(0, bar)
+                                inserted = True
+                            except Exception:
+                                pass
+            if not inserted:
+                subtitle_layout = getattr(self, "subtitle_editor_layout", None)
+                segment_layout = getattr(self, "segment_editor_layout", None)
+                if isinstance(subtitle_layout, QLayout) and subtitle_layout is not segment_layout:
+                    try:
+                        subtitle_layout.insertWidget(0, bar)
+                        inserted = True
+                    except Exception:
+                        pass
             if not inserted and isinstance(self, QWidget):
                 bar.setParent(self)
                 bar.move(24, 24)
@@ -18078,31 +18332,43 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _update_progressive_voice_bar(self):
         bar = getattr(self, "_progressive_voice_bar", None)
-        if bar is None:
+        if bar is None or not self._is_qt_object_valid(bar):
+            self._clear_progressive_voice_bar_refs()
             return
+        label = getattr(self, "_progressive_voice_status_label", None)
+        if not self._is_qt_object_valid(label):
+            self._clear_progressive_voice_bar_refs()
+            return
+        play_ready_btn = getattr(self, "_progressive_play_ready_btn", None)
+        play_selected_btn = getattr(self, "_progressive_play_selected_btn", None)
+        stop_btn = getattr(self, "_progressive_stop_btn", None)
+        for widget in (play_ready_btn, play_selected_btn, stop_btn):
+            if widget is not None and not self._is_qt_object_valid(widget):
+                self._clear_progressive_voice_bar_refs()
+                return
         valid_keys = self._progressive_voice_ready_keys()
         ready = len(valid_keys)
         total = max(int(getattr(self, "_progressive_voice_total", 0) or 0), ready)
-        label = getattr(self, "_progressive_voice_status_label", None)
-        if label is not None:
-            seq_active = bool(getattr(self, "_progressive_voice_seq_active", False))
-            try:
-                seq_index = int(getattr(self, "_progressive_voice_seq_index", -1))
-            except (TypeError, ValueError):
-                seq_index = -1
-            if seq_active and seq_index >= 0:
-                label.setText(t("Playing cue #{index}", index=seq_index + 1))
-            else:
-                label.setText(t("Ready to listen: {ready}/{total}", ready=ready, total=total))
-        play_ready_btn = getattr(self, "_progressive_play_ready_btn", None)
-        if play_ready_btn is not None:
-            play_ready_btn.setEnabled(ready > 0)
-        play_selected_btn = getattr(self, "_progressive_play_selected_btn", None)
-        if play_selected_btn is not None:
-            play_selected_btn.setEnabled(ready > 0)
-        stop_btn = getattr(self, "_progressive_stop_btn", None)
-        if stop_btn is not None:
-            stop_btn.setEnabled(bool(getattr(self, "_progressive_voice_seq_active", False)))
+        try:
+            if self._is_qt_object_valid(label):
+                seq_active = bool(getattr(self, "_progressive_voice_seq_active", False))
+                try:
+                    seq_index = int(getattr(self, "_progressive_voice_seq_index", -1))
+                except (TypeError, ValueError):
+                    seq_index = -1
+                if seq_active and seq_index >= 0:
+                    label.setText(t("Playing cue #{index}", index=seq_index + 1))
+                else:
+                    label.setText(t("Ready to listen: {ready}/{total}", ready=ready, total=total))
+            if self._is_qt_object_valid(play_ready_btn):
+                play_ready_btn.setEnabled(ready > 0)
+            if self._is_qt_object_valid(play_selected_btn):
+                play_selected_btn.setEnabled(ready > 0)
+            if self._is_qt_object_valid(stop_btn):
+                stop_btn.setEnabled(bool(getattr(self, "_progressive_voice_seq_active", False)))
+        except RuntimeError:
+            self._clear_progressive_voice_bar_refs()
+            return
 
     def open_progressive_voice_preview(self):
         stack = getattr(self, "inspector_stack", None)
@@ -20998,10 +21264,13 @@ class VideoTranslatorGUI(QMainWindow):
             pass
         bar = getattr(self, "_progressive_voice_bar", None)
         if bar is not None:
-            try:
-                bar.hide()
-            except Exception:
-                pass
+            if self._is_qt_object_valid(bar):
+                try:
+                    bar.hide()
+                except RuntimeError:
+                    self._clear_progressive_voice_bar_refs()
+            else:
+                self._clear_progressive_voice_bar_refs()
         pipe_ctrl = getattr(self, "pipeline_controller", None)
         dlg = getattr(pipe_ctrl, "progress_dialog", None) if pipe_ctrl is not None else None
         if dlg is not None:
@@ -21507,6 +21776,9 @@ class VideoTranslatorGUI(QMainWindow):
                 self.timeline.set_duration(0)
                 self.timeline.set_waveform_data([], 0.0)
                 self.timeline.set_video_thumbnails([])
+                clear_sec_fn = getattr(self.timeline, "clear_source_video_thumbnails", None)
+                if callable(clear_sec_fn):
+                    clear_sec_fn()
                 self.timeline.set_playing(False)
         if hasattr(self, "media_player"):
             try:
@@ -21883,6 +22155,12 @@ class VideoTranslatorGUI(QMainWindow):
                 # Keep ownership until its network call returns.
                 worker.requestInterruption()
                 worker.wait()
+        source_edits = getattr(self, "source_edits", None)
+        if source_edits is not None and hasattr(source_edits, "cancel_pending_preview"):
+            try:
+                source_edits.cancel_pending_preview()
+            except Exception:
+                pass
         # Paused/finished QMediaPlayers can still hold the last WAV open on
         # Windows. Release those sources before launcher data cleanup.
         self.stop_audio_preview()
@@ -21971,7 +22249,7 @@ class VideoTranslatorGUI(QMainWindow):
                     if hasattr(worker, "requestInterruption"):
                         worker.requestInterruption()
                     worker.quit()
-                    worker.wait(1000)
+                    worker.wait(2000)
                     if worker.isRunning():
                         print(f"[Cleanup] Worker {name} still finishing, keeping safe reference...")
                         if name in ("_timeline_waveform_worker", "_timeline_viewport_waveform_worker", "_timeline_thumbnail_worker", "_timeline_viewport_thumbnail_worker"):
@@ -22346,6 +22624,9 @@ class VideoTranslatorGUI(QMainWindow):
                     self.timeline.set_duration(0)
                     self.timeline.set_waveform_data([], 0.0)
                     self.timeline.set_video_thumbnails([])
+                    clear_sec_fn = getattr(self.timeline, "clear_source_video_thumbnails", None)
+                    if callable(clear_sec_fn):
+                        clear_sec_fn()
                     self.timeline.set_playing(False)
             if hasattr(self, "auto_frame_preview_timer"):
                 self.auto_frame_preview_timer.stop()

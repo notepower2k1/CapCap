@@ -179,6 +179,15 @@ class SourceEdits(QObject):
         self.gui.timeline.source_tracks_edited = False
         self._sync_link()
 
+    def cancel_pending_preview(self):
+        self._generation += 1
+        timer = getattr(self, "_timer", None)
+        stop = getattr(timer, "stop", None)
+        if callable(stop):
+            stop()
+        self._pending = False
+        self._running = False
+
     def restore(self, state, restored):
         self.reset()
         settings = state.settings or {}

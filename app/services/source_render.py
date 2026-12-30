@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import copy
 import hashlib
 import json
 import math
@@ -39,6 +40,126 @@ def window_video_filters(state, start, duration):
             for layer in layout["_background_layers"] if layer["start"] < end and layer["end"] > start
         ])
     return state
+
+
+def _transition_bounds(transition):
+    if not isinstance(transition, dict):
+        return None
+    if transition.get("start") is not None and transition.get("end") is not None:
+        try:
+            return float(transition["start"]), float(transition["end"])
+        except (TypeError, ValueError):
+            return None
+    if transition.get("start") is not None and transition.get("duration") is not None:
+        try:
+            start = float(transition["start"])
+            return start, start + float(transition["duration"])
+        except (TypeError, ValueError):
+            return None
+    anchor = None
+    for key in ("time", "at", "position"):
+        if transition.get(key) is not None:
+            anchor = transition.get(key)
+            break
+    if anchor is None or transition.get("duration") is None:
+        return None
+    try:
+        start = float(anchor)
+        return start, start + float(transition["duration"])
+    except (TypeError, ValueError):
+        return None
+
+
+def slice_source_plan(plan: dict, window_start: float, window_duration: float) -> dict:
+    """Return a plan rebased to a timeline window, or {} when unsafe."""
+    if not isinstance(plan, dict) or not plan:
+        return {}
+    try:
+        window_duration = float(window_duration or 0.0)
+    except (TypeError, ValueError):
+        return {}
+    if not math.isfinite(window_duration) or window_duration <= PLAN_EPS:
+        return {}
+    try:
+        window_start = max(0.0, float(window_start or 0.0))
+    except (TypeError, ValueError):
+        return {}
+    if not math.isfinite(window_start):
+        return {}
+    ws = window_start
+    wd = window_duration
+    we = ws + wd
+
+    raw_transitions = plan.get("transitions")
+    sliced_transitions = []
+    if isinstance(raw_transitions, (list, tuple)):
+        for transition in raw_transitions:
+            bounds = _transition_bounds(transition)
+            if bounds is None:
+                continue
+            t_start, t_end = bounds
+            if not (math.isfinite(t_start) and math.isfinite(t_end)):
+                continue
+            if t_start < ws < t_end or t_start < we < t_end:
+                return {}
+            if t_end <= ws or t_start >= we:
+                continue
+            if t_start < ws or t_end > we:
+                return {}
+            shifted = copy.deepcopy(transition)
+            if shifted.get("start") is not None:
+                try:
+                    shifted["start"] = float(shifted["start"]) - ws
+                    if shifted.get("end") is not None:
+                        shifted["end"] = float(shifted["end"]) - ws
+                except (TypeError, ValueError):
+                    continue
+            else:
+                for key in ("time", "at", "position"):
+                    if shifted.get(key) is not None:
+                        try:
+                            shifted[key] = float(shifted[key]) - ws
+                        except (TypeError, ValueError):
+                            pass
+                        break
+            sliced_transitions.append(shifted)
+
+    result = {"duration": wd}
+    for track in ("video", "audio"):
+        sliced_clips = []
+        for clip in plan.get(track) or []:
+            if not isinstance(clip, dict):
+                continue
+            try:
+                clip_start = float(clip.get("start", 0.0))
+                clip_end = float(clip.get("end", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(clip_start) and math.isfinite(clip_end)):
+                continue
+            ov_s = max(clip_start, ws)
+            ov_e = min(clip_end, we)
+            if ov_e - ov_s <= PLAN_EPS:
+                continue
+            new_clip = copy.deepcopy(clip)
+            new_clip["start"] = ov_s - ws
+            new_clip["end"] = ov_e - ws
+            if clip.get("source_start") is not None and not clip.get("freeze"):
+                try:
+                    speed = float(clip.get("speed", 1.0) or 1.0)
+                    new_clip["source_start"] = (
+                        float(clip["source_start"]) + (ov_s - clip_start) * speed
+                    )
+                except (TypeError, ValueError):
+                    pass
+            sliced_clips.append(new_clip)
+        result[track] = sliced_clips
+    if isinstance(raw_transitions, (list, tuple)):
+        result["transitions"] = sliced_transitions
+    sources = plan.get("sources")
+    if isinstance(sources, dict):
+        result["sources"] = copy.deepcopy(sources)
+    return result
 
 
 def _binary(name):
@@ -355,9 +476,6 @@ def edited_audio(path, plan, cache_dir):
     cache_signature = (source_sig, parts)
     if has_secondary:
         cache_signature = (source_sig, parts, sorted(source_sigs.items()))
-    output = _cache_file(cache_dir, "audio", ".wav", cache_signature)
-    if output.is_file():
-        return str(output)
     audio_info_cache = {}
 
     def audio_info_for(clip_path):
@@ -379,6 +497,33 @@ def edited_audio(path, plan, cache_dir):
                 break
     if not canonical:
         return ""
+    if len(parts) == 1:
+        part = parts[0]
+        if (part.source_start is not None
+                and part.start <= PLAN_EPS
+                and part.source_start <= PLAN_EPS
+                and abs(part.speed - 1.0) <= PLAN_EPS
+                and not part.freeze
+                and not part.muted
+                and abs(part.volume - 1.0) <= PLAN_EPS):
+            clip_path = source_paths.get(part.source_id)
+            if clip_path:
+                clip_audio = audio_info_for(clip_path)
+                if clip_audio:
+                    try:
+                        same_format = (
+                            int(clip_audio.get("sample_rate") or 0) == int(canonical.get("sample_rate") or 0)
+                            and int(clip_audio.get("channels") or 0) == int(canonical.get("channels") or 0)
+                        )
+                        clip_dur = float(clip_audio.get("duration") or 0.0)
+                    except (TypeError, ValueError):
+                        same_format = False
+                        clip_dur = 0.0
+                    if same_format and clip_dur > 0 and abs(part.end - clip_dur) <= 0.35:
+                        return str(clip_path)
+    output = _cache_file(cache_dir, "audio", ".wav", cache_signature)
+    if output.is_file():
+        return str(output)
     rate = int(canonical["sample_rate"])
     channels = int(canonical["channels"])
     layout = canonical.get("channel_layout") or f"{channels}c"
@@ -441,6 +586,8 @@ def prepared_source(path, plan, cache_dir, *, include_audio=True, threads: int |
     if not include_audio:
         return video
     audio = edited_audio(path, plan, cache_dir)
+    if video == audio:
+        return str(video)
     if video == path and audio in (path, ""):
         return path
     output = _cache_file(cache_dir, "av", ".mkv", (_signature(path), video, audio))
@@ -457,8 +604,16 @@ def prepared_source(path, plan, cache_dir, *, include_audio=True, threads: int |
         source_index = "2" if audio else "1"
     else:
         source_index = "0"
+    codec_args = ["-c", "copy"]
+    if audio and Path(audio).suffix.lower() == ".wav":
+        try:
+            if Path(audio).is_file() and Path(audio).stat().st_size > 100 * 1024 * 1024:
+                codec_args = ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k"]
+        except OSError:
+            pass
     try:
-        _call_run([*command, *mapping, "-map_metadata", source_index, "-map_chapters", source_index, "-c", "copy", str(staged)],
+        _call_run([*command, *mapping, "-map_metadata", source_index, "-map_chapters", source_index,
+                   *codec_args, str(staged)],
                   low_priority=bool(threads))
         _publish(staged, output)
     finally:

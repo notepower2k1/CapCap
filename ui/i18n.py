@@ -3037,8 +3037,8 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Listen ready ({ready})": "Nghe phần đã sẵn sàng ({ready})",
     "Listen ready (0)": "Nghe phần đã sẵn sàng (0)",
     "Ready to listen: {ready}/{total}": "Sẵn sàng nghe: {ready}/{total}",
-    "Play Ready": "Phát phần sẵn sàng",
-    "Play Selected": "Phát câu đã chọn",
+    "Play Ready": "Nghe tiếp",
+    "Play Selected": "Câu chọn",
     "Playing cue #{index}": "Đang phát câu #{index}",
     "Available disk space may be insufficient for this export.": "Dung lượng ổ đĩa trống có thể không đủ cho lần xuất này.",
 }

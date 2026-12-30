@@ -143,6 +143,8 @@ class EditorTimeline(QGraphicsView):
         self._waveform_tile_cache: OrderedDict = OrderedDict()
         self._video_thumbnails: list[tuple[float, object]] = []
         self._thumbnail_signature: list[tuple[float, int]] = []
+        self._source_video_thumbnails: dict[str, list[tuple[float, object]]] = {}
+        self._source_thumbnail_signatures: dict[str, list[tuple[float, int]]] = {}
         self._thumbnails_pixmap_cache: tuple | None = None  # tuple: (key, QPixmap)
         self._thumbnails_clip_pixmap_cache: OrderedDict = OrderedDict()
         self._thumbnails_tile_cache: OrderedDict = OrderedDict()
@@ -241,6 +243,8 @@ class EditorTimeline(QGraphicsView):
         self._waveform_tile_cache.clear()
         self._video_thumbnails = []
         self._thumbnail_signature = []
+        self._source_video_thumbnails.clear()
+        self._source_thumbnail_signatures.clear()
         self._thumbnails_pixmap_cache = None
         self._thumbnails_clip_pixmap_cache.clear()
         self._thumbnails_tile_cache.clear()
@@ -783,6 +787,120 @@ class EditorTimeline(QGraphicsView):
                 source_start + (clip_end - layer.start) * speed,
             ))
         return ranges
+
+    @staticmethod
+    def _normalize_thumb_source_key(source_path: str) -> str:
+        raw = str(source_path or "").strip()
+        if not raw:
+            return ""
+        try:
+            return os.path.normcase(os.path.abspath(raw))
+        except Exception:
+            return raw
+
+    def _resolve_layer_source_path(self, layer, sid: str) -> str:
+        source_path = str(getattr(layer, "source", "") or "")
+        sources = getattr(self._timeline, "media_sources", None) if self._timeline is not None else None
+        try:
+            return resolve_source_path(sid, sources, default_path=source_path) or source_path
+        except Exception:
+            return source_path
+
+    def set_source_video_thumbnails(self, source_path: str, thumbnails: list) -> None:
+        key = self._normalize_thumb_source_key(source_path)
+        if not key:
+            return
+        normalized = [
+            (max(0.0, float(timestamp)), pixmap)
+            for timestamp, pixmap in (thumbnails or [])
+            if pixmap is not None and not getattr(pixmap, "isNull", lambda: True)()
+        ]
+        normalized.sort(key=lambda item: item[0])
+        signature = [
+            (timestamp, pixmap.cacheKey() if isinstance(pixmap, QPixmap) else id(pixmap))
+            for timestamp, pixmap in normalized
+        ]
+        if not normalized:
+            if key not in self._source_video_thumbnails:
+                return
+            self._source_video_thumbnails.pop(key, None)
+            self._source_thumbnail_signatures.pop(key, None)
+        else:
+            if signature == self._source_thumbnail_signatures.get(key):
+                return
+            self._source_video_thumbnails[key] = normalized
+            self._source_thumbnail_signatures[key] = signature
+        self._thumbnails_pixmap_cache = None
+        self._thumbnails_clip_pixmap_cache.clear()
+        self._thumbnails_tile_cache.clear()
+        self._invalidate_viewport_cache()
+        self.viewport().update()
+
+    def clear_source_video_thumbnails(self) -> None:
+        if not self._source_video_thumbnails and not self._source_thumbnail_signatures:
+            return
+        self._source_video_thumbnails.clear()
+        self._source_thumbnail_signatures.clear()
+        self._thumbnails_pixmap_cache = None
+        self._thumbnails_clip_pixmap_cache.clear()
+        self._thumbnails_tile_cache.clear()
+        self._invalidate_viewport_cache()
+        self.viewport().update()
+
+    def visible_secondary_video_ranges(self, *, ahead: bool = False) -> list[tuple[str, str, float, list[tuple[float, float]]]]:
+        start, end, _ = self.visible_time_range()
+        if self._timeline is None:
+            return []
+        track = next((item for item in self._timeline.tracks if item.name == "V1 Video"), None)
+        if track is None or not self.is_track_shown_on_timeline(track):
+            return []
+        if ahead:
+            end = min(self._duration, end + max(0.0, end - start))
+        plan = TimeWarpService.compile_plan(self._video_time_warps)
+        media_start = TimeWarpService.timeline_to_media_time(start, plan)
+        media_end = TimeWarpService.timeline_to_media_time(end, plan)
+        media_sources = getattr(self._timeline, "media_sources", None)
+        grouped: dict[str, list] = {}
+        for layer in track.layers:
+            if not layer.visible:
+                continue
+            sid = layer_source_id(layer)
+            if sid == PRIMARY_SOURCE_ID:
+                continue
+            clip_start = max(layer.start, media_start)
+            clip_end = min(layer.end, media_end)
+            if clip_end < clip_start:
+                continue
+            resolved = self._resolve_layer_source_path(layer, sid)
+            if not (resolved and os.path.isfile(resolved)):
+                continue
+            metadata = getattr(layer, "metadata", {}) or {}
+            source_start = float(metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+            speed = layer_speed(layer)
+            if (
+                isinstance(media_sources, dict)
+                and isinstance(media_sources.get(sid), dict)
+            ):
+                src_dur = float(media_sources.get(sid, {}).get("duration", 0.0) or 0.0)
+            else:
+                src_dur = 0.0
+            norm_key = self._normalize_thumb_source_key(resolved)
+            group = grouped.get(norm_key)
+            if group is None:
+                group = [sid, resolved, src_dur, []]
+                grouped[norm_key] = group
+            elif group[2] <= 0.0 and src_dur > 0.0:
+                group[2] = src_dur
+            group[3].append((
+                source_start + (clip_start - layer.start) * speed,
+                source_start + (clip_end - layer.start) * speed,
+            ))
+        result = []
+        for sid, resolved, src_dur, ranges in grouped.values():
+            if src_dur <= 0.0 and ranges:
+                src_dur = max(b for _, b in ranges)
+            result.append((sid, resolved, float(src_dur), ranges))
+        return result
 
     def visible_waveform_source_range(self) -> tuple[float, float]:
         ranges = self.visible_source_ranges("A1 Audio")
@@ -2516,7 +2634,29 @@ class EditorTimeline(QGraphicsView):
                                                 media_start=start, draw_start=draw_start, source_plan=source_plan,
                                                 speed=speed)
                 else:
-                    self._draw_secondary_source_pill(painter, layer, x, bar_y, w, bar_h, view_w, sid)
+                    sec_resolved = self._resolve_layer_source_path(layer, sid)
+                    sec_missing = not (sec_resolved and os.path.isfile(sec_resolved))
+                    sec_thumbs = (
+                        self._source_video_thumbnails.get(self._normalize_thumb_source_key(sec_resolved))
+                        if not sec_missing else None
+                    )
+                    if sec_thumbs:
+                        if source_start is not None:
+                            sec_source_start = source_start
+                            sec_speed = speed
+                        else:
+                            sec_source_start = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+                            sec_speed = layer_speed(layer)
+                        self._draw_video_thumbnails(
+                            painter, x, bar_y, w, bar_h, view_w,
+                            source_start=sec_source_start, media_start=start,
+                            draw_start=draw_start, source_plan=source_plan,
+                            speed=sec_speed, thumbnails=sec_thumbs,
+                        )
+                    self._draw_secondary_source_pill(
+                        painter, layer, x, bar_y, w, bar_h, view_w, sid,
+                        has_thumbnails=bool(sec_thumbs),
+                    )
             elif track.name == "A1 Audio":
                 if sid == PRIMARY_SOURCE_ID:
                     self._draw_waveform(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
@@ -2531,13 +2671,12 @@ class EditorTimeline(QGraphicsView):
             if locked:
                 self._draw_locked_layer(painter, x, bar_y, w, bar_h, view_w, is_selected)
 
-    def _draw_secondary_source_pill(self, painter: QPainter, layer, x, y, w, h, view_w, sid: str) -> None:
+    def _draw_secondary_source_pill(
+        self, painter: QPainter, layer, x, y, w, h, view_w, sid: str,
+        *, has_thumbnails: bool = False,
+    ) -> None:
         source_path = str(getattr(layer, "source", "") or "")
-        sources = getattr(self._timeline, "media_sources", None) if self._timeline is not None else None
-        try:
-            resolved = resolve_source_path(sid, sources, default_path=source_path) or source_path
-        except Exception:
-            resolved = source_path
+        resolved = self._resolve_layer_source_path(layer, sid)
         missing = not (resolved and os.path.isfile(resolved))
         label = str(getattr(layer, "name", "") or "").strip()
         if label:
@@ -2552,16 +2691,39 @@ class EditorTimeline(QGraphicsView):
         path = QPainterPath()
         path.addRoundedRect(rect, 4, 4)
         painter.save()
-        painter.fillPath(path, QColor(56, 189, 248, 55))
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#ef4444") if missing else QColor("#38bdf8"), 2 if missing else 1))
-        painter.drawPath(path)
-        if w > 4 and h > 4:
-            painter.setPen(QColor("#fecaca") if missing else QColor("#e0f2fe"))
-            painter.setFont(self._font_bar_label)
-            text_rect = QRectF(x + 5, y, max(1, w - 10), h)
-            elided = painter.fontMetrics().elidedText(label, Qt.ElideRight, int(text_rect.width()))
-            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+        if has_thumbnails and not missing:
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#38bdf8"), 1))
+            painter.drawPath(path)
+            if w > 24 and h > 16:
+                chip_x = max(x + 4, 4)
+                max_chip_w = min(x + w - 4, view_w - 4) - chip_x
+                if max_chip_w > 12:
+                    painter.setFont(self._font_bar_label)
+                    fm = painter.fontMetrics()
+                    text_w = fm.horizontalAdvance(label)
+                    chip_w = min(max_chip_w, max(20, text_w + 10))
+                    chip_h = 16
+                    chip_y = y + 4
+                    chip_rect = QRectF(chip_x, chip_y, chip_w, chip_h)
+                    chip_path = QPainterPath()
+                    chip_path.addRoundedRect(chip_rect, 3, 3)
+                    painter.fillPath(chip_path, QColor(15, 23, 42, 175))
+                    painter.setPen(QColor("#e0f2fe"))
+                    text_rect = QRectF(chip_x + 5, chip_y, max(1, chip_w - 10), chip_h)
+                    elided = fm.elidedText(label, Qt.ElideRight, int(text_rect.width()))
+                    painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+        else:
+            painter.fillPath(path, QColor(56, 189, 248, 55))
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#ef4444") if missing else QColor("#38bdf8"), 2 if missing else 1))
+            painter.drawPath(path)
+            if w > 4 and h > 4:
+                painter.setPen(QColor("#fecaca") if missing else QColor("#e0f2fe"))
+                painter.setFont(self._font_bar_label)
+                text_rect = QRectF(x + 5, y, max(1, w - 10), h)
+                elided = painter.fontMetrics().elidedText(label, Qt.ElideRight, int(text_rect.width()))
+                painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
         painter.restore()
 
     def _draw_waveform(self, painter: QPainter, *args, **kwargs) -> None:
@@ -2764,7 +2926,9 @@ class EditorTimeline(QGraphicsView):
             left = kwargs.get("left", max(0, x))
             right = kwargs.get("right", min(view_w, x + w))
 
-        thumbnails = self._video_thumbnails
+        thumbnails = kwargs.get("thumbnails")
+        if thumbnails is None:
+            thumbnails = self._video_thumbnails
         if not thumbnails or self._duration <= 0.0 or h <= 8:
             return
 

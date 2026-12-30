@@ -1,3 +1,4 @@
+import contextlib
 import os
 import shutil
 import sys
@@ -10,7 +11,21 @@ APP_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "app")
 if APP_PATH not in sys.path:
     sys.path.append(APP_PATH)
 
+try:
+    from video_processor import cancelable_encoding
+except ImportError:
+    try:
+        from app.video_processor import cancelable_encoding
+    except ImportError:
+        cancelable_encoding = None
+
 from services import EngineRuntime
+
+
+def _encoding_scope(worker):
+    if cancelable_encoding is None:
+        return contextlib.nullcontext()
+    return cancelable_encoding(worker.isInterruptionRequested)
 
 
 def _is_no_subtitles_mode(subtitle_style) -> bool:
@@ -22,6 +37,7 @@ def _is_no_subtitles_mode(subtitle_style) -> bool:
 
 class PreviewMuxWorker(QThread):
     finished = Signal(str, str)
+    is_preview_worker = True
 
     def __init__(self, video_path, audio_path, output_path, mode="voice", srt_path="", subtitle_style=None, render_subtitles=True, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, mask_regions=None, logo_layers=None, temp_dir="", parent=None):
         super().__init__(parent)
@@ -43,6 +59,13 @@ class PreviewMuxWorker(QThread):
         self.temp_dir = temp_dir
 
     def run(self):
+        try:
+            with _encoding_scope(self):
+                self._run_impl()
+        except InterruptedError:
+            self.finished.emit("", "Preview canceled")
+
+    def _run_impl(self):
         temp_paths = []
         try:
             from video_processor import get_video_duration
@@ -162,6 +185,8 @@ class PreviewMuxWorker(QThread):
                 output = self.output_path
 
             self.finished.emit(output, "")
+        except InterruptedError:
+            self.finished.emit("", "Preview canceled")
         except Exception as exc:
             self.finished.emit("", str(exc))
         finally:
@@ -175,6 +200,7 @@ class PreviewMuxWorker(QThread):
 
 class QuickPreviewWorker(QThread):
     finished = Signal(str, str)
+    is_preview_worker = True
 
     def __init__(self, video_path, output_path, mode, start_seconds, duration_seconds, srt_path="", ass_path="", audio_path="", subtitle_style=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, original_audio_gain_db=0.0, mask_regions=None, blur_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, temp_dir="", video_time_warps=None, parent=None, *, audio_quality=None, pip_layers=None, audio_mix_job=None):
         super().__init__(parent)
@@ -206,10 +232,17 @@ class QuickPreviewWorker(QThread):
         self.video_time_warps = list(video_time_warps if video_time_warps is not None else (self.subtitle_style or {}).get("video_time_warps") or [])
 
     def run(self):
+        try:
+            with _encoding_scope(self):
+                self._run_impl()
+        except InterruptedError:
+            self.finished.emit("", "Preview canceled")
+
+    def _run_impl(self):
         temp_paths = []
         try:
             from preview_processor import apply_timewarp_to_video_clip, mux_audio_into_video_clip_for_preview, trim_video_clip
-            from app.services.source_render import prepared_source, video_gaps, window_video_filters
+            from app.services.source_render import prepared_source, slice_source_plan, video_gaps, window_video_filters
             from app.services.time_warp_service import TimeWarpService
 
             no_subs = _is_no_subtitles_mode(self.subtitle_style)
@@ -224,16 +257,31 @@ class QuickPreviewWorker(QThread):
 
             raw_warps = list(self.video_time_warps or (self.subtitle_style or {}).get("video_time_warps") or [])
             plan = self.subtitle_style.get("source_edits") or {}
-            video_path = prepared_source(self.video_path, plan, self.subtitle_style.get("source_edits_cache") or temp_dir,
-                                         include_audio=self.mode == "subtitle")
-            filters = dict(self.video_filter_state, video_gaps=video_gaps(plan, raw_warps)) if plan else self.video_filter_state
-            filters = window_video_filters(filters, self.start_seconds, self.duration_seconds)
             media_start, media_dur, clip_warps = TimeWarpService.slice_time_warps_for_window(
                 raw_warps, self.start_seconds, self.duration_seconds
             )
+            cache_dir = self.subtitle_style.get("source_edits_cache") or temp_dir
+            use_sliced_plan = False
+            if (plan
+                    and float(plan.get("duration") or 0.0) > max(30.0, float(media_dur or 0.0) * 3.0)
+                    and media_dur > 0.0):
+                sliced_plan = slice_source_plan(plan, media_start, media_dur)
+                if sliced_plan:
+                    video_path = prepared_source(self.video_path, sliced_plan, cache_dir,
+                                                 include_audio=self.mode == "subtitle")
+                    use_sliced_plan = True
+                else:
+                    video_path = prepared_source(self.video_path, plan, cache_dir,
+                                                 include_audio=self.mode == "subtitle")
+            else:
+                video_path = prepared_source(self.video_path, plan, cache_dir,
+                                             include_audio=self.mode == "subtitle")
+            filters = dict(self.video_filter_state, video_gaps=video_gaps(plan, raw_warps)) if plan else self.video_filter_state
+            filters = window_video_filters(filters, self.start_seconds, self.duration_seconds)
 
             base_clip = os.path.join(temp_dir, f"preview_base_{stamp}.mp4")
             temp_paths.append(base_clip)
+            trim_start = 0.0 if use_sliced_plan else media_start
             if media_dur <= 0:
                 # A window entirely inside a freeze needs only a source
                 # frame. At EOF, sample the last frame rather than trim an
@@ -243,7 +291,8 @@ class QuickPreviewWorker(QThread):
                 source_duration = get_video_duration(video_path)
                 if source_duration > 0:
                     media_start = min(media_start, max(0., source_duration - 1. / 30.))
-            trim_video_clip(video_path, base_clip, media_start, media_dur)
+                trim_start = 0.0 if use_sliced_plan else media_start
+            trim_video_clip(video_path, base_clip, trim_start, media_dur)
 
             # Apply timewarps (slow-motion / freeze) to the base clip if any exist
             if clip_warps:
@@ -413,6 +462,8 @@ class QuickPreviewWorker(QThread):
                 shutil.copyfile(current_video, self.output_path)
 
             self.finished.emit(self.output_path, "")
+        except InterruptedError:
+            self.finished.emit("", "Preview canceled")
         except Exception as exc:
             self.finished.emit("", str(exc))
         finally:
@@ -426,6 +477,7 @@ class QuickPreviewWorker(QThread):
 
 class ExactFramePreviewWorker(QThread):
     finished = Signal(str, str)
+    is_preview_worker = True
 
     def __init__(self, video_path, output_path, timestamp_seconds, srt_path="", subtitle_style=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, video_filter_state=None, parent=None, *, timeline_seconds=None):
         super().__init__(parent)

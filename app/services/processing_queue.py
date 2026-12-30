@@ -92,6 +92,8 @@ def editor_busy():
                 pass
         for worker in getattr(window,"_retiring_workers",[]) or []:
             try:
+                if getattr(worker, "is_preview_worker", False) is True:
+                    continue
                 if worker.isRunning():
                     return True
             except RuntimeError:
