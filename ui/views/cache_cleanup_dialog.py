@@ -48,9 +48,13 @@ def build_cache_cleanup_dialog(workspace_root: str, *, active_project_id: str = 
         "QLabel#cacheTitle { font-size: 16px; font-weight: 700; color: #f1f5fb; }"
         "QLabel#cacheSection { font-size: 13px; font-weight: 600; color: #dde6f4; }"
         "QLabel#cacheInfo { color: #9bb1cb; font-size: 12px; }"
-        "QTableWidget { background: #131b29; color: #dde6f4; border: 1px solid #243247; border-radius: 6px; gridline-color: #1d293b; font-size: 12px; }"
+        "QTableWidget { background: #131b29; color: #dde6f4; border: 1px solid #243247; border-radius: 6px; gridline-color: #1d293b; font-size: 13px; }"
         "QHeaderView::section { background: #182233; color: #b7c9e0; padding: 6px 8px; border: none; border-bottom: 1px solid #243247; font-weight: 600; }"
-        "QTableWidget::item { padding: 5px 8px; }"
+        "QTableWidget::item { padding: 6px 8px; }"
+        "QPushButton { background: #22344d; color: #f8fbff; border: 1px solid #34506f; border-radius: 8px; padding: 6px 16px; font-weight: 600; }"
+        "QPushButton:hover { background: #29405d; }"
+        "QPushButton:pressed { background: #1d2d42; }"
+        "QPushButton:disabled { background: #182233; color: #647b96; border-color: #243247; }"
     )
 
     layout = QVBoxLayout(dialog)
@@ -68,6 +72,14 @@ def build_cache_cleanup_dialog(workspace_root: str, *, active_project_id: str = 
     hint.setObjectName("cacheInfo")
     hint.setWordWrap(True)
     layout.addWidget(hint)
+
+    scope = QLabel(
+        t("Scope: cleans temporary caches across all projects; source videos and exported files are never deleted."),
+        dialog,
+    )
+    scope.setObjectName("cacheInfo")
+    scope.setWordWrap(True)
+    layout.addWidget(scope)
 
     form = QFormLayout()
     max_mb_spin = QSpinBox(dialog)

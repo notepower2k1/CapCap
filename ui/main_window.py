@@ -4743,6 +4743,7 @@ class VideoTranslatorGUI(QMainWindow):
                     pass
                 return
             viewport_only_dur = float(os.environ.get("CAPCAP_VIEWPORT_ONLY_VISUALS_DURATION", 600.0))
+            is_keyframe_only = bool(target_duration_s > viewport_only_dur)
             thumb_dir = os.path.join(self.get_workspace_temp_root(create=True), "timeline_thumbnails")
             worker = TimelineThumbnailWorker(
                 vp_sig,
@@ -4751,13 +4752,13 @@ class VideoTranslatorGUI(QMainWindow):
                 thumb_dir,
                 timestamps=sec_missing,
                 width=160,
-                keyframe_only=(target_duration_s > viewport_only_dur),
+                keyframe_only=is_keyframe_only,
             )
             worker.setParent(self)
             worker.completed.connect(self._on_viewport_video_thumbnails_ready)
             worker.finished.connect(lambda w=worker: self._on_viewport_thumbnail_worker_finished(w))
             self._timeline_viewport_thumbnail_worker = worker
-            self._timeline_viewport_thumb_attempt = (vp_sig, tuple(sec_missing))
+            self._timeline_viewport_thumb_attempt = (vp_sig, tuple(sec_missing), is_keyframe_only)
             worker.start(QThread.LowPriority)
             return
 
@@ -4784,6 +4785,7 @@ class VideoTranslatorGUI(QMainWindow):
         if getattr(self.timeline, "source_tracks_edited", False) is True:
             duration_s = self.timeline._base_video_duration or duration_s
         viewport_only_dur = float(os.environ.get("CAPCAP_VIEWPORT_ONLY_VISUALS_DURATION", 600.0))
+        is_keyframe_only = bool(duration_s > viewport_only_dur)
         video_path = self._normalize_local_file_path(self.video_path_edit.text().strip())
         thumb_dir = os.path.join(self.get_workspace_temp_root(create=True), "timeline_thumbnails")
         worker = TimelineThumbnailWorker(
@@ -4793,13 +4795,13 @@ class VideoTranslatorGUI(QMainWindow):
             thumb_dir,
             timestamps=missing,
             width=160,
-            keyframe_only=(duration_s > viewport_only_dur),
+            keyframe_only=is_keyframe_only,
         )
         worker.setParent(self)
         worker.completed.connect(self._on_viewport_video_thumbnails_ready)
         worker.finished.connect(lambda w=worker: self._on_viewport_thumbnail_worker_finished(w))
         self._timeline_viewport_thumbnail_worker = worker
-        self._timeline_viewport_thumb_attempt = (vp_sig, tuple(missing))
+        self._timeline_viewport_thumb_attempt = (vp_sig, tuple(missing), is_keyframe_only)
         worker.start(QThread.LowPriority)
 
     def _on_viewport_video_thumbnails_ready(self, request_signature, thumbnails, error):
@@ -4817,6 +4819,7 @@ class VideoTranslatorGUI(QMainWindow):
             pixmaps = self._convert_thumbnail_items_to_pixmaps(thumbnails) if not error else []
             attempt = getattr(self, "_timeline_viewport_thumb_attempt", None)
             if attempt and attempt[0] == request_signature and error != "interrupted":
+                is_keyframe_only = bool(attempt[2]) if len(attempt) >= 3 else False
                 returned = [float(ts) for ts, _ in pixmaps]
                 tolerance = max(.05, step * .45)
                 failed = [ts for ts in attempt[1] if not any(abs(ts - r) <= tolerance for r in returned)]
@@ -4824,7 +4827,8 @@ class VideoTranslatorGUI(QMainWindow):
                     if not hasattr(self, "_timeline_secondary_thumb_failures"):
                         self._timeline_secondary_thumb_failures = set()
                     self._timeline_secondary_thumb_failures.update((norm_path, ts) for ts in failed)
-                    print(f"[Timeline] {len(failed)} secondary viewport thumbnails unavailable: {error or 'empty decode result'}")
+                    if not (is_keyframe_only and not error and len(returned) > 0):
+                        print(f"[Timeline] {len(failed)} secondary viewport thumbnails unavailable: {error or 'empty decode result'}")
             if not error and pixmaps:
                 caches = getattr(self, "_timeline_secondary_thumb_caches", None)
                 if not isinstance(caches, OrderedDict):
@@ -4859,6 +4863,7 @@ class VideoTranslatorGUI(QMainWindow):
         pixmaps = self._convert_thumbnail_items_to_pixmaps(thumbnails) if not error else []
         attempt = getattr(self, "_timeline_viewport_thumb_attempt", None)
         if attempt and attempt[0] == request_signature and error != "interrupted":
+            is_keyframe_only = bool(attempt[2]) if len(attempt) >= 3 else False
             returned = [float(ts) for ts, _ in pixmaps]
             # Video frames need not land on the exact requested timestamp.
             # Use the same tolerance as the viewport cache coverage check.
@@ -4868,7 +4873,8 @@ class VideoTranslatorGUI(QMainWindow):
                 if not hasattr(self, "_timeline_viewport_thumb_failures"):
                     self._timeline_viewport_thumb_failures = set()
                 self._timeline_viewport_thumb_failures.update((base_sig, ts) for ts in failed)
-                print(f"[Timeline] {len(failed)} viewport thumbnails unavailable: {error or 'empty decode result'}")
+                if not (is_keyframe_only and not error and len(returned) > 0):
+                    print(f"[Timeline] {len(failed)} viewport thumbnails unavailable: {error or 'empty decode result'}")
         if not error and thumbnails:
             if pixmaps:
                 cache = self._timeline_viewport_thumb_cache

@@ -20,6 +20,7 @@ from utils.settings_utils import get_asr_filter_settings, persist_asr_filter_set
 from worker_adapters.elevenlabs_workers import ElevenLabsSettingsSyncWorker
 
 from .capcut_settings import build_capcut_stt_settings, build_capcut_tts_settings
+from .editor_stylesheet import CHECKMARK_SVG_URL
 from .translation_settings import build_translation_settings
 
 
@@ -67,10 +68,20 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         dialog.setWindowIcon(gui.light_window_icon)
     dialog.setWindowTitle(t("Settings"))
     dialog.setModal(True)
-    dialog.setMinimumWidth(600)
-    dialog.setMinimumHeight(460)
-    dialog.resize(650, 560)
+    dialog.setMinimumSize(660, 540)
+    dialog.resize(740, 640)
     bind_help(dialog, "settings.dialog")
+    indicator_qss = (
+        " QCheckBox, QRadioButton { color: #dbe5f3; background: transparent; spacing: 7px; }"
+        " QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; border: 1.5px solid #537396; background-color: #0f1826; }"
+        " QCheckBox::indicator:hover { border-color: #6ee7d6; background-color: #162436; }"
+        f" QCheckBox::indicator:checked {{ background-color: #1e8f7f; border-color: #4ed0b3; image: url({CHECKMARK_SVG_URL}); }}"
+        " QCheckBox::indicator:disabled { border-color: #2b3b50; background-color: #0d1420; }"
+        " QRadioButton::indicator { width: 15px; height: 15px; border-radius: 8px; border: 1.5px solid #537396; background-color: #0f1826; }"
+        " QRadioButton::indicator:hover { border-color: #6ee7d6; }"
+        " QRadioButton::indicator:checked { border: 1.5px solid #4ed0b3; background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.44, fx:0.5, fy:0.5, stop:0 #6ee7d6, stop:0.62 #6ee7d6, stop:0.72 #0f1826, stop:1 #0f1826); }"
+        " QRadioButton::indicator:disabled { border-color: #2b3b50; background-color: #0d1420; }"
+    )
     dialog.setStyleSheet(
         """
             QDialog {
@@ -153,6 +164,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 background-color: #1d2d42;
             }
             """
+        + indicator_qss
     )
     main_dialog_layout = QVBoxLayout(dialog)
     main_dialog_layout.setContentsMargins(14, 16, 14, 12)

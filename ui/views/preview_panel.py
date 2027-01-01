@@ -1635,7 +1635,7 @@ def build_preview_panel(gui):
     timeline_copy_layout.setSpacing(1)
     timeline_title = QLabel("Timeline")
     timeline_title.setObjectName("statusHeadline")
-    range_selection_hint = _TimelineRangeHint(t("Shift + drag on the ruler to select a range"))
+    range_selection_hint = _TimelineRangeHint(t("Shift + drag ruler: select range · Right-click V1 clip: clips/speed/transitions · Ctrl + wheel: zoom"))
     range_selection_hint.setObjectName("helperLabel")
     range_selection_hint.setToolTip(gui.timeline.range_tooltip())
     range_selection_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)

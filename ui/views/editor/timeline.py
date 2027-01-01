@@ -1209,10 +1209,6 @@ class EditorTimeline(QGraphicsView):
         transition_action.triggered.connect(
             lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_transition")
         )
-        pip_action = menu.addAction(t("Add PiP Clip…"))
-        pip_action.triggered.connect(
-            lambda _checked=False: self._invoke_window_method("add_pip_clip_to_timeline")
-        )
         return menu
 
     def contextMenuEvent(self, event) -> None:
