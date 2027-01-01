@@ -36,9 +36,12 @@ class ProjectService:
  
         state_path = self.project_file(project_root)
         if os.path.exists(state_path):
-            state = self.load_project(state_path)
+            with open(state_path, "r", encoding="utf-8") as handle:
+                raw_data = json.load(handle)
+            state = ProjectState.from_dict(raw_data)
             dirty = (
-                state.input_video != video_path
+                not raw_data.get("project_uuid")
+                or state.input_video != video_path
                 or state.mode != mode
                 or state.translator_ai != translator_ai
                 or state.translator_style != translator_style
