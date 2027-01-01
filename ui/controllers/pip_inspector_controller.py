@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -141,7 +142,7 @@ class PipInspectorController:
         self.inner_scroll.setFrameShape(QFrame.NoFrame)
         self.form_content = QWidget()
         form_layout = QVBoxLayout(self.form_content)
-        form_layout.setContentsMargins(0, 0, 0, 0)
+        form_layout.setContentsMargins(0, 0, 4, 0)
         form_layout.setSpacing(6)
         self.inner_scroll.setWidget(self.form_content)
         layout.addWidget(self.inner_scroll, 1)
@@ -152,29 +153,42 @@ class PipInspectorController:
         self.file_label = QLabel("")
         self.file_label.setObjectName("helperLabel")
         self.file_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.file_label.setMinimumWidth(0)
+        self.file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         file_row.addWidget(self.file_label, 1)
         self.replace_btn = QPushButton(t("Replace Video…"))
+        self.replace_btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         file_row.addWidget(self.replace_btn)
         form_layout.addLayout(file_row)
 
-        # Timing
-        timing_row = QHBoxLayout()
-        timing_row.setSpacing(6)
+        # Timing (compact 2-column grid: labels above spinboxes)
+        timing_grid = QGridLayout()
+        timing_grid.setContentsMargins(0, 0, 0, 0)
+        timing_grid.setHorizontalSpacing(6)
+        timing_grid.setVerticalSpacing(4)
+        timing_grid.setColumnStretch(0, 1)
+        timing_grid.setColumnStretch(1, 1)
         start_label = QLabel(t("Start (s)"))
-        timing_row.addWidget(start_label)
+        start_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        timing_grid.addWidget(start_label, 0, 0)
+        end_label = QLabel(t("End (s)"))
+        end_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        timing_grid.addWidget(end_label, 0, 1)
         self.start_spin = QDoubleSpinBox()
         self.start_spin.setRange(0.0, 36000.0)
         self.start_spin.setSingleStep(0.1)
         self.start_spin.setDecimals(2)
-        timing_row.addWidget(self.start_spin, 1)
-        end_label = QLabel(t("End (s)"))
-        timing_row.addWidget(end_label)
+        self.start_spin.setMinimumWidth(0)
+        self.start_spin.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        timing_grid.addWidget(self.start_spin, 1, 0)
         self.end_spin = QDoubleSpinBox()
         self.end_spin.setRange(0.0, 36000.0)
         self.end_spin.setSingleStep(0.1)
         self.end_spin.setDecimals(2)
-        timing_row.addWidget(self.end_spin, 1)
-        form_layout.addLayout(timing_row)
+        self.end_spin.setMinimumWidth(0)
+        self.end_spin.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        timing_grid.addWidget(self.end_spin, 1, 1)
+        form_layout.addLayout(timing_grid)
 
         # Presets (2x2 compact grid)
         preset_label = QLabel(t("Presets"))
@@ -184,9 +198,13 @@ class PipInspectorController:
         self.preset_grid.setContentsMargins(0, 0, 0, 0)
         self.preset_grid.setHorizontalSpacing(6)
         self.preset_grid.setVerticalSpacing(6)
+        self.preset_grid.setColumnStretch(0, 1)
+        self.preset_grid.setColumnStretch(1, 1)
         for index, name in enumerate(PIP_PRESETS):
             button = QPushButton(t(name))
             button.setMinimumHeight(28)
+            button.setMinimumWidth(0)
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             button.clicked.connect(
                 lambda _checked=False, key=name: self.apply_preset(key)
             )
@@ -198,19 +216,25 @@ class PipInspectorController:
         transform_grid = QGridLayout()
         transform_grid.setContentsMargins(0, 0, 0, 0)
         transform_grid.setHorizontalSpacing(6)
-        transform_grid.setVerticalSpacing(6)
+        transform_grid.setVerticalSpacing(4)
+        transform_grid.setColumnStretch(0, 1)
+        transform_grid.setColumnStretch(1, 1)
         self.x_spin = self._make_percent_spin(-50.0, 100.0)
         self.y_spin = self._make_percent_spin(-50.0, 100.0)
         self.w_spin = self._make_percent_spin(5.0, 100.0)
         self.h_spin = self._make_percent_spin(5.0, 100.0)
-        transform_grid.addWidget(QLabel(t("Position X (%)")), 0, 0)
-        transform_grid.addWidget(self.x_spin, 0, 1)
-        transform_grid.addWidget(QLabel(t("Position Y (%)")), 0, 2)
-        transform_grid.addWidget(self.y_spin, 0, 3)
-        transform_grid.addWidget(QLabel(t("Width (%)")), 1, 0)
-        transform_grid.addWidget(self.w_spin, 1, 1)
-        transform_grid.addWidget(QLabel(t("Height (%)")), 1, 2)
-        transform_grid.addWidget(self.h_spin, 1, 3)
+        for row, first, second in (
+            (0, t("Position X (%)"), t("Position Y (%)")),
+            (2, t("Width (%)"), t("Height (%)")),
+        ):
+            for col, text in ((0, first), (1, second)):
+                label = QLabel(text)
+                label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                transform_grid.addWidget(label, row, col)
+        transform_grid.addWidget(self.x_spin, 1, 0)
+        transform_grid.addWidget(self.y_spin, 1, 1)
+        transform_grid.addWidget(self.w_spin, 3, 0)
+        transform_grid.addWidget(self.h_spin, 3, 1)
         form_layout.addLayout(transform_grid)
 
         # Opacity
@@ -236,18 +260,24 @@ class PipInspectorController:
         self.chroma_toggle_btn.setCheckable(True)
         self.chroma_toggle_btn.setChecked(False)
         self.chroma_toggle_btn.setToolTip(chroma_label)
+        self.chroma_toggle_btn.setMinimumWidth(0)
+        self.chroma_toggle_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         form_layout.addWidget(self.chroma_toggle_btn)
         self.chroma_section = QWidget()
         chroma_layout = QVBoxLayout(self.chroma_section)
         chroma_layout.setContentsMargins(0, 0, 0, 0)
         chroma_layout.setSpacing(6)
         self.chroma_enabled_cb = QCheckBox(t("Chroma Key (Remove Background)"))
+        self.chroma_enabled_cb.setMinimumWidth(0)
+        self.chroma_enabled_cb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         chroma_layout.addWidget(self.chroma_enabled_cb)
 
         self.chroma_mode_combo = QComboBox()
         self.chroma_mode_combo.addItem(t("Green Screen"), "green")
         self.chroma_mode_combo.addItem(t("Black Screen"), "black")
         self.chroma_mode_combo.addItem(t("Custom Color"), "custom")
+        self.chroma_mode_combo.setMinimumWidth(0)
+        self.chroma_mode_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         chroma_layout.addWidget(self.chroma_mode_combo)
 
         color_row = QHBoxLayout()
@@ -296,6 +326,8 @@ class PipInspectorController:
         self.audio_toggle_btn.setCheckable(True)
         self.audio_toggle_btn.setChecked(False)
         self.audio_toggle_btn.setToolTip(audio_label)
+        self.audio_toggle_btn.setMinimumWidth(0)
+        self.audio_toggle_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         form_layout.addWidget(self.audio_toggle_btn)
         self.audio_section = QWidget()
         audio_layout = QVBoxLayout(self.audio_section)
@@ -314,12 +346,16 @@ class PipInspectorController:
         self.volume_slider.setValue(100)
         audio_layout.addWidget(self.volume_slider)
         self.mute_cb = QCheckBox(t("Mute PiP Audio"))
+        self.mute_cb.setMinimumWidth(0)
+        self.mute_cb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         audio_layout.addWidget(self.mute_cb)
         self.audio_section.setVisible(False)
         self.audio_content = self.audio_section
         form_layout.addWidget(self.audio_section)
 
         self.delete_btn = QPushButton(t("Delete Video Overlay"))
+        self.delete_btn.setMinimumWidth(0)
+        self.delete_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         form_layout.addWidget(self.delete_btn)
         form_layout.addStretch(1)
 
@@ -404,6 +440,8 @@ class PipInspectorController:
         spin.setRange(minimum, maximum)
         spin.setSingleStep(1.0)
         spin.setDecimals(0)
+        spin.setMinimumWidth(0)
+        spin.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         return spin
 
     # ------------------------------------------------------------------
@@ -528,7 +566,7 @@ class PipInspectorController:
         path = str(path or "")
         basename = os.path.basename(path) or path
         metrics = self.file_label.fontMetrics()
-        available = max(180, int(self.file_label.width() or 0))
+        available = max(120, int(self.file_label.width() or 0))
         elided = metrics.elidedText(basename, Qt.ElideMiddle, available)
         self.file_label.setText(elided or basename)
         self.file_label.setToolTip(path)

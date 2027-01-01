@@ -87,6 +87,18 @@ class TranslationProgressDialog(QProgressDialog):
         if hasattr(parent, "_register_progress_dialog"):
             parent._register_progress_dialog(self)
 
+    def _ensure_fits_contents(self) -> None:
+        hint = self.sizeHint()
+        target_w = max(self.width(), hint.width())
+        target_h = max(self.height(), hint.height())
+        if target_w != self.width() or target_h != self.height():
+            self.resize(target_w, target_h)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._ensure_fits_contents()
+        QTimer.singleShot(0, self, self._ensure_fits_contents)
+
     def refresh_label(self):
         elapsed = int(time.monotonic() - self._started_at)
         notice = f"\n{t(self._status_msg)}" if self._status_msg else ""
@@ -97,6 +109,7 @@ class TranslationProgressDialog(QProgressDialog):
         self.setLabelText(
             f"{t(self._action)} {t(self._subject)} — {self._provider}...{notice}\n"
             f"{progress}{t('Elapsed')}: {elapsed // 60:02d}:{elapsed % 60:02d}{hint}{browser_hint}")
+        self._ensure_fits_contents()
 
     def set_status(self, provider, message=""):
         if provider:

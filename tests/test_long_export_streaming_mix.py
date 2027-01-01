@@ -371,6 +371,99 @@ class StreamingMixTests(unittest.TestCase):
             self.assertGreater(_rms(data[int(0.7 * sr):int(1.3 * sr)]), 0.05)
             self.assertGreater(_rms(data[int(3.6 * sr):int(4.3 * sr)]), 0.05)
 
+    def test_streaming_mono_to_stereo_preserves_unity_gain(self):
+        sr_src = 16000
+        sr_out = 48000
+        amp = 0.4
+        source = self.root / "mono16k.wav"
+        _write_tone(source, seconds=0.5, sr=sr_src, freq=440.0, amp=amp)
+        track = {"path": str(source), "start": 0.0, "end": 0.5, "volume": 100.0}
+        streaming_out = self.root / "mono_streaming.wav"
+        in_memory_out = self.root / "mono_in_memory.wav"
+        with patch.dict(os.environ, {"CAPCAP_MIX_STREAM_THRESHOLD": "1000"}):
+            mix_audio_tracks(
+                tracks=[track],
+                output_wav_path=str(streaming_out),
+                total_duration_ms=500,
+                sample_rate=sr_out,
+                channels=2,
+                prevent_clipping=True,
+            )
+        with patch.dict(os.environ, {"CAPCAP_MIX_STREAM_THRESHOLD": "100000000"}):
+            mix_audio_tracks(
+                tracks=[track],
+                output_wav_path=str(in_memory_out),
+                total_duration_ms=500,
+                sample_rate=sr_out,
+                channels=2,
+                prevent_clipping=True,
+            )
+
+        stream_data, _ = sf.read(str(streaming_out), dtype="float32")
+        mem_data, _ = sf.read(str(in_memory_out), dtype="float32")
+        n = min(len(stream_data), len(mem_data))
+        self.assertGreater(n, int(0.3 * sr_out))
+        expected_rms = amp / math.sqrt(2.0)
+        stream_rms = _rms(stream_data[:n])
+        mem_rms = _rms(mem_data[:n])
+        self.assertAlmostEqual(stream_rms, mem_rms, delta=0.015)
+        self.assertAlmostEqual(stream_rms, expected_rms, delta=0.02)
+        # Both channels must carry the mono source at exact 0 dB (1.0x),
+        # not FFmpeg's -3.01 dB (0.707x) stereo downmix attenuation.
+        self.assertAlmostEqual(
+            _rms(stream_data[:n, 0]), _rms(stream_data[:n, 1]), delta=0.005
+        )
+        self.assertGreater(stream_rms / expected_rms, 0.97)
+
+    def test_soft_limiter_matches_between_streaming_and_in_memory(self):
+        sr = 16000
+        seconds = 1.0
+        t = np.arange(int(seconds * sr), dtype=np.float32) / sr
+        signal = (0.2 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+        burst_start = int(0.45 * sr)
+        burst_end = int(0.55 * sr)
+        signal[burst_start:burst_end] = (
+            1.5 * np.sin(2.0 * np.pi * 660.0 * t[burst_start:burst_end])
+        ).astype(np.float32)
+        source = self.root / "peaky.wav"
+        sf.write(str(source), signal, sr, subtype="FLOAT")
+        track = {"path": str(source), "start": 0.0, "end": 1.0, "volume": 100.0}
+        streaming_out = self.root / "peak_streaming.wav"
+        in_memory_out = self.root / "peak_in_memory.wav"
+        with patch.dict(os.environ, {"CAPCAP_MIX_STREAM_THRESHOLD": "1000"}):
+            mix_audio_tracks(
+                tracks=[track],
+                output_wav_path=str(streaming_out),
+                total_duration_ms=1000,
+                sample_rate=sr,
+                channels=1,
+                prevent_clipping=True,
+            )
+        with patch.dict(os.environ, {"CAPCAP_MIX_STREAM_THRESHOLD": "100000000"}):
+            mix_audio_tracks(
+                tracks=[track],
+                output_wav_path=str(in_memory_out),
+                total_duration_ms=1000,
+                sample_rate=sr,
+                channels=1,
+                prevent_clipping=True,
+            )
+
+        stream_data, _ = sf.read(str(streaming_out), dtype="float32")
+        mem_data, _ = sf.read(str(in_memory_out), dtype="float32")
+        n = min(len(stream_data), len(mem_data))
+        self.assertGreater(n, int(0.9 * sr))
+        self.assertAlmostEqual(_rms(stream_data[:n]), _rms(mem_data[:n]), delta=0.01)
+        quiet = slice(int(0.05 * sr), int(0.35 * sr))
+        expected_quiet_rms = 0.2 / math.sqrt(2.0)
+        # Soft limiting must only affect the loud peak, never globally
+        # attenuate the rest of the file.
+        self.assertAlmostEqual(_rms(stream_data[quiet]), expected_quiet_rms, delta=0.01)
+        self.assertAlmostEqual(_rms(mem_data[quiet]), expected_quiet_rms, delta=0.01)
+        burst = slice(int(0.46 * sr), int(0.54 * sr))
+        self.assertLessEqual(float(np.max(np.abs(stream_data[burst]))), 1.0 + 1e-6)
+        self.assertGreater(float(np.max(np.abs(stream_data[burst]))), 0.85)
+
     def test_streaming_voice_track_assembly_placements_and_overlap(self):
         sr = 16000
         clip1 = self.root / "clip1.wav"
@@ -467,6 +560,76 @@ class NonBlockingLongExportControllerTests(unittest.TestCase):
         self.assertEqual(info.frames, 16000)
         data, _ = sf.read(mixed, dtype="float32")
         self.assertGreater(float(np.max(np.abs(data))), 0.01)
+
+    def test_build_export_audio_mix_job_applies_track_gain_db(self):
+        gui = _make_long_video_gui(self.root, duration_ms=1000)
+        gui._get_audio_track_volume.return_value = 50.0
+        gui._get_audio_track_gain_db.side_effect = (
+            lambda name: 6.0 if name == "A1 Audio" else (-6.0 if name == "TS1" else 0.0)
+        )
+        gui._tts_audio_track_state.return_value = {
+            "volume": 80.0,
+            "muted": False,
+            "track_name": "TS1",
+        }
+        controller = PreviewController(gui)
+        job = controller._build_export_audio_mix_job()
+        self.assertEqual(job["kind"], "mix")
+        original_path = gui._resolve_preview_original_audio_path.return_value
+        voice_path = gui._resolve_preview_voice_only_audio_path.return_value
+        a1 = next(t for t in job["tracks"] if t.get("path") == original_path)
+        voice = next(t for t in job["tracks"] if t.get("path") == voice_path)
+        self.assertAlmostEqual(a1["volume"], 50.0 * (10.0 ** (6.0 / 20.0)), places=3)
+        self.assertAlmostEqual(voice["volume"], 80.0 * (10.0 ** (-6.0 / 20.0)), places=3)
+
+        # Legacy "A2 Dub" track name is also honored.
+        gui._tts_audio_track_state.return_value = {
+            "volume": 100.0,
+            "muted": False,
+            "track_name": "A2 Dub",
+        }
+        gui._get_audio_track_gain_db.side_effect = (
+            lambda name: 3.0 if name == "A2 Dub" else 0.0
+        )
+        job2 = controller._build_export_audio_mix_job()
+        voice2 = next(t for t in job2["tracks"] if t.get("path") == voice_path)
+        self.assertAlmostEqual(voice2["volume"], 100.0 * (10.0 ** (3.0 / 20.0)), places=3)
+
+    def test_build_export_audio_mix_job_gain_db_defaults_safely(self):
+        # MagicMock auto-return (non-numeric) must default to 0.0 dB.
+        gui = _make_long_video_gui(self.root, duration_ms=1000)
+        job = PreviewController(gui)._build_export_audio_mix_job()
+        self.assertEqual(job["kind"], "mix")
+        self.assertEqual(len(job["tracks"]), 2)
+        for track in job["tracks"]:
+            self.assertEqual(track["volume"], 100.0)
+
+        for bad_value in ("loud", None, True, MagicMock()):
+            with self.subTest(bad_value=repr(bad_value)):
+                gui2 = _make_long_video_gui(self.root, duration_ms=1000)
+                gui2._get_audio_track_gain_db.return_value = bad_value
+                job2 = PreviewController(gui2)._build_export_audio_mix_job()
+                for track in job2["tracks"]:
+                    self.assertEqual(track["volume"], 100.0)
+
+    def test_original_audio_gain_db_for_render_includes_gain_db(self):
+        gui = _make_long_video_gui(self.root, duration_ms=1000)
+        controller = PreviewController(gui)
+        gui._get_audio_track_volume.return_value = 100.0
+        gui._is_audio_track_muted.return_value = False
+        gui._get_audio_track_gain_db.return_value = 6.0
+        self.assertAlmostEqual(
+            controller._original_audio_gain_db_for_render("subtitle"), 6.0, places=3
+        )
+        gui._get_audio_track_volume.return_value = 0.0
+        self.assertLessEqual(
+            controller._original_audio_gain_db_for_render("subtitle"), -60.0
+        )
+        gui._get_audio_track_volume.return_value = 100.0
+        gui._get_audio_track_gain_db.return_value = MagicMock()
+        self.assertAlmostEqual(
+            controller._original_audio_gain_db_for_render("subtitle"), 0.0, places=3
+        )
 
     def test_fast_preview_long_video_defers_windowed_mix_to_worker(self):
         gui = _make_long_video_gui(self.root, position_ms=123_000)

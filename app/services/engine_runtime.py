@@ -163,7 +163,7 @@ class EngineRuntime:
             batch_callback=batch_callback,
         )
 
-    def embed_subtitles(self, video_path: str, srt_path: str, output_path: str, *, subtitle_style=None, blur_region=None, blur_regions=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, audio_quality=None, strip_source_metadata: bool = False) -> bool:
+    def embed_subtitles(self, video_path: str, srt_path: str, output_path: str, *, subtitle_style=None, blur_region=None, blur_regions=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, audio_quality=None, strip_source_metadata: bool = False, audio_input_path: str = "", pip_layers=None, target_lufs: str = "off") -> bool:
         return self.ffmpeg.embed_subtitles(
             video_path,
             srt_path,
@@ -189,9 +189,12 @@ class EngineRuntime:
             video_time_warps=video_time_warps,
             on_progress=on_progress,
             strip_source_metadata=strip_source_metadata,
+            audio_input_path=audio_input_path,
+            pip_layers=pip_layers,
+            target_lufs=target_lufs,
         )
 
-    def embed_ass_subtitles(self, video_path: str, ass_path: str, output_path: str, *, blur_region=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, audio_quality=None, strip_source_metadata: bool = False) -> bool:
+    def embed_ass_subtitles(self, video_path: str, ass_path: str, output_path: str, *, blur_region=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, audio_quality=None, strip_source_metadata: bool = False, audio_input_path: str = "", pip_layers=None, target_lufs: str = "off") -> bool:
         return self.ffmpeg.embed_ass_subtitles(
             video_path,
             ass_path,
@@ -215,6 +218,9 @@ class EngineRuntime:
             video_time_warps=video_time_warps,
             on_progress=on_progress,
             strip_source_metadata=strip_source_metadata,
+            audio_input_path=audio_input_path,
+            pip_layers=pip_layers,
+            target_lufs=target_lufs,
         )
 
     def get_video_dimensions(self, video_path: str):
@@ -367,7 +373,7 @@ class EngineRuntime:
             sample_rate=sample_rate,
         )
 
-    def mux_audio_for_preview(self, video_path: str, audio_path: str, output_video_path: str, *, target_width=None, target_height=None, output_scale_mode="fit", focus_x=0.5, focus_y=0.5, output_fps=None, video_filter_state=None, video_quality="medium", on_progress=None, audio_quality=None, strip_source_metadata: bool = False) -> str:
+    def mux_audio_for_preview(self, video_path: str, audio_path: str, output_video_path: str, *, target_width=None, target_height=None, output_scale_mode="fit", focus_x=0.5, focus_y=0.5, output_fps=None, video_filter_state=None, video_quality="medium", on_progress=None, audio_quality=None, strip_source_metadata: bool = False, target_lufs: str = "off") -> str:
         return self.preview.mux_audio_for_preview(
             video_path,
             audio_path,
@@ -383,6 +389,7 @@ class EngineRuntime:
             audio_quality=audio_quality,
             on_progress=on_progress,
             strip_source_metadata=strip_source_metadata,
+            target_lufs=target_lufs,
         )
 
     def trim_video_clip(self, video_path: str, output_video_path: str, start_seconds: float, duration_seconds: float) -> str:

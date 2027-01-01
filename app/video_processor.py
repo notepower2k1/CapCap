@@ -15,7 +15,10 @@ from contextvars import ContextVar
 from functools import lru_cache
 
 from app.layers.logo_motion import build_ffmpeg_logo_overlay_xy
-from audio_output import audio_encoding_args
+try:
+    from audio_output import audio_encoding_args, loudnorm_filter
+except ImportError:
+    from app.audio_output import audio_encoding_args, loudnorm_filter
 from runtime_paths import asset_path, bin_path, temp_path
 from video_filter_chain import (
     build_video_color_chain,
@@ -38,6 +41,27 @@ def _ffmpeg_path(override=None):
 
 def _ffprobe_path():
     return bin_path("ffmpeg", "ffprobe.exe")
+
+
+def _faststart_args(faststart: bool = False) -> list[str]:
+    enabled = bool(faststart) or os.environ.get("CAPCAP_EXPORT_FASTSTART", "").strip().lower() in ("1", "true", "yes")
+    return ["-movflags", "+faststart"] if enabled else []
+
+
+def _build_audio_filter_list(audio_gain_db, target_lufs) -> list[str]:
+    filters: list[str] = []
+    try:
+        gain_db = float(audio_gain_db or 0.0)
+    except (TypeError, ValueError):
+        gain_db = 0.0
+    if gain_db <= -60.0:
+        filters.append("volume=0")
+    elif abs(gain_db) > 0.001:
+        filters.append(f"volume={gain_db:.4f}dB")
+    lufs_filt = loudnorm_filter(target_lufs)
+    if lufs_filt:
+        filters.append(lufs_filt)
+    return filters
 
 
 def _subprocess_run_kwargs() -> dict:
@@ -108,7 +132,7 @@ class _CompletedProcess:
         self.stderr = stderr
 
 
-def _attach_live_preview_output(command: list, preview_jpg_path: str) -> tuple[list, bool]:
+def _attach_live_preview_output(command: list, preview_jpg_path: str, *, fps=1.0) -> tuple[list, bool]:
     """Return a copy of an FFmpeg command that also emits a ~1 fps MJPEG preview.
 
     The original command list is never mutated. When the command does not have a
@@ -140,9 +164,10 @@ def _attach_live_preview_output(command: list, preview_jpg_path: str) -> tuple[l
     if not vid_pad:
         return cmd, False
 
+    fps_value = max(0.1, float(fps or 1.0))
     live_chain = (
         f";{vid_pad}split=2[_capcap_vmain][_capcap_vmon];"
-        "[_capcap_vmon]fps=1,"
+        f"[_capcap_vmon]fps={fps_value:g},"
         "scale='min(480,iw)':'min(360,ih)':force_original_aspect_ratio=decrease:"
         "force_divisible_by=2,format=yuvj420p[_capcap_vlive]"
     )
@@ -155,9 +180,12 @@ def _attach_live_preview_output(command: list, preview_jpg_path: str) -> tuple[l
         "-map", "[_capcap_vlive]",
         "-an", "-sn", "-dn",
         "-c:v", "mjpeg", "-q:v", "6",
-        "-f", "image2", "-update", "1", "-atomic_writing", "1",
-        preview_jpg_path,
+        "-f", "image2",
     ]
+    if "%" in str(preview_jpg_path):
+        cmd += [preview_jpg_path]
+    else:
+        cmd += ["-update", "1", "-atomic_writing", "1", preview_jpg_path]
     return cmd, True
 
 
@@ -190,8 +218,9 @@ def _run_ffmpeg_command_with_progress(
     live_cb = _live_preview_callback.get()
     if callable(live_cb):
         with tempfile.TemporaryDirectory(prefix="capcap-liveprev-") as preview_dir:
-            preview_jpg_path = os.path.join(preview_dir, "live.jpg")
-            cmd, attached = _attach_live_preview_output(cmd, preview_jpg_path)
+            preview_jpg_path = os.path.join(preview_dir, "live_%06d.jpg")
+            preview_fps = 0.5 if (total_duration and total_duration >= 300) else 1.0
+            cmd, attached = _attach_live_preview_output(cmd, preview_jpg_path, fps=preview_fps)
             if attached:
                 extra["live_preview_path"] = preview_jpg_path
             return _dispatch(cmd, extra)
@@ -263,12 +292,72 @@ def _run_ffmpeg_command_with_progress_impl(
     current_speed = ""
     cur_sec = 0.0
     last_mtime_ns = None
+    last_emitted_name = None
     last_emit_t = 0.0
     emitted_any = False
 
     def _maybe_emit_live_frame(current_sec: float, force: bool = False):
-        nonlocal last_mtime_ns, last_emit_t, emitted_any
+        nonlocal last_mtime_ns, last_emitted_name, last_emit_t, emitted_any
         if not live_enabled:
+            return
+        if "%" in live_preview_path:
+            preview_dir = os.path.dirname(live_preview_path)
+            prefix = os.path.basename(live_preview_path).split("%", 1)[0]
+            try:
+                entries = os.listdir(preview_dir)
+            except OSError:
+                return
+            files = sorted(
+                name for name in entries
+                if name.startswith(prefix) and name.endswith(".jpg")
+            )
+            # Always keep the disk footprint tiny, even while throttled.
+            for stale in files[:-2]:
+                try:
+                    os.remove(os.path.join(preview_dir, stale))
+                except OSError:
+                    pass
+            if not files:
+                return
+            now = time.time()
+            if not force and len(files) >= 2:
+                target_name = files[-2]
+            elif force:
+                target_name = files[-1]
+            else:
+                target_name = files[0]
+                try:
+                    if os.stat(os.path.join(preview_dir, target_name)).st_mtime > now - 0.1:
+                        return
+                except OSError:
+                    return
+            if target_name == last_emitted_name:
+                return
+            if not force and emitted_any and last_emit_t and (now - last_emit_t) < 0.45:
+                return
+            target_path = os.path.join(preview_dir, target_name)
+            try:
+                with open(target_path, "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                return
+            if not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")):
+                return
+            last_emitted_name = target_name
+            last_emit_t = now
+            emitted_any = True
+            try:
+                live_cb(data, float(current_sec or 0.0), float(total_duration or 0.0))
+            except Exception:
+                pass
+            if not force:
+                for name in files:
+                    if name == target_name:
+                        break
+                    try:
+                        os.remove(os.path.join(preview_dir, name))
+                    except OSError:
+                        pass
             return
         try:
             stat_result = os.stat(live_preview_path)
@@ -297,7 +386,13 @@ def _run_ffmpeg_command_with_progress_impl(
     try:
         for line in proc.stdout:
             line = line.strip()
-            if line.startswith("speed="):
+            if line == "progress=end":
+                if report:
+                    try:
+                        on_progress(99, "Finalizing MP4 file...")
+                    except Exception:
+                        pass
+            elif line.startswith("speed="):
                 current_speed = line.split("=", 1)[1].strip()
             elif line.startswith("out_time_us="):
                 try:
@@ -1288,6 +1383,7 @@ def _build_video_lut_chain(video_filter_state=None):
 _VIDEO_DIMS_CACHE: dict = {}
 _VIDEO_DISPLAY_DIMS_CACHE: dict = {}
 _VIDEO_DUR_CACHE: dict = {}
+_VIDEO_HAS_AUDIO_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
 def get_video_dimensions(video_path):
@@ -1421,6 +1517,17 @@ def get_video_duration(video_path):
 
 def _has_audio_stream(video_path):
     """Check if the video has at least one audio stream."""
+    if not video_path:
+        return False
+    cache_key = None
+    try:
+        norm_path = os.path.abspath(video_path)
+        st = os.stat(norm_path)
+        cache_key = (os.path.normcase(norm_path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _VIDEO_HAS_AUDIO_CACHE:
+        return _VIDEO_HAS_AUDIO_CACHE[cache_key]
     ffprobe = _ffprobe_path()
     if not os.path.exists(ffprobe):
         return False
@@ -1434,7 +1541,10 @@ def _has_audio_stream(video_path):
             capture_output=True, check=True,
             **_text_subprocess_run_kwargs(),
         )
-        return bool(result.stdout.strip())
+        res = bool(result.stdout.strip())
+        if cache_key is not None:
+            _VIDEO_HAS_AUDIO_CACHE[cache_key] = res
+        return res
     except Exception:
         return False
 
@@ -2364,15 +2474,29 @@ def _append_text_image_filter_parts(filter_parts, current_label, text_image_laye
     return current_label
 
 
-def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blur_region=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, *, audio_quality=None, strip_source_metadata=False):
+def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blur_region=None, mask_regions=None, logo_layers=None, text_ass_path="", text_image_layers=None, target_width=None, target_height=None, output_scale_mode="fit", output_fill_focus_x=0.5, output_fill_focus_y=0.5, output_fps=None, video_filter_state=None, audio_gain_db=0.0, fast=False, video_quality="medium", video_time_warps=None, on_progress=None, *, audio_quality=None, strip_source_metadata=False, audio_input_path="", pip_layers=None, target_lufs="off"):
     """Burn subtitles into video using an already-prepared ASS file."""
     _LAST_EMBED_ERROR.detail = ""
+    try:
+        from app.services.pip_and_transitions import (
+            build_pip_audio_filter_parts,
+            build_pip_video_filter_parts,
+            filter_active_pip_layers,
+        )
+    except ImportError:
+        from services.pip_and_transitions import (
+            build_pip_audio_filter_parts,
+            build_pip_video_filter_parts,
+            filter_active_pip_layers,
+        )
     print(f"[FFmpeg] embed_ass_subtitles called with mask_regions={mask_regions}, logo_layers={logo_layers}, video_quality={video_quality}")
     ffmpeg = _ffmpeg_path(ffmpeg_path)
     if not os.path.exists(ffmpeg):
         raise FileNotFoundError(f"FFmpeg not found at {ffmpeg}")
     if not os.path.exists(ass_path):
         raise FileNotFoundError(f"ASS subtitle file not found at {ass_path}")
+    if audio_input_path and not os.path.exists(audio_input_path):
+        raise FileNotFoundError(f"Audio not found: {audio_input_path}")
 
     video_duration = get_video_duration(video_path)
     source_w, source_h = get_video_dimensions(video_path)
@@ -2449,6 +2573,9 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
             video_time_warps=video_time_warps,
             order=order, ordered_mask_chain=ordered_mask_chain, audio_quality=audio_quality,
             strip_source_metadata=strip_source_metadata,
+            audio_input_path=audio_input_path,
+            pip_layers=pip_layers,
+            target_lufs=target_lufs,
         )
     else:
         # Simple filter chain (no logos)
@@ -2473,6 +2600,22 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
                 filter_parts.append(warp_filter)
                 current_label = f"[{warp_v_pad.strip('[]')}]"
         
+        active_pips = filter_active_pip_layers(pip_layers) if (pip_layers and not video_time_warps) else []
+        pip_input_args = []
+        pip_audio_candidates = []
+        if active_pips:
+            pip_input_start = 1 + len(text_image_layers)
+            pip_input_args, pip_chains, pip_out_label, pip_audio_candidates = build_pip_video_filter_parts(
+                active_pips,
+                base_label=current_label,
+                base_w=source_w,
+                base_h=source_h,
+                input_start_index=pip_input_start,
+                final_pad_name="[pip_composited]",
+            )
+            filter_parts.extend(pip_chains)
+            current_label = pip_out_label
+
         filter_video_chain = _build_video_color_chain(video_filter_state)
         if filter_video_chain:
             filter_parts.append(f"{current_label}{filter_video_chain}[filtered]")
@@ -2509,18 +2652,43 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
             filter_parts, current_label, text_image_layers, 1, canvas_w, canvas_h
         )
         filter_parts.append(f"[{current_label}]null[out]")
-        filter_complex = ";".join(part for part in filter_parts if part)
         
         video_encoder_args = _preferred_h264_encoder_args(ffmpeg, fast=fast, video_quality=video_quality)
 
+        audio_input_idx = None
+        if audio_input_path and not warped_audio_pad:
+            audio_input_idx = 1 + len(text_image_layers) + len(active_pips)
+        pip_aout = None
+        if not audio_input_path and not warped_audio_pad and pip_audio_candidates:
+            pip_audio_chains, pip_aout = build_pip_audio_filter_parts(
+                video_path, pip_audio_candidates, audio_out_label="[pip_aout]"
+            )
+            if pip_aout:
+                filter_parts.extend(pip_audio_chains)
+        audio_filters = _build_audio_filter_list(audio_gain_db, target_lufs)
         can_copy_audio = (
-            not audio_quality and not warped_audio_pad
-            and abs(float(audio_gain_db or 0.0)) <= 0.001
+            not audio_quality and not warped_audio_pad and audio_input_idx is None
+            and pip_aout is None and not audio_filters
             and os.path.basename(str(video_path)).startswith(("final_mux_", "preview_mux_"))
         )
         audio_codec_args = ['-c:a', 'copy'] if can_copy_audio else audio_encoding_args(audio_quality)
 
-        audio_map = f"[{warped_audio_pad}]" if warped_audio_pad else "0:a?"
+        if warped_audio_pad:
+            audio_map = f"[{warped_audio_pad}]"
+        elif audio_input_idx is not None:
+            audio_map = f"{audio_input_idx}:a:0"
+        elif pip_aout:
+            audio_map = pip_aout
+        else:
+            audio_map = "0:a?"
+        direct_audio_filters = []
+        if audio_filters:
+            if audio_map.startswith("["):
+                filter_parts.append(f"{audio_map}{','.join(audio_filters)}[aout_filtered]")
+                audio_map = "[aout_filtered]"
+            else:
+                direct_audio_filters = audio_filters
+        filter_complex = ";".join(part for part in filter_parts if part)
         command = [
             ffmpeg,
             '-hide_banner',
@@ -2539,7 +2707,7 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
             '-filter_complex', filter_complex,
             *video_encoder_args,
             *audio_codec_args,
-            '-movflags', '+faststart',
+            *_faststart_args(),
             *_metadata_export_args(strip_source_metadata),
         ]
         # FFmpeg holds the single decoded RGBA frame in memory (repeatlast=1 default).
@@ -2547,6 +2715,10 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
         image_inputs = []
         for layer in text_image_layers:
             image_inputs += ['-i', str(layer['path'])]
+        if active_pips:
+            image_inputs += pip_input_args
+        if audio_input_idx is not None:
+            image_inputs += ['-i', str(audio_input_path)]
         command[insert_at:insert_at] = image_inputs
         try:
             if output_fps:
@@ -2555,14 +2727,10 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
                     command += ['-r', str(parsed_fps)]
         except Exception:
             pass
-        try:
-            gain_db = float(audio_gain_db or 0.0)
-            if gain_db <= -60.0:
-                command += ['-af', 'volume=0']
-            elif abs(gain_db) > 0.001:
-                command += ['-af', f'volume={gain_db:.4f}dB']
-        except (TypeError, ValueError):
-            pass
+        if direct_audio_filters:
+            command += ['-af', ','.join(direct_audio_filters)]
+        if audio_input_idx is not None:
+            command += ['-shortest']
         command += [output_path]
     
     encoder_name = command[command.index("-c:v") + 1]
@@ -2673,8 +2841,23 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
                                  scale_chain, blur_chain, mask_chain,
                                  output_fps, video_filter_state, text_ass_path="", text_image_layers=None,
                                  source_width=None, source_height=None, audio_gain_db=0.0,
-                                 video_quality="medium", video_time_warps=None, order=(), ordered_mask_chain="", audio_quality=None, strip_source_metadata=False):
+                                 video_quality="medium", video_time_warps=None, order=(), ordered_mask_chain="", audio_quality=None, strip_source_metadata=False,
+                                 audio_input_path="", pip_layers=None, target_lufs="off"):
     """Build FFmpeg command with logo overlay using filter_complex."""
+    if audio_input_path and not os.path.exists(audio_input_path):
+        raise FileNotFoundError(f"Audio not found: {audio_input_path}")
+    try:
+        from app.services.pip_and_transitions import (
+            build_pip_audio_filter_parts,
+            build_pip_video_filter_parts,
+            filter_active_pip_layers,
+        )
+    except ImportError:
+        from services.pip_and_transitions import (
+            build_pip_audio_filter_parts,
+            build_pip_video_filter_parts,
+            filter_active_pip_layers,
+        )
     
     # Start building the command with video input
     command = [
@@ -2693,13 +2876,16 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
     ]
     
     # Add logo image inputs
+    input_count = 1
     for i, logo in enumerate(logo_layers):
         source = logo.get('source', '')
         if source and os.path.exists(source):
             command += ['-i', source]
+            input_count += 1
     text_image_layers = _valid_text_image_layers(text_image_layers)
     for layer in text_image_layers:
         command += ['-i', str(layer['path'])]
+        input_count += 1
     
     # Build filter_complex
     filter_parts = []
@@ -2726,6 +2912,22 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
             filter_parts.append(warp_filter)
             main_label = warp_v_pad.strip("[]")
     
+    active_pips = filter_active_pip_layers(pip_layers) if (pip_layers and not video_time_warps) else []
+    pip_audio_candidates = []
+    if active_pips:
+        pip_input_args, pip_chains, pip_out_label, pip_audio_candidates = build_pip_video_filter_parts(
+            active_pips,
+            base_label=f"[{main_label}]",
+            base_w=int(source_width or video_w),
+            base_h=int(source_height or video_h),
+            input_start_index=input_count,
+            final_pad_name="[pip_composited]",
+        )
+        command.extend(pip_input_args)
+        input_count += len(active_pips)
+        filter_parts.extend(pip_chains)
+        main_label = pip_out_label.strip("[]")
+
     # Apply video filter chain
     filter_video_chain = _build_video_color_chain(video_filter_state)
     if filter_video_chain:
@@ -2786,35 +2988,54 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
         current_label = append_text(current_label)
     filter_parts.append(f"[{current_label}]null[final]")
     
-    # Join all filter parts
-    filter_complex = ";".join(filter_parts)
-    
     # Complete the command
     video_encoder_args = _preferred_h264_encoder_args(ffmpeg, video_quality=video_quality)
+    audio_input_idx = None
+    if audio_input_path and not warped_audio_pad:
+        audio_input_idx = input_count
+        command += ['-i', str(audio_input_path)]
+    pip_aout = None
+    if not audio_input_path and not warped_audio_pad and pip_audio_candidates:
+        pip_audio_chains, pip_aout = build_pip_audio_filter_parts(
+            video_path, pip_audio_candidates, audio_out_label="[pip_aout]"
+        )
+        if pip_aout:
+            filter_parts.extend(pip_audio_chains)
+    audio_filters = _build_audio_filter_list(audio_gain_db, target_lufs)
     can_copy_audio = (
-        not audio_quality and not warped_audio_pad
-        and abs(float(audio_gain_db or 0.0)) <= 0.001
+        not audio_quality and not warped_audio_pad and audio_input_idx is None
+        and pip_aout is None and not audio_filters
         and os.path.basename(str(video_path)).startswith(("final_mux_", "preview_mux_"))
     )
     audio_codec_args = ['-c:a', 'copy'] if can_copy_audio else audio_encoding_args(audio_quality)
-    audio_map = f"[{warped_audio_pad}]" if warped_audio_pad else "0:a?"
+    if warped_audio_pad:
+        audio_map = f"[{warped_audio_pad}]"
+    elif audio_input_idx is not None:
+        audio_map = f"{audio_input_idx}:a:0"
+    elif pip_aout:
+        audio_map = pip_aout
+    else:
+        audio_map = "0:a?"
+    direct_audio_filters = []
+    if audio_filters:
+        if audio_map.startswith("["):
+            filter_parts.append(f"{audio_map}{','.join(audio_filters)}[aout_filtered]")
+            audio_map = "[aout_filtered]"
+        else:
+            direct_audio_filters = audio_filters
+    # Join all filter parts after any inline audio filter chains are appended.
+    filter_complex = ";".join(part for part in filter_parts if part)
     command += [
         '-filter_complex', filter_complex,
         '-map', '[final]',
         '-map', audio_map,
         *video_encoder_args,
         *audio_codec_args,
-        '-movflags', '+faststart',
+        *_faststart_args(),
         *_metadata_export_args(strip_source_metadata),
     ]
-    try:
-        gain_db = float(audio_gain_db or 0.0)
-        if gain_db <= -60.0:
-            command += ['-af', 'volume=0']
-        elif abs(gain_db) > 0.001:
-            command += ['-af', f'volume={gain_db:.4f}dB']
-    except (TypeError, ValueError):
-        pass
+    if direct_audio_filters:
+        command += ['-af', ','.join(direct_audio_filters)]
     
     try:
         if output_fps:
@@ -2824,6 +3045,8 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
     except Exception:
         pass
     
+    if audio_input_idx is not None:
+        command += ['-shortest']
     command += [output_path]
     return command
 
@@ -2941,7 +3164,10 @@ def embed_subtitles(video_path, srt_path, output_path,
                     on_progress=None,
                     *,
                     audio_quality=None,
-                    strip_source_metadata=False):
+                    strip_source_metadata=False,
+                    audio_input_path="",
+                    pip_layers=None,
+                    target_lufs="off"):
     """Burn subtitles into video using a properly-styled ASS file.
 
     Workflow:
@@ -2954,6 +3180,8 @@ def embed_subtitles(video_path, srt_path, output_path,
     ffmpeg = _ffmpeg_path(ffmpeg_path)
     if not os.path.exists(ffmpeg):
         raise FileNotFoundError(f"FFmpeg not found at {ffmpeg}")
+    if audio_input_path and not os.path.exists(audio_input_path):
+        raise FileNotFoundError(f"Audio not found: {audio_input_path}")
 
     # Step 1: probe resolution
     video_w, video_h = get_video_dimensions(video_path)
@@ -3009,6 +3237,9 @@ def embed_subtitles(video_path, srt_path, output_path,
         audio_quality=audio_quality,
         on_progress=on_progress,
         strip_source_metadata=strip_source_metadata,
+        audio_input_path=audio_input_path,
+        pip_layers=pip_layers,
+        target_lufs=target_lufs,
     )
 
     # Step 4: clean up temp ASS

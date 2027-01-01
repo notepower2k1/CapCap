@@ -116,14 +116,14 @@ class TestTimeWarpExportAndPreview(unittest.TestCase):
         self.assertEqual(warp_args[0], dummy_video)
         self.assertEqual(warp_kwargs.get("include_audio"), False)
 
-        # 2. mux_audio_for_preview should receive the warped video, not raw video
-        workflow.engine_runtime.mux_audio_for_preview.assert_called_once()
-        mux_args, _ = workflow.engine_runtime.mux_audio_for_preview.call_args
-        self.assertTrue("final_warped_" in mux_args[0])
+        # 2. mux_audio_for_preview must be skipped: final render consumes audio directly
+        workflow.engine_runtime.mux_audio_for_preview.assert_not_called()
 
-        # 3. _export_subtitle_video should be called with video_time_warps=None in subtitle_style
+        # 3. _export_subtitle_video should receive the warped video and external audio
         workflow._export_subtitle_video.assert_called_once()
         _, sub_kwargs = workflow._export_subtitle_video.call_args
+        self.assertIn("final_warped_", sub_kwargs.get("video_path", ""))
+        self.assertEqual(sub_kwargs.get("audio_input_path"), dummy_audio)
         passed_style = sub_kwargs.get("subtitle_style", {})
         self.assertIsNone(passed_style.get("video_time_warps"))
 

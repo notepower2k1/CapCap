@@ -1072,6 +1072,7 @@ def apply_workspace_layout_mode(gui, mode: str):
             "logo_inspector_card",
             "mask_inspector_card",
             "text_inspector_card",
+            "pip_inspector_card",
         ):
             card = getattr(gui, attr, None)
             if card is not None:
@@ -1141,6 +1142,7 @@ def apply_workspace_layout_mode(gui, mode: str):
             "logo_inspector_card": 560,
             "mask_inspector_card": 560,
             "text_inspector_card": 560,
+            "pip_inspector_card": 560,
         }
         for attr, max_w in card_max_widths.items():
             card = getattr(gui, attr, None)
@@ -1186,6 +1188,10 @@ def apply_workspace_layout_mode(gui, mode: str):
 
         if hasattr(gui, "_set_default_preview_timeline_sizes"):
             gui._set_default_preview_timeline_sizes()
+
+    banner = getattr(gui, "next_step_banner", None)
+    if banner is not None and not banner.isHidden() and hasattr(banner, "reposition"):
+        banner.reposition()
 
 
 def build_preview_panel(gui):
@@ -2125,6 +2131,13 @@ def build_preview_panel(gui):
     if hasattr(gui, "download_bilingual_script"):
         gui.export_bilingual_script_btn.clicked.connect(gui.download_bilingual_script)
     tools_page_layout.addWidget(gui.export_bilingual_script_btn)
+    gui.tools_check_transcript_btn = QPushButton(t("Check transcript (AI)"), tools_page_content)
+    gui.tools_check_transcript_btn.setToolTip(
+        t("Inspect and fix suspected OCR/ASR errors in the original transcript with AI before translating.")
+    )
+    if hasattr(gui, "open_ai_transcript_check"):
+        gui.tools_check_transcript_btn.clicked.connect(lambda _checked=False: gui.open_ai_transcript_check())
+    tools_page_layout.addWidget(gui.tools_check_transcript_btn)
     import_helper_label = QLabel(
         t("Import external translated SRT subtitles into this project."),
         tools_page_content,

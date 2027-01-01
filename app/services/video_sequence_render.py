@@ -16,6 +16,10 @@ from video_processor import (
     _ffmpeg_path, _ffprobe_path, _preferred_h264_encoder_args,
     _run_ffmpeg_command_with_progress, _subprocess_run_kwargs, cancelable_encoding, cpu_fallback_command,
 )
+try:
+    from video_processor import _faststart_args
+except ImportError:
+    from app.video_processor import _faststart_args
 
 
 @dataclass(frozen=True)
@@ -288,7 +292,7 @@ def render_sequence(main_path, output_path, parts, *, boundary=None, video_quali
     cmd.extend(["-filter_complex", graph, "-map", v, "-map", a,
                 *_preferred_h264_encoder_args(ffmpeg, fast=fast, video_quality=video_quality),
                 *audio_encoding_args(audio_quality), "-map_metadata", str(metadata),
-                "-map_chapters", "-1", "-movflags", "+faststart"])
+                "-map_chapters", "-1", *_faststart_args()])
     # Keep the previous export intact if a source disappears or the encoder fails.
     output = Path(output_path)
     with TemporaryDirectory(dir=output.parent, prefix="capcap-join-") as folder, cancelable_encoding(is_canceled):

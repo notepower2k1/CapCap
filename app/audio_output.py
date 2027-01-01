@@ -103,9 +103,10 @@ def normalize_video_audio_lufs(
         "-c:v", "copy",
         "-af", filt,
         *audio_encoding_args(audio_quality),
-        "-movflags", "+faststart",
-        tmp_path,
     ]
+    if os.environ.get("CAPCAP_EXPORT_FASTSTART", "").strip().lower() in ("1", "true", "yes"):
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(tmp_path)
     kwargs = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)

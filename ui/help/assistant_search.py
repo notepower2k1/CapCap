@@ -116,6 +116,20 @@ _PHRASE_SYNONYMS: dict[str, tuple[str, ...]] = {
     "tach giong": ("separate voice", "vocal separation"),
     "chep loi": ("transcript", "transcription", "stt"),
     "nhan dang giong noi": ("speech recognition", "transcription", "stt"),
+    "kiem tra transcript": (
+        "check transcript",
+        "transcript check",
+        "ai transcript check",
+        "ocr",
+        "transcript",
+    ),
+    "check transcript": (
+        "kiem tra transcript",
+        "transcript check",
+        "ai transcript check",
+        "ocr",
+        "transcript",
+    ),
     "dich thu": ("translation", "translate"),
     "cat khung": ("crop", "framing"),
     "lat guong": ("mirror", "flip"),
@@ -182,6 +196,28 @@ _PHRASE_SYNONYMS: dict[str, tuple[str, ...]] = {
     "chen video": ("insert clip", "add video clip", "insert video clip", "insert at playhead"),
     "zoom timeline": ("zoom", "timeline zoom", "mouse wheel", "zoom timeline"),
     "thu nho timeline": ("zoom out", "zoom timeline", "timeline zoom", "zoom"),
+    # New AI providers, Local AI, and separate analysis provider.
+    "local ai": ("local ai", "offline translation", "offline", "ai local", "dich offline"),
+    "ai local": ("local ai", "offline translation", "offline", "ai local"),
+    "ai noi bo": ("local ai", "offline translation", "ai noi bo"),
+    "dich offline": ("offline translation", "local ai", "offline", "dich offline"),
+    "custom openai": ("custom openai", "openai compatible", "openai", "custom"),
+    "ai phan tich": ("analysis provider", "ai for analysis", "context analysis", "ai phân tích", "advanced tasks"),
+    "analysis provider": ("analysis provider", "ai for analysis", "ai phân tích", "advanced tasks", "context analysis"),
+    "tac vu nang cao": ("advanced tasks", "ai for analysis", "analysis provider", "tác vụ nâng cao"),
+    "tach rieng ai": ("separate ai", "analysis provider", "ai for analysis", "tách riêng ai", "local ai"),
+    # Export / live progress / GPU / Piper workers.
+    "thieu o dia": ("disk space", "disk space warning", "low disk space", "ổ đĩa", "dung lượng"),
+    "het dung luong": ("disk space", "disk space warning", "low disk space", "dung lượng", "ổ đĩa"),
+    "disk space": ("disk space warning", "low disk space", "disk space", "ổ đĩa", "dung lượng", "cảnh báo ổ đĩa"),
+    "canh bao o dia": ("disk space warning", "low disk space", "disk space", "cảnh báo ổ đĩa"),
+    "live preview export": ("live frame preview", "live preview", "live export preview", "xem live", "khung hình live"),
+    "nghe thu khi dang tao giong": ("live tts", "listen to completed tts", "tts cues", "nghe thử", "tạo giọng"),
+    "da luong piper": ("piper workers", "multi worker piper", "adaptive piper", "piper", "đa luồng piper"),
+    # Next-step suggestion bar.
+    "buoc tiep theo": ("next step", "next-step suggestions", "suggestion bar"),
+    "goi y buoc tiep theo": ("next-step suggestions", "next step", "suggestion bar"),
+    "next step": ("next-step suggestions", "suggestion bar"),
 }
 
 # Single-token aliases (normalized, no diacritics) -> bilingual expansions.
@@ -295,6 +331,11 @@ _TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "gemini": ("google ai studio", "gemini", "ai"),
     "chatgpt": ("browser ai", "chatgpt", "openai"),
     "openai": ("deepseek", "openai", "ai"),
+    "deepseek": ("deepseek", "openai", "ai"),
+    "grok": ("grok", "xai", "openrouter", "ai"),
+    "xai": ("xai", "grok", "ai"),
+    "openrouter": ("openrouter", "grok", "openai", "ai"),
+    "custom": ("custom", "custom openai", "openai compatible"),
     "prompt": ("prompt", "translation prompt", "ai"),
     # Errors / support / docs
     "error": ("loi", "errors", "bug", "issue", "troubleshoot"),
@@ -339,6 +380,11 @@ _TOKEN_SYNONYMS: dict[str, tuple[str, ...]] = {
     "supporter": ("supporter", "ho tro", "key"),
     "gpu": ("gpu", "cuda", "card do hoa"),
     "cuda": ("gpu", "cuda", "nvidia"),
+    "nvenc": ("nvenc", "gpu", "gpu encoding", "cuda"),
+    "qsv": ("qsv", "intel", "gpu", "gpu encoding"),
+    "amf": ("amf", "amd", "gpu", "gpu encoding"),
+    "piper": ("piper", "piper workers", "multi worker", "tts", "voice"),
+    "disk": ("disk space", "disk space warning", "storage", "ổ đĩa", "dung lượng"),
     "cpu": ("cpu", "gpu", "hardware"),
     "device": ("thiet bi", "device", "hardware"),
     # Vietnamese tokens that should also find English docs

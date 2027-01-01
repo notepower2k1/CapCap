@@ -1,5 +1,6 @@
 import math
 import os
+import shutil
 import subprocess
 import threading
 import uuid
@@ -17,6 +18,76 @@ def _ffmpeg_path():
 
 def _ffprobe_path():
     return bin_path("ffmpeg", "ffprobe.exe")
+
+
+_AUDIO_CHANNELS_CACHE: dict[tuple[str, int, int], int] = {}
+
+
+def _probe_audio_channels(path: str) -> int:
+    """Return the source channel count for an audio/container file, or 0."""
+    if not path:
+        return 0
+    try:
+        channels = int(sf.info(path).channels)
+        if channels > 0:
+            return channels
+    except Exception:
+        pass
+    cache_key = None
+    try:
+        st = os.stat(path)
+        cache_key = (
+            os.path.normcase(os.path.abspath(path)),
+            int(st.st_mtime_ns),
+            int(st.st_size),
+        )
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        cached = _AUDIO_CHANNELS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    ffprobe = _ffprobe_path()
+    if not ffprobe or not os.path.isfile(ffprobe):
+        ffprobe = shutil.which("ffprobe") or ""
+    if not ffprobe:
+        ffmpeg = _ffmpeg_path()
+        if ffmpeg:
+            sibling = os.path.join(
+                os.path.dirname(ffmpeg),
+                os.path.basename(ffmpeg).replace("ffmpeg", "ffprobe"),
+            )
+            if os.path.isfile(sibling):
+                ffprobe = sibling
+    if not ffprobe:
+        return 0
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=channels",
+                "-of", "csv=p=0",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **subprocess_hidden_kwargs(),
+        )
+        lines = str(result.stdout or "").strip().splitlines()
+        if not lines:
+            return 0
+        channels = int(lines[0].strip())
+        if channels > 0:
+            if cache_key is not None:
+                _AUDIO_CHANNELS_CACHE[cache_key] = channels
+            return channels
+    except Exception:
+        pass
+    return 0
 
 
 def _subprocess_run_kwargs() -> dict:
@@ -151,6 +222,7 @@ class _StreamingTrackReader:
         self.path = str(path or "")
         self.sample_rate = int(sample_rate)
         self.channels = int(channels)
+        self._ffmpeg_channels = self.channels
         self.loop = bool(loop)
         self.track_duration_s = max(0.0, float(track_duration_s or 0.0))
         self._closed = False
@@ -165,7 +237,12 @@ class _StreamingTrackReader:
             handle = sf.SoundFile(self.path)
         except Exception:
             handle = None
+        source_channels = 0
         if handle is not None:
+            try:
+                source_channels = int(handle.channels)
+            except Exception:
+                source_channels = 0
             try:
                 if int(handle.samplerate) == self.sample_rate:
                     self._sf = handle
@@ -187,6 +264,10 @@ class _StreamingTrackReader:
                 handle.close()
             except Exception:
                 pass
+        elif self.channels == 2:
+            source_channels = _probe_audio_channels(self.path)
+        if self.channels == 2 and source_channels == 1:
+            self._ffmpeg_channels = 1
         self._start_ffmpeg(seek_s)
 
     def _start_ffmpeg(self, seek_s: float) -> None:
@@ -197,7 +278,7 @@ class _StreamingTrackReader:
             "-i", self.path,
             "-map", "0:a:0",
             "-vn", "-sn", "-dn",
-            "-ac", str(self.channels),
+            "-ac", str(self._ffmpeg_channels),
             "-ar", str(self.sample_rate),
             "-f", "f32le",
             "pipe:1",
@@ -314,7 +395,7 @@ class _StreamingTrackReader:
         parts = []
         got = 0
         empty_restarts = 0
-        frame_bytes = self.channels * 4
+        frame_bytes = self._ffmpeg_channels * 4
         try:
             while got < n_frames:
                 if self._stdout is None:
@@ -338,9 +419,11 @@ class _StreamingTrackReader:
                 usable = raw[: frames * frame_bytes]
                 arr = (
                     np.frombuffer(usable, dtype="<f4")
-                    .reshape(-1, self.channels)
+                    .reshape(-1, self._ffmpeg_channels)
                     .astype(np.float32, copy=True)
                 )
+                if self._ffmpeg_channels != self.channels:
+                    arr = self._fit_channels(arr)
                 parts.append(arr)
                 got += frames
         except Exception:
@@ -1034,6 +1117,15 @@ def _read_stereo_audio(path, sample_rate):
             return np.repeat(mono[:, None], 2, axis=1)
     except (OSError, RuntimeError):
         pass
+
+    if _probe_audio_channels(path) == 1:
+        result = subprocess.run(
+            [_ffmpeg_path(), "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
+             "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(sample_rate), "-f", "f32le", "pipe:1"],
+            capture_output=True, check=True, **subprocess_hidden_kwargs(),
+        )
+        mono = np.frombuffer(result.stdout, dtype="<f4")
+        return np.repeat(mono[:, None], 2, axis=1)
 
     result = subprocess.run(
         [_ffmpeg_path(), "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
@@ -1754,6 +1846,20 @@ def _render_warped_track_chunk(
     return out_data
 
 
+def _apply_soft_limiter(buf: np.ndarray) -> np.ndarray:
+    if buf.size:
+        knee = np.float32(0.85)
+        headroom = np.float32(0.14)
+        abs_buf = np.abs(buf)
+        over = abs_buf > knee
+        if np.any(over):
+            buf[over] = np.sign(buf[over]) * (
+                knee + headroom * np.tanh((abs_buf[over] - knee) / headroom)
+            )
+    np.clip(buf, -1.0, 1.0, out=buf)
+    return buf
+
+
 def _mix_audio_tracks_streaming(
     *,
     normalized_tracks: list,
@@ -1956,14 +2062,10 @@ def _mix_audio_tracks_streaming(
                             mix_buf[offset:offset + take, :] += chunk_data[:take]
                         has_audio = True
 
-            if prevent_clipping and mix_buf.size:
-                abs_buf = np.abs(mix_buf)
-                over = abs_buf > 0.88
-                if np.any(over):
-                    mix_buf[over] = np.sign(mix_buf[over]) * (
-                        0.88 + 0.119 * np.tanh((abs_buf[over] - 0.88) / 0.119)
-                    )
-            np.clip(mix_buf, -1.0, 1.0, out=mix_buf)
+            if prevent_clipping:
+                _apply_soft_limiter(mix_buf)
+            else:
+                np.clip(mix_buf, -1.0, 1.0, out=mix_buf)
             out_sf.write(mix_buf)
             processed += n_frames
             if callable(on_progress):
@@ -2218,11 +2320,10 @@ def mix_audio_tracks(
         raise ValueError("Active audio tracks contain no audio.")
     base_buffer = base_buffer[:int(max_end_ms * sample_rate / 1000)]
 
-    if prevent_clipping and base_buffer.size:
-        peak = max(float(np.max(base_buffer)), -float(np.min(base_buffer)))
-        if peak > 1.0:
-            base_buffer *= 0.999 / peak
-    np.clip(base_buffer, -1.0, 1.0, out=base_buffer)
+    if prevent_clipping:
+        _apply_soft_limiter(base_buffer)
+    else:
+        np.clip(base_buffer, -1.0, 1.0, out=base_buffer)
 
     return _atomic_write_wav(output_wav_path, base_buffer, sample_rate)
 

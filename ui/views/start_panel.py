@@ -513,6 +513,17 @@ def build_start_group(gui, left_layout, pinned_header_layout=None):
     hybrid_layout.addWidget(gui.hybrid_compare_btn)
     language_layout.addWidget(hybrid_card)
 
+    transcript_qa_card, transcript_qa_layout = _section_card()
+    transcript_qa_layout.addWidget(_section_title(t("AI Transcript Check")))
+    transcript_qa_hint = QLabel(t("Audit and clean OCR/ASR typos in the original transcript with AI before translating."))
+    transcript_qa_hint.setObjectName("helperLabel")
+    transcript_qa_hint.setWordWrap(True)
+    transcript_qa_layout.addWidget(transcript_qa_hint)
+    gui.language_check_transcript_btn = QPushButton(t("Check transcript (AI)"))
+    gui.language_check_transcript_btn.clicked.connect(lambda: gui.open_ai_transcript_check())
+    transcript_qa_layout.addWidget(gui.language_check_transcript_btn)
+    language_layout.addWidget(transcript_qa_card)
+
     gui.voice_section_card = gui.workflow_page_containers["voice"]
     gui.voice_engine_combo = QComboBox()
     gui.voice_engine_combo.addItem("Piper Voice", "piper")
@@ -1162,6 +1173,29 @@ def build_start_group(gui, left_layout, pinned_header_layout=None):
     gui.result_review_controller = ResultReviewController(gui, review_layout)
     if getattr(gui.result_review_controller, "details_button", None) is not None:
         bind_help(gui.result_review_controller.details_button, "result_review.dialog")
+
+    next_step_card = QFrame()
+    next_step_card.setObjectName("statusCard")
+    next_step_layout = QVBoxLayout(next_step_card)
+    next_step_layout.setContentsMargins(12, 12, 12, 12)
+    next_step_layout.setSpacing(8)
+    next_step_title = QLabel(t("Next-Step Suggestions"))
+    next_step_title.setObjectName("sectionTitle")
+    next_step_layout.addWidget(next_step_title)
+    next_step_layout.addWidget(
+        gui.make_helper_label(
+            t("Show a compact one-line bar below the header suggesting the next recommended step.")
+        )
+    )
+    gui.next_step_hints_cb = QCheckBox(t("Show next-step suggestion bar"))
+    enabled = gui.is_next_step_hints_enabled() if hasattr(gui, "is_next_step_hints_enabled") else True
+    gui.next_step_hints_cb.setChecked(bool(enabled))
+    if hasattr(gui, "set_next_step_hints_enabled"):
+        gui.next_step_hints_cb.toggled.connect(
+            lambda checked: gui.set_next_step_hints_enabled(bool(checked))
+        )
+    next_step_layout.addWidget(gui.next_step_hints_cb)
+    help_layout.addWidget(next_step_card)
 
     shortcuts_card = QFrame()
     shortcuts_card.setObjectName("statusCard")

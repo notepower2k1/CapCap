@@ -29,6 +29,19 @@ from app.services.media_sources import PRIMARY_SOURCE_ID, resolve_source_path
 from app.services.render_plan import PLAN_EPS, warped_source_segments
 from app.services.source_render import has_source_edits, source_parts, warped_source_parts, window_video_filters
 
+try:
+    from h264_encoding import (
+        cpu_fallback_command,
+        is_hardware_command,
+        preferred_args,
+    )
+except ImportError:
+    from app.h264_encoding import (
+        cpu_fallback_command,
+        is_hardware_command,
+        preferred_args,
+    )
+
 
 class ExportCancelled(Exception):
     pass
@@ -86,6 +99,16 @@ class DraftExporter:
                     stderr.seek(0)
                     raise RuntimeError(stderr.read()[-3000:].decode("utf-8", "replace"))
         return output
+
+    def _run_video_encode(self, command, *, timeout=120):
+        try:
+            return self._run(command, timeout=timeout)
+        except ExportCancelled:
+            raise
+        except RuntimeError:
+            if not is_hardware_command(command):
+                raise
+            return self._run(cpu_fallback_command(command, fast=False), timeout=timeout)
 
     def _probe(self, path):
         key = str(Path(path).resolve())
@@ -165,8 +188,8 @@ class DraftExporter:
                 graph = 'hflip,' + graph
             baked = self.staging / 'layout_base.mp4'
             self.progress('Preparing video layout')
-            self._run([self.ffmpeg,'-v','error','-i',source,'-vf',graph,'-map','0:v:0',
-                       '-an','-c:v','libx264','-crf','18','-preset','fast','-y',str(baked)], timeout=max(120,info['duration']*12))
+            self._run_video_encode([self.ffmpeg,'-v','error','-i',source,'-vf',graph,'-map','0:v:0',
+                       '-an',*preferred_args(self.ffmpeg, fast=False),'-y',str(baked)], timeout=max(120,info['duration']*12))
             self._layout_asset = baked
         _, (_,_,dw,dh) = geometry(cfg,cw,ch,sw,sh,mode,focus)
         tracks = snapshot['timeline']['tracks']
@@ -217,9 +240,9 @@ class DraftExporter:
         if mirror:
             timing += ",hflip"
         baked = self.staging / f"layout_clip_{uuid4().hex}.mp4"
-        self._run([self.ffmpeg, "-v", "error", "-ss", str(source), "-i", source_path or snapshot["source_video"],
-                   "-vf", f"{timing},{graph}", "-t", str(duration), "-an", "-c:v", "libx264", "-crf", "18",
-                   "-preset", "fast", "-y", str(baked)], timeout=max(120, duration * 12))
+        self._run_video_encode([self.ffmpeg, "-v", "error", "-ss", str(source), "-i", source_path or snapshot["source_video"],
+                   "-vf", f"{timing},{graph}", "-t", str(duration), "-an",
+                   *preferred_args(self.ffmpeg, fast=False), "-y", str(baked)], timeout=max(120, duration * 12))
         material, _ = self._material(baked, "video")
         baked.unlink()
         return material

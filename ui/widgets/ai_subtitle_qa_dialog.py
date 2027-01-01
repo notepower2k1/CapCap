@@ -22,6 +22,14 @@ class AiQaTableModel(QAbstractTableModel):
         self.edited_suggestions = {}
         self.checked = set()
         self.busy = False
+        self.transcript_only = False
+
+    def set_transcript_only(self, enabled: bool) -> None:
+        self.transcript_only = bool(enabled)
+        if self.findings:
+            self.dataChanged.emit(
+                self.index(0, 0), self.index(len(self.findings) - 1, len(QA_HEADERS) - 1)
+            )
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.findings)
@@ -35,6 +43,8 @@ class AiQaTableModel(QAbstractTableModel):
 
     def current_text(self, cue_id):
         cue = self.cues_by_id.get(cue_id) or {}
+        if self.transcript_only:
+            return str(cue.get("original") or cue.get("translated") or cue.get("text") or "")
         text = cue.get("translated")
         if text is None:
             text = cue.get("text", "")
@@ -175,11 +185,12 @@ class AiQaFilterProxy(QSortFilterProxyModel):
 
 
 class AiSubtitleQaDialog(QDialog):
-    def __init__(self, owner, cues, provider=""):
+    def __init__(self, owner, cues, provider="", *, transcript_only=False):
         super().__init__(owner.gui)
         self.owner = owner
         self.cues = list(cues or [])
         self._updating_detail = False
+        self._last_transcript_only = bool(transcript_only)
         self.setWindowTitle(t("AI content check"))
         self.setModal(False)
         available = self.screen().availableGeometry() if self.screen() else None
@@ -253,7 +264,9 @@ class AiSubtitleQaDialog(QDialog):
         self.original_view = self._add_detail_pane(detail_layout, "Original transcript", 76, read_only=True)
         self.current_view = self._add_detail_pane(detail_layout, "Current subtitle", 76, read_only=True)
         self.reason_view = self._add_detail_pane(detail_layout, "AI reason", 84, read_only=True)
-        self.suggested_edit = self._add_detail_pane(detail_layout, "Suggested fix", 88, read_only=False)
+        self.suggested_edit = self._add_detail_pane(
+            detail_layout, "Suggested fix", 88, read_only=False, label_attr="suggested_label"
+        )
         split.addWidget(detail)
         split.setSizes([560, 540])
         layout.addWidget(split, 1)
@@ -279,6 +292,8 @@ class AiSubtitleQaDialog(QDialog):
         actions.addWidget(close_btn)
         layout.addLayout(actions)
 
+        self.check_translation_cb.toggled.connect(self._on_mode_checkbox_toggled)
+        self.check_transcript_cb.toggled.connect(self._on_mode_checkbox_toggled)
         self.type_filter.currentIndexChanged.connect(self.filter_changed)
         self.select_all_btn.clicked.connect(lambda: self.model.select_all_applicable(True))
         self.deselect_all_btn.clicked.connect(lambda: self.model.select_all_applicable(False))
@@ -291,15 +306,56 @@ class AiSubtitleQaDialog(QDialog):
         self.model.set_findings([])
         self.selection_changed()
         self.update_actions()
+        if transcript_only:
+            self.set_transcript_only_mode(True)
 
-    @staticmethod
-    def _add_detail_pane(layout, title, max_height, *, read_only):
-        layout.addWidget(QLabel(t(title)))
+    def _add_detail_pane(self, layout, title, max_height, *, read_only, label_attr=None):
+        label = QLabel(t(title))
+        layout.addWidget(label)
+        if label_attr:
+            setattr(self, label_attr, label)
         editor = QPlainTextEdit()
         editor.setReadOnly(read_only)
         editor.setMaximumHeight(max_height)
         layout.addWidget(editor)
         return editor
+
+    def is_transcript_only_mode(self) -> bool:
+        return bool(self.check_transcript_cb.isChecked() and not self.check_translation_cb.isChecked())
+
+    def _sync_mode_ui(self) -> None:
+        transcript_only = self.is_transcript_only_mode()
+        self.model.set_transcript_only(transcript_only)
+        self.suggested_label.setText(
+            t("Suggested original transcript") if transcript_only else t("Suggested fix")
+        )
+        if not self.model.findings and not self.model.busy:
+            self.status.setText(
+                t("Click Run AI check to audit OCR/ASR errors in the original transcript before translating.")
+                if transcript_only
+                else t("Click Run AI check to audit subtitles using saved context, characters, and addressing rules.")
+            )
+        self._last_transcript_only = transcript_only
+
+    def set_transcript_only_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        blocked = [(widget, widget.blockSignals(True))
+                   for widget in (self.check_translation_cb, self.check_transcript_cb)]
+        try:
+            self.check_translation_cb.setChecked(not enabled)
+            self.check_transcript_cb.setChecked(True)
+        finally:
+            for widget, was_blocked in blocked:
+                widget.blockSignals(was_blocked)
+        if enabled:
+            self.analyze_context_cb.setChecked(False)
+        self._sync_mode_ui()
+
+    def _on_mode_checkbox_toggled(self, *_):
+        transcript_only = self.is_transcript_only_mode()
+        if transcript_only and not self._last_transcript_only:
+            self.analyze_context_cb.setChecked(False)
+        self._sync_mode_ui()
 
     def set_provider(self, provider):
         self.provider = str(provider or "")

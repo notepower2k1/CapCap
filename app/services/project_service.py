@@ -13,6 +13,8 @@ from ocr_quality import ocr_quality
 
 
 class ProjectService:
+    _ARTIFACT_WRITE_CACHE: dict[str, tuple[str, int, int]] = {}
+
     def __init__(self, workspace_root: str):
         self.workspace_root = workspace_root
         self.projects_root = os.path.join(workspace_root, "projects")
@@ -35,13 +37,22 @@ class ProjectService:
         state_path = self.project_file(project_root)
         if os.path.exists(state_path):
             state = self.load_project(state_path)
+            dirty = (
+                state.input_video != video_path
+                or state.mode != mode
+                or state.translator_ai != translator_ai
+                or state.translator_style != translator_style
+                or state.input_language != input_language
+                or state.target_language != target_language
+            )
             state.input_video = video_path
             state.mode = mode
             state.translator_ai = translator_ai
             state.translator_style = translator_style
             state.input_language = input_language
             state.target_language = target_language
-            self.save_project(state)
+            if dirty:
+                self.save_project(state)
             return state
  
         state = ProjectState(
@@ -88,18 +99,51 @@ class ProjectService:
             if temporary and os.path.exists(temporary):
                 os.unlink(temporary)
 
+    @classmethod
+    def _write_json_if_changed(cls, path, payload, *, compact=False) -> bool:
+        serialized = json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=None if compact else 2,
+            separators=(",", ":") if compact else None,
+        )
+        digest = hashlib.sha1(serialized.encode("utf-8")).hexdigest()
+        key = os.path.normcase(os.path.abspath(path))
+        cached = cls._ARTIFACT_WRITE_CACHE.get(key)
+        if cached is not None and cached[0] == digest:
+            try:
+                st = os.stat(path)
+                if st.st_mtime_ns == cached[1] and st.st_size == cached[2]:
+                    return False
+            except OSError:
+                pass
+        if compact:
+            cls._write_json_atomically(path, payload, compact=True)
+        else:
+            cls._write_json_atomically(path, payload)
+        try:
+            st = os.stat(path)
+            cls._ARTIFACT_WRITE_CACHE[key] = (digest, int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            pass
+        return True
+
     def save_json_artifact(
         self,
         state: ProjectState,
         artifact_name: str,
         relative_path: str,
         payload: Any,
+        *,
+        save: bool = True,
+        compact: bool = False,
     ) -> str:
         output_path = os.path.join(state.project_root, relative_path)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        self._write_json_atomically(output_path,payload)
+        self._write_json_if_changed(output_path, payload, compact=compact)
         state.set_artifact(artifact_name, output_path)
-        self.save_project(state)
+        if save:
+            self.save_project(state)
         return output_path
 
     def save_segment_artifact(
@@ -108,12 +152,17 @@ class ProjectService:
         artifact_name: str,
         relative_path: str,
         segments: list[Segment],
+        *,
+        save: bool = True,
+        compact: bool = True,
     ) -> str:
         return self.save_json_artifact(
             state,
             artifact_name,
             relative_path,
             [segment.to_dict() for segment in coerce_segments(segments)],
+            save=save,
+            compact=compact,
         )
 
     @staticmethod

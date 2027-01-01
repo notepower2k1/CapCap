@@ -75,6 +75,58 @@ class AssistantSearchTests(unittest.TestCase):
         self.assertIn("scenario.tts_loudness_lufs_ducking", search_help_ids("lufs"))
         self.assertIn("scenario.remove_original_voice", search_help_ids("xóa giọng gốc"))
 
+    def test_new_pip_ai_provider_and_live_progress_topics(self):
+        pip_queries = (
+            "xóa phông xanh",
+            "xoa phong xanh",
+            "pip video overlay",
+        )
+        for question in pip_queries:
+            self.assertIn(
+                "scenario.pip_video_overlay_chroma_key",
+                search_help_ids(question),
+                f"PiP/Chroma Key scenario missing for {question!r}",
+            )
+
+        ai_queries = (
+            "grok openrouter",
+            "tách riêng ai phân tích",
+            "tach rieng ai phan tich",
+            "local ai",
+        )
+        for question in ai_queries:
+            self.assertIn(
+                "scenario.ai_providers_and_analysis_split",
+                search_help_ids(question),
+                f"Analysis provider scenario missing for {question!r}",
+            )
+
+        progress_queries = (
+            "cảnh báo ổ đĩa",
+            "canh bao o dia",
+            "nvenc qsv amf",
+            "shift kéo",
+            "shift keo",
+        )
+        for question in progress_queries:
+            self.assertIn(
+                "scenario.timeline_gestures_and_live_progress",
+                search_help_ids(question),
+                f"Timeline gestures/live progress scenario missing for {question!r}",
+            )
+
+        for with_marks, without_marks in (
+            ("xóa phông xanh", "xoa phong xanh"),
+            ("tách riêng ai phân tích", "tach rieng ai phan tich"),
+            ("cảnh báo ổ đĩa", "canh bao o dia"),
+            ("shift kéo", "shift keo"),
+        ):
+            self.assertEqual(
+                search_help_ids(with_marks),
+                search_help_ids(without_marks),
+                f"diacritic mismatch for {with_marks!r}",
+            )
+
     def test_diacritics_do_not_change_results(self):
         pairs = [
             ("blur", "blur"),

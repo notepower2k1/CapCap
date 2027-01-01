@@ -30,6 +30,7 @@ from ui.controllers.preview_controller import PreviewController
 from ui.i18n import VI_TRANSLATIONS, t
 from ui.main_window import VideoTranslatorGUI
 from ui.widgets.progress_dialog import ExportProgressDialog, PipelineProgressDialog
+from ui.widgets.translation_progress_dialog import TranslationProgressDialog
 
 
 class _FakeSignal:
@@ -203,6 +204,118 @@ class LiveExportAndProgressiveTtsUiTests(unittest.TestCase):
         self.assertTrue(dlg.listen_ready_btn.isHidden())
         self.assertEqual(dlg.overall_progress.value(), 100)
         dlg.deleteLater()
+        parent.deleteLater()
+
+    def test_pipeline_progress_dialog_grows_without_bottom_clipping_and_clamps_to_screen(self):
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry()
+
+        parent = QWidget()
+        parent.resize(1000, 700)
+        # Push the parent window past the bottom edge of the available screen.
+        parent.move(avail.left(), avail.top() + max(0, avail.height() - 200))
+        parent.show()
+        self.app.processEvents()
+
+        dlg = PipelineProgressDialog(parent)
+        dlg.add_step("ai_process", "Subtitle Processing (AI)")
+        dlg.add_step("voiceover", "Synthesizing AI Voiceover")
+        dlg.add_step("preview", "Preparing Video Preview")
+        dlg.start_step("voiceover")
+        dlg.footer.setText(
+            "Translating subtitles: a long multi-line status message that "
+            "wraps across several lines in the compact footer label and must "
+            "not clip the action buttons at the bottom of the dialog."
+        )
+        dlg.set_voice_ready_count(5, 20)
+        dlg.show()
+        self.app.processEvents()
+        self.app.processEvents()
+
+        self.assertLessEqual(dlg.height(), 260)
+        frame_rect = dlg.main_frame.rect()
+        for button in (dlg.stop_btn, dlg.dismiss_btn, dlg.listen_ready_btn):
+            self.assertTrue(button.isVisible())
+            geom = button.geometry()
+            self.assertGreaterEqual(geom.top(), 0)
+            self.assertLessEqual(
+                geom.bottom(),
+                frame_rect.bottom(),
+                msg=f"{button.text()} is clipped at the bottom: {geom} vs {frame_rect}",
+            )
+            self.assertTrue(button.isVisible())
+        self.assertLessEqual(
+            dlg.frameGeometry().bottom(),
+            avail.bottom(),
+            msg=f"Dialog bottom clipped by screen: {dlg.frameGeometry()} vs {avail}",
+        )
+
+        dlg.close()
+        dlg.deleteLater()
+        parent.close()
+        parent.deleteLater()
+
+    def test_pipeline_progress_dialog_keeps_close_button_visible_and_places_total_time_on_new_row(self):
+        parent = QWidget()
+        parent.resize(1000, 700)
+        parent.show()
+        self.app.processEvents()
+
+        dlg = PipelineProgressDialog(parent)
+        dlg.add_step("ai_process", "Subtitle Processing (AI)")
+        dlg.add_step(
+            "voiceover",
+            "Đang tổng hợp giọng đọc AI siêu dài để kiểm tra nút đóng không bị ẩn",
+        )
+        dlg.add_step("preview", "Preparing Video Preview")
+        dlg.start_step("voiceover")
+        dlg.show()
+        self.app.processEvents()
+
+        self.assertTrue(dlg.close_btn.isVisible())
+        self.assertEqual(dlg.close_btn.width(), 24)
+        self.assertLessEqual(dlg.close_btn.geometry().right(), dlg.main_frame.rect().right())
+        self.assertGreaterEqual(
+            dlg.close_btn.geometry().left(),
+            dlg.current_step_label.geometry().right(),
+        )
+        self.assertGreaterEqual(
+            dlg.total_time_label.geometry().top(),
+            dlg.current_step_label.geometry().bottom(),
+        )
+        self.assertLessEqual(dlg.height(), 260)
+
+        dlg.close()
+        dlg.deleteLater()
+        parent.close()
+        parent.deleteLater()
+
+    def test_translation_progress_dialog_fits_multiline_status_and_browser_hint(self):
+        parent = QWidget()
+        parent.resize(1000, 700)
+        parent.show()
+        self.app.processEvents()
+
+        dlg = TranslationProgressDialog(parent, provider="browser_ai")
+        dlg.set_status(
+            "browser_ai",
+            "A long multi-line status message that wraps across several lines "
+            "and must keep the dialog tall enough for all footer content.",
+        )
+        dlg.set_progress(3, 10, message="Still translating subtitles...")
+        dlg.show()
+        self.app.processEvents()
+        self.app.processEvents()
+
+        self.assertGreaterEqual(
+            dlg.height(),
+            dlg.sizeHint().height(),
+            msg=f"Dialog height {dlg.height()} is smaller than sizeHint {dlg.sizeHint().height()}",
+        )
+
+        dlg.close()
+        dlg.deleteLater()
+        parent.close()
         parent.deleteLater()
 
     def test_export_progress_dialog_live_preview_and_background_hidden_state(self):

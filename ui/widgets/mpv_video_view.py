@@ -215,9 +215,10 @@ class _PreviewOverlayHost(QWidget):
             )
             if self.geometry() != target_geom:
                 self.setGeometry(target_geom)
-        if not self.isVisible():
+        was_visible = self.isVisible()
+        if not was_visible:
             self.show()
-        if self._embedded:
+        if self._embedded or not was_visible:
             self.raise_()
         return True
 
@@ -2310,7 +2311,7 @@ class _TextLayerOverlayWindow(QWidget):
                 self.setGeometry(local_geom)
             self._update_input_mask()
             self.show()
-            host.update_visibility_and_input(sync_geometry=False)
+            host.update_visibility_and_input(sync_geometry=True)
             self.update()
             return
         if _should_suppress_overlay(self._target_view):
@@ -2335,10 +2336,10 @@ class _TextLayerOverlayWindow(QWidget):
 
     def _update_input_mask(self):
         """Let clicks pass through unused parts of this full-canvas tool window."""
-        region = QRegion()
         if not self._editable:
-            self.setMask(region)
+            self.clearMask()
             return
+        region = QRegion()
         ox = getattr(self, "_offset_x", 0.0)
         oy = getattr(self, "_offset_y", 0.0)
         for item in self._items:
@@ -3143,6 +3144,11 @@ class MpvVideoView(QWidget):
             host.update_visibility_and_input(sync_geometry=True)
 
         visible = [o for o in valid_overlays if o.isVisible()]
+        if host is not None and _is_valid_qobject(host) and host.isVisible() and not host.is_embedded() and visible:
+            try:
+                host.raise_()
+            except Exception:
+                pass
         if explicit_order:
             # Subtitles can show, hide or move at each cue. Raising every
             # native overlay in response briefly exposes an obscured logo

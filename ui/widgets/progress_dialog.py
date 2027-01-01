@@ -1,10 +1,10 @@
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
     QProgressBar, QFrame, QScrollArea, QWidget, 
-    QGraphicsDropShadowEffect, QPushButton, QProgressDialog, QApplication
+    QGraphicsDropShadowEffect, QPushButton, QProgressDialog, QApplication, QSizePolicy
 )
 import time
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QEvent
 from PySide6.QtGui import QColor, QPixmap
 
 try:
@@ -225,6 +225,8 @@ class ExportProgressDialog(QDialog):
 
     def setLabelText(self, text: str):
         self._label.setText(text)
+        if self.sizeHint().height() > self.height():
+            self.adjustSize()
 
     def labelText(self) -> str:
         return self._label.text()
@@ -360,13 +362,14 @@ class PipelineProgressDialog(QDialog):
         self._stopped = False
         self._drag_pos = None
         self._manually_moved = False
+        self._syncing_geometry = False
         self._dot_pulse_state = False
         self._dot_base_rgb = (110, 130, 150)
         self._dot_pulsing = False
         self.setWindowTitle(t("CapCap AI Pipeline"))
         self.setFixedWidth(410)
         self.setMinimumHeight(150)
-        self.setMaximumHeight(250)
+        self.setMaximumHeight(260)
         # Do not force the progress dialog above QMessageBox/other dialogs.
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
         self.setWindowModality(Qt.NonModal)
@@ -404,7 +407,7 @@ class PipelineProgressDialog(QDialog):
 
         layout = QVBoxLayout(self.main_frame)
         layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         header_layout = QHBoxLayout()
         header_layout.setContentsMargins(0, 0, 0, 0)
@@ -413,20 +416,21 @@ class PipelineProgressDialog(QDialog):
         self.status_dot = QWidget(self.main_frame)
         self.status_dot.setFixedSize(10, 10)
         self._apply_dot_style((110, 130, 150), 255)
-        header_layout.addWidget(self.status_dot)
+        header_layout.addWidget(self.status_dot, 0, Qt.AlignTop)
 
         self.current_step_label = QLabel(t("AI Production Pipeline"), self.main_frame)
         self.current_step_label.setStyleSheet("font-size: 13px; font-weight: 700; color: #f1f5f9;")
+        self.current_step_label.setWordWrap(True)
+        self.current_step_label.setMinimumWidth(0)
+        self.current_step_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
         header_layout.addWidget(self.current_step_label, 1)
         # Backward-compatible alias for callers that still reference title_label.
         self.title_label = self.current_step_label
 
-        self.total_time_label = QLabel(t("Total time: 00:00"), self.main_frame)
-        self.total_time_label.setStyleSheet("color: #9fb7d5; font-size: 11px;")
-        header_layout.addWidget(self.total_time_label)
-
         self.close_btn = QPushButton("✕", self.main_frame)
         self.close_btn.setFixedSize(24, 24)
+        self.close_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
         self.close_btn.setStyleSheet("""
             QPushButton {
                 background: none;
@@ -439,8 +443,17 @@ class PipelineProgressDialog(QDialog):
             }
         """)
         self.close_btn.clicked.connect(self.hide)
-        header_layout.addWidget(self.close_btn)
+        header_layout.addWidget(self.close_btn, 0, Qt.AlignTop)
         layout.addLayout(header_layout)
+
+        meta_layout = QHBoxLayout()
+        meta_layout.setContentsMargins(18, 0, 0, 0)
+        meta_layout.setSpacing(6)
+        self.total_time_label = QLabel(t("Total time: 00:00"), self.main_frame)
+        self.total_time_label.setStyleSheet("color: #9fb7d5; font-size: 11px; font-weight: 500;")
+        self.total_time_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        meta_layout.addWidget(self.total_time_label)
+        layout.addLayout(meta_layout)
 
         self.overall_progress = QProgressBar(self.main_frame)
         self.overall_progress.setFixedHeight(8)
@@ -470,6 +483,7 @@ class PipelineProgressDialog(QDialog):
 
         self.footer = QLabel(t("Initializing workflow engine..."), self.main_frame)
         self.footer.setWordWrap(True)
+        self.footer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         self.footer.setStyleSheet("color: #9fb7d5; font-size: 12px;")
         layout.addWidget(self.footer)
 
@@ -584,6 +598,7 @@ class PipelineProgressDialog(QDialog):
             self.listen_ready_btn.show()
         else:
             self.listen_ready_btn.hide()
+        self._sync_compact_geometry()
 
     def closeEvent(self, event):
         self.hide()
@@ -634,21 +649,76 @@ class PipelineProgressDialog(QDialog):
             elif suppressed:
                 ocr_translator.hide()
 
-    def showEvent(self, event):
-        self._set_preview_overlays_suppressed(True)
-        if not self._manually_moved:
+    def _sync_compact_geometry(self) -> None:
+        if self._syncing_geometry:
+            return
+        self._syncing_geometry = True
+        try:
+            inner_layout = self.main_frame.layout()
+            if inner_layout is not None:
+                inner_layout.activate()
+            outer_layout = self.layout()
+            if outer_layout is not None:
+                outer_layout.activate()
+
+            target_w = self.width() or 410
+            target_h = max(self.minimumHeight(), min(self.maximumHeight(), self.sizeHint().height()))
+            if self.height() != target_h or self.width() != target_w:
+                self.resize(target_w, target_h)
+
             parent = self.parentWidget()
-            if parent is not None:
-                try:
-                    self.adjustSize()
+            screen = (
+                (parent.screen() if parent is not None else None)
+                or self.screen()
+                or QApplication.primaryScreen()
+            )
+            avail = screen.availableGeometry() if screen is not None else None
+            avail_valid = avail is not None and avail.isValid()
+
+            if not self._manually_moved:
+                if parent is not None:
                     rect = parent.frameGeometry() if hasattr(parent, "frameGeometry") else parent.geometry()
                     if rect is not None and rect.width() > 0 and rect.height() > 0:
-                        x = rect.left() + max(0, rect.width() - self.width() - 18)
-                        y = rect.top() + max(0, rect.height() - self.height() - 18)
-                        self.move(x, y)
-                except Exception:
-                    pass
+                        anchor = rect.intersected(avail) if (avail_valid and rect.intersects(avail)) else rect
+                        x = anchor.left() + max(0, anchor.width() - target_w - 18)
+                        y = anchor.top() + max(0, anchor.height() - target_h - 18)
+                    elif avail_valid:
+                        x = avail.right() - target_w - 18
+                        y = avail.bottom() - target_h - 18
+                    else:
+                        x, y = self.x(), self.y()
+                elif avail_valid:
+                    x = avail.right() - target_w - 18
+                    y = avail.bottom() - target_h - 18
+                else:
+                    x, y = self.x(), self.y()
+
+                if avail_valid:
+                    x = max(avail.left(), min(x, max(avail.left(), avail.right() - target_w + 1)))
+                    y = max(avail.top(), min(y, max(avail.top(), avail.bottom() - target_h + 1)))
+                if self.x() != int(x) or self.y() != int(y):
+                    self.move(int(x), int(y))
+            elif avail_valid and self.y() + target_h - 1 > avail.bottom():
+                new_y = max(avail.top(), avail.bottom() - target_h + 1)
+                if self.y() != int(new_y):
+                    self.move(self.x(), int(new_y))
+            self.update()
+        except Exception:
+            pass
+        finally:
+            self._syncing_geometry = False
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.LayoutRequest and not self._syncing_geometry:
+            self._sync_compact_geometry()
+        return result
+
+    def showEvent(self, event):
+        self._set_preview_overlays_suppressed(True)
         super().showEvent(event)
+        self._sync_compact_geometry()
+        QTimer.singleShot(0, self, self._sync_compact_geometry)
 
     def add_step(self, step_id, name):
         widget = StepWidget(name, self)
@@ -677,6 +747,7 @@ class PipelineProgressDialog(QDialog):
             self.footer.setText(stage_text)
             self.footer.setStyleSheet("color: #9fb7d5; font-size: 12px;")
             self._start_dot_pulse((0, 229, 255))
+            self._sync_compact_geometry()
 
     def finish_step(self, step_id):
         if step_id in self.steps:
@@ -697,6 +768,7 @@ class PipelineProgressDialog(QDialog):
             self.footer.setStyleSheet("color: #FF4444; font-weight: bold; font-size: 12px;")
             self._stop_dot_pulse((255, 68, 68))
             self._stop_total_timer()
+            self._sync_compact_geometry()
 
     def skip_step(self, step_id):
         if step_id in self.steps:
@@ -720,6 +792,7 @@ class PipelineProgressDialog(QDialog):
         self.footer.setText(completion_text)
         self.footer.setStyleSheet("color: #00FF88; font-weight: bold; font-size: 12px;")
         self._stop_total_timer()
+        self._sync_compact_geometry()
         self.raise_()
         self.activateWindow()
 
@@ -747,6 +820,7 @@ class PipelineProgressDialog(QDialog):
         self.stop_btn.setText(t("Stopping..."))
         self.footer.setText(t("Stopping pipeline..."))
         self.footer.setStyleSheet("color: #FF6B6B; font-weight: bold; font-size: 12px;")
+        self._sync_compact_geometry()
         self.stop_requested.emit()
 
     def cancel_stop_request(self):
@@ -755,6 +829,7 @@ class PipelineProgressDialog(QDialog):
         self.stop_btn.setText(t("Stop"))
         self.footer.setText(t("Pipeline is still running."))
         self.footer.setStyleSheet("color: #9fb7d5; font-size: 12px;")
+        self._sync_compact_geometry()
 
     def hideEvent(self, event):
         self._stop_total_timer()

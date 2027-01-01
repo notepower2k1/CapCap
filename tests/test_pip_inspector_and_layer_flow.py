@@ -14,6 +14,7 @@ for folder in (ROOT, ROOT / "app", ROOT / "ui", ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
+from PySide6.QtCore import QPoint
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication, QFrame, QStackedWidget
 
@@ -210,6 +211,69 @@ class PipInspectorControllerTests(unittest.TestCase):
         self.assertEqual(gui.reset_calls, 1)
         self.assertEqual(gui.default_calls, 1)
         self.assertGreater(gui.timeline.redraw_count, 0)
+
+    def test_compact_vietnamese_inspector_keeps_all_buttons_inside_viewport(self):
+        previous = i18n._current_language
+        i18n._current_language = "vi"
+        try:
+            layer = VideoLayer(
+                name="intro_like_and_subscribe_green_screen_1080p_final_v2.mp4",
+                source="C:/videos/intro_like_and_subscribe_green_screen_1080p_final_v2.mp4",
+                start=0.0,
+                end=2.0,
+                transform=Transform(x=0.65, y=0.05, scale_x=0.30, scale_y=0.30),
+                filters={},
+                metadata={
+                    "source_path": "C:/videos/intro_like_and_subscribe_green_screen_1080p_final_v2.mp4",
+                    "has_audio": True,
+                },
+            )
+            track = Track(name=PIP_TRACK_NAME, type=LayerType.VIDEO, layers=[layer])
+            model = Timeline(duration=4.0, tracks=[track])
+            gui = _InspectorGui(model)
+            gui.inspector_stack.resize(320, 500)
+            gui.inspector_stack.show()
+            try:
+                ctrl = pip_controller(gui)
+                ctrl.show(layer)
+                ctrl.chroma_toggle_btn.setChecked(True)
+                ctrl.audio_toggle_btn.setChecked(True)
+                self.app.processEvents()
+                self.app.processEvents()
+
+                viewport = ctrl.inner_scroll.viewport()
+                self.assertLessEqual(
+                    ctrl.form_content.minimumSizeHint().width(),
+                    viewport.width(),
+                )
+                widgets = (
+                    ctrl.replace_btn,
+                    *ctrl.preset_buttons.values(),
+                    ctrl.start_spin,
+                    ctrl.end_spin,
+                    ctrl.x_spin,
+                    ctrl.y_spin,
+                    ctrl.w_spin,
+                    ctrl.h_spin,
+                    ctrl.chroma_toggle_btn,
+                    ctrl.audio_toggle_btn,
+                    ctrl.delete_btn,
+                )
+                for widget in widgets:
+                    label = widget.text() if hasattr(widget, "text") else ""
+                    msg = (
+                        f"{type(widget).__name__} {label!r} clipped: "
+                        f"right_x={widget.mapTo(viewport, QPoint(widget.width() - 1, 0)).x()} "
+                        f"viewport_right={viewport.rect().right()}"
+                    )
+                    self.assertTrue(widget.isVisible(), msg)
+                    right_x = widget.mapTo(viewport, QPoint(widget.width() - 1, 0)).x()
+                    self.assertLessEqual(right_x, viewport.rect().right(), msg)
+            finally:
+                gui.inspector_stack.close()
+                gui.inspector_stack.deleteLater()
+        finally:
+            i18n._current_language = previous
 
 
 class PipAudioSelectionTests(unittest.TestCase):

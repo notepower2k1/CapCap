@@ -580,6 +580,31 @@ class TestCompactTimelineUI(unittest.TestCase):
         self.assertGreaterEqual(rect.top() - mask_rect.top(), 20)
         self.assertLessEqual(mask_rect.left(), 96)
 
+    def test_add_text_layer_shows_editable_overlay_and_raises_host(self):
+        gui = self.gui
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as handle:
+            video_path = handle.name
+        self.addCleanup(lambda: os.remove(video_path) if os.path.exists(video_path) else None)
+        gui.video_path_edit.setText(video_path)
+        gui.timeline._timeline.duration = 10.0
+
+        gui.on_add_timeline_layer("text")
+        app.processEvents()
+
+        layer = gui._text_layers()[-1]
+        self.assertEqual(gui._preview_edit_layer_id, layer.id)
+        self.assertTrue(gui.video_view.text_overlay.isVisible())
+        self.assertTrue(gui.video_view.text_overlay._editable)
+        self.assertEqual(gui.video_view.text_overlay._active_id, layer.id)
+        if gui.video_view._overlay_host is not None:
+            self.assertTrue(gui.video_view._overlay_host.isVisible())
+        self.assertIn("#0f172a", gui.text_inspector_color_btn.styleSheet())
+
+        gui.video_view.text_overlay.set_editable(False)
+        app.processEvents()
+        self.assertTrue(gui.video_view.text_overlay.mask().isEmpty())
+        self.assertTrue(gui.video_view.text_overlay.isVisible())
+
     def test_dark_dialog_titlebar_filter_is_idempotent_and_skips_file_dialog(self):
         from ui import main_window as main_window_module
 

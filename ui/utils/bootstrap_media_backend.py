@@ -73,6 +73,9 @@ class _BootstrapMediaBackend:
     def set_audio_tracks_snapshot(self, *args, **kwargs):
         return None
 
+    def set_audio_ducking(self, *args, **kwargs):
+        return None
+
     def set_track_gain(self, *args, **kwargs):
         return None
 

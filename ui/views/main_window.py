@@ -12,6 +12,11 @@ from ui.help import bind_help, create_help_button, open_help, start_inspect_mode
 from ui.i18n import t
 
 try:
+    from ui.widgets.next_step_banner import NextStepBanner
+except ImportError:
+    from widgets.next_step_banner import NextStepBanner
+
+try:
     from onboarding import OnboardingTourOverlay, build_editor_onboarding_steps
 except ImportError:
     from ui.onboarding import OnboardingTourOverlay, build_editor_onboarding_steps
@@ -54,11 +59,16 @@ def build_main_window_ui(gui):
     content_layout.addWidget(right_panel, 1)
     gui.right_panel = right_panel
     root_layout.addLayout(content_layout, 1)
+    gui.next_step_banner = NextStepBanner(central_widget)
+    gui.next_step_banner.dismiss_requested.connect(lambda: gui.set_next_step_hints_enabled(False))
+    gui.next_step_banner.hide()
 
     _connect_ui_signals(gui)
     if hasattr(gui, "left_panel_stack"):
         gui.left_panel_stack.currentChanged.connect(gui.sync_runtime_log_view)
     _initialize_ui_state(gui)
+    if hasattr(gui, "_refresh_next_step_banner"):
+        gui._refresh_next_step_banner()
     QTimer.singleShot(0, gui, gui.sync_left_panel_container_width)
     QTimer.singleShot(0, gui.sync_runtime_log_view)
     # Configure the static responsive profile before the editor is shown.

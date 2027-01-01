@@ -30,6 +30,8 @@ MULTI_SPEAKER_CHUNK_SECONDS = 300.0
 MULTI_SPEAKER_MIN_EMBED_SECONDS = 0.8
 MULTI_SPEAKER_MAX_WINDOW_SECONDS = 8.0
 MULTI_SPEAKER_CLUSTER_THRESHOLD = 0.50
+MULTI_SPEAKER_MAX_TURNS_PER_TRACK = 8
+MULTI_SPEAKER_POST_MERGE_THRESHOLD = 0.58
 DIARIZATION_MODES = ("standard", "multi", "gender_2")
 GENDER_F0_THRESHOLD_HZ = 165.0
 GENDER_SOFT_MALE_MAX_HZ = 140.0
@@ -126,8 +128,8 @@ class SpeakerDiarizationService:
         except ImportError:
             from .speaker_identity import MODEL_ID
         if resolved == "multi":
-            return f"{key}|multi-v1|{MODEL_ID}|{MULTI_SPEAKER_CLUSTER_THRESHOLD}"
-        return f"{key}|gender2-v1|{MODEL_ID}|{MULTI_SPEAKER_CLUSTER_THRESHOLD}|{GENDER_F0_THRESHOLD_HZ}"
+            return f"{key}|multi-v2|{MODEL_ID}|{MULTI_SPEAKER_CLUSTER_THRESHOLD}"
+        return f"{key}|gender2-v2|{MODEL_ID}|{MULTI_SPEAKER_CLUSTER_THRESHOLD}|{GENDER_F0_THRESHOLD_HZ}"
 
     def diarize(
         self,
@@ -289,12 +291,13 @@ class SpeakerDiarizationService:
 
         tagged_turns: list[dict] = []
         if duration <= MULTI_SPEAKER_CHUNK_SECONDS + 30.0:
-            total_steps = 2
             if canceled():
                 raise InterruptedError("Canceled")
             if progress_callback:
-                progress_callback(0, 2)
+                progress_callback(0, 100)
             raw_turns = self._run_nemotron(audio_path)
+            if progress_callback:
+                progress_callback(50, 100)
             for turn in raw_turns:
                 tagged_turns.append({
                     "chunk_idx": 0,
@@ -312,13 +315,12 @@ class SpeakerDiarizationService:
             if len(chunks) > 1 and chunks[-1][1] - chunks[-1][0] < 30.0:
                 chunks[-2][1] = chunks[-1][1]
                 chunks.pop()
-            total_steps = len(chunks) + 1
             with tempfile.TemporaryDirectory() as temp_dir:
                 for chunk_idx, (c_start, c_end) in enumerate(chunks):
                     if canceled():
                         raise InterruptedError("Canceled")
                     if progress_callback:
-                        progress_callback(chunk_idx, total_steps)
+                        progress_callback(int(chunk_idx * 50 / len(chunks)), 100)
                     chunk_path = str(Path(temp_dir) / f"chunk_{chunk_idx}.wav")
                     with sf.SoundFile(audio_path) as chunk_source:
                         chunk_source.seek(int(c_start * samplerate))
@@ -335,10 +337,12 @@ class SpeakerDiarizationService:
                             "start": c_start + float(turn["start"]),
                             "end": min(duration, c_start + float(turn["end"])),
                         })
+                if progress_callback:
+                    progress_callback(50, 100)
 
         if not tagged_turns:
             if progress_callback:
-                progress_callback(1, 1)
+                progress_callback(100, 100)
             return []
 
         if canceled():
@@ -348,60 +352,95 @@ class SpeakerDiarizationService:
         except ImportError:
             from .speaker_identity import SpeakerIdentityService, _MODEL_LOCK, normalized
 
+        track_groups: dict[tuple, list[int]] = defaultdict(list)
+        for index, turn in enumerate(tagged_turns):
+            track_groups[(turn["chunk_idx"], turn["local_speaker"])].append(index)
+
+        eligible_tracks: dict[tuple, list[int]] = {}
+        for key, indices in track_groups.items():
+            eligible = [
+                index
+                for index in indices
+                if float(tagged_turns[index]["end"]) - float(tagged_turns[index]["start"])
+                >= MULTI_SPEAKER_MIN_EMBED_SECONDS
+            ]
+            if not eligible:
+                continue
+            eligible.sort(
+                key=lambda index: (
+                    float(tagged_turns[index]["end"]) - float(tagged_turns[index]["start"])
+                ),
+                reverse=True,
+            )
+            eligible_tracks[key] = eligible[:MULTI_SPEAKER_MAX_TURNS_PER_TRACK]
+
         embedded_indices: list[int] = []
         vectors: list[list[float]] = []
         turn_f0s: dict[int, float] = {}
         import sherpa_onnx
+        num_threads = max(2, min(4, (os.cpu_count() or 4) // 2))
+        total_tracks = len(eligible_tracks)
+        done_tracks = 0
         with _MODEL_LOCK:
             model = SpeakerIdentityService().ensure_model(project_root)
             config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                model=str(model), num_threads=2, provider="cpu",
+                model=str(model), num_threads=num_threads, provider="cpu",
             )
             extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
             with sf.SoundFile(audio_path) as source_audio:
-                for index, turn in enumerate(tagged_turns):
+                for key, indices in eligible_tracks.items():
                     if canceled():
                         raise InterruptedError("Canceled")
-                    start = float(turn["start"])
-                    end = float(turn["end"])
-                    turn_duration = end - start
-                    if turn_duration < MULTI_SPEAKER_MIN_EMBED_SECONDS:
-                        continue
-                    source_audio.seek(min(len(source_audio), int(start * samplerate)))
-                    data = source_audio.read(
-                        max(0, int(turn_duration * samplerate)),
-                        dtype="float32",
-                        always_2d=True,
-                    )
-                    data = np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
-                    if len(data) < int(0.5 * samplerate):
-                        continue
-                    if float(np.sqrt(np.mean(data * data))) < 0.003:
-                        continue
-                    f0 = self._estimate_voiced_f0(data, samplerate)
-                    if f0 is not None:
-                        turn_f0s[index] = f0
-                    turn_vectors = []
-                    windows = np.array_split(
-                        data,
-                        max(1, math.ceil(turn_duration / MULTI_SPEAKER_MAX_WINDOW_SECONDS)),
-                    )
-                    for window in windows:
+                    for index in indices:
                         if canceled():
                             raise InterruptedError("Canceled")
-                        stream = extractor.create_stream()
-                        stream.accept_waveform(
-                            samplerate,
-                            np.ascontiguousarray(window, dtype=np.float32),
+                        turn = tagged_turns[index]
+                        start = float(turn["start"])
+                        end = float(turn["end"])
+                        turn_duration = end - start
+                        source_audio.seek(min(len(source_audio), int(start * samplerate)))
+                        data = source_audio.read(
+                            max(0, int(turn_duration * samplerate)),
+                            dtype="float32",
+                            always_2d=True,
                         )
-                        stream.input_finished()
-                        if extractor.is_ready(stream):
-                            turn_vectors.append(normalized(extractor.compute(stream)))
-                    if turn_vectors:
-                        vector = normalized(np.mean(turn_vectors, axis=0).tolist())
-                        embedded_indices.append(index)
-                        vectors.append(vector)
+                        data = np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
+                        if len(data) < int(0.5 * samplerate):
+                            continue
+                        if float(np.sqrt(np.mean(data * data))) < 0.003:
+                            continue
+                        f0 = self._estimate_voiced_f0(data, samplerate)
+                        if f0 is not None:
+                            turn_f0s[index] = f0
+                        turn_vectors = []
+                        windows = np.array_split(
+                            data,
+                            max(1, math.ceil(turn_duration / MULTI_SPEAKER_MAX_WINDOW_SECONDS)),
+                        )
+                        for window in windows:
+                            if canceled():
+                                raise InterruptedError("Canceled")
+                            stream = extractor.create_stream()
+                            stream.accept_waveform(
+                                samplerate,
+                                np.ascontiguousarray(window, dtype=np.float32),
+                            )
+                            stream.input_finished()
+                            if extractor.is_ready(stream):
+                                turn_vectors.append(normalized(extractor.compute(stream)))
+                        if turn_vectors:
+                            vector = normalized(np.mean(turn_vectors, axis=0).tolist())
+                            embedded_indices.append(index)
+                            vectors.append(vector)
+                    done_tracks += 1
+                    if progress_callback:
+                        progress_callback(
+                            50 + int(done_tracks * 45 / max(1, total_tracks)),
+                            100,
+                        )
 
+        if progress_callback:
+            progress_callback(96, 100)
         result = self._cluster_turn_embeddings(
             tagged_turns,
             embedded_indices,
@@ -410,7 +449,12 @@ class SpeakerDiarizationService:
             turn_f0s=turn_f0s,
         )
         if progress_callback:
-            progress_callback(total_steps, total_steps)
+            progress_callback(100, 100)
+        unique_speakers = len({item["speaker"] for item in result})
+        print(
+            f"[Diarization] Multi-speaker clustered {len(tagged_turns)} turn(s) "
+            f"across {len(track_groups)} local track(s) into {unique_speakers} speaker(s)."
+        )
         return result
 
     @staticmethod
@@ -423,6 +467,7 @@ class SpeakerDiarizationService:
         group_by_gender: bool = False,
         turn_f0s=None,
         f0_threshold_hz: float = GENDER_F0_THRESHOLD_HZ,
+        post_merge_threshold: float = MULTI_SPEAKER_POST_MERGE_THRESHOLD,
     ) -> list[dict]:
         if not tagged_turns:
             return []
@@ -447,32 +492,62 @@ class SpeakerDiarizationService:
                 for turn in sorted(tagged_turns, key=lambda turn: turn["start"])
             ]
 
-        if len(embedded_indices) == 1:
-            raw_labels = [0]
+        import numpy as np
+
+        track_vectors: dict[tuple, list[tuple[int, object]]] = defaultdict(list)
+        for index, vector in zip(embedded_indices, vectors):
+            turn = tagged_turns[index]
+            key = (turn["chunk_idx"], turn["local_speaker"])
+            track_vectors[key].append((index, np.asarray(vector, dtype=np.float32)))
+
+        track_keys: list[tuple] = []
+        track_centroids: list = []
+        for key, items in track_vectors.items():
+            weighted_sum = None
+            for index, vector in items:
+                turn = tagged_turns[index]
+                duration = max(0.0, float(turn["end"]) - float(turn["start"]))
+                weight = max(0.5, min(duration, 10.0))
+                contribution = vector * weight
+                weighted_sum = contribution if weighted_sum is None else weighted_sum + contribution
+            if weighted_sum is None:
+                continue
+            norm = float(np.linalg.norm(weighted_sum))
+            if norm < 1e-8:
+                continue
+            track_keys.append(key)
+            track_centroids.append(weighted_sum / norm)
+
+        if not track_keys:
+            return SpeakerDiarizationService._cluster_turn_embeddings(
+                tagged_turns,
+                [],
+                [],
+                threshold=threshold,
+                group_by_gender=group_by_gender,
+                turn_f0s=turn_f0s,
+                f0_threshold_hz=f0_threshold_hz,
+                post_merge_threshold=post_merge_threshold,
+            )
+
+        if len(track_keys) == 1:
+            track_labels = [0]
         else:
-            import numpy as np
             import sherpa_onnx
             clustering = sherpa_onnx.FastClustering(
                 sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=threshold)
             )
-            raw_labels = [
+            track_labels = [
                 int(label)
-                for label in clustering(np.asarray(vectors, dtype=np.float32))
+                for label in clustering(np.asarray(track_centroids, dtype=np.float32))
             ]
 
+        track_to_cluster = dict(zip(track_keys, track_labels))
         turn_clusters: dict[int, int] = {}
-        for index, label in zip(embedded_indices, raw_labels):
-            turn_clusters[index] = label
-
-        cluster_weights: dict[tuple, dict[int, float]] = defaultdict(lambda: defaultdict(float))
-        for index, label in turn_clusters.items():
-            turn = tagged_turns[index]
+        for index, turn in enumerate(tagged_turns):
             key = (turn["chunk_idx"], turn["local_speaker"])
-            cluster_weights[key][label] += max(0.0, float(turn["end"]) - float(turn["start"]))
-        dominant = {
-            key: max(weights.items(), key=lambda item: (item[1], -item[0]))[0]
-            for key, weights in cluster_weights.items()
-        }
+            if key in track_to_cluster:
+                turn_clusters[index] = track_to_cluster[key]
 
         embedded_midpoints = [
             (
@@ -480,23 +555,94 @@ class SpeakerDiarizationService:
                 (float(tagged_turns[index]["start"]) + float(tagged_turns[index]["end"])) / 2.0,
             )
             for index in embedded_indices
+            if index in turn_clusters
         ]
 
         ordered_indices = sorted(range(len(tagged_turns)), key=lambda i: tagged_turns[i]["start"])
         for index in range(len(tagged_turns)):
             if index in turn_clusters:
                 continue
-            turn = tagged_turns[index]
-            key = (turn["chunk_idx"], turn["local_speaker"])
-            if key in dominant:
-                turn_clusters[index] = dominant[key]
+            if not embedded_midpoints:
+                turn_clusters[index] = 0
                 continue
+            turn = tagged_turns[index]
             midpoint = (float(turn["start"]) + float(turn["end"])) / 2.0
             nearest_index = min(
                 embedded_midpoints,
                 key=lambda item: (abs(item[1] - midpoint), item[0]),
             )[0]
             turn_clusters[index] = turn_clusters[nearest_index]
+
+        if (
+            not group_by_gender
+            and len(set(turn_clusters.values())) > 1
+            and post_merge_threshold > threshold
+        ):
+            cluster_turn_count: dict[int, int] = defaultdict(int)
+            cluster_total_duration: dict[int, float] = defaultdict(float)
+            for index, cluster in turn_clusters.items():
+                turn = tagged_turns[index]
+                cluster_turn_count[cluster] += 1
+                cluster_total_duration[cluster] += max(
+                    0.0, float(turn["end"]) - float(turn["start"])
+                )
+
+            track_total_duration: dict[tuple, float] = defaultdict(float)
+            for turn in tagged_turns:
+                key = (turn["chunk_idx"], turn["local_speaker"])
+                track_total_duration[key] += max(
+                    0.0, float(turn["end"]) - float(turn["start"])
+                )
+
+            cluster_sums: dict[int, object] = {}
+            for key, centroid in zip(track_keys, track_centroids):
+                cluster = track_to_cluster[key]
+                weight = max(0.5, track_total_duration.get(key, 0.0))
+                contribution = centroid * weight
+                if cluster in cluster_sums:
+                    cluster_sums[cluster] = cluster_sums[cluster] + contribution
+                else:
+                    cluster_sums[cluster] = contribution
+            cluster_centroids: dict[int, object] = {}
+            for cluster, vector in cluster_sums.items():
+                norm = float(np.linalg.norm(vector))
+                if norm >= 1e-8:
+                    cluster_centroids[cluster] = vector / norm
+
+            clusters = set(turn_clusters.values())
+            major_clusters = [
+                cluster
+                for cluster in clusters
+                if cluster_turn_count[cluster] >= 3 or cluster_total_duration[cluster] >= 6.0
+            ]
+            tiny_clusters = [
+                cluster
+                for cluster in clusters
+                if cluster_turn_count[cluster] <= 2 and cluster_total_duration[cluster] < 6.0
+            ]
+            if major_clusters:
+                remap: dict[int, int] = {}
+                for tiny in tiny_clusters:
+                    tiny_vec = cluster_centroids.get(tiny)
+                    if tiny_vec is None:
+                        continue
+                    best_cluster = None
+                    best_sim = -1.0
+                    for major in major_clusters:
+                        major_vec = cluster_centroids.get(major)
+                        if major_vec is None:
+                            continue
+                        similarity = float(np.dot(tiny_vec, major_vec))
+                        if similarity > best_sim:
+                            best_sim = similarity
+                            best_cluster = major
+                    if best_cluster is not None and best_sim >= (1.0 - post_merge_threshold):
+                        remap[tiny] = best_cluster
+                if remap:
+                    turn_clusters = {
+                        index: remap.get(cluster, cluster)
+                        for index, cluster in turn_clusters.items()
+                    }
 
         if group_by_gender:
             import numpy as np

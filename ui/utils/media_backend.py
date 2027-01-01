@@ -284,6 +284,7 @@ class QtMediaPlayerBackend(QObject):
         self._video_time_warps = []
         self._base_playback_rate = 1.0
         self._current_applied_speed = 1.0
+        self._pending_audio_ducking = ([], 0.0)
 
     def _get_warp_speed_for_media_time(self, media_time_s: float) -> float:
         return TimeWarpService.speed_at_media_time(media_time_s, _playback_warp_plan(self))
@@ -463,6 +464,9 @@ class QtMediaPlayerBackend(QObject):
 
     def set_audio_tracks_snapshot(self, tracks, warps=None):
         pass
+
+    def set_audio_ducking(self, segments, duck_db: float):
+        self._pending_audio_ducking = (list(segments or []), float(duck_db or 0.0))
 
     def set_track_gain(self, track_id: str, gain: float, muted: bool = False):
         pass
@@ -750,6 +754,7 @@ class MpvMediaPlayerBackend(QObject):
         self._native_audio_active = False
         self._native_audio_initializing = False
         self._last_tracks_snapshot = None
+        self._pending_audio_ducking = ([], 0.0)
         self._last_play_mono = 0.0
         native_opt = str(os.environ.get("CAPCAP_NATIVE_AUDIO", "1")).strip().lower()
         if native_opt not in {"0", "false", "no", "off"}:
@@ -1317,6 +1322,26 @@ class MpvMediaPlayerBackend(QObject):
         self._last_tracks_snapshot = (tracks_list, effective_warps)
         if self._native_audio_active and self._native_audio_engine is not None:
             self._native_audio_engine.set_tracks(tracks_list, effective_warps)
+            self._apply_pending_native_ducking()
+
+    def set_audio_ducking(self, segments, duck_db: float) -> None:
+        """Store ducking settings and forward them to the native engine."""
+        self._pending_audio_ducking = (list(segments or []), float(duck_db or 0.0))
+        engine = getattr(self, "_native_audio_engine", None)
+        if engine is not None:
+            engine.set_ducking(*self._pending_audio_ducking)
+
+    def _apply_pending_native_ducking(self) -> None:
+        engine = getattr(self, "_native_audio_engine", None)
+        if engine is None:
+            return
+        pending = getattr(self, "_pending_audio_ducking", ([], 0.0))
+        try:
+            segments, duck_db = pending
+        except (TypeError, ValueError):
+            return
+        if segments and float(duck_db) < -0.1:
+            engine.set_ducking(list(segments), float(duck_db))
 
     def set_track_gain(self, track_id: str, gain: float, muted: bool = False):
         """Update track volume without regenerating media files."""
@@ -1336,6 +1361,7 @@ class MpvMediaPlayerBackend(QObject):
             elif getattr(self, "_last_tracks_snapshot", None) and self._native_audio_engine is not None:
                 tracks, warps = self._last_tracks_snapshot
                 self._native_audio_engine.set_tracks(tracks, warps)
+            self._apply_pending_native_ducking()
         else:
             self.log("[Preview] Native PCM sink initialization failed, falling back to sidecars")
             if gui and hasattr(gui, "sync_preview_audio_track_to_output"):

@@ -14,6 +14,13 @@ from PySide6.QtGui import QImage
 FPS_QUANT = 15
 _MAX_FRAME_CACHE = 32
 _MAX_CONTAINERS = 4
+_MAX_SEEK_DECODE_FRAMES = 360
+_SEQUENTIAL_ADVANCE_WINDOW_S = 3.0
+
+try:
+    from av.error import EOFError as _AvEOFError
+except Exception:
+    _AvEOFError = None
 
 
 def apply_chroma_key_to_image(image: QImage, chroma_key: dict | None) -> QImage:
@@ -105,7 +112,7 @@ class PipFrameDecoder(QObject):
         self._cond = threading.Condition(self._lock)
         self._container_lock = threading.RLock()
         self._frame_cache: OrderedDict[tuple[str, int, int], QImage] = OrderedDict()
-        self._containers: OrderedDict[str, tuple[object, object]] = OrderedDict()
+        self._containers: OrderedDict[str, dict] = OrderedDict()
         self._pending: dict[str, tuple[str, int, int]] = {}
         self._thread: threading.Thread | None = None
         self._stop = False
@@ -208,21 +215,21 @@ class PipFrameDecoder(QObject):
             return None
         with self._container_lock:
             try:
-                container, stream = self._get_container_locked(norm_path, source_path)
+                state = self._get_container_locked(norm_path, source_path)
             except Exception:
                 self._evict_container_locked(norm_path)
                 return None
             try:
-                return self._decode_pyav_frame(container, stream, target_s, max_w, np)
+                return self._decode_pyav_frame(state, target_s, max_w, np)
             except Exception:
                 self._evict_container_locked(norm_path)
                 return None
 
     def _get_container_locked(self, norm_path: str, source_path: str):
-        entry = self._containers.get(norm_path)
-        if entry is not None:
+        state = self._containers.get(norm_path)
+        if state is not None:
             self._containers.move_to_end(norm_path)
-            return entry
+            return state
         import av
 
         container = av.open(source_path)
@@ -234,53 +241,142 @@ class PipFrameDecoder(QObject):
             except Exception:
                 pass
             raise
-        self._containers[norm_path] = (container, stream)
+        state = {
+            "container": container,
+            "stream": stream,
+            "decoder": None,
+            "last_frame": None,
+            "last_t": None,
+        }
+        self._containers[norm_path] = state
         while len(self._containers) > _MAX_CONTAINERS:
-            _, (old_container, _old_stream) = self._containers.popitem(last=False)
+            _, old_entry = self._containers.popitem(last=False)
             try:
-                old_container.close()
+                old_entry["container"].close()
             except Exception:
                 pass
-        return container, stream
+        return state
 
     def _evict_container_locked(self, norm_path: str):
         entry = self._containers.pop(norm_path, None)
         if entry is not None:
             try:
-                entry[0].close()
+                entry["container"].close()
             except Exception:
                 pass
 
-    def _decode_pyav_frame(self, container, stream, target_s: float, max_w: int, np):
+    @staticmethod
+    def _is_eof_error(exc: Exception) -> bool:
+        if isinstance(exc, EOFError):
+            return True
+        if _AvEOFError is not None and isinstance(exc, _AvEOFError):
+            return True
+        return type(exc).__name__ == "EOFError"
+
+    def _decode_pyav_frame(self, state, target_s: float, max_w: int, np):
+        container = state["container"]
+        stream = state["stream"]
         try:
             time_base = float(stream.time_base)
         except Exception:
             time_base = 0.0
         if not (time_base > 0.0):
             time_base = 1.0 / 24.0
-        target_ts = int(target_s / time_base)
-        container.seek(target_ts, stream=stream, any_frame=False, backward=True)
 
-        best_frame = None
-        best_diff = float("inf")
-        fallback_frame = None
-        for index, frame in enumerate(container.decode(stream)):
-            pts = getattr(frame, "pts", None)
-            if pts is None:
-                if fallback_frame is None:
-                    fallback_frame = frame
-                continue
-            try:
-                frame_t = float(pts * time_base)
-            except Exception:
-                continue
-            diff = abs(frame_t - target_s)
-            if diff < best_diff:
-                best_diff = diff
-                best_frame = frame
-            if frame_t >= target_s - 1e-4 or index >= 45:
-                break
-        chosen = best_frame if best_frame is not None else fallback_frame
+        last_frame = state.get("last_frame")
+        last_t = state.get("last_t")
+        decoder_iter = state.get("decoder")
+
+        chosen = None
+        if (last_frame is not None and last_t is not None
+                and abs(last_t - target_s) <= (0.5 / float(FPS_QUANT))):
+            # Path A: exact/near frame reuse (no seek, no decode).
+            chosen = last_frame
+        elif (decoder_iter is not None and last_t is not None
+                and target_s > last_t
+                and (target_s - last_t) <= _SEQUENTIAL_ADVANCE_WINDOW_S):
+            # Path B: sequential forward advance (no seek).
+            best_frame = last_frame
+            best_diff = abs(last_t - target_s)
+            fallback_frame = last_frame
+            reached = False
+            cap_hit = False
+            for _ in range(_MAX_SEEK_DECODE_FRAMES):
+                try:
+                    frame = next(decoder_iter)
+                except Exception as exc:
+                    if self._is_eof_error(exc):
+                        state["decoder"] = None
+                        break
+                    raise
+                pts = getattr(frame, "pts", None)
+                if pts is None:
+                    if fallback_frame is None:
+                        fallback_frame = frame
+                    continue
+                try:
+                    frame_t = float(pts * time_base)
+                except Exception:
+                    continue
+                state["last_frame"] = frame
+                state["last_t"] = frame_t
+                diff = abs(frame_t - target_s)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_frame = frame
+                if frame_t >= target_s - 1e-4:
+                    reached = True
+                    break
+            if not reached and state["decoder"] is not None:
+                cap_hit = True
+            if cap_hit and best_diff > 0.5:
+                return None
+            chosen = best_frame if best_frame is not None else fallback_frame
+        else:
+            # Path C: seek (first decode, backward seek, large jump, or
+            # exhausted iterator).
+            target_ts = int(max(0.0, target_s) / time_base)
+            container.seek(target_ts, stream=stream, any_frame=False, backward=True)
+            decoder_iter = container.decode(stream)
+            state["decoder"] = decoder_iter
+            state["last_frame"] = None
+            state["last_t"] = None
+            best_frame = None
+            best_diff = float("inf")
+            fallback_frame = None
+            reached = False
+            cap_hit = False
+            for _ in range(_MAX_SEEK_DECODE_FRAMES):
+                try:
+                    frame = next(decoder_iter)
+                except Exception as exc:
+                    if self._is_eof_error(exc):
+                        state["decoder"] = None
+                        break
+                    raise
+                pts = getattr(frame, "pts", None)
+                if pts is None:
+                    if fallback_frame is None:
+                        fallback_frame = frame
+                    continue
+                try:
+                    frame_t = float(pts * time_base)
+                except Exception:
+                    continue
+                state["last_frame"] = frame
+                state["last_t"] = frame_t
+                diff = abs(frame_t - target_s)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_frame = frame
+                if frame_t >= target_s - 1e-4:
+                    reached = True
+                    break
+            if not reached and state["decoder"] is not None:
+                cap_hit = True
+            if cap_hit and best_diff > 0.5:
+                return None
+            chosen = best_frame if best_frame is not None else fallback_frame
         if chosen is None:
             return None
 
@@ -370,9 +466,9 @@ class PipFrameDecoder(QObject):
 
     def _close_containers_locked(self):
         while self._containers:
-            _norm_path, (container, _stream) = self._containers.popitem(last=False)
+            _norm_path, entry = self._containers.popitem(last=False)
             try:
-                container.close()
+                entry["container"].close()
             except Exception:
                 pass
 

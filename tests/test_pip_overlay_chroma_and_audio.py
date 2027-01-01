@@ -1,12 +1,14 @@
 """Focused tests for PiP chroma key, audio mixing, and draggable preview overlay."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
@@ -143,6 +145,60 @@ class ExtractAndEvaluatePipMetadataTests(unittest.TestCase):
         })
         self.assertAlmostEqual(default_layers[0]["volume"], 1.0)
         self.assertFalse(default_layers[0]["muted"])
+
+    def test_extract_pip_layers_preserves_full_screen_transform(self):
+        full_screen_layer = VideoLayer(
+            id="pip_full",
+            name="pip_full",
+            source="clip.mp4",
+            start=0.0,
+            end=2.0,
+            transform=Transform(x=0.0, y=0.0, scale_x=1.0, scale_y=1.0),
+            metadata={"source_path": "clip.mp4", "normalized": True},
+        )
+        timeline = Timeline(
+            duration=2.0,
+            tracks=[Track(
+                name=PIP_TRACK_NAME,
+                type=LayerType.VIDEO,
+                layers=[full_screen_layer],
+            )],
+            composition_width=320,
+            composition_height=240,
+            fps=24.0,
+        )
+        layers = extract_pip_layers(timeline)
+        self.assertEqual(len(layers), 1)
+        entry = layers[0]
+        self.assertEqual(entry["x"], 0.0)
+        self.assertEqual(entry["y"], 0.0)
+        self.assertEqual(entry["scale_x"], 1.0)
+        self.assertEqual(entry["scale_y"], 1.0)
+
+        default_timeline = Timeline(
+            duration=2.0,
+            tracks=[{
+                "name": PIP_TRACK_NAME,
+                "type": "video",
+                "layers": [{
+                    "id": "pip_default",
+                    "source": "clip.mp4",
+                    "start": 0.0,
+                    "end": 2.0,
+                    "transform": None,
+                }],
+            }],
+            composition_width=320,
+            composition_height=240,
+            fps=24.0,
+        )
+        default_layers = extract_pip_layers(default_timeline)
+        self.assertEqual(len(default_layers), 1)
+        default_entry = default_layers[0]
+        self.assertEqual(default_entry["x"], 0.0)
+        self.assertEqual(default_entry["y"], 0.0)
+        self.assertEqual(default_entry["scale_x"], 0.3)
+        self.assertEqual(default_entry["scale_y"], 0.3)
 
     def test_evaluate_pip_at_time_preserves_and_normalizes_fields(self):
         pip = {
@@ -421,6 +477,377 @@ class PipOverlayDragInteractionTests(unittest.TestCase):
             QEvent.MouseButtonRelease, 100, 110, Qt.LeftButton, Qt.NoButton,
         ))
         self.assertEqual(finished, ["pip_1"])
+
+
+class PipExportAudioAndCleanupTests(unittest.TestCase):
+    def test_pip_audio_tracks_include_unmuted_positive_volume_clips_with_audio(self):
+        from ui.controllers.preview_controller import PreviewController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            good = os.path.join(tmp, "good.mp4")
+            muted_src = os.path.join(tmp, "muted.mp4")
+            zero_src = os.path.join(tmp, "zero.mp4")
+            noaudio_src = os.path.join(tmp, "noaudio.mp4")
+            for path in (good, muted_src, zero_src, noaudio_src):
+                with open(path, "wb") as handle:
+                    handle.write(b"fake")
+            pips = [
+                {
+                    "id": "good",
+                    "source": good,
+                    "start": 0.5,
+                    "end": 2.5,
+                    "source_start": 1.0,
+                    "volume": 1.5,
+                    "muted": False,
+                    "has_audio": True,
+                },
+                {
+                    "id": "muted",
+                    "source": muted_src,
+                    "start": 0.0,
+                    "end": 2.0,
+                    "source_start": 0.0,
+                    "volume": 1.0,
+                    "muted": True,
+                    "has_audio": True,
+                },
+                {
+                    "id": "zero",
+                    "source": zero_src,
+                    "start": 0.0,
+                    "end": 2.0,
+                    "source_start": 0.0,
+                    "volume": 0.0,
+                    "muted": False,
+                    "has_audio": True,
+                },
+                {
+                    "id": "noaudio",
+                    "source": noaudio_src,
+                    "start": 0.0,
+                    "end": 2.0,
+                    "source_start": 0.0,
+                    "volume": 1.0,
+                    "muted": False,
+                    "has_audio": False,
+                },
+            ]
+            gui = MagicMock()
+            gui.timeline = MagicMock()
+            controller = PreviewController(gui)
+            with patch("app.services.pip_and_transitions.extract_pip_layers", return_value=pips):
+                tracks = controller._pip_audio_tracks()
+
+        self.assertEqual(len(tracks), 1)
+        track = tracks[0]
+        self.assertEqual(track["path"], good)
+        self.assertEqual(track["start"], 0.5)
+        self.assertEqual(track["end"], 2.5)
+        self.assertEqual(track["source_start"], 1.0)
+        self.assertEqual(track["volume"], 150.0)
+        self.assertFalse(track["muted"])
+        self.assertFalse(track["duck"])
+
+    def test_apply_pip_layers_include_audio_false_uses_out_pad_and_an(self):
+        from app.services import pip_and_transitions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "base.mp4")
+            pip_source = os.path.join(tmp, "pip.mp4")
+            output = os.path.join(tmp, "out.mp4")
+            for path in (base, pip_source):
+                with open(path, "wb") as handle:
+                    handle.write(b"fake")
+            pip = {
+                "id": "pip_1",
+                "source": pip_source,
+                "start": 0.0,
+                "end": 1.0,
+                "source_start": 0.0,
+                "x": 0.1,
+                "y": 0.1,
+                "scale_x": 0.5,
+                "scale_y": 0.5,
+                "normalized": True,
+                "opacity": 1.0,
+                "chroma_key": {"enabled": False},
+                "volume": 1.0,
+                "muted": False,
+            }
+            captured = {}
+
+            def fake_run(command, **kwargs):
+                captured["command"] = list(command)
+                return MagicMock(returncode=0)
+
+            with patch.object(pip_and_transitions, "_probe_dims", return_value=(320, 240)), \
+                 patch.object(pip_and_transitions, "_has_audio_stream",
+                              side_effect=AssertionError("must not probe PiP audio")) as has_audio, \
+                 patch.object(pip_and_transitions, "_run_ffmpeg_with_fallback", side_effect=fake_run):
+                pip_and_transitions.apply_pip_layers(
+                    base, [pip], output, include_audio=False,
+                )
+
+        has_audio.assert_not_called()
+        command = captured["command"]
+        map_values = [command[i + 1] for i, token in enumerate(command) if token == "-map"]
+        self.assertIn("[out]", map_values)
+        self.assertFalse(any(value.startswith("[ov") for value in map_values))
+        filter_index = command.index("-filter_complex")
+        self.assertTrue(command[filter_index + 1].endswith("[out]"))
+        self.assertIn("-an", command)
+        self.assertNotIn("-c:a", command)
+        self.assertNotIn("aac", command)
+        self.assertFalse(any("amix" in str(token) for token in command))
+        self.assertNotIn("[aout]", command)
+
+    def test_export_workflow_single_pass_inline_pip_for_both_without_warps(self):
+        import app.services.pip_and_transitions as pip_mod
+        from app.workflows.export_workflow import ExportWorkflow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = ExportWorkflow(workspace_root=tmp)
+            workflow.engine_runtime = MagicMock()
+            workflow.engine_runtime.get_video_dimensions.return_value = (1920, 1080)
+            workflow.engine_runtime.get_video_duration.return_value = 10.0
+            workflow._ensure_subtitle_ass = MagicMock(
+                return_value=os.path.join(tmp, "subs.ass")
+            )
+            workflow._extract_overlay_layers = MagicMock(return_value=([], [], [], []))
+            workflow._build_text_layer_images = MagicMock(return_value=[])
+            workflow._export_subtitle_video = MagicMock(return_value=True)
+            pip_layers = [{"source": "clip.mp4"}]
+            output = os.path.join(tmp, "final.mp4")
+
+            with patch.object(pip_mod, "apply_pip_layers") as apply_mock, \
+                 patch("app.workflows.export_workflow._release_gpu_models_for_export"):
+                workflow.run(
+                    video_path=os.path.join(tmp, "source.mp4"),
+                    output_path=output,
+                    mode="both",
+                    srt_path=os.path.join(tmp, "subs.srt"),
+                    subtitle_style={"pip_layers": pip_layers},
+                    project_temp_dir=tmp,
+                )
+
+            apply_mock.assert_not_called()
+            kwargs = workflow._export_subtitle_video.call_args.kwargs
+            self.assertEqual(kwargs.get("pip_layers"), pip_layers)
+            self.assertEqual(
+                [name for name in os.listdir(tmp) if name.startswith("pip_composited_")],
+                [],
+            )
+
+    def test_export_workflow_cleans_up_pip_composited_file_on_success_and_error(self):
+        import app.services.pip_and_transitions as pip_mod
+        from app.workflows.export_workflow import ExportWorkflow
+
+        warps = [{"id": "w1", "type": "slow", "time": 1.0, "speed": 0.5, "duration": 1.0}]
+        scenarios = (
+            ("voice_no_overlays", "voice", {}),
+            ("warps", "both", {"video_time_warps": warps}),
+        )
+        for scenario, mode, style_extra in scenarios:
+            for should_raise in (False, True):
+                with self.subTest(scenario=scenario, should_raise=should_raise), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    workflow = ExportWorkflow(workspace_root=tmp)
+                    workflow.engine_runtime = MagicMock()
+                    workflow.engine_runtime.get_video_dimensions.return_value = (1920, 1080)
+                    workflow.engine_runtime.get_video_duration.return_value = 10.0
+                    workflow._ensure_subtitle_ass = MagicMock(
+                        return_value=os.path.join(tmp, "subs.ass")
+                    )
+                    workflow._extract_overlay_layers = MagicMock(return_value=([], [], [], []))
+                    workflow._build_text_layer_images = MagicMock(return_value=[])
+                    workflow._export_subtitle_video = MagicMock(return_value=True)
+                    if scenario == "voice_no_overlays":
+                        workflow.engine_runtime.mux_audio_for_preview.side_effect = (
+                            RuntimeError("boom") if should_raise else None
+                        )
+                    elif should_raise:
+                        workflow._export_subtitle_video.side_effect = RuntimeError("boom")
+                    pip_out = os.path.join(tmp, f"pip_composited_{os.getpid()}.mp4")
+                    output = os.path.join(tmp, "final.mp4")
+
+                    def fake_apply(base, layers, out, **kwargs):
+                        with open(out, "wb") as handle:
+                            handle.write(b"pip")
+                        return out
+
+                    with patch.object(pip_mod, "apply_pip_layers", side_effect=fake_apply) as apply_mock, \
+                         patch("app.workflows.export_workflow._release_gpu_models_for_export"):
+                        subtitle_style = {"pip_layers": [{"source": "clip.mp4"}], **style_extra}
+                        run_kwargs = dict(
+                            video_path=os.path.join(tmp, "source.mp4"),
+                            output_path=output,
+                            mode=mode,
+                            srt_path=os.path.join(tmp, "subs.srt"),
+                            subtitle_style=subtitle_style,
+                            project_temp_dir=tmp,
+                        )
+                        if should_raise:
+                            with self.assertRaises(RuntimeError):
+                                workflow.run(**run_kwargs)
+                        else:
+                            workflow.run(**run_kwargs)
+
+                    apply_mock.assert_called_once()
+                    self.assertFalse(os.path.exists(pip_out))
+                    self.assertFalse(os.path.exists(os.path.join(tmp, "pip_composited.mp4")))
+
+    def test_embed_ass_subtitles_inline_pip_input_order_in_simple_and_logo_branches(self):
+        import video_processor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "base.mp4")
+            pip_source = os.path.join(tmp, "pip.mp4")
+            ass_path = os.path.join(tmp, "sub.ass")
+            logo_source = os.path.join(tmp, "logo.png")
+            text_image = os.path.join(tmp, "text.png")
+            audio_path = os.path.join(tmp, "voice.wav")
+            for path in (base, pip_source, ass_path, logo_source, text_image, audio_path):
+                with open(path, "wb") as handle:
+                    handle.write(b"fake")
+            pip = {
+                "id": "pip_1",
+                "source": pip_source,
+                "start": 0.0,
+                "end": 2.0,
+                "source_start": 0.0,
+                "x": 0.1,
+                "y": 0.1,
+                "scale_x": 0.4,
+                "scale_y": 0.4,
+                "normalized": True,
+                "opacity": 1.0,
+                "chroma_key": {"enabled": False},
+                "volume": 1.0,
+                "muted": False,
+            }
+            text_layer = {"path": text_image, "x": 10, "y": 20, "start": 0.5, "end": 2.5}
+            logo_layer = {"source": logo_source, "x": 0, "y": 0, "opacity": 1.0, "rotation": 0}
+            captured = []
+
+            def fake_run(command, **kwargs):
+                captured.append(list(command))
+                return MagicMock(stderr="", returncode=0)
+
+            with patch.object(video_processor, "_run_ffmpeg_command_with_progress", side_effect=fake_run), \
+                 patch.object(video_processor, "get_video_duration", return_value=10.0), \
+                 patch.object(video_processor, "get_video_dimensions", return_value=(320, 240)), \
+                 patch.object(video_processor, "_has_audio_stream", return_value=True):
+                for label, extra in (
+                    ("simple", {}),
+                    ("logo", {"logo_layers": [logo_layer]}),
+                ):
+                    with self.subTest(branch=label):
+                        captured.clear()
+                        ok = video_processor.embed_ass_subtitles(
+                            video_path=base,
+                            ass_path=ass_path,
+                            output_path=os.path.join(tmp, "out.mp4"),
+                            text_image_layers=[text_layer],
+                            pip_layers=[pip],
+                            audio_input_path=audio_path,
+                            **extra,
+                        )
+                        self.assertTrue(ok)
+                        cmd = captured[-1]
+                        inputs = [cmd[i + 1] for i, token in enumerate(cmd) if token == "-i"]
+                        self.assertEqual(inputs[0], base)
+                        if label == "logo":
+                            self.assertEqual(inputs[1], logo_source)
+                            self.assertEqual(inputs[2], text_image)
+                            self.assertEqual(inputs[3], pip_source)
+                        else:
+                            self.assertEqual(inputs[1], text_image)
+                            self.assertEqual(inputs[2], pip_source)
+                        self.assertEqual(inputs[-1], audio_path)
+                        self.assertEqual(inputs.count(audio_path), 1)
+                        audio_index = len(inputs) - 1
+                        map_values = [cmd[i + 1] for i, token in enumerate(cmd) if token == "-map"]
+                        self.assertIn(f"{audio_index}:a:0", map_values)
+                        filter_complex = cmd[cmd.index("-filter_complex") + 1]
+                        self.assertIn("[pip_composited]", filter_complex)
+                        self.assertIn("[pip_src_0]", filter_complex)
+
+
+@unittest.skipUnless(FFMPEG_AVAILABLE, "Bundled FFmpeg required")
+class InlinePipEmbedIntegrationTests(unittest.TestCase):
+    def test_embed_ass_subtitles_renders_base_pip_ass_and_audio_in_one_pass(self):
+        import video_processor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "base.mp4")
+            pip_clip = os.path.join(tmp, "pip.mp4")
+            ass_path = os.path.join(tmp, "sub.ass")
+            audio_path = os.path.join(tmp, "voice.wav")
+            output = os.path.join(tmp, "out.mp4")
+            _run_ffmpeg(
+                "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=24:d=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-an", base,
+            )
+            _run_ffmpeg(
+                "-f", "lavfi", "-i", "color=c=red:s=160x120:r=24:d=1",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-shortest", pip_clip,
+            )
+            _run_ffmpeg(
+                "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=1",
+                "-c:a", "pcm_s16le", audio_path,
+            )
+            with open(ass_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 240\n"
+                    "[V4+ Styles]\n"
+                    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                    "Style: Default,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+                    "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                    "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello\n"
+                )
+            pip = {
+                "id": "pip_1",
+                "source": pip_clip,
+                "start": 0.0,
+                "end": 1.0,
+                "source_start": 0.0,
+                "x": 0.1,
+                "y": 0.1,
+                "scale_x": 0.4,
+                "scale_y": 0.4,
+                "normalized": True,
+                "opacity": 1.0,
+                "chroma_key": {"enabled": False},
+                "volume": 1.0,
+                "muted": False,
+            }
+            ok = video_processor.embed_ass_subtitles(
+                base,
+                ass_path,
+                output,
+                pip_layers=[pip],
+                audio_input_path=audio_path,
+            )
+            self.assertTrue(ok)
+            self.assertTrue(os.path.isfile(output))
+            self.assertGreater(os.path.getsize(output), 0)
+            probe = subprocess.run(
+                [FFPROBE, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", output],
+                check=True,
+                capture_output=True,
+                timeout=30,
+                **subprocess_hidden_kwargs(),
+            )
+            stream_types = {
+                stream.get("codec_type")
+                for stream in json.loads(probe.stdout).get("streams", [])
+            }
+            self.assertIn("video", stream_types)
+            self.assertIn("audio", stream_types)
 
 
 if __name__ == "__main__":

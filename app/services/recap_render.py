@@ -10,6 +10,22 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from runtime_paths import bin_path, subprocess_hidden_kwargs
+try:
+    from h264_encoding import (
+        HARDWARE_ENCODERS,
+        cpu_fallback_command,
+        encoder_args,
+        is_hardware_command,
+        selected_encoder_name,
+    )
+except ImportError:
+    from app.h264_encoding import (
+        HARDWARE_ENCODERS,
+        cpu_fallback_command,
+        encoder_args,
+        is_hardware_command,
+        selected_encoder_name,
+    )
 from app.video_sequence import plan_timing, transition
 from .video_sequence_render import Clip, _graph, _preview_pair, _probe
 from translation.video_recap import estimate_seconds
@@ -268,25 +284,45 @@ def render_recap_video(source, clips, output_dir, *, progress, is_canceled, fps=
 
     destination = _output_path(source, output_dir)
     base_command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    enc_state = {"name": selected_encoder_name(ffmpeg), "mixed": False}
+    completed_clips = 0
+    in_clip_loop = False
+
+    def _run_encode(cmd, *, cwd=None):
+        try:
+            return _run(cmd, is_canceled, cwd=cwd)
+        except InterruptedError:
+            raise
+        except RuntimeError:
+            if enc_state["name"] in HARDWARE_ENCODERS and is_hardware_command(cmd):
+                if in_clip_loop and completed_clips > 0:
+                    enc_state["mixed"] = True
+                enc_state["name"] = "libx264"
+                return _run(cpu_fallback_command(cmd, fast=True), is_canceled, cwd=cwd)
+            raise
+
     with TemporaryDirectory(prefix="capcap-recap-", dir=destination.parent, ignore_cleanup_errors=True) as temporary:
         workspace = Path(temporary)
         entries = ["ffconcat version 1.0"]
         total = len(clips) + 1
         progress(0, total)
+        in_clip_loop = True
         for index, clip in enumerate(clips, 1):
             length = clip.end_ms - clip.start_ms
             duration = float(_clip_duration(clip, fps))
             name = prepared[index - 1].path
-            _run(base_command + [
+            _run_encode(base_command + [
                 "-ss", f"{clip.start_ms / 1000:.3f}", "-t", f"{length / 1000:.3f}", "-threads", "2",
                 "-i", str(source), "-i", str(clip.audio), "-map", "0:v:0", "-map", "1:a:0",
                 "-vf", f"fps={fps},scale=trunc(iw/2)*2:trunc(ih/2)*2,tpad=stop_mode=clone:stop=-1",
                 "-af", "apad", "-t", f"{duration:.8f}",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                *encoder_args(enc_state["name"], fast=True),
                 "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1", str(workspace / name),
-            ], is_canceled)
+            ])
+            completed_clips += 1
             entries.extend((f"file {name}", f"duration {duration:.8f}"))
             progress(index, total)
+        in_clip_loop = False
         (workspace / "list.ffconcat").write_text("\n".join(entries) + "\n", encoding="ascii")
         staged = workspace / "recap.mp4"
         if any(timing.overlaps) or boundary is not None:
@@ -296,12 +332,15 @@ def render_recap_video(source, clips, output_dir, *, progress, is_canceled, fps=
             for part in prepared:
                 inputs.extend(["-ss", f"{part.start:.9f}", "-threads", "2", "-i", part.path])
             join = [*inputs, "-filter_complex", graph, "-map", video, "-map", audio,
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                    *encoder_args(enc_state["name"], fast=True),
                     "-ac", "1"]
+        elif enc_state["mixed"]:
+            join = ["-f", "concat", "-safe", "1", "-i", "list.ffconcat",
+                    *encoder_args(enc_state["name"], fast=True)]
         else:
             join = ["-f", "concat", "-safe", "1", "-i", "list.ffconcat", "-c:v", "copy"]
-        _run(base_command + join + ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
-                                     str(staged)], is_canceled, cwd=workspace)
+        _run_encode(base_command + join + ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+                                            str(staged)], cwd=workspace)
         if is_canceled():
             raise InterruptedError()
         staged.replace(destination)

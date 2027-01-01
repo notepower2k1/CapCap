@@ -134,15 +134,70 @@ def _repair_unescaped_inner_quotes(text: str) -> str:
     return "".join(out)
 
 
+def _repair_invalid_json_escapes(text: str) -> str:
+    """Drop backslashes before characters JSON does not allow as escapes."""
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(text)
+    hex_digits = "0123456789abcdefABCDEF"
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            in_string = not in_string
+            out.append(ch)
+            i += 1
+            continue
+        if not in_string:
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in ('"', "\\", "/", "b", "f", "n", "r", "t"):
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            if nxt == "u" and i + 5 < n and all(c in hex_digits for c in text[i + 2:i + 6]):
+                out.append(text[i:i + 6])
+                i += 6
+                continue
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _repair_fused_id_keys(text: str) -> str:
+    # Repair Gemini Web typos like {"id:858","issue_type":...} or
+    # {"id:cue:858","issue_type":...} into {"id":"cue:858",...}.
+    return re.sub(
+        r'([{,]\s*)"id\s*:\s*(?:cue:)?(\d+)"\s*(?=,|\})',
+        r'\1"id":"cue:\2"',
+        text,
+    )
+
+
 def _read_json_reply(reply, *, expected_key):
     cleaned = reply.strip().lstrip("\ufeff")
     candidates = [cleaned]
     no_trailing_commas = re.sub(r",\s*([}\]])", r"\1", cleaned)
-    if no_trailing_commas != cleaned:
-        candidates.append(no_trailing_commas)
-    repaired = _repair_unescaped_inner_quotes(no_trailing_commas)
-    if repaired not in candidates:
-        candidates.append(repaired)
+    escaped = _repair_invalid_json_escapes(no_trailing_commas)
+    quoted = _repair_unescaped_inner_quotes(escaped)
+    fused = _repair_fused_id_keys(quoted)
+    for candidate in (
+        no_trailing_commas,
+        escaped,
+        quoted,
+        fused,
+        _repair_unescaped_inner_quotes(no_trailing_commas),
+        _repair_fused_id_keys(no_trailing_commas),
+    ):
+        if candidate not in candidates:
+            candidates.append(candidate)
     last_exc = None
     for text in candidates:
         try:

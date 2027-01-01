@@ -42,6 +42,21 @@ except ImportError:
     from ui.i18n import current_source_text, t
 
 
+_SOURCE_FPS_CACHE: dict[tuple[str, int, int], str] = {}
+_HAS_AUDIO_STREAM_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _probe_cache_key(path: str) -> tuple[str, int, int] | None:
+    if not path:
+        return None
+    try:
+        norm_path = os.path.abspath(path)
+        st = os.stat(norm_path)
+    except OSError:
+        return None
+    return (os.path.normcase(norm_path), int(st.st_mtime_ns), int(st.st_size))
+
+
 def _mix_job_file_signature(path: str) -> dict:
     if not path or not os.path.exists(path):
         return {"path": "", "size": 0, "mtime_ns": 0}
@@ -973,6 +988,9 @@ class PreviewController:
         return f"{value:.1f} {units[unit_idx]}"
 
     def _probe_source_fps(self, video_path: str) -> str:
+        cache_key = _probe_cache_key(video_path)
+        if cache_key is not None and cache_key in _SOURCE_FPS_CACHE:
+            return _SOURCE_FPS_CACHE[cache_key]
         ffprobe_candidates = [
             bin_path("ffmpeg", "ffprobe.exe"),
             bin_path("ffprobe.exe"),
@@ -1023,12 +1041,18 @@ class PreviewController:
                 fps = float(num) / max(1.0, float(den))
             else:
                 fps = float(raw)
-            return f"{fps:.2f}".rstrip("0").rstrip(".")
+            fps_text = f"{fps:.2f}".rstrip("0").rstrip(".")
+            if cache_key is not None:
+                _SOURCE_FPS_CACHE[cache_key] = fps_text
+            return fps_text
         except Exception:
             return "Unknown"
 
     def _video_has_audio_stream(self, video_path: str) -> bool:
         """Determine whether the source audio that subtitle-only export maps exists."""
+        cache_key = _probe_cache_key(video_path)
+        if cache_key is not None and cache_key in _HAS_AUDIO_STREAM_CACHE:
+            return _HAS_AUDIO_STREAM_CACHE[cache_key]
         ffprobe_candidates = [
             bin_path("ffmpeg", "ffprobe.exe"), bin_path("ffprobe.exe"),
             shutil.which("ffprobe"), shutil.which("ffprobe.exe"),
@@ -1052,7 +1076,10 @@ class PreviewController:
                 startupinfo=startupinfo, creationflags=creationflags,
                 check=False,
             )
-            return bool(str(result.stdout or "").strip())
+            has_audio = bool(str(result.stdout or "").strip())
+            if cache_key is not None:
+                _HAS_AUDIO_STREAM_CACHE[cache_key] = has_audio
+            return has_audio
         except Exception:
             extracted = getattr(self.gui, "last_extracted_audio", "")
             return isinstance(extracted, str) and bool(extracted.strip())
@@ -1116,7 +1143,17 @@ class PreviewController:
         if not src_w or not src_h:
             return "Unknown"
 
-        target_w, target_h = self._resolve_output_canvas_dimensions(video_path)
+        try:
+            from app.output_geometry import resolve_output_dimensions
+
+            target_w, target_h = resolve_output_dimensions(
+                src_w,
+                src_h,
+                self.gui.get_output_quality_key(),
+                self.gui.get_output_ratio_key(),
+            )
+        except Exception:
+            target_w, target_h = None, None
         if target_w and target_h:
             return f"{target_w}x{target_h}"
 
@@ -1143,7 +1180,7 @@ class PreviewController:
         getter = getattr(self.gui, "get_export_audio_quality", None)
         return normalize_audio_quality(getter() if getter is not None else None)
 
-    def _confirm_export_summary(self, *, video_path: str, output_path: str, mode: str, audio_path: str):
+    def _confirm_export_summary(self, *, video_path: str, output_path: str, mode: str, audio_path: str, save_state: bool = True):
         output_quality = self.gui.get_output_quality_key()
         output_fps = self.gui.get_output_fps_key()
         source_fps = self._probe_source_fps(video_path)
@@ -1260,7 +1297,7 @@ class PreviewController:
         if dialog.exec() == QDialog.Accepted:
             if state is not None and hasattr(state, "set_setting"):
                 state.set_setting("strip_source_metadata", bool(dialog.strip_source_metadata))
-                if hasattr(self.gui, "project_service") and self.gui.project_service is not None:
+                if save_state and hasattr(self.gui, "project_service") and self.gui.project_service is not None:
                     self.gui.project_service.save_project(state)
             return dialog.selected_quality, bool(dialog.strip_source_metadata)
         return None
@@ -1272,6 +1309,49 @@ class PreviewController:
         """
         return True
     
+    def _pip_audio_tracks(self) -> list[dict]:
+        timeline_obj = getattr(getattr(self.gui, "timeline", None), "_timeline", None)
+        if timeline_obj is None:
+            timeline_obj = getattr(
+                getattr(self.gui, "current_project_state", None), "timeline", None
+            )
+        if timeline_obj is None:
+            return []
+        try:
+            from app.services.pip_and_transitions import extract_pip_layers
+        except ImportError:
+            from services.pip_and_transitions import extract_pip_layers
+        tracks: list[dict] = []
+        for pip in extract_pip_layers(timeline_obj):
+            if pip.get("muted", False):
+                continue
+            vol = float(pip.get("volume", 1.0) or 0.0)
+            if vol <= 1e-4:
+                continue
+            src = str(pip.get("source") or "")
+            if not src or not os.path.isfile(src):
+                continue
+            start = float(pip.get("start", 0.0) or 0.0)
+            end = float(pip.get("end", 0.0) or 0.0)
+            if end <= start:
+                continue
+            if isinstance(pip.get("has_audio"), bool):
+                has_audio = pip.get("has_audio")
+            else:
+                has_audio = self._video_has_audio_stream(src)
+            if not has_audio:
+                continue
+            tracks.append({
+                "path": src,
+                "start": start,
+                "end": end,
+                "source_start": max(0.0, float(pip.get("source_start", 0.0) or 0.0)),
+                "volume": vol * 100.0,
+                "muted": False,
+                "duck": False,
+            })
+        return tracks
+
     def _build_export_audio_mix_job(
         self,
         audio_quality=None,
@@ -1303,7 +1383,20 @@ class PreviewController:
 
         tracks = []
         warps = list(getattr(self.gui, "video_time_warps", []) or [])
-        original_volume = float(self.gui._get_audio_track_volume("A1 Audio"))
+        base_orig_vol = float(self.gui._get_audio_track_volume("A1 Audio"))
+        orig_gain_db = 0.0
+        gain_getter = getattr(self.gui, "_get_audio_track_gain_db", None)
+        if callable(gain_getter):
+            try:
+                raw_gain = gain_getter("A1 Audio")
+                if isinstance(raw_gain, (int, float)) and not isinstance(raw_gain, bool):
+                    orig_gain_db = float(raw_gain)
+            except (TypeError, ValueError):
+                orig_gain_db = 0.0
+        original_volume = max(
+            0.0,
+            min(200.0, base_orig_vol * (10.0 ** (orig_gain_db / 20.0))),
+        )
         original_muted = bool(self.gui._is_audio_track_muted("A1 Audio"))
         original_path = self.gui._resolve_preview_original_audio_path()
         if not isinstance(original_path, str):
@@ -1349,16 +1442,30 @@ class PreviewController:
             })
 
         tts_state = self.gui._tts_audio_track_state()
+        tts_track_name = str(tts_state.get("track_name") or "TS1")
+        tts_gain_db = 0.0
+        if callable(gain_getter):
+            try:
+                raw_gain = gain_getter(tts_track_name)
+                if isinstance(raw_gain, (int, float)) and not isinstance(raw_gain, bool):
+                    tts_gain_db = float(raw_gain)
+            except (TypeError, ValueError):
+                tts_gain_db = 0.0
+        tts_volume = max(
+            0.0,
+            min(200.0, float(tts_state.get("volume", 100.0)) * (10.0 ** (tts_gain_db / 20.0))),
+        )
         if voice_path:
             tracks.append({
                 "path": voice_path,
                 "start": 0.0,
                 "end": duration_ms / 1000.0,
-                "volume": float(tts_state.get("volume", 100.0)),
+                "volume": tts_volume,
                 "muted": bool(tts_state.get("muted", False)),
             })
 
         tracks.extend([dict(m, duck=True) for m in self.gui._music_audio_tracks()])
+        tracks.extend(self._pip_audio_tracks())
         duck_enabled = bool(self.gui._audio_ducking_enabled()) if callable(getattr(self.gui, "_audio_ducking_enabled", None)) else False
         duck_db = float(self.gui._audio_ducking_db()) if callable(getattr(self.gui, "_audio_ducking_db", None)) else -10.0
         voice_active = bool(voice_path) and not bool(tts_state.get("muted", False)) and float(tts_state.get("volume", 100.0)) > 0.0
@@ -1448,7 +1555,7 @@ class PreviewController:
             is_cancelled=is_cancelled,
         )
 
-    def _prepare_current_export_srt(self) -> str:
+    def _prepare_current_export_srt(self, *, persist: bool = True) -> str:
         segments = list(self.gui.get_active_segments() or [])
         project_state = getattr(self.gui, "current_project_state", None)
         is_recap = bool(project_state and project_state.settings.get("recap_project"))
@@ -1478,7 +1585,8 @@ class PreviewController:
         generate_srt(segments, out_path)
         self.gui.last_translated_srt_path = out_path
         self.gui.processed_artifacts["srt_translated"] = out_path
-        self.gui.persist_translation_project_data(self.gui.current_translated_segments, out_path)
+        if persist:
+            self.gui.persist_translation_project_data(self.gui.current_translated_segments, out_path)
         return out_path
 
     def _file_signature(self, path: str) -> dict:
@@ -1564,9 +1672,21 @@ class PreviewController:
         if str(mode or "").strip().lower() != "subtitle":
             return 0.0
         try:
-            return float(self.gui._percent_to_db(int(round(self._a1_volume_percent()))))
+            base_db = float(self.gui._percent_to_db(int(round(self._a1_volume_percent()))))
         except Exception:
             return 0.0
+        if base_db <= -60.0:
+            return base_db
+        orig_gain_db = 0.0
+        gain_getter = getattr(self.gui, "_get_audio_track_gain_db", None)
+        if callable(gain_getter):
+            try:
+                raw_gain = gain_getter("A1 Audio")
+                if isinstance(raw_gain, (int, float)) and not isinstance(raw_gain, bool):
+                    orig_gain_db = float(raw_gain)
+            except (TypeError, ValueError):
+                orig_gain_db = 0.0
+        return base_db + orig_gain_db
 
     def export_final_video(self):
         video_path = self.gui.video_path_edit.text().strip()
@@ -1627,7 +1747,7 @@ class PreviewController:
                 return
 
         if mode in ("subtitle", "both") and plan["has_subtitles"]:
-            translated_srt_path = self._prepare_current_export_srt()
+            translated_srt_path = self._prepare_current_export_srt(persist=False)
             # Refresh once, then export the exact ASS that MPV is currently
             # displaying. This prevents a second, slightly different ASS
             # generation pass from changing custom anchors/margins after a
@@ -1682,14 +1802,32 @@ class PreviewController:
             output_path=output_path,
             mode=mode,
             audio_path=chosen_audio,
+            save_state=False,
         )
         if not confirmation:
             return
         chosen_quality, strip_source_metadata = confirmation
 
         # Persist timeline data before export so mask/logo layers are available
+        state_before_persist = getattr(self.gui, "current_project_state", None)
+        persisted_running_step = False
+        if state_before_persist is not None and hasattr(state_before_persist, "set_step_status"):
+            state_before_persist.set_step_status("export", "running")
+            persisted_running_step = True
         if hasattr(self.gui, "persist_current_timeline_project_data"):
             self.gui.persist_current_timeline_project_data()
+        else:
+            persisted_running_step = False
+        if persisted_running_step:
+            state_after = getattr(self.gui, "current_project_state", None)
+            if state_after is not None and hasattr(self.gui, "project_service") and self.gui.project_service is not None:
+                if (
+                    state_after.settings.get("strip_source_metadata") != bool(strip_source_metadata)
+                    or state_after.steps.get("export") != "running"
+                ):
+                    state_after.set_setting("strip_source_metadata", bool(strip_source_metadata))
+                    state_after.set_step_status("export", "running")
+                    self.gui.project_service.save_project(state_after)
 
         project_state_path = self.gui.project_service.project_file(self.gui.current_project_state.project_root) if self.gui.current_project_state else ""
         fill_focus_x, fill_focus_y = self.gui.get_output_fill_focus()
@@ -1770,7 +1908,8 @@ class PreviewController:
         self.gui.export_btn.setEnabled(False)
         self.gui.export_btn.setText(t("Exporting..."))
         self.gui.progress_bar.setValue(96)
-        self.gui.update_project_step("export", "running")
+        if not persisted_running_step:
+            self.gui.update_project_step("export", "running")
         self.gui._export_progress_messages = [t("Preparing final export...")]
         self.gui._export_cancel_requested = False
         dlg = getattr(self.gui, "export_progress_dialog", None)
@@ -2150,6 +2289,9 @@ class PreviewController:
         self.gui.on_output_mode_changed(current_source_text(self.gui.output_mode_combo))
         self.gui.progress_bar.setValue(100)
         worker = getattr(self.gui, "export_thread", None)
+        state_persisted_by_worker = bool(
+            worker is not None and getattr(worker, "state_persisted_by_worker", False)
+        )
         canceled = bool(
             (worker is not None and getattr(worker, "was_canceled", False))
             or error in ("Export canceled", t("Export canceled"))
@@ -2187,10 +2329,30 @@ class PreviewController:
             return
 
         if output_path and os.path.exists(output_path):
+            normalized_out = (
+                self.gui._normalize_local_file_path(output_path)
+                if hasattr(self.gui, "_normalize_local_file_path")
+                else output_path
+            )
             self.gui.last_exported_video_path = output_path
-            self.gui.processed_artifacts["final_video"] = output_path
-            self.gui.update_project_artifact("final_video", output_path)
-            self.gui.update_project_step("export", "done")
+            self.gui.processed_artifacts["final_video"] = normalized_out
+            if state_persisted_by_worker and getattr(self.gui, "current_project_state", None) is not None:
+                state = self.gui.current_project_state
+                state.set_artifact("final_video", normalized_out)
+                state.set_step_status("export", "done")
+            elif (
+                hasattr(self.gui, "project_service")
+                and self.gui.project_service is not None
+                and hasattr(self.gui, "ensure_current_project")
+            ):
+                state = self.gui.ensure_current_project(persist_presentation=False)
+                if state is not None:
+                    state.set_artifact("final_video", normalized_out)
+                    state.set_step_status("export", "done")
+                    self.gui.project_service.save_project(state)
+            else:
+                self.gui.update_project_artifact("final_video", output_path)
+                self.gui.update_project_step("export", "done")
             self.gui.sync_preview_audio_track_to_output(apply_to_player=False)
             self.gui.update_workflow_stage_badges()
             self.gui.log(f"[Export] Final video exported successfully: {output_path}")

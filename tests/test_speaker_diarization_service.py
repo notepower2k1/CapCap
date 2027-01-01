@@ -274,3 +274,192 @@ def test_gender_2_mode_groups_six_speakers_into_male_and_female_voices(monkeypat
     assert {turn["speaker"] for turn in result} == {"SPEAKER_00", "SPEAKER_01"}
     assert service.cache_key(mode="gender_2") != service.cache_key(mode="standard")
     assert service.cache_key(mode="gender_2") != service.cache_key(mode="multi")
+
+
+def test_cluster_turn_embeddings_keeps_within_chunk_tracks_consistent():
+    dim = 64
+    base0 = np.zeros(dim, dtype=np.float32)
+    base0[0] = 1.0
+    base1 = np.zeros(dim, dtype=np.float32)
+    base1[1] = 1.0
+    noise_axes0 = (2, 3)
+    noise_axes1 = (4, 5)
+    plan = [
+        (0, "SPEAKER_00", base0, noise_axes0, 3),
+        (0, "SPEAKER_01", base1, noise_axes1, 2),
+        (1, "SPEAKER_00", base0, noise_axes0, 3),
+        (1, "SPEAKER_01", base1, noise_axes1, 2),
+    ]
+    turns = []
+    embedded_indices = []
+    vectors = []
+    for chunk_idx, local_speaker, base, noise_axes, count in plan:
+        for turn_idx in range(count):
+            index = len(turns)
+            start = index * 1.1
+            turns.append({
+                "chunk_idx": chunk_idx,
+                "local_speaker": local_speaker,
+                "start": start,
+                "end": start + 1.0,
+            })
+            noise = np.zeros(dim, dtype=np.float32)
+            noise[noise_axes[turn_idx % len(noise_axes)]] = 1.5
+            vector = base + noise
+            vector = vector / np.linalg.norm(vector)
+            embedded_indices.append(index)
+            vectors.append(vector.tolist())
+
+    assert len(turns) == 10
+    result = SpeakerDiarizationService._cluster_turn_embeddings(
+        turns, embedded_indices, vectors, threshold=0.50
+    )
+
+    assert len({turn["speaker"] for turn in result}) == 2
+    track_speakers = {}
+    for source, output in zip(turns, result):
+        assert abs(output["start"] - source["start"]) < 1e-6
+        key = (source["chunk_idx"], source["local_speaker"])
+        track_speakers.setdefault(key, set()).add(output["speaker"])
+    assert len(track_speakers) == 4
+    assert all(len(speakers) == 1 for speakers in track_speakers.values())
+    assert len({next(iter(speakers)) for speakers in track_speakers.values()}) == 2
+
+
+def test_cluster_turn_embeddings_post_merges_tiny_orphan_but_not_orthogonal_voice():
+    dim = 64
+
+    def axis(index):
+        vector = np.zeros(dim, dtype=np.float32)
+        vector[index] = 1.0
+        return vector
+
+    turns = []
+    embedded_indices = []
+    vectors = []
+
+    def add(chunk_idx, local_speaker, vector, duration=1.0):
+        index = len(turns)
+        start = index * 2.0
+        turns.append({
+            "chunk_idx": chunk_idx,
+            "local_speaker": local_speaker,
+            "start": start,
+            "end": start + duration,
+        })
+        embedded_indices.append(index)
+        vectors.append(vector.tolist())
+
+    for index in range(3):
+        add(0, f"MAJOR_A_{index}", axis(0))
+    for index in range(3):
+        add(0, f"MAJOR_B_{index}", axis(1))
+    similar = 0.47 * axis(0) + np.sqrt(1.0 - 0.47 ** 2) * axis(2)
+    add(1, "TINY_SIMILAR", similar, duration=0.5)
+    add(1, "TINY_ORTHOGONAL", axis(3), duration=0.5)
+
+    result = SpeakerDiarizationService._cluster_turn_embeddings(
+        turns,
+        embedded_indices,
+        vectors,
+        threshold=0.50,
+        post_merge_threshold=0.58,
+    )
+
+    by_track = {}
+    for source, output in zip(turns, result):
+        by_track[source["local_speaker"]] = output["speaker"]
+    major_a_speakers = {by_track[f"MAJOR_A_{index}"] for index in range(3)}
+    major_b_speakers = {by_track[f"MAJOR_B_{index}"] for index in range(3)}
+    assert len(major_a_speakers) == 1
+    assert len(major_b_speakers) == 1
+    major_a = next(iter(major_a_speakers))
+    major_b = next(iter(major_b_speakers))
+    assert major_a != major_b
+    assert by_track["TINY_SIMILAR"] == major_a
+    assert by_track["TINY_ORTHOGONAL"] not in {major_a, major_b}
+    assert len(set(by_track.values())) == 3
+
+
+def test_multi_speaker_progress_is_monotonic_and_caps_turns_per_track(monkeypatch, tmp_path):
+    samplerate = 8000
+    duration = 55.0
+    t = np.arange(int(duration * samplerate), dtype=np.float32) / samplerate
+    audio_data = (0.1 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+    audio = tmp_path / "long_track.wav"
+    sf.write(audio, audio_data, samplerate, subtype="PCM_16")
+
+    chunk_turns = [
+        [
+            {
+                "start": 0.5 + index * 1.1,
+                "end": 1.5 + index * 1.1,
+                "speaker": "SPEAKER_00",
+            }
+            for index in range(12)
+        ],
+        [],
+    ]
+    chunk_calls = []
+
+    def fake_run_nemotron(path):
+        index = len(chunk_calls)
+        chunk_calls.append(Path(path).name)
+        return chunk_turns[index] if index < len(chunk_turns) else []
+
+    compute_calls = []
+
+    class FakeStream:
+        def __init__(self):
+            self.waveform = None
+
+        def accept_waveform(self, rate, waveform):
+            self.waveform = np.asarray(waveform, dtype=np.float32)
+
+        def input_finished(self):
+            pass
+
+    class FakeExtractor:
+        def __init__(self, config):
+            pass
+
+        def create_stream(self):
+            return FakeStream()
+
+        def is_ready(self, stream):
+            return True
+
+        def compute(self, stream):
+            compute_calls.append(len(stream.waveform))
+            vector = [0.0] * 512
+            vector[0] = 1.0
+            return vector
+
+    progress = []
+    service = SpeakerDiarizationService()
+    monkeypatch.setattr(diarization, "MULTI_SPEAKER_CHUNK_SECONDS", 20.0)
+    monkeypatch.setattr(service, "has_model", lambda: True)
+    monkeypatch.setattr(service, "_run_nemotron", fake_run_nemotron)
+    monkeypatch.setattr(
+        SpeakerIdentityService,
+        "ensure_model",
+        lambda self, project_root="", **kwargs: tmp_path / "model.onnx",
+    )
+    with patch("sherpa_onnx.SpeakerEmbeddingExtractor", FakeExtractor):
+        turns = service.diarize(
+            str(audio),
+            multi_speaker=True,
+            progress_callback=lambda done, total: progress.append((done, total)),
+        )
+
+    assert len(chunk_calls) == 2
+    assert len(turns) == 12
+    assert 0 < len(compute_calls) <= diarization.MULTI_SPEAKER_MAX_TURNS_PER_TRACK
+    assert len(compute_calls) == diarization.MULTI_SPEAKER_MAX_TURNS_PER_TRACK
+    assert progress
+    assert all(total == 100 for _done, total in progress)
+    done_values = [done for done, _total in progress]
+    assert done_values == sorted(done_values)
+    assert progress[-1] == (100, 100)
+    intermediate = [done for done in done_values if 50 < done < 100]
+    assert len(intermediate) >= 2

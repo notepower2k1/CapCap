@@ -50,6 +50,30 @@ is_valid_non_silent_wav = _vpu.is_valid_non_silent_wav
 voice_provider = _vpu.voice_provider
 
 
+def _resolve_piper_worker_count(
+    pending_count: int,
+    default_workers: int,
+    env_value: str | None = None,
+    cpu_count: int | None = None,
+) -> int:
+    if pending_count <= 0:
+        return 1
+    logical_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 2)
+    cpu_limit = max(1, logical_cpus - 1)
+    raw_env = (env_value or "").strip()
+    if raw_env:
+        configured = max(1, int(raw_env))
+        return max(1, min(configured, pending_count, cpu_limit))
+    base_default = max(1, int(default_workers or 2))
+    if pending_count >= 160:
+        target = min(6, max(4, (cpu_count if cpu_count is not None else (os.cpu_count() or 4)) // 2))
+    elif pending_count >= 60:
+        target = min(4, max(3, (cpu_count if cpu_count is not None else (os.cpu_count() or 4)) // 3))
+    else:
+        target = base_default
+    return max(1, min(6, target, pending_count, cpu_limit))
+
+
 def predict_speed_ratios(segments, *, normalizer_dictionary=None):
     if not segments:
         return segments
@@ -1580,13 +1604,13 @@ class VoiceWorkflow:
         if pending_jobs:
             pending_providers = {self._voice_provider(str(job["voice_name"])) for job in pending_jobs}
             if pending_providers == {"piper"}:
-                configured_workers = int(os.getenv("CAPCAP_PIPER_TTS_WORKERS", self.PIPER_TTS_WORKERS) or self.PIPER_TTS_WORKERS)
-                # Keep the default responsive: two workers for ordinary
-                # projects, up to four for a long queue, never more than the
-                # available logical CPUs.
-                long_project_workers = 4 if len(pending_jobs) >= 160 else (3 if len(pending_jobs) >= 60 else configured_workers)
-                cpu_limit = max(1, (os.cpu_count() or 2) - 1)
-                worker_count = max(1, min(4, long_project_workers, len(pending_jobs), cpu_limit))
+                # Scale Piper concurrency with queue size and logical CPUs; an
+                # explicit CAPCAP_PIPER_TTS_WORKERS override still caps it.
+                worker_count = _resolve_piper_worker_count(
+                    len(pending_jobs),
+                    self.PIPER_TTS_WORKERS,
+                    os.getenv("CAPCAP_PIPER_TTS_WORKERS"),
+                )
                 try:
                     # Warm Piper once before parallel synthesis so the UI does not appear frozen during first-load.
                     self.engine_runtime.synthesize_segment(

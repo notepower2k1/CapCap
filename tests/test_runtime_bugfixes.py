@@ -2159,7 +2159,6 @@ class TestRuntimeBugfixes(unittest.TestCase):
         workflow.engine_runtime.get_video_duration.return_value = 10.0
         workflow.engine_runtime.mux_audio_for_preview.return_value = True
         workflow._export_subtitle_video = MagicMock(return_value=True)
-        workflow._build_temp_mux_path = MagicMock(return_value="temp_mux_video.mp4")
         workflow._ensure_subtitle_ass = MagicMock(return_value="subs.ass")
 
         blur_regions = [{
@@ -2184,13 +2183,11 @@ class TestRuntimeBugfixes(unittest.TestCase):
                 project_temp_dir="temp_dir",
             )
 
-        workflow._build_temp_mux_path.assert_called_once_with("temp_dir")
-        workflow.engine_runtime.mux_audio_for_preview.assert_called_once()
-        mux_args, _ = workflow.engine_runtime.mux_audio_for_preview.call_args
-        self.assertEqual(mux_args[2], "temp_mux_video.mp4")
+        workflow.engine_runtime.mux_audio_for_preview.assert_not_called()
         workflow._export_subtitle_video.assert_called_once()
         _, export_kwargs = workflow._export_subtitle_video.call_args
-        self.assertEqual(export_kwargs.get("video_path"), "temp_mux_video.mp4")
+        self.assertEqual(export_kwargs.get("video_path"), "input_video.mp4")
+        self.assertEqual(export_kwargs.get("audio_input_path"), "input_audio.wav")
         self.assertEqual(export_kwargs.get("output_path"), "final_output.mp4")
         self.assertEqual(export_kwargs.get("blur_regions"), blur_regions)
 

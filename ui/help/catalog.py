@@ -145,12 +145,12 @@ QUICK_START_STEPS: tuple[QuickStartStep, ...] = (
         ),
         en_bullets=(
             "In Transcription, choose Audio (Faster-Whisper or SenseVoice) or Video OCR (RapidOCR or Windows Media OCR) and cleanup filters.",
-            "In AI Translation, choose Google/Bing (keyless web), Google AI Studio (Gemini), OpenAI/DeepSeek, Ollama (local), or Direct Browser AI.",
+            "In AI Translation, choose Local AI (offline), Google/Bing (keyless web), Google AI Studio (Gemini), OpenAI, DeepSeek, Grok, OpenRouter, Custom OpenAI, Ollama (local), or Direct Browser AI; optionally pick a separate AI for analysis & advanced tasks provider.",
             "Optionally configure ElevenLabs API key/model or switch CapCut STT/TTS between CapCut Web and local CapCut PC.",
         ),
         vi_bullets=(
             "Ở tab Nhận dạng & Phụ đề, chọn nguồn Âm thanh (Faster-Whisper / SenseVoice) hoặc Video OCR (RapidOCR / Windows Media OCR) và bộ lọc làm sạch.",
-            "Ở tab Dịch bằng AI, chọn Google/Bing (miễn phí không cần key), Google AI Studio (Gemini), OpenAI/DeepSeek, Ollama (local) hoặc Trình duyệt AI trực tiếp.",
+            "Ở tab Dịch bằng AI, chọn Local AI (dịch offline), Google/Bing (miễn phí không cần key), Google AI Studio (Gemini), OpenAI, DeepSeek, Grok, OpenRouter, Custom OpenAI, Ollama (local) hoặc Trình duyệt AI trực tiếp; có thể chọn riêng nhà cung cấp AI cho phân tích & tác vụ nâng cao.",
             "Tùy chọn nhập API key ElevenLabs hoặc chọn kết nối CapCut Web / CapCut PC cho STT và TTS.",
         ),
         locate_ids=("editor.more_menu", "settings.dialog"),
@@ -193,17 +193,17 @@ QUICK_START_STEPS: tuple[QuickStartStep, ...] = (
         ),
         vi_summary=(
             "Chạy Toàn bộ quy trình hoặc Từng bước, chỉnh câu trên Timeline/Inspector, tùy biến "
-            "Kiểu chữ, Bố cục video, lớp Blur/Logo/Mask/Text và kiểm tra bằng Xem trước nhanh 5s."
+            "Kiểu chữ, Bố cục video, lớp Blur/Logo/Mask/Text/Video phụ và kiểm tra bằng Xem trước nhanh 5s."
         ),
         en_bullets=(
             "Click Generate (Full Pipeline) or open its menu for Step-by-Step so you can review characters and pronouns before translating.",
             "Edit subtitle text, timing, or speaker in the Timeline and Inspector; regenerate TTS in place on edited lines without redoing everything.",
-            "Customize typography in Style, framing/templates in Video Layout, add Blur/Logo/Mask/Text/Background layers, and verify with Fast Preview (5s).",
+            "Customize typography in Style, framing/templates in Video Layout, add Blur/Logo/Mask/Text/Background layers or a Video Overlay (PiP / Chroma Key), select a Timeline range with Shift + drag, and use the right-click menu on clips for quick edits, then verify with Fast Preview (5s).",
         ),
         vi_bullets=(
             "Bấm Tạo (Toàn bộ quy trình) hoặc mở menu Từng bước để duyệt nhân vật và xưng hô trước khi dịch.",
             "Chỉnh lời, mốc thời gian hoặc người nói trên Timeline và Inspector; bấm Tạo lại TTS ngay trên câu đã sửa.",
-            "Chỉnh font/màu/hiệu ứng ở Kiểu chữ, khung hình ở Bố cục video, thêm Blur/Logo/Mask/Text/Nền và kiểm tra bằng Xem trước nhanh 5 giây.",
+            "Chỉnh font/màu/hiệu ứng ở Kiểu chữ, khung hình ở Bố cục video, thêm Blur/Logo/Mask/Text/Nền hoặc Video phụ (PiP / Chroma Key), chọn khoảng thời gian trên Timeline bằng Shift + kéo và dùng menu chuột phải trên clip để thao tác nhanh, rồi kiểm tra bằng Xem trước nhanh 5 giây.",
         ),
         locate_ids=(
             "editor.run_all",
@@ -237,12 +237,12 @@ QUICK_START_STEPS: tuple[QuickStartStep, ...] = (
         en_bullets=(
             "Open Result assessment to scan for fast reading speed, overlapping voice cues, overflowed text, or out-of-bounds layers.",
             "Select flagged lines and click AI Shortening to review before/after proposals without losing timing or speaker assignments.",
-            "Click Export to render MP4 (NVENC GPU or x264 CPU), or open More → Export Audio / Export Resources → Export to CapCut….",
+            "Click Export to render MP4 using GPU encoding (NVIDIA NVENC, Intel QSV, or AMD AMF, with automatic libx264 CPU fallback); watch the live frame preview while exporting, and heed the low disk-space warning before starting a long export.",
         ),
         vi_bullets=(
             "Mở Đánh giá kết quả để phát hiện câu đọc quá nhanh, giọng chồng nhau, chữ tràn khung hoặc layer lệch canvas.",
             "Chọn các câu cần xử lý và bấm Rút gọn bằng AI để duyệt đề xuất trước/sau mà vẫn giữ nguyên timing và người nói.",
-            "Bấm Xuất để render MP4 (GPU NVENC hoặc CPU x264), hoặc vào Thêm → Xuất âm thanh / Xuất tài nguyên → Xuất sang CapCut….",
+            "Bấm Xuất để render MP4 bằng GPU (NVIDIA NVENC, Intel QSV hoặc AMD AMF, tự động chuyển CPU libx264 nếu thiếu GPU); theo dõi khung hình live trong lúc xuất và chú ý cảnh báo ổ đĩa sắp hết dung lượng trước khi bắt đầu xuất video dài.",
         ),
         locate_ids=("editor.tab_review", "editor.export", "editor.more_menu"),
         related_ids=(
@@ -1013,6 +1013,7 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 when_to_use="For interactive editing, real-time playback, timing alignment, visual layer design, and exporting.",
                 notes=(
                     "Automatically switches between 16:9 Landscape and 9:16 Portrait layout based on video aspect ratio (or toggle manually in More).",
+                    "A compact text-only Next-Step guidance bar is ON by default below the header and tells you what to do next and where to click; hide it with its ✕ button or re-enable it with the Help tab checkbox.",
                 ),
             ),
             vi=LocalizedCopy(
@@ -1025,12 +1026,13 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 when_to_use="Khi cần chỉnh sửa trực quan, phát video đồng bộ, căn timing, thiết kế layer và xuất video.",
                 notes=(
                     "Tự động chọn bố cục Ngang 16:9 hoặc Dọc 9:16 theo tỷ lệ video (có thể chuyển tay trong menu Thêm).",
+                    "Thanh gợi ý Bước tiếp theo dạng văn bản gọn nhẹ mặc định BẬT dưới thanh tiêu đề, cho biết nên làm gì tiếp theo và bấm ở đâu; ẩn bằng nút ✕ hoặc bật lại bằng ô chọn trong tab Trợ giúp.",
                 ),
             ),
             locate_ids=("editor.window",),
             related_ids=("editor.run_all", "editor.preview_tools", "editor.timeline", "editor.inspector", "editor.export"),
-            keywords_en=("editor", "quality", "workspace", "landscape", "portrait", "main window"),
-            keywords_vi=("trình biên tập", "quality", "cửa sổ chính", "bố cục ngang", "bố cục dọc"),
+            keywords_en=("editor", "quality", "workspace", "landscape", "portrait", "main window", "next step", "next-step suggestions", "suggestion bar"),
+            keywords_vi=("trình biên tập", "quality", "cửa sổ chính", "bố cục ngang", "bố cục dọc", "bước tiếp theo", "gợi ý bước tiếp theo", "thanh gợi ý"),
         ),
         _entry(
             "performance.editor",
@@ -1092,6 +1094,9 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 ),
                 notes=(
                     "Does not automatically export MP4 — click Export when ready to render.",
+                    "A compact non-blocking progress banner shows only the active step without hiding the video preview.",
+                    "You can listen to TTS cues that have already been generated while voiceover generation is still running.",
+                    "Piper voiceover generation scales adaptively across multiple workers based on available CPU cores.",
                 ),
             ),
             vi=LocalizedCopy(
@@ -1105,6 +1110,9 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 ),
                 notes=(
                     "Quy trình này chuẩn bị phụ đề và giọng đọc, chưa xuất file MP4 cho đến khi bạn bấm Xuất.",
+                    "Thanh tiến trình gọn, không chặn thao tác chỉ hiển thị bước đang chạy mà không che khung xem trước video.",
+                    "Có thể nghe thử các câu TTS đã tạo xong ngay trong lúc quá trình tạo giọng đọc vẫn đang tiếp diễn.",
+                    "Quá trình tạo giọng Piper tự động chia đa luồng (multi-worker) thích ứng theo số nhân CPU hiện có.",
                 ),
             ),
             parent_id="editor.window",
@@ -1123,12 +1131,14 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 role="Opens Export Summary to review resolution, FPS, audio mix, subtitles, and visual layers, pick a compression profile, and render the final MP4.",
                 when_to_use="When subtitles, voiceover, styling, and visual layers are ready for final output.",
                 steps=(
-                    "Click Export to inspect the Export Summary.",
+                    "Click Export to inspect the Export Summary; if disk space is low, a low disk-space warning appears before export starts.",
                     "Choose Balanced (Recommended) or Low (Fastest - Smallest File Size) compression.",
-                    "Confirm to render via NVIDIA NVENC GPU (with automatic libx264 CPU fallback).",
+                    "Confirm to render with GPU encoding — NVIDIA NVENC, Intel QSV, or AMD AMF — with automatic libx264 CPU fallback, and watch the live frame preview while exporting.",
                 ),
                 notes=(
                     "You can also export video with visual layers only (Blur, Logo, Mask, Text) even with no subtitles or TTS.",
+                    "GPU encoding with automatic libx264 CPU fallback applies across main export, PiP video overlays, transitions, recap, source render, and CapCut draft export.",
+                    "The low disk-space warning runs before export so you can free space or pick a smaller output profile; the live frame preview updates while the export is rendering.",
                 ),
             ),
             vi=LocalizedCopy(
@@ -1137,19 +1147,21 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 role="Mở bảng Tóm tắt xuất để kiểm tra độ phân giải, FPS, âm thanh, phụ đề và layer, chọn mức nén rồi render file MP4 cuối cùng.",
                 when_to_use="Khi đã hoàn tất chỉnh sửa phụ đề, giọng đọc, kiểu chữ và các layer hình ảnh.",
                 steps=(
-                    "Bấm Xuất để xem lại thông số trong Tóm tắt xuất.",
+                    "Bấm Xuất để xem lại thông số trong Tóm tắt xuất; nếu ổ đĩa sắp hết dung lượng, cảnh báo ổ đĩa sẽ hiện trước khi bắt đầu xuất.",
                     "Chọn hồ sơ nén Cân bằng (Khuyên dùng) hoặc Thấp (Nhanh nhất - Dung lượng nhỏ).",
-                    "Xác nhận để render bằng GPU NVIDIA NVENC (tự động chuyển CPU x264 nếu thiếu CUDA).",
+                    "Xác nhận để render bằng GPU — NVIDIA NVENC, Intel QSV hoặc AMD AMF — tự động chuyển CPU libx264 khi thiếu GPU, và theo dõi khung hình live trong lúc xuất.",
                 ),
                 notes=(
                     "Hỗ trợ xuất video chỉ gồm các layer hình ảnh (Logo, Blur, Mask, Text) ngay cả khi không có phụ đề hay giọng đọc.",
+                    "Mã hóa GPU kèm tự động chuyển CPU libx264 áp dụng cho xuất video chính, video phụ (PiP), chuyển cảnh, recap, source render và bản nháp CapCut.",
+                    "Cảnh báo ổ đĩa chạy trước khi xuất để bạn kịp giải phóng dung lượng hoặc chọn mức nén nhỏ hơn; khung hình live được cập nhật liên tục trong lúc render.",
                 ),
             ),
             parent_id="editor.window",
             locate_ids=("editor.export",),
             related_ids=("editor.preview_5s", "editor.more_menu", "editor.tab_review"),
-            keywords_en=("export", "render", "mp4", "nvenc", "x264", "quality profile"),
-            keywords_vi=("xuất video", "render", "mp4", "nvenc", "chất lượng xuất"),
+            keywords_en=("export", "render", "mp4", "nvenc", "x264", "quality profile", "qsv", "amf", "gpu", "disk space", "live preview"),
+            keywords_vi=("xuất video", "render", "mp4", "nvenc", "chất lượng xuất", "qsv", "amf", "gpu", "ổ đĩa", "dung lượng", "xem live"),
         ),
         _entry(
             "editor.preview_5s",
@@ -1282,12 +1294,13 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             en=LocalizedCopy(
                 title="Language Tab",
                 location="Left Sidebar — Language",
-                role="Sets source and target languages and controls video subtitle presentation (Subtitled, Bilingual, or No subtitles) plus secondary subtitle source.",
+                role="Sets source and target languages, controls video subtitle presentation (Subtitled, Bilingual, or No subtitles) plus secondary subtitle source, and offers Check transcript (AI) to clean OCR/ASR errors before translating.",
                 when_to_use="Before running transcription/translation, or anytime you want to turn on bilingual subtitles or hide burned-in subtitles.",
                 steps=(
                     "Select Original language and Translate to.",
                     "Choose Subtitles mode: Subtitled, Bilingual (main TS1 + secondary TS2), or No subtitles.",
                     "When Bilingual is selected, pick the secondary source (Original subtitles, Import SRT, or Translate to another language) and click Create / Update.",
+                    "Click Check transcript (AI) to audit and clean OCR/ASR typos in the original transcript before translating.",
                 ),
                 notes=(
                     "Switching to No subtitles keeps TS1 subtitles, SRT, and TTS intact while hiding burned-in captions on preview and export.",
@@ -1297,12 +1310,13 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             vi=LocalizedCopy(
                 title="Tab Ngôn ngữ (Language)",
                 location="Thanh bên trái — tab Ngôn ngữ",
-                role="Chọn ngôn ngữ gốc, ngôn ngữ đích và chế độ phụ đề trên video (Có phụ đề, Song ngữ hoặc Không phụ đề) cùng nguồn phụ đề phụ.",
+                role="Chọn ngôn ngữ gốc, ngôn ngữ đích, chế độ phụ đề trên video (Có phụ đề, Song ngữ hoặc Không phụ đề) cùng nguồn phụ đề phụ, và có nút Kiểm tra transcript (AI) để làm sạch lỗi OCR/ASR trước khi dịch.",
                 when_to_use="Trước khi chạy nhận dạng/dịch, hoặc khi muốn bật phụ đề song ngữ hay ẩn chữ phụ đề khi xuất.",
                 steps=(
                     "Chọn Ngôn ngữ gốc và Dịch sang.",
                     "Chọn chế độ Phụ đề: Có phụ đề, Song ngữ (TS1 chính + TS2 phụ) hoặc Không phụ đề.",
                     "Nếu chọn Song ngữ, chọn nguồn phụ đề phụ (Phụ đề gốc, Nhập SRT hoặc Dịch sang ngôn ngữ khác) rồi bấm Tạo / Cập nhật.",
+                    "Bấm Kiểm tra transcript (AI) để rà soát và làm sạch lỗi OCR/ASR trong phụ đề gốc trước khi dịch.",
                 ),
                 notes=(
                     "Chọn Không phụ đề vẫn giữ nguyên dữ liệu TS1, SRT và giọng TTS để xử lý, chỉ ẩn chữ khi xem trước và xuất.",
@@ -1331,6 +1345,7 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 ),
                 notes=(
                     "The checkboxes only govern the Analyze button; Full Pipeline and Performance queue reuse saved compatible analysis.",
+                    "Offline Speaker detection still runs even when translation is set to Local AI, while Context & addressing analysis uses the AI for analysis & advanced tasks provider configured in Settings.",
                 ),
             ),
             vi=LocalizedCopy(
@@ -1345,6 +1360,7 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 ),
                 notes=(
                     "Hai ô tích chỉ áp dụng cho nút Phân tích; quy trình tự động chỉ dùng lại kết quả đã lưu phù hợp.",
+                    "Nhận diện người nói chạy offline vẫn hoạt động bình thường ngay cả khi dịch bằng Local AI, còn Phân tích ngữ cảnh & xưng hô sẽ dùng nhà cung cấp AI cho phân tích & tác vụ nâng cao đã cấu hình trong Cài đặt.",
                 ),
             ),
             parent_id="editor.window",
@@ -1634,36 +1650,38 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             en=LocalizedCopy(
                 title="Preview & Visual Layer Tools",
                 location="Editor — Preview panel and toolbar",
-                role="Plays video via MPV/Qt, allows paused drag-and-drop framing and subtitle positioning, and provides shortcuts for Blur, Logo, Mask, Text, Background, OCR region, and OCR Translate.",
-                when_to_use="When positioning overlays on the video canvas, adjusting the OCR subtitle crop box, or quickly translating on-screen text.",
+                role="Plays video via MPV/Qt, allows paused drag-and-drop framing and subtitle positioning, and provides shortcuts for Blur, Logo, Mask, Text, Background, Video Overlay (PiP), OCR region, and OCR Translate.",
+                when_to_use="When positioning overlays on the video canvas, adding a PiP video overlay with live Chroma Key, adjusting the OCR subtitle crop box, or quickly translating on-screen text.",
                 steps=(
                     "Use playback controls, zoom/fit framing, or Large Frame Preview to inspect pixels.",
-                    "Click Blur, Logo, Mask, Text, or Background (or the vertical toolbar in 9:16 Portrait mode) to add timed layers.",
-                    "Pause and select a subtitle or visual layer to drag/resize it directly on the preview.",
+                    "Click Blur, Logo, Mask, Text, Background, or Video Overlay (PiP) (or the vertical toolbar in 9:16 Portrait mode) to add timed layers.",
+                    "Pause and select a subtitle or visual layer to drag/resize it directly on the preview, including dragging and resizing PiP video overlays on the canvas with live Chroma Key (green screen removal) preview.",
                 ),
                 notes=(
                     "OCR Translate captures visible frame text independently without modifying project subtitles or timeline data.",
+                    "Chroma Key applies live in the preview so you can tune green screen removal before export.",
                 ),
             ),
             vi=LocalizedCopy(
                 title="Khung xem trước & Công cụ Layer",
                 location="Trình biên tập — Khung Preview và thanh công cụ dưới/cạnh preview",
-                role="Phát video mượt bằng MPV/Qt, cho phép kéo thả khung hình và vị trí chữ khi tạm dừng, đồng thời có nút thêm Blur, Logo, Mask, Text, Nền, vùng OCR và OCR Translate.",
-                when_to_use="Khi căn vị trí các lớp phủ trên màn hình, chỉnh vùng quét OCR hoặc dịch nhanh chữ trên khung hình.",
+                role="Phát video mượt bằng MPV/Qt, cho phép kéo thả khung hình và vị trí chữ khi tạm dừng, đồng thời có nút thêm Blur, Logo, Mask, Text, Nền, Video phụ (PiP), vùng OCR và OCR Translate.",
+                when_to_use="Khi căn vị trí các lớp phủ trên màn hình, thêm video phụ (PiP) kèm xem trước Chroma Key trực tiếp, chỉnh vùng quét OCR hoặc dịch nhanh chữ trên khung hình.",
                 steps=(
                     "Dùng nút phát, tua khung hình hoặc Mở xem khung hình lớn để soi chi tiết.",
-                    "Bấm Blur, Logo, Mask, Text hoặc Nền (hoặc thanh dọc ở bố cục 9:16) để thêm layer.",
-                    "Tạm dừng video và chọn câu/layer để kéo chỉnh vị trí trực tiếp trên preview.",
+                    "Bấm Blur, Logo, Mask, Text, Nền hoặc Video phụ (PiP) (hoặc thanh dọc ở bố cục 9:16) để thêm layer.",
+                    "Tạm dừng video và chọn câu/layer để kéo chỉnh vị trí trực tiếp trên preview, bao gồm kéo và thu phóng video phụ (PiP) trên khung hình với xem trước Chroma Key (xóa phông xanh) trực tiếp.",
                 ),
                 notes=(
                     "OCR Translate chỉ chụp dịch nhanh trên frame hiện tại, không làm thay đổi phụ đề hay dữ liệu timeline.",
+                    "Chroma Key được xử lý trực tiếp trong khung xem trước để bạn tinh chỉnh xóa phông xanh trước khi xuất video.",
                 ),
             ),
             parent_id="editor.window",
             locate_ids=("editor.preview_tools",),
             related_ids=("editor.inspector", "editor.timeline", "editor.tab_layout"),
-            keywords_en=("preview", "mpv", "blur", "logo", "mask", "text", "background", "ocr translate", "drag"),
-            keywords_vi=("preview", "xem trước", "blur", "logo", "mask", "text", "nền", "ocr", "kéo thả"),
+            keywords_en=("preview", "mpv", "blur", "blur layer", "logo", "mask", "text", "background", "ocr translate", "drag", "pip", "video overlay", "chroma key", "green screen"),
+            keywords_vi=("preview", "xem trước", "blur", "lớp làm mờ", "logo", "mask", "text", "nền", "ocr", "kéo thả", "pip", "video phụ", "xóa phông xanh", "chroma key"),
         ),
         _entry(
             "editor.timeline",
@@ -1672,30 +1690,40 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             en=LocalizedCopy(
                 title="Multi-Track Timeline",
                 location="Editor — bottom panel in Quality mode",
-                role="Edits timing, splits, trims, locks, and track rows across Video, Audio, Music, Main/Secondary Subtitles, Blur, Logo, Mask, Text, and Background.",
+                role="Edits timing, splits, trims, locks, and track rows across Video (V1), Audio (A1), Music, Main/Secondary Subtitles, PiP Video Overlay (P1 PiP), Blur, Logo, Mask, Text, and Background.",
                 when_to_use="When aligning subtitle cues to speech, organizing multi-row segments, trimming visual layers, or selecting a range for partial re-transcription.",
                 steps=(
                     "Scrub the ruler to seek preview; drag segment edges to adjust timing or split at the playhead.",
-                    "Use Select Range on the ruler with Alt: OCR/Whisper to re-transcribe only a problematic interval.",
+                    "Shift + drag on the ruler to select a range, then use Alt: OCR/Whisper to re-transcribe only a problematic interval.",
+                    "Right-click a V1 Video or A1 Audio clip to open the context menu for Split, Insert Video Clip, Transitions, Freeze Frame, Speed, Volume, Merge, and Delete.",
+                    "Scroll the mouse wheel over the timeline to zoom in/out, and toggle compact track density to fit more tracks on screen; insert PiP clips on the P1 PiP track.",
                     "Toggle Mute, Hide, or Lock in a track header to protect finished tracks from accidental edits.",
+                ),
+                notes=(
+                    "Compact track density keeps all tracks readable on smaller screens while preserving the same editing behavior.",
                 ),
             ),
             vi=LocalizedCopy(
                 title="Timeline nhiều track",
                 location="Trình biên tập — khu vực phía dưới ở chế độ Quality",
-                role="Chỉnh thời điểm, cắt ghép, kéo dài, khóa và sắp xếp các track Video, Âm thanh gốc, Nhạc nền, Phụ đề chính/phụ, Blur, Logo, Mask, Text và Nền.",
+                role="Chỉnh thời điểm, cắt ghép, kéo dài, khóa và sắp xếp các track Video (V1), Âm thanh gốc (A1), Nhạc nền, Phụ đề chính/phụ, Video phụ (P1 PiP), Blur, Logo, Mask, Text và Nền.",
                 when_to_use="Khi căn khớp phụ đề với lời thoại, chỉnh thời lượng các lớp hình ảnh hoặc khoanh vùng nhận dạng lại một đoạn.",
                 steps=(
                     "Kéo playhead trên thước thời gian để tua; kéo mép segment để đổi độ dài hoặc cắt tại playhead.",
-                    "Dùng Chọn khoảng (Select Range) kết hợp nhận dạng lại để chỉ chạy OCR/Whisper cho đoạn bị lỗi.",
+                    "Shift + kéo trên thước thời gian để chọn một khoảng, rồi dùng Alt: OCR/Whisper để chỉ chép lời lại đoạn bị lỗi.",
+                    "Bấm chuột phải vào clip V1 Video hoặc A1 Audio để mở menu ngữ cảnh gồm Tách (Split), Chèn video (Insert Video Clip), Chuyển cảnh (Transitions), Đóng băng khung hình (Freeze Frame), Tốc độ (Speed), Âm lượng (Volume), Gộp (Merge) và Xóa (Delete).",
+                    "Cuộn con lăn chuột trên timeline để thu phóng (zoom) và bật mật độ track gọn (compact track density) để hiển thị nhiều track hơn; chèn clip video phụ vào track P1 PiP.",
                     "Dùng nút Tắt tiếng, Ẩn hoặc Khóa ở đầu mỗi track để tránh chỉnh nhầm.",
+                ),
+                notes=(
+                    "Mật độ track gọn giúp vẫn đọc rõ mọi track trên màn hình nhỏ mà không thay đổi cách thao tác.",
                 ),
             ),
             parent_id="editor.window",
             locate_ids=("editor.timeline",),
             related_ids=("editor.inspector", "editor.preview_tools", "editor.window"),
-            keywords_en=("timeline", "tracks", "ts1", "ts2", "split", "lock", "select range", "scrub"),
-            keywords_vi=("timeline", "track", "cắt đoạn", "khóa track", "chọn khoảng", "thước thời gian"),
+            keywords_en=("timeline", "tracks", "ts1", "ts2", "split", "lock", "select range", "scrub", "pip", "p1 pip", "right click", "shift drag", "freeze frame", "transition", "zoom"),
+            keywords_vi=("timeline", "track", "cắt đoạn", "khóa track", "chọn khoảng", "thước thời gian", "pip", "p1 pip", "chuột phải", "shift kéo", "đóng băng khung hình", "chuyển cảnh", "zoom"),
         ),
         _entry(
             "editor.inspector",
@@ -1704,30 +1732,38 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             en=LocalizedCopy(
                 title="Layer & Subtitle Inspector",
                 location="Editor — right-hand side panel",
-                role="Edits properties of the selected timeline item: original/translated text, speaker, speed, in-place TTS regeneration, timing restore, or Blur/Logo/Mask/Text/Audio/Background settings.",
+                role="Edits properties of the selected timeline item: original/translated text, speaker, speed, in-place TTS regeneration, timing restore, Video Overlay (PiP) properties, A1 Audio, or Blur/Logo/Mask/Text/Background settings.",
                 when_to_use="After selecting any subtitle cue or layer on the Timeline (or row in Performance) to modify its text, voice, or visual attributes.",
                 steps=(
-                    "Select a Main (TS1) or Secondary (TS2) subtitle, or a visual/audio layer.",
+                    "Select a Main (TS1) or Secondary (TS2) subtitle, a visual/audio layer, a PiP Video Overlay on P1 PiP, or an A1 Audio clip.",
                     "Edit text, speaker, voice speed, opacity, blur strength, coordinates, or keyframes.",
+                    "For a Video Overlay (PiP), tune position, scale, opacity, Chroma Key, and PiP audio volume/mute; for an A1 Audio clip, adjust volume and mute.",
                     "Click Regenerate TTS on an edited TS1 cue to update just that line's voiceover, or Restore timing to revert to the last pipeline timing.",
+                ),
+                notes=(
+                    "A1 Audio inspector controls the original audio track, while PiP audio volume/mute controls only the inserted video overlay's sound.",
                 ),
             ),
             vi=LocalizedCopy(
                 title="Bảng thuộc tính (Inspector)",
                 location="Trình biên tập — bảng bên phải khung preview",
-                role="Chỉnh chi tiết đối tượng đang chọn: lời gốc/lời dịch, người nói, tốc độ đọc, Tạo lại TTS tức thì, Khôi phục thời gian, hoặc thông số Blur/Logo/Mask/Text/Audio/Nền.",
+                role="Chỉnh chi tiết đối tượng đang chọn: lời gốc/lời dịch, người nói, tốc độ đọc, Tạo lại TTS tức thì, Khôi phục thời gian, thuộc tính Video phụ (PiP), âm thanh A1, hoặc thông số Blur/Logo/Mask/Text/Nền.",
                 when_to_use="Khi cần sửa nội dung câu phụ đề, đổi người nói, tạo lại giọng một câu hoặc tinh chỉnh tọa độ và thông số layer.",
                 steps=(
-                    "Chọn một câu phụ đề chính/phụ hoặc một layer hình ảnh/âm thanh.",
+                    "Chọn một câu phụ đề chính/phụ, một layer hình ảnh/âm thanh, video phụ (PiP) trên track P1 PiP hoặc clip âm thanh A1.",
                     "Sửa nội dung, người nói, tốc độ, độ mờ, tọa độ hoặc keyframe.",
+                    "Với Video phụ (PiP), chỉnh vị trí, tỉ lệ (scale), độ mờ (opacity), Chroma Key và âm lượng/tắt tiếng âm thanh PiP; với clip âm thanh A1, chỉnh âm lượng và tắt tiếng.",
                     "Bấm Tạo lại TTS trên câu TS1 vừa sửa để tổng hợp lại riêng câu đó, hoặc Khôi phục thời gian về mốc sau lần chạy quy trình gần nhất.",
+                ),
+                notes=(
+                    "Inspector âm thanh A1 điều khiển track tiếng gốc, còn âm lượng/tắt tiếng của PiP chỉ điều khiển âm thanh của video phụ đã chèn.",
                 ),
             ),
             parent_id="editor.window",
             locate_ids=("editor.inspector",),
             related_ids=("editor.timeline", "editor.preview_tools", "performance.table"),
-            keywords_en=("inspector", "regenerate tts", "restore timing", "speaker", "keyframe", "edit subtitle"),
-            keywords_vi=("inspector", "thuộc tính", "tạo lại tts", "khôi phục thời gian", "sửa phụ đề"),
+            keywords_en=("inspector", "regenerate tts", "restore timing", "speaker", "keyframe", "edit subtitle", "pip", "video overlay", "chroma key", "a1 audio"),
+            keywords_vi=("inspector", "thuộc tính", "tạo lại tts", "khôi phục thời gian", "sửa phụ đề", "pip", "video phụ", "xóa phông xanh", "âm thanh a1"),
         ),
         _entry(
             "editor.subtitle_inspector_tabs",
@@ -1884,17 +1920,19 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             "editor",
             "tab",
             en=LocalizedCopy(
-                title="Tools Tab (Find & Replace All, Import SRT, Auto-Fit, Revert Freezes)",
+                title="Tools Tab (Find & Replace All, Import SRT, Check transcript (AI), Auto-Fit, Revert Freezes)",
                 location="Subtitle Inspector → Tools",
                 role=(
                     "Collects batch subtitle actions: Find & Replace All with an optional Match case toggle, "
-                    "Import SRT, Auto-Fit All Voice for overflowed cues, Revert All Freezes, plus utility "
+                    "Import SRT, Check transcript (AI) to clean OCR/ASR errors in the original transcript before translating, "
+                    "Auto-Fit All Voice for overflowed cues, Revert All Freezes, plus utility "
                     "shortcuts such as Subtitle Editor and Normalizer Dictionary."
                 ),
-                when_to_use="When fixing recurring text across many cues, importing an external SRT, or fitting/reverting all voice-driven video extensions.",
+                when_to_use="When fixing recurring text across many cues, importing an external SRT, cleaning OCR/ASR transcript errors, or fitting/reverting all voice-driven video extensions.",
                 steps=(
                     "In Find & Replace, enter the search text and replacement, optionally check Match case, then click Replace All and review the status label.",
                     "Click Import SRT to load an external translated SRT into the project.",
+                    "Click Check transcript (AI) to inspect and fix suspected OCR/ASR errors in the original transcript before translating.",
                     "Click Auto-Fit All Voice to freeze video where dubbed voice overflows, or Revert All Freezes to restore original video and subtitle timing.",
                 ),
                 notes=(
@@ -1902,17 +1940,19 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
                 ),
             ),
             vi=LocalizedCopy(
-                title="Tab Công cụ (Tìm & thay thế tất cả, nhập SRT, tự khớp giọng, hoàn tác đóng băng)",
+                title="Tab Công cụ (Tìm & thay thế tất cả, nhập SRT, kiểm tra transcript (AI), tự khớp giọng, hoàn tác đóng băng)",
                 location="Bảng kiểm tra phụ đề → Công cụ",
                 role=(
                     "Tập hợp thao tác phụ đề hàng loạt: Tìm & thay thế tất cả kèm tùy chọn Phân biệt hoa/thường, "
-                    "Nhập SRT, Khớp giọng đọc toàn bộ cho câu bị tràn và Hoàn tác toàn bộ đóng băng, cùng lối tắt "
+                    "Nhập SRT, Kiểm tra transcript (AI) để làm sạch lỗi OCR/ASR trong phụ đề gốc trước khi dịch, "
+                    "Khớp giọng đọc toàn bộ cho câu bị tràn và Hoàn tác toàn bộ đóng băng, cùng lối tắt "
                     "tiện ích như Trình chỉnh sửa phụ đề và Từ điển chuẩn hóa."
                 ),
-                when_to_use="Khi cần sửa lặp từ khóa trên nhiều câu, nhập SRT ngoài hoặc tự khớp/hoàn tác toàn bộ phần kéo dài video do giọng đọc.",
+                when_to_use="Khi cần sửa lặp từ khóa trên nhiều câu, nhập SRT ngoài, làm sạch lỗi OCR/ASR trong transcript gốc hoặc tự khớp/hoàn tác toàn bộ phần kéo dài video do giọng đọc.",
                 steps=(
                     "Trong Tìm & thay thế, nhập nội dung cần tìm và nội dung thay thế, có thể tích Phân biệt hoa/thường, rồi bấm Thay thế tất cả và xem dòng trạng thái.",
                     "Bấm Nhập SRT để nạp phụ đề dịch từ file SRT bên ngoài vào dự án.",
+                    "Bấm Kiểm tra transcript (AI) để kiểm tra và sửa các lỗi OCR/ASR nghi ngờ trong transcript gốc trước khi dịch.",
                     "Bấm Khớp giọng đọc toàn bộ để đóng băng khung hình tại câu giọng đọc bị tràn, hoặc Hoàn tác toàn bộ đóng băng để trả video và phụ đề về mốc gốc.",
                 ),
                 notes=(
@@ -2085,29 +2125,41 @@ HELP_CATALOG: dict[str, HelpEntry] = dict(
             en=LocalizedCopy(
                 title="App Settings Dialog",
                 location="Editor → More → Settings",
-                role="Centralizes Transcription (Audio Whisper/SenseVoice vs Video OCR + cleanup filters), AI Translation providers, ElevenLabs API key/model, and CapCut Web/PC backend.",
+                role="Centralizes Transcription (Audio Whisper/SenseVoice vs Video OCR + cleanup filters), AI Translation providers including Local AI and multi-API OpenAI-compatible services, the separate AI for analysis & advanced tasks provider, ElevenLabs API key/model, and CapCut Web/PC backend.",
                 when_to_use="Before running transcription, translation, ElevenLabs TTS, or CapCut STT/TTS.",
                 steps=(
                     "Transcription tab: pick Audio (Faster-Whisper or SenseVoice) or Video (RapidOCR or Windows Media OCR) and Whisper cleanup toggles.",
-                    "AI Translation tab: pick Google/Bing, Direct Browser AI (Gemini/ChatGPT + concurrent batches), Google AI Studio, OpenAI/DeepSeek, or Ollama.",
+                    "AI Translation tab: pick Local AI (offline translation), Google/Bing (keyless web), Google AI Studio (Gemini), OpenAI, DeepSeek, Grok, OpenRouter, Custom OpenAI, Ollama (local), or Direct Browser AI (Gemini/ChatGPT + concurrent batches). For OpenAI-compatible providers, leave the Model field blank by default to enter any model ID you want.",
+                    "Analysis & advanced tasks: choose the optional separate AI for analysis & advanced tasks provider (Google AI Studio, OpenAI, DeepSeek, Grok, OpenRouter, Custom OpenAI, Ollama, etc.) used for Context & addressing analysis and other advanced AI tasks, independent of the translation provider.",
                     "ElevenLabs tab: paste API key, click Save Key, and choose model (use Eleven v3 for Thai). CapCut tab: choose CapCut Web or CapCut PC.",
+                ),
+                notes=(
+                    "Local AI performs offline translation only and needs no API key or network connection.",
+                    "OpenAI-compatible providers share a Model field that starts blank, so you can paste any model ID (for example a newly released Gemini, DeepSeek, Grok, or OpenRouter model) without editing code.",
+                    "The separate AI for analysis & advanced tasks dropdown lets you translate offline with Local AI while still using a stronger hosted provider for Context & addressing analysis and other advanced tasks.",
                 ),
             ),
             vi=LocalizedCopy(
                 title="Hộp thoại Cài đặt (Settings)",
                 location="Trình biên tập → Thêm → Cài đặt",
-                role="Thiết lập tập trung cho Nhận dạng & Phụ đề (Audio Whisper/SenseVoice hay Video OCR và bộ lọc), Dịch bằng AI, ElevenLabs API và kết nối CapCut Web/PC.",
+                role="Thiết lập tập trung cho Nhận dạng & Phụ đề (Audio Whisper/SenseVoice hay Video OCR và bộ lọc), các nhà cung cấp Dịch bằng AI gồm Local AI và nhiều dịch vụ tương thích OpenAI, nhà cung cấp AI cho phân tích & tác vụ nâng cao chọn riêng, ElevenLabs API và kết nối CapCut Web/PC.",
                 when_to_use="Trước khi chạy chép lời, dịch AI, tạo giọng ElevenLabs hoặc CapCut STT/TTS.",
                 steps=(
                     "Tab Nhận dạng & Phụ đề: chọn nguồn Âm thanh (Whisper/SenseVoice) hoặc Video (RapidOCR/Windows OCR) và các tùy chọn làm sạch Whisper.",
-                    "Tab Dịch bằng AI: chọn Google/Bing, Trình duyệt AI trực tiếp (Gemini/ChatGPT và số luồng song song), Google AI Studio, OpenAI/DeepSeek hoặc Ollama.",
+                    "Tab Dịch bằng AI: chọn Local AI (dịch offline), Google/Bing (miễn phí không cần key), Google AI Studio (Gemini), OpenAI, DeepSeek, Grok, OpenRouter, Custom OpenAI, Ollama (local) hoặc Trình duyệt AI trực tiếp (Gemini/ChatGPT và số luồng song song). Với nhà cung cấp tương thích OpenAI, ô Model mặc định để trống để bạn tự nhập bất kỳ mã model nào.",
+                    "Phân tích & tác vụ nâng cao: chọn riêng AI cho phân tích & tác vụ nâng cao (Google AI Studio, OpenAI, DeepSeek, Grok, OpenRouter, Custom OpenAI, Ollama...) dùng cho phân tích ngữ cảnh & xưng hô và các tác vụ AI nâng cao khác, độc lập với nhà cung cấp dịch.",
                     "Tab ElevenLabs: nhập API key và chọn model (tiếng Thái dùng Eleven v3). Tab CapCut: chọn CapCut Web hoặc CapCut PC chạy nền.",
+                ),
+                notes=(
+                    "Local AI chỉ thực hiện dịch offline, không cần API key hay kết nối mạng.",
+                    "Các nhà cung cấp tương thích OpenAI dùng chung ô Model mặc định để trống, giúp bạn dán mã model bất kỳ (ví dụ model Gemini, DeepSeek, Grok hoặc OpenRouter mới) mà không cần sửa mã nguồn.",
+                    "Danh sách AI cho phân tích & tác vụ nâng cao chọn riêng cho phép dịch offline bằng Local AI nhưng vẫn dùng nhà cung cấp mạnh hơn cho phân tích ngữ cảnh & xưng hô và các tác vụ nâng cao.",
                 ),
             ),
             locate_ids=("settings.dialog",),
             related_ids=("editor.more_menu", "translation_prompt.dialog", "resource_manager.dialog"),
-            keywords_en=("settings", "transcription", "whisper", "sensevoice", "ocr", "browser ai", "elevenlabs", "capcut pc", "ollama"),
-            keywords_vi=("cài đặt", "nhận dạng", "dịch ai", "browser ai", "elevenlabs", "capcut pc", "ollama"),
+            keywords_en=("settings", "transcription", "whisper", "sensevoice", "ocr", "browser ai", "elevenlabs", "capcut pc", "ollama", "local ai", "openai", "deepseek", "grok", "openrouter", "custom openai", "analysis provider"),
+            keywords_vi=("cài đặt", "nhận dạng", "dịch ai", "browser ai", "elevenlabs", "capcut pc", "ollama", "local ai", "ai local", "openai", "deepseek", "grok", "openrouter", "custom openai", "ai phân tích", "tác vụ nâng cao"),
         ),
         _entry(
             "translation_prompt.dialog",
@@ -3054,7 +3106,7 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Open the Context tab, enable Speaker detection and Context analysis, click Analyze, then open Review & edit to fix character profiles and pronoun rules (or submit feedback for AI to re-analyze).",
                 "Select the matching Genre Preset inside Translation Settings & Prompt Review so the AI follows the right tone and terminology.",
-                "In More → Settings, switch from free Google/Bing translation to an AI provider such as Gemini, OpenAI, DeepSeek, Ollama, or Direct Browser AI.",
+                "In More → Settings, switch from free Google/Bing translation to an AI provider such as Gemini, OpenAI, DeepSeek, Grok, OpenRouter, Custom OpenAI, Ollama, or Direct Browser AI; when translating with Local AI, choose a separate AI for analysis & advanced tasks provider so Context & addressing analysis still runs with a hosted model.",
             ),
         ),
         vi=LocalizedScenario(
@@ -3065,13 +3117,13 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
             solutions=(
                 "Mở tab Ngữ cảnh, bật Nhận diện người nói & Phân tích ngữ cảnh, bấm Phân tích rồi mở Xem lại & chỉnh sửa để sửa hồ sơ nhân vật và quy tắc xưng hô (hoặc gửi góp ý để AI phân tích lại).",
                 "Chọn Preset thể loại phù hợp trong Cài đặt dịch & Xem lại Prompt để AI bám đúng văn phong và thuật ngữ.",
-                "Trong Thêm → Cài đặt, chuyển từ Google/Bing miễn phí sang AI như Gemini, OpenAI, DeepSeek, Ollama hoặc Direct Browser AI.",
+                "Trong Thêm → Cài đặt, chuyển từ Google/Bing miễn phí sang AI như Gemini, OpenAI, DeepSeek, Grok, OpenRouter, Custom OpenAI, Ollama hoặc Direct Browser AI; khi dịch bằng Local AI, hãy chọn riêng nhà cung cấp AI cho phân tích & tác vụ nâng cao để Phân tích ngữ cảnh & xưng hô vẫn dùng model mạnh.",
             ),
         ),
         locate_ids=("editor.tab_characters", "editor.more_menu", "translation_prompt.dialog"),
         related_scenario_ids=("scenario.series_multi_episode", "scenario.stt_inaccurate_ocr"),
-        keywords_en=("translation", "pronouns", "context", "speaker", "genre preset", "gemini", "openai", "deepseek"),
-        keywords_vi=("dịch", "xưng hô", "ngữ cảnh", "nhân vật", "thể loại", "prompt", "ai"),
+        keywords_en=("translation", "pronouns", "context", "speaker", "genre preset", "gemini", "openai", "deepseek", "grok", "openrouter", "custom openai", "local ai", "analysis provider"),
+        keywords_vi=("dịch", "xưng hô", "ngữ cảnh", "nhân vật", "thể loại", "prompt", "ai", "grok", "openrouter", "custom openai", "local ai", "ai phân tích"),
     ),
     HelpScenario(
         id="scenario.series_multi_episode",
@@ -3819,10 +3871,12 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
                 "reuse layer styling across tracks, export a bilingual script, or check disk space and missing tools."
             ),
             solutions=(
-                "Open the left-hand Help tab for quick access to the Shortcuts dialog (F2 edits text, Alt+Left/Right jumps cues, Ctrl+B splits, Alt+M merges, Alt+R/H toggles), Normalizer Dictionary, System Doctor, and Cache Cleanup.",
+                "Open the left-hand Help tab for quick access to the Shortcuts dialog with live search (F2 edits text, Alt+Left/Right jumps cues, Ctrl+B splits, Alt+M merges, Alt+R/H toggles), Normalizer Dictionary, System Doctor, and Cache Cleanup.",
                 "Lock finished subtitle cues so translation refreshes, batch edits, AI QA, and SRT imports leave them untouched.",
                 "Copy style from one layer (Text, Blur, Mask, or Logo) and paste or apply it to selected compatible layers across tracks with per-track Undo.",
+                "Use hidden timeline mouse gestures: Shift + drag on the ruler to select a range, right-click a clip for the context menu (Split, Insert Video Clip, Transitions, Freeze Frame, Speed, Volume, Merge, Delete), and scroll the mouse wheel to zoom.",
                 "Run System Doctor to check FFmpeg, FFprobe, libmpv, GPU/CUDA, RapidOCR, extension status, and free disk space; use Cache Cleanup to inspect project sizes and reclaim old temporary files safely.",
+                "Use the default-ON text-only Next-Step guidance bar below the header to see what to do next and where to click; hide it with its ✕ button or re-enable it via the Help tab checkbox.",
             ),
         ),
         vi=LocalizedScenario(
@@ -3832,16 +3886,136 @@ SCENARIO_LIST: tuple[HelpScenario, ...] = (
                 "dùng lại kiểu dáng cho nhiều layer, xuất kịch bản song ngữ hoặc kiểm tra lỗi môi trường và dung lượng ổ đĩa."
             ),
             solutions=(
-                "Mở tab Trợ giúp bên trái để truy cập nhanh Bảng phím tắt (F2 sửa câu, Alt+Trái/Phải chuyển câu, Ctrl+B tách, Alt+M gộp...), Từ điển chuẩn hóa, System Doctor và Dọn cache.",
+                "Mở tab Trợ giúp bên trái để truy cập nhanh Bảng phím tắt có tìm kiếm trực tiếp (F2 sửa câu, Alt+Trái/Phải chuyển câu, Ctrl+B tách, Alt+M gộp...), Từ điển chuẩn hóa, System Doctor và Dọn cache.",
                 "Bấm khóa các câu phụ đề đã duyệt để khi dịch lại, sửa hàng loạt, chạy AI QA hoặc nhập SRT không bị ghi đè.",
                 "Sao chép style từ một layer (Text, Blur, Mask hoặc Logo) và dán/áp dụng hàng loạt sang các layer tương thích (có Undo riêng từng track).",
+                "Dùng các thao tác chuột ẩn trên timeline: Shift + kéo trên thước để chọn khoảng, chuột phải vào clip để mở menu ngữ cảnh (Tách, Chèn video, Chuyển cảnh, Đóng băng khung hình, Tốc độ, Âm lượng, Gộp, Xóa) và cuộn con lăn chuột để zoom.",
                 "Chạy System Doctor để kiểm tra FFmpeg, libmpv, GPU/CUDA, RapidOCR, extension và dung lượng đĩa; dùng Dọn cache để xem dung lượng từng project và dọn file tạm an toàn.",
+                "Dùng thanh gợi ý Bước tiếp theo dạng văn bản mặc định BẬT dưới thanh tiêu đề để biết nên làm gì tiếp theo và bấm ở đâu; ẩn bằng nút ✕ hoặc bật lại bằng ô chọn trong tab Trợ giúp.",
             ),
         ),
         locate_ids=("editor.export", "editor.subtitle_inspector_tabs", "editor.timeline"),
         related_scenario_ids=("scenario.troubleshooting_logs", "scenario.edit_single_cue"),
-        keywords_en=("shortcuts", "lock cue", "copy style", "batch apply", "bilingual script", "system doctor", "cache cleanup"),
-        keywords_vi=("phím tắt", "khóa câu", "sao chép style", "hàng loạt", "kịch bản song ngữ", "system doctor", "dọn cache"),
+        keywords_en=("shortcuts", "lock cue", "copy style", "batch apply", "bilingual script", "system doctor", "cache cleanup", "shortcuts search", "shift drag", "right click", "mouse wheel zoom", "next step", "next-step suggestions", "suggestion bar"),
+        keywords_vi=("phím tắt", "khóa câu", "sao chép style", "hàng loạt", "kịch bản song ngữ", "system doctor", "dọn cache", "tìm kiếm phím tắt", "shift kéo", "chuột phải", "zoom", "bước tiếp theo", "gợi ý bước tiếp theo", "thanh gợi ý"),
+    ),
+    HelpScenario(
+        id="scenario.pip_video_overlay_chroma_key",
+        category="visuals_layout",
+        en=LocalizedScenario(
+            title="Add a Picture-in-Picture video overlay and remove its green screen with Chroma Key",
+            symptom=(
+                "You want to place a second video (webcam reaction, product shot, or green-screen presenter) "
+                "on top of the main video, remove its green background live, control its audio, and export it cleanly."
+            ),
+            solutions=(
+                "In the Preview toolbar click Video Overlay (PiP) to insert a clip, or insert it directly on the P1 PiP track on the Timeline.",
+                "Drag and resize the PiP overlay directly on the preview canvas to set its position and scale, then fine-tune position, scale, and opacity in the Inspector.",
+                "Enable Chroma Key (green screen removal) for the PiP clip and tune it with live preview so the background disappears before export; adjust PiP audio volume or mute in the Inspector.",
+                "Export the project with GPU-accelerated PiP rendering (NVIDIA NVENC, Intel QSV, or AMD AMF with automatic libx264 CPU fallback).",
+            ),
+            notes=(
+                "PiP audio is mixed independently from A1 Audio, so you can mute the overlay or lower its volume without touching the original audio.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Chèn video phụ (PiP) và xóa phông xanh bằng Chroma Key",
+            symptom=(
+                "Bạn muốn đặt một video thứ hai (góc quay phản ứng, sản phẩm hoặc người quay phông xanh) "
+                "lên trên video chính, xóa nền xanh trực tiếp, điều khiển âm thanh và xuất video sạch đẹp."
+            ),
+            solutions=(
+                "Trên thanh công cụ Xem trước, bấm Video phụ (PiP) để chèn clip, hoặc chèn trực tiếp vào track P1 PiP trên Timeline.",
+                "Kéo và thu phóng video phụ (PiP) trực tiếp trên khung xem trước để đặt vị trí và tỉ lệ, rồi tinh chỉnh vị trí, tỉ lệ và độ mờ trong Inspector.",
+                "Bật Chroma Key (xóa phông xanh / tách nền xanh) cho clip PiP và tinh chỉnh với bản xem trước trực tiếp để nền biến mất trước khi xuất; chỉnh âm lượng hoặc tắt tiếng âm thanh PiP trong Inspector.",
+                "Xuất video với render PiP tăng tốc GPU (NVIDIA NVENC, Intel QSV hoặc AMD AMF, tự động chuyển CPU libx264 nếu thiếu GPU).",
+            ),
+            notes=(
+                "Âm thanh PiP được trộn độc lập với âm thanh A1, nên có thể tắt tiếng hoặc giảm âm lượng video phụ mà không ảnh hưởng tiếng gốc.",
+            ),
+        ),
+        locate_ids=("editor.preview_tools", "editor.timeline", "editor.inspector", "editor.export"),
+        related_scenario_ids=("scenario.timeline_layers", "scenario.video_style_decorate"),
+        keywords_en=("pip", "video overlay", "picture in picture", "p1 pip", "chroma key", "green screen", "remove background", "pip audio"),
+        keywords_vi=("video phụ", "chèn video phụ", "pip", "p1 pip", "xóa phông xanh", "tách nền xanh", "chroma key", "âm thanh pip"),
+    ),
+    HelpScenario(
+        id="scenario.ai_providers_and_analysis_split",
+        category="transcript_translation",
+        en=LocalizedScenario(
+            title="Use Local AI for offline translation with a separate AI for analysis & advanced tasks",
+            symptom=(
+                "You want private offline translation with Local AI, but still need a hosted provider such as "
+                "Google AI Studio (Gemini), OpenAI, DeepSeek, Grok, OpenRouter, or Custom OpenAI for Context & addressing analysis and other advanced tasks."
+            ),
+            solutions=(
+                "Open More → Settings → AI Translation and choose Local AI for offline translation only; then pick a separate AI for analysis & advanced tasks provider for Context & addressing analysis and advanced tasks.",
+                "Configure your hosted provider (Google AI Studio / Gemini, OpenAI, DeepSeek, Grok, xAI, OpenRouter, or Custom OpenAI) with its API key and base URL; the Model field is blank by default so you can enter any custom model ID.",
+                "Run Context analysis on the Context tab: offline Speaker detection still works with Local AI, while Context & addressing analysis uses the AI for analysis & advanced tasks provider configured in Settings.",
+            ),
+            notes=(
+                "Local AI needs no API key or internet connection; the separate analysis provider is only called for analysis and advanced tasks you run.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Dùng Local AI dịch offline cùng AI phân tích & tác vụ nâng cao chọn riêng",
+            symptom=(
+                "Bạn muốn dịch offline riêng tư bằng Local AI nhưng vẫn cần nhà cung cấp mạnh như "
+                "Google AI Studio (Gemini), OpenAI, DeepSeek, Grok, OpenRouter hoặc Custom OpenAI cho phân tích ngữ cảnh & xưng hô và tác vụ nâng cao."
+            ),
+            solutions=(
+                "Mở Thêm → Cài đặt → Dịch bằng AI và chọn Local AI để dịch offline; sau đó chọn riêng nhà cung cấp AI cho phân tích & tác vụ nâng cao cho phân tích ngữ cảnh & xưng hô và tác vụ nâng cao.",
+                "Cấu hình nhà cung cấp (Google AI Studio / Gemini, OpenAI, DeepSeek, Grok, xAI, OpenRouter hoặc Custom OpenAI) với API key và base URL; ô Model mặc định để trống nên bạn có thể nhập bất kỳ model ID tùy chỉnh nào.",
+                "Chạy Phân tích trên tab Ngữ cảnh: Nhận diện người nói offline vẫn hoạt động với Local AI, còn Phân tích ngữ cảnh & xưng hô dùng nhà cung cấp AI cho phân tích & tác vụ nâng cao đã cấu hình trong Cài đặt.",
+            ),
+            notes=(
+                "Local AI không cần API key hay internet; nhà cung cấp phân tích riêng chỉ được gọi cho các tác vụ phân tích và nâng cao mà bạn chạy.",
+            ),
+        ),
+        locate_ids=("settings.dialog", "editor.tab_characters", "translation_prompt.dialog"),
+        related_scenario_ids=("scenario.translation_context", "scenario.series_multi_episode"),
+        keywords_en=("local ai", "analysis provider", "google ai studio", "gemini", "openai", "deepseek", "grok", "xai", "openrouter", "custom openai", "model id", "offline translation"),
+        keywords_vi=("local ai", "ai local", "ai phân tích", "tách riêng ai", "dịch offline", "tác vụ nâng cao", "google ai studio", "gemini", "openai", "deepseek", "grok", "xai", "openrouter", "custom openai", "model id"),
+    ),
+    HelpScenario(
+        id="scenario.timeline_gestures_and_live_progress",
+        category="workflow_support",
+        en=LocalizedScenario(
+            title="Use timeline mouse gestures, live progress, live TTS listening, and faster GPU/Piper runs",
+            symptom=(
+                "You want faster timeline editing, a progress display that does not block the preview, "
+                "a way to listen to finished voice lines while TTS is still running, or you hit disk-space and slow-export issues."
+            ),
+            solutions=(
+                "Use hidden timeline gestures: Shift + drag on the ruler to select a range, right-click a clip for the context menu (Split, Insert Video Clip, Transitions, Freeze Frame, Speed, Volume, Merge, Delete), scroll the mouse wheel to zoom, and search live in the Shortcuts dialog.",
+                "Watch the compact non-blocking progress banner: it shows only the active step without hiding the video preview, and you can listen to completed TTS cues (live TTS) while voiceover generation is still running.",
+                "Watch the live frame preview during export, and heed the low disk-space warning before starting a long render so you can free space or pick a smaller profile.",
+                "Speed up rendering with GPU encoding (NVIDIA NVENC, Intel QSV, or AMD AMF, with automatic libx264 CPU fallback) and adaptive multi-worker Piper scaling for voiceover generation.",
+            ),
+            notes=(
+                "GPU encoding applies across main export, PiP overlays, transitions, recap, source render, and CapCut draft export.",
+            ),
+        ),
+        vi=LocalizedScenario(
+            title="Thao tác chuột trên timeline, tiến trình gọn, nghe thử TTS và tăng tốc GPU/Piper",
+            symptom=(
+                "Bạn muốn thao tác timeline nhanh hơn, thanh tiến trình không che khung xem trước, "
+                "nghe thử các câu giọng đã tạo xong khi quá trình tạo giọng vẫn đang chạy, hoặc gặp cảnh báo ổ đĩa và xuất video chậm."
+            ),
+            solutions=(
+                "Dùng các thao tác chuột ẩn trên timeline: Shift + kéo trên thước để chọn khoảng, chuột phải vào clip để mở menu ngữ cảnh (Tách, Chèn video, Chuyển cảnh, Đóng băng khung hình, Tốc độ, Âm lượng, Gộp, Xóa), cuộn con lăn chuột để zoom và tìm kiếm trực tiếp trong Bảng phím tắt.",
+                "Theo dõi thanh tiến trình gọn, không chặn thao tác: chỉ hiển thị bước đang chạy mà không che khung xem trước video, đồng thời có thể nghe thử các câu TTS đã tạo xong (live TTS) ngay khi quá trình tạo giọng đọc vẫn đang chạy.",
+                "Theo dõi khung hình live khi xuất video và chú ý cảnh báo ổ đĩa sắp hết dung lượng trước khi render lâu để kịp giải phóng dung lượng hoặc chọn mức nén nhỏ hơn.",
+                "Tăng tốc render bằng mã hóa GPU (NVIDIA NVENC, Intel QSV hoặc AMD AMF, tự động chuyển CPU libx264 khi thiếu GPU) và cơ chế đa luồng Piper thích ứng cho quá trình tạo giọng đọc.",
+            ),
+            notes=(
+                "Mã hóa GPU áp dụng cho xuất video chính, video phụ (PiP), chuyển cảnh, recap, source render và bản nháp CapCut.",
+            ),
+        ),
+        locate_ids=("editor.timeline", "editor.run_all", "editor.export"),
+        related_scenario_ids=("scenario.phase1_ux_and_help_diagnostics", "scenario.v1_a1_editing_ripple_history"),
+        keywords_en=("shift drag", "right click", "mouse wheel zoom", "shortcuts search", "progress banner", "live tts", "live preview export", "disk space warning", "nvenc", "qsv", "amf", "piper workers"),
+        keywords_vi=("shift kéo", "chuột phải", "zoom", "tìm kiếm phím tắt", "thanh tiến trình", "nghe thử khi đang tạo giọng", "xem live", "cảnh báo ổ đĩa", "nvenc", "qsv", "amf", "đa luồng piper"),
     ),
 )
 

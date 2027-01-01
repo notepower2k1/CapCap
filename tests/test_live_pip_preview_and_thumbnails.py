@@ -169,6 +169,84 @@ class PipFrameDecoderTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def _request_frame_and_wait(self, decoder, clip, media_time_s):
+        received = []
+
+        def _on_ready(path, bucket, image):
+            received.append((path, bucket, image))
+
+        decoder.frameReady.connect(_on_ready)
+        try:
+            image = decoder.request_frame(clip, media_time_s, max_width=420)
+            if image is not None:
+                return image
+            deadline = time.time() + 8.0
+            while not received and time.time() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.assertTrue(
+                received,
+                f"PipFrameDecoder did not emit frameReady for t={media_time_s}",
+            )
+            return received[-1][2]
+        finally:
+            try:
+                decoder.frameReady.disconnect(_on_ready)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _assert_center_color(image, color):
+        center = image.pixelColor(image.width() // 2, image.height() // 2)
+        r, g, b = center.red(), center.green(), center.blue()
+        if color == "red":
+            assert r > 180 and g < 60 and b < 60, f"expected red, got {(r, g, b)}"
+        elif color == "green":
+            assert g > 180 and r < 60 and b < 60, f"expected green, got {(r, g, b)}"
+        elif color == "blue":
+            assert b > 180 and r < 60 and g < 60, f"expected blue, got {(r, g, b)}"
+        else:
+            raise AssertionError(f"unknown color {color}")
+
+    def test_pip_frame_decoder_reaches_late_frames_in_single_gop_clip(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        clip = os.path.join(tmp.name, "single_gop_rgb.mp4")
+        subprocess.run(
+            [
+                FFMPEG, "-nostdin", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=1",
+                "-f", "lavfi", "-i", "color=c=lime:s=160x90:r=30:d=1",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=30:d=1",
+                "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+                "-map", "[v]",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-g", "200", "-keyint_min", "200", "-sc_threshold", "0",
+                "-pix_fmt", "yuv420p", "-an", clip,
+            ],
+            check=True,
+            capture_output=True,
+            **subprocess_hidden_kwargs(),
+        )
+
+        sequential = PipFrameDecoder()
+        self.addCleanup(sequential.close)
+        image = self._request_frame_and_wait(sequential, clip, 0.2)
+        self.assertIsInstance(image, QImage)
+        self._assert_center_color(image, "red")
+        image = self._request_frame_and_wait(sequential, clip, 1.5)
+        self.assertIsInstance(image, QImage)
+        self._assert_center_color(image, "green")
+        image = self._request_frame_and_wait(sequential, clip, 2.6)
+        self.assertIsInstance(image, QImage)
+        self._assert_center_color(image, "blue")
+
+        direct = PipFrameDecoder()
+        self.addCleanup(direct.close)
+        image = self._request_frame_and_wait(direct, clip, 2.6)
+        self.assertIsInstance(image, QImage)
+        self._assert_center_color(image, "blue")
+
     def test_decodes_red_frame_and_caches_synchronously(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

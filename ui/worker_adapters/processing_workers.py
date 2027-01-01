@@ -1582,13 +1582,16 @@ class FinalExportWorker(QThread):
         self.audio_mix_job = audio_mix_job
         self.enable_live_preview = bool(enable_live_preview)
         self.was_canceled = False
+        self.state_persisted_by_worker = False
 
     def run(self):
         try:
+            ran_audio_mix = False
             if self.audio_mix_job and self.mode in ("voice", "both"):
+                ran_audio_mix = True
                 if self.isInterruptionRequested():
                     raise InterruptedError("Export canceled")
-                self.progress.emit(2, "Mixing timeline audio...")
+                self.progress.emit(1, "Mixing timeline audio...")
                 try:
                     from ui.controllers.preview_controller import run_export_audio_mix_job
                 except ImportError:
@@ -1596,13 +1599,16 @@ class FinalExportWorker(QThread):
                 mixed = run_export_audio_mix_job(
                     self.audio_mix_job,
                     on_progress=lambda pct: self.progress.emit(
-                        2 + int(pct * 0.06), f"Mixing timeline audio ({pct}%)..."
+                        min(10, 1 + int(pct * 0.09)), f"Mixing timeline audio ({pct}%)..."
                     ),
                     is_cancelled=self.isInterruptionRequested,
                 )
                 self.audio_path = mixed
             from runtime_profile import is_remote_profile
-            self.progress.emit(0, "Sending export request to backend...")
+            if ran_audio_mix:
+                self.progress.emit(10, "Starting video export...")
+            else:
+                self.progress.emit(0, "Sending export request to backend...")
             if is_remote_profile():
                 from remote_api import remote_api_post
                 response = remote_api_post(
@@ -1669,13 +1675,18 @@ class FinalExportWorker(QThread):
                         original_audio_gain_db=self.original_audio_gain_db,
                         project_state_path=self.project_state_path,
                         project_temp_dir=self.project_temp_dir,
-                        on_progress=self.progress.emit,
+                        on_progress=(
+                            lambda pct, msg: self.progress.emit(
+                                100 if pct >= 100 else max(10, int(10 + pct * 0.90)), msg
+                            )
+                        ) if ran_audio_mix else self.progress.emit,
                         video_quality=self.video_quality,
                         audio_quality=self.audio_quality,
                         strip_source_metadata=self.strip_source_metadata,
                         is_canceled=self.isInterruptionRequested,
                         trailer_dub_path=self.trailer_dub_path,
                     )
+                self.state_persisted_by_worker = bool(self.project_state_path)
                 self.finished.emit(output_path, "")
         except InterruptedError:
             self.was_canceled = True

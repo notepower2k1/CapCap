@@ -4,6 +4,10 @@ import subprocess
 import tempfile
 
 from audio_output import audio_encoding_args
+try:
+    from audio_output import loudnorm_filter
+except ImportError:
+    from app.audio_output import loudnorm_filter
 from runtime_paths import bin_path, subprocess_text_kwargs
 from video_filter_chain import build_video_filter_chain, normalize_video_filter_state, escape_quoted_filter_path
 
@@ -408,6 +412,8 @@ def mux_audio_into_video_for_preview(
     on_progress=None,
     audio_quality=None,
     strip_source_metadata: bool = False,
+    faststart: bool = False,
+    target_lufs: str = "off",
 ) -> str:
     """Create a video by replacing audio.
 
@@ -461,6 +467,11 @@ def mux_audio_into_video_for_preview(
 
     is_temp_mux = os.path.basename(str(output_video_path)).startswith(("final_mux_", "preview_mux_"))
     metadata_args = ["-map_metadata", "-1", "-map_chapters", "-1"] if strip_source_metadata else []
+    lufs_filt = loudnorm_filter(target_lufs)
+    include_faststart = (not is_temp_mux) and (
+        bool(faststart)
+        or os.environ.get("CAPCAP_EXPORT_FASTSTART", "").strip().lower() in ("1", "true", "yes")
+    )
 
     if needs_encode:
         base_cmd = list(cmd)
@@ -472,11 +483,13 @@ def mux_audio_into_video_for_preview(
             *audio_encoding_args(audio_quality),
             "-shortest",
         ]
-        if not is_temp_mux:
+        if include_faststart:
             base_cmd += [
                 "-movflags",
                 "+faststart",
             ]
+        if lufs_filt:
+            base_cmd += ["-af", lufs_filt]
         base_cmd += metadata_args
         _run_ffmpeg_with_h264_fallback(
             ffmpeg,
@@ -495,11 +508,13 @@ def mux_audio_into_video_for_preview(
             *audio_encoding_args(audio_quality),
             "-shortest",
         ]
-        if not is_temp_mux:
+        if include_faststart:
             cmd += [
                 "-movflags",
                 "+faststart",
             ]
+        if lufs_filt:
+            cmd += ["-af", lufs_filt]
         cmd += metadata_args
         cmd += [output_video_path]
         try:

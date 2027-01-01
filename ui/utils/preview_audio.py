@@ -34,7 +34,11 @@ from PySide6.QtMultimedia import (
     QMediaDevices,
 )
 
-from app.audio_mixer import mix_pcm_block
+from app.audio_mixer import (
+    apply_ducking_envelope_np,
+    build_ducking_windows,
+    mix_pcm_block,
+)
 from app.media_decode import AudioReader
 from app.services.time_warp_service import TimeWarpService
 
@@ -102,6 +106,10 @@ class _PreviewAudioWorker(QObject):
         self._tracks: List[Dict[str, Any]] = []
         self._readers: Dict[str, AudioReader] = {}
         self._warps: List[Dict[str, Any]] = []
+        self._duck_windows: list[tuple[float, float]] = []
+        self._duck_db: float = 0.0
+        self._duck_attack_s: float = 0.15
+        self._duck_release_s: float = 0.30
 
         self._pcm_cache = _LRUPcmCache(max_bytes=128 * 1024 * 1024)
 
@@ -277,6 +285,7 @@ class _PreviewAudioWorker(QObject):
                 "is_original_video": bool(raw.get("is_original_video", False)),
                 "source_edit": bool(raw.get("source_edit", False)),
                 "timeline_end_ms": max(0, round(float(raw.get("timeline_end", 0.0) or 0.0) * 1000.0)),
+                "duck": bool(raw.get("duck", False)),
             })
 
         # Close readers no longer needed
@@ -326,6 +335,26 @@ class _PreviewAudioWorker(QObject):
                 self._read_mixed_block(base_sample + self.block_size)
             except Exception:
                 pass
+
+    @Slot(list, float)
+    def set_ducking(self, segments: list, duck_db: float) -> None:
+        """Update ducking windows/amount for background tracks."""
+        attack_s = float(getattr(self, "_duck_attack_s", 0.15))
+        release_s = float(getattr(self, "_duck_release_s", 0.30))
+        try:
+            amount_db = float(duck_db)
+        except (TypeError, ValueError):
+            amount_db = 0.0
+        if segments and amount_db < -0.1:
+            self._duck_windows = build_ducking_windows(
+                segments,
+                attack_s=attack_s,
+                release_s=release_s,
+            )
+            self._duck_db = amount_db
+        else:
+            self._duck_windows = []
+            self._duck_db = 0.0
 
     @Slot(str, float, bool)
     def set_track_gain(self, track_id: str, gain: float, muted: bool) -> None:
@@ -456,6 +485,12 @@ class _PreviewAudioWorker(QObject):
         gains: List[float] = []
 
         is_frozen = self._is_time_frozen(cur_t_sec)
+        voice_active = any(
+            t.get("id") in ("TS1", "A2 Dub")
+            and not t.get("muted")
+            and float(t.get("target_gain", 0.0)) > 0.0
+            for t in self._tracks
+        )
 
         for track in self._tracks:
             reader = self._readers.get(track["path"])
@@ -622,6 +657,21 @@ class _PreviewAudioWorker(QObject):
                 track["current_gain"] = target_g
                 gains.append(target_g)
 
+            if (
+                voice_active
+                and track.get("duck", False)
+                and getattr(self, "_duck_windows", [])
+                and float(getattr(self, "_duck_db", 0.0)) < -0.1
+            ):
+                block = apply_ducking_envelope_np(
+                    block,
+                    self.internal_sr,
+                    track_start_s=cur_t_sec,
+                    duck_windows=self._duck_windows,
+                    duck_db=self._duck_db,
+                    attack_s=float(getattr(self, "_duck_attack_s", 0.15)),
+                    release_s=float(getattr(self, "_duck_release_s", 0.30)),
+                )
             blocks.append(block)
 
         if blocks:
@@ -875,6 +925,7 @@ class PreviewAudioEngine(QObject):
     # Internal signals for safe cross-thread queued dispatching to worker
     _sig_set_tracks = Signal(list, list)
     _sig_set_warps = Signal(list)
+    _sig_set_ducking = Signal(list, float)
     _sig_set_track_gain = Signal(str, float, bool)
     _sig_seek = Signal(int)
     _sig_play = Signal()
@@ -898,6 +949,7 @@ class PreviewAudioEngine(QObject):
         # Connect internal control signals
         self._sig_set_tracks.connect(self._worker.set_tracks)
         self._sig_set_warps.connect(self._worker.set_warps)
+        self._sig_set_ducking.connect(self._worker.set_ducking)
         self._sig_set_track_gain.connect(self._worker.set_track_gain)
         self._sig_seek.connect(self._worker.seek)
         self._sig_play.connect(self._worker.play)
@@ -932,6 +984,10 @@ class PreviewAudioEngine(QObject):
     def set_warps(self, warps: Optional[List[Dict[str, Any]]] = None) -> None:
         """Update timeline warp markers."""
         self._sig_set_warps.emit(list(warps or []))
+
+    def set_ducking(self, segments, duck_db: float) -> None:
+        """Update ducking windows and amount for background tracks."""
+        self._sig_set_ducking.emit(list(segments or []), float(duck_db or 0.0))
 
     def set_track_gain(self, track_id: str, gain: float, muted: bool = False) -> None:
         """Update track volume without regenerating media files."""

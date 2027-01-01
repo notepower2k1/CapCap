@@ -92,6 +92,22 @@ class TestLivePreviewCommandAttachment(unittest.TestCase):
                     preview,
                 ])
 
+    def test_numbered_sequence_omits_update_and_atomic_writing_and_supports_fps(self):
+        original = self._base_command("[out]")
+        preview = os.path.join(tempfile.gettempdir(), "capcap-liveprev-", "live_%06d.jpg")
+        cmd, attached = vp._attach_live_preview_output(original, preview, fps=0.5)
+        self.assertTrue(attached)
+        filter_index = cmd.index("-filter_complex")
+        graph = cmd[filter_index + 1]
+        self.assertIn("fps=0.5,", graph)
+        self.assertNotIn("-update", cmd)
+        self.assertNotIn("-atomic_writing", cmd)
+        self.assertEqual(cmd[-10:], [
+            "-an", "-sn", "-dn",
+            "-c:v", "mjpeg", "-q:v", "6",
+            "-f", "image2", preview,
+        ])
+
     def test_skips_copy_codec(self):
         original = self._base_command("[out]")
         index = original.index("-c:v")
@@ -165,6 +181,96 @@ class TestLivePreviewEndToEnd(unittest.TestCase):
                 self.assertGreaterEqual(current_sec, 0.0)
                 self.assertGreater(total_sec, 0.0)
             self.assertEqual(after - before, set())
+
+
+class TestNumberedLivePreviewSequence(unittest.TestCase):
+    def test_emits_sequential_frames_prunes_old_files_and_reports_finalizing(self):
+        import itertools
+
+        with tempfile.TemporaryDirectory(prefix="capcap-live-seq-") as folder:
+            preview_path = os.path.join(folder, "live_%06d.jpg")
+            frames = []
+            progress_calls = []
+
+            lines = []
+            for index in range(1, 5):
+                lines.append(f"out_time_us={index * 1_000_000}")
+            lines.append("progress=end")
+
+            def make_frame(index):
+                path = os.path.join(folder, f"live_{index:06d}.jpg")
+                with open(path, "wb") as handle:
+                    handle.write(b"\xff\xd8" + f"frame-{index}".encode("ascii") + b"\xff\xd9")
+                return path
+
+            state = {"index": 0}
+
+            class FakeStdout:
+                def __init__(self):
+                    self._iter = iter(lines)
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    line = next(self._iter)
+                    if line.startswith("out_time_us="):
+                        state["index"] += 1
+                        make_frame(state["index"])
+                    return line + "\n"
+
+                def close(self):
+                    pass
+
+            class FakeProc:
+                returncode = 0
+
+                def __init__(self):
+                    import io
+                    self.stdout = FakeStdout()
+                    self.stderr = io.StringIO("")
+
+                def wait(self):
+                    return 0
+
+                def poll(self):
+                    return 0
+
+                def kill(self):
+                    pass
+
+            def fake_popen(*args, **kwargs):
+                return FakeProc()
+
+            clock = itertools.count(start=1000.0, step=1.0)
+            with patch.object(vp.subprocess, "Popen", side_effect=fake_popen), \
+                    patch.object(vp.time, "time", side_effect=lambda: next(clock)):
+                with vp.export_live_preview_scope(
+                    lambda data, current_sec, total_sec: frames.append(data)
+                ):
+                    vp._run_ffmpeg_command_with_progress_impl(
+                        ["ffmpeg", "-y", "-i", "input.mp4", "output.mp4"],
+                        total_duration=10.0,
+                        on_progress=lambda pct, msg: progress_calls.append((pct, msg)),
+                        live_preview_path=preview_path,
+                    )
+
+            self.assertGreaterEqual(len(frames), 2)
+            self.assertEqual(len(set(frames)), len(frames))
+            for data in frames:
+                self.assertTrue(data.startswith(b"\xff\xd8"))
+                self.assertTrue(data.endswith(b"\xff\xd9"))
+            remaining = [
+                name for name in os.listdir(folder)
+                if name.startswith("live_") and name.endswith(".jpg")
+            ]
+            self.assertFalse(os.path.exists(os.path.join(folder, "live_000001.jpg")))
+            self.assertFalse(os.path.exists(os.path.join(folder, "live_000002.jpg")))
+            self.assertLessEqual(len(remaining), 2)
+            self.assertTrue(
+                any(pct == 99 and "Finalizing" in str(msg) for pct, msg in progress_calls),
+                progress_calls,
+            )
 
 
 class TestExportDiskSpaceEstimate(unittest.TestCase):

@@ -8,6 +8,32 @@ from pathlib import Path
 import shutil
 import subprocess
 
+try:
+    from h264_encoding import (
+        cpu_fallback_command,
+        is_hardware_command,
+        preferred_args,
+    )
+except ImportError:
+    from app.h264_encoding import (
+        cpu_fallback_command,
+        is_hardware_command,
+        preferred_args,
+    )
+
+try:
+    from video_processor import (
+        _cancel_encoding,
+        _live_preview_callback,
+        _run_ffmpeg_command_with_progress,
+    )
+except ImportError:
+    from app.video_processor import (
+        _cancel_encoding,
+        _live_preview_callback,
+        _run_ffmpeg_command_with_progress,
+    )
+
 SUPPORTED_TRANSITIONS = (
     "fade",
     "fadeblack",
@@ -38,6 +64,55 @@ def _hidden_kwargs():
         from app.runtime_paths import subprocess_hidden_kwargs
 
     return subprocess_hidden_kwargs()
+
+
+def _run_ffmpeg_with_fallback(command, *, fast=True, video_quality="medium", total_duration=None, on_progress=None):
+    interactive = (
+        callable(on_progress)
+        or callable(_live_preview_callback.get())
+        or callable(_cancel_encoding.get())
+    )
+    if interactive:
+        try:
+            return _run_ffmpeg_command_with_progress(
+                command, total_duration=total_duration, on_progress=on_progress
+            )
+        except subprocess.CalledProcessError as error:
+            if not is_hardware_command(command):
+                raise RuntimeError((error.stderr or str(error)).strip()) from error
+            fallback = cpu_fallback_command(command, fast=fast, video_quality=video_quality)
+            try:
+                return _run_ffmpeg_command_with_progress(
+                    fallback, total_duration=total_duration, on_progress=on_progress
+                )
+            except subprocess.CalledProcessError as fallback_error:
+                raise RuntimeError((fallback_error.stderr or str(fallback_error)).strip()) from fallback_error
+    try:
+        return subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_hidden_kwargs(),
+        )
+    except subprocess.CalledProcessError as error:
+        if not is_hardware_command(command):
+            raise RuntimeError((error.stderr or str(error)).strip()) from error
+        fallback = cpu_fallback_command(command, fast=fast, video_quality=video_quality)
+        try:
+            return subprocess.run(
+                fallback,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **_hidden_kwargs(),
+            )
+        except subprocess.CalledProcessError as fallback_error:
+            raise RuntimeError((fallback_error.stderr or str(fallback_error)).strip()) from fallback_error
 
 
 def _probe_dims(path) -> tuple[int, int]:
@@ -287,10 +362,7 @@ def extract_pip_layers(timeline_or_dict) -> list[dict]:
             y = _transform_value(transform, "y", 0.0)
             scale_x = _transform_value(transform, "scale_x", 0.3)
             scale_y = _transform_value(transform, "scale_y", 0.3)
-            if (transform is None
-                    or (abs(x) <= 1e-9 and abs(y) <= 1e-9
-                        and abs(scale_x - 1.0) <= 1e-9
-                        and abs(scale_y - 1.0) <= 1e-9)):
+            if transform is None:
                 x, y, scale_x, scale_y = 0.0, 0.0, 0.3, 0.3
 
             entry = {
@@ -499,16 +571,8 @@ def evaluate_pip_at_time(pip: dict, time_seconds: float) -> dict | None:
     }
 
 
-def apply_pip_layers(
-    base_video_path,
-    pip_layers,
-    output_path,
-    *,
-    window_start=0.0,
-    window_duration=None,
-    threads=None,
-) -> str:
-    """Composite active PiP layers onto a base video."""
+def filter_active_pip_layers(pip_layers, *, window_start=0.0, window_duration=None) -> list[dict]:
+    """Return PiP layers whose sources exist and overlap the target window."""
     window_start = float(window_start)
     window_end = None if window_duration is None else window_start + float(window_duration)
     active = []
@@ -528,16 +592,35 @@ def apply_pip_layers(
         if window_end is not None and start >= window_end:
             continue
         active.append(pip)
-    if not active:
-        return base_video_path
+    return active
 
-    base_w, base_h = _probe_dims(base_video_path)
-    command = [_ff_binary("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(base_video_path)]
+
+def build_pip_video_filter_parts(
+    active,
+    *,
+    base_label: str,
+    base_w: int,
+    base_h: int,
+    input_start_index: int,
+    window_start: float = 0.0,
+    window_duration=None,
+    final_pad_name: str = "[out]",
+) -> tuple[list[str], list[str], str, list[tuple[int, str, float, float, float]]]:
+    """Build FFmpeg input args and video filter chains for active PiP layers.
+
+    Returns ``(input_args, chains, output_label, audio_candidates)`` without
+    probing any media files.
+    """
+    window_start = float(window_start)
+    window_end = None if window_duration is None else window_start + float(window_duration)
+    active = list(active or [])
+    input_args: list[str] = []
     chains: list[str] = []
-    prev_label = "[0:v]"
-    audio_pips: list[tuple[int, float, float, float]] = []
+    audio_candidates: list[tuple[int, str, float, float, float]] = []
+    prev_label = base_label
 
     for index, pip in enumerate(active):
+        in_idx = input_start_index + index
         pip_start = float(pip.get("start", 0.0))
         pip_end = float(pip.get("end", 0.0))
         win_end = window_end if window_end is not None else pip_end
@@ -550,10 +633,11 @@ def apply_pip_layers(
             float(pip.get("source_start", 0.0) or 0.0) + (clip_start - pip_start),
         )
         pip_dur = max(0.04, rel_end - rel_start)
-        command += [
+        source = str(pip["source"])
+        input_args += [
             "-ss", f"{pip_seek:.6f}",
             "-t", f"{pip_dur:.6f}",
-            "-i", str(pip["source"]),
+            "-i", source,
         ]
 
         filters: list[str] = []
@@ -595,12 +679,13 @@ def apply_pip_layers(
         if opacity < 0.999:
             filters.append(f"format=rgba,colorchannelmixer=aa={opacity:.4f}")
         filters.append(f"setpts=PTS-STARTPTS+{rel_start:.6f}/TB")
-        chains.append(f"[{index + 1}:v]{','.join(filters)}[pip{index}]")
+        source_label = f"[pip_src_{index}]"
+        chains.append(f"[{in_idx}:v]{','.join(filters)}{source_label}")
 
         pip_vol = max(0.0, min(2.0, _float_value(pip.get("volume", 1.0), 1.0)))
         pip_muted = bool(pip.get("muted", False))
-        if not pip_muted and pip_vol > 1e-4 and _has_audio_stream(pip["source"]):
-            audio_pips.append((index + 1, rel_start, pip_dur, pip_vol))
+        if not pip_muted and pip_vol > 1e-4:
+            audio_candidates.append((in_idx, source, rel_start, pip_dur, pip_vol))
 
         normalized = bool(pip.get("normalized", True))
         time_offset = window_start - pip_start
@@ -618,74 +703,135 @@ def apply_pip_layers(
             time_offset=time_offset,
             scale_expr="main_h" if normalized else None,
         )
-        out_label = f"[ov{index}]"
+        out_label = final_pad_name if index == len(active) - 1 else f"[pip_ov_{index}]"
         chains.append(
-            f"{prev_label}[pip{index}]overlay="
+            f"{prev_label}{source_label}overlay="
             f"x={x_expr}:y={y_expr}:"
             f"enable='between(t,{rel_start:.6f},{rel_end:.6f})':"
             f"eof_action=pass:shortest=0{out_label}"
         )
         prev_label = out_label
 
-    last = len(active) - 1
-    if audio_pips:
-        base_has_audio = _has_audio_stream(base_video_path)
-        for k, (in_idx, rel_s, p_dur, p_vol) in enumerate(audio_pips):
-            delay_ms = max(0, int(round(rel_s * 1000.0)))
-            delay_part = f",adelay={delay_ms}|{delay_ms}" if delay_ms > 0 else ""
-            chains.append(
-                f"[{in_idx}:a]atrim=duration={p_dur:.6f},"
-                f"asetpts=PTS-STARTPTS,aresample=48000,"
-                f"aformat=channel_layouts=stereo,"
-                f"volume={p_vol:.4f}{delay_part}[pipa{k}]"
-            )
-        if base_has_audio:
-            chains.append("[0:a]aresample=48000,aformat=channel_layouts=stereo[abase]")
-        else:
-            base_dur = max(0.1, _probe_duration(base_video_path))
-            chains.append(f"anullsrc=r=48000:cl=stereo:d={base_dur:.6f}[abase]")
-        mix_inputs = "[abase]" + "".join(f"[pipa{k}]" for k in range(len(audio_pips)))
+    return input_args, chains, prev_label, audio_candidates
+
+
+def build_pip_audio_filter_parts(base_video_path, audio_candidates, *, audio_out_label: str = "[aout]") -> tuple[list[str], str | None]:
+    """Build audio mix filter chains for PiP clips that actually have audio."""
+    audio_pips: list[tuple[int, float, float, float]] = []
+    for candidate in audio_candidates or []:
+        try:
+            in_idx, source, rel_start, pip_dur, pip_vol = candidate
+        except (TypeError, ValueError):
+            continue
+        if not _has_audio_stream(source):
+            continue
+        audio_pips.append((in_idx, rel_start, pip_dur, pip_vol))
+    if not audio_pips:
+        return [], None
+
+    chains: list[str] = []
+    for k, (in_idx, rel_s, p_dur, p_vol) in enumerate(audio_pips):
+        delay_ms = max(0, int(round(rel_s * 1000.0)))
+        delay_part = f",adelay={delay_ms}|{delay_ms}" if delay_ms > 0 else ""
         chains.append(
-            f"{mix_inputs}amix=inputs={1 + len(audio_pips)}:"
-            f"duration=first:dropout_transition=0:normalize=0[aout]"
+            f"[{in_idx}:a]atrim=duration={p_dur:.6f},"
+            f"asetpts=PTS-STARTPTS,aresample=48000,"
+            f"aformat=channel_layouts=stereo,"
+            f"volume={p_vol:.4f}{delay_part}[pipa{k}]"
         )
+    if _has_audio_stream(base_video_path):
+        chains.append("[0:a]aresample=48000,aformat=channel_layouts=stereo[abase]")
+    else:
+        base_dur = max(0.1, _probe_duration(base_video_path))
+        chains.append(f"anullsrc=r=48000:cl=stereo:d={base_dur:.6f}[abase]")
+    mix_inputs = "[abase]" + "".join(f"[pipa{k}]" for k in range(len(audio_pips)))
+    chains.append(
+        f"{mix_inputs}amix=inputs={1 + len(audio_pips)}:"
+        f"duration=first:dropout_transition=0:normalize=0{audio_out_label}"
+    )
+    return chains, audio_out_label
+
+
+def apply_pip_layers(
+    base_video_path,
+    pip_layers,
+    output_path,
+    *,
+    window_start=0.0,
+    window_duration=None,
+    threads=None,
+    include_audio=True,
+    on_progress=None,
+) -> str:
+    """Composite active PiP layers onto a base video."""
+    window_start = float(window_start)
+    active = filter_active_pip_layers(
+        pip_layers, window_start=window_start, window_duration=window_duration
+    )
+    if not active:
+        return base_video_path
+
+    base_w, base_h = _probe_dims(base_video_path)
+    command = [_ff_binary("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(base_video_path)]
+    input_args, chains, output_label, audio_candidates = build_pip_video_filter_parts(
+        active,
+        base_label="[0:v]",
+        base_w=base_w,
+        base_h=base_h,
+        input_start_index=1,
+        window_start=window_start,
+        window_duration=window_duration,
+        final_pad_name="[out]",
+    )
+    command += input_args
+    pip_aout = None
+    if include_audio:
+        audio_chains, pip_aout = build_pip_audio_filter_parts(
+            base_video_path, audio_candidates, audio_out_label="[aout]"
+        )
+        if pip_aout:
+            chains.extend(audio_chains)
+
+    if not include_audio:
         command += [
             "-filter_complex", ";".join(chains),
-            "-map", f"[ov{last}]",
-            "-map", "[aout]",
+            "-map", output_label,
+            "-an",
+            *preferred_args(_ff_binary("ffmpeg"), fast=True),
+        ]
+    elif pip_aout:
+        command += [
+            "-filter_complex", ";".join(chains),
+            "-map", output_label,
+            "-map", pip_aout,
             "-c:a", "aac",
             "-b:a", "192k",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
+            *preferred_args(_ff_binary("ffmpeg"), fast=True),
         ]
     else:
         command += [
             "-filter_complex", ";".join(chains),
-            "-map", f"[ov{last}]",
+            "-map", output_label,
             "-map", "0:a?",
             "-c:a", "copy",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
+            *preferred_args(_ff_binary("ffmpeg"), fast=True),
         ]
     if threads:
         command += ["-threads", str(max(1, int(threads)))]
     command.append(str(output_path))
-    try:
-        subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **_hidden_kwargs(),
-        )
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError((error.stderr or str(error)).strip()) from error
+    interactive = callable(on_progress) or callable(_live_preview_callback.get())
+    if window_duration is not None:
+        total_duration = float(window_duration)
+    elif interactive:
+        total_duration = _probe_duration(base_video_path)
+    else:
+        total_duration = None
+    _run_ffmpeg_with_fallback(
+        command,
+        fast=True,
+        total_duration=total_duration,
+        on_progress=on_progress,
+    )
     return str(output_path)
 
 
@@ -794,25 +940,11 @@ def apply_clip_transitions(
         command += ["-c:a", "pcm_s16le", "-vn"]
     else:
         command += [
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
+            *preferred_args(_ff_binary("ffmpeg"), fast=True),
         ]
         if threads:
             command += ["-threads", str(max(1, int(threads)))]
         command += ["-an"]
     command.append(str(output_path))
-    try:
-        subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **_hidden_kwargs(),
-        )
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError((error.stderr or str(error)).strip()) from error
+    _run_ffmpeg_with_fallback(command, fast=True)
     return str(output_path)

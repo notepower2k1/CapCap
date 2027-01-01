@@ -143,6 +143,19 @@ except ImportError:
     from i18n import current_source_text, localize_widget_tree, set_current_source_text, t, qt_label
 
 try:
+    from ui.widgets.next_step_banner import (
+        NEXT_STEP_SETTINGS_KEY,
+        compute_next_step_hint,
+        parse_bool_setting,
+    )
+except ImportError:
+    from widgets.next_step_banner import (
+        NEXT_STEP_SETTINGS_KEY,
+        compute_next_step_hint,
+        parse_bool_setting,
+    )
+
+try:
     from ui.onboarding import (
         build_editor_onboarding_steps,
         consume_editor_onboarding_pending,
@@ -948,6 +961,9 @@ class VideoTranslatorGUI(QMainWindow):
             parent_rect = overlay.parent().rect() if overlay.parent() is not None else self.rect()
             overlay.setGeometry(parent_rect)
             overlay.raise_()
+        banner = getattr(self, "next_step_banner", None)
+        if banner is not None and not banner.isHidden() and hasattr(banner, "reposition"):
+            banner.reposition()
         if not getattr(self, "_initial_layout_finalized", False):
             return
         if not getattr(self, "_responsive_layout_pending", False):
@@ -3472,6 +3488,19 @@ class VideoTranslatorGUI(QMainWindow):
             self._apply_preview_audio_track_selection()
             return
 
+    def _sync_native_preview_ducking(self) -> None:
+        player = getattr(self, "media_player", None)
+        if not callable(getattr(player, "set_audio_ducking", None)):
+            return
+        is_dubbed_mode = getattr(self, "_preview_audio_track_mode", "dubbed") != "original"
+        if is_dubbed_mode and self._audio_ducking_enabled():
+            player.set_audio_ducking(
+                self._audio_ducking_segments(),
+                float(self._audio_ducking_db()),
+            )
+        else:
+            player.set_audio_ducking([], 0.0)
+
     def _apply_preview_audio_track_selection(self):
         if (
             getattr(self, "_preview_audio_track_switching", False)
@@ -3635,6 +3664,7 @@ class VideoTranslatorGUI(QMainWindow):
                             "is_original_video": True,
                             "source_edit": True,
                             "timeline_end": timeline_end_s,
+                            "duck": True,
                         })
                 elif orig_path and os.path.exists(orig_path):
                     tracks_snapshot.append({
@@ -3645,6 +3675,7 @@ class VideoTranslatorGUI(QMainWindow):
                         "volume": orig_vol,
                         "muted": orig_muted,
                         "is_original_video": True,
+                        "duck": True,
                     })
                 voice_only = self._resolve_preview_voice_only_audio_path()
                 if voice_only and os.path.exists(voice_only):
@@ -3662,6 +3693,7 @@ class VideoTranslatorGUI(QMainWindow):
                     m_copy = dict(m)
                     m_copy.setdefault("id", str(m.get("id") or m.get("path", "")))
                     m_copy["is_original_video"] = False
+                    m_copy["duck"] = True
                     if not is_dubbed_mode:
                         m_copy["muted"] = True
                     tracks_snapshot.append(m_copy)
@@ -3732,6 +3764,9 @@ class VideoTranslatorGUI(QMainWindow):
 
                 warps = list(getattr(self, "video_time_warps", []) or [])
                 self.media_player.set_audio_tracks_snapshot(tracks_snapshot, warps)
+                sync_ducking = getattr(self, "_sync_native_preview_ducking", None)
+                if callable(sync_ducking):
+                    sync_ducking()
 
             if current_position > 0:
                 try:
@@ -5642,16 +5677,21 @@ class VideoTranslatorGUI(QMainWindow):
         )
         if not state:
             return None
+        dirty = False
         audio_handling_mode = self.get_audio_handling_mode()
         if str(state.settings.get("audio_handling_mode", "fast")).strip().lower() != audio_handling_mode:
             state.set_setting("audio_handling_mode", audio_handling_mode)
-            self.project_service.save_project(state)
+            dirty = True
         self.current_project_state = state
         presentation = getattr(self, "subtitle_presentation_controller", None)
         if presentation is not None and persist_presentation:
             from app.subtitle_presentation import KEY
             presentation.capture_style()
-            state.set_setting(KEY, copy.deepcopy(presentation.cfg))
+            captured = presentation.cfg
+            if state.settings.get(KEY) != captured:
+                state.set_setting(KEY, copy.deepcopy(captured))
+                dirty = True
+        if dirty:
             self.project_service.save_project(state)
         self.processed_artifacts.update(state.artifacts)
         return state
@@ -5701,6 +5741,7 @@ class VideoTranslatorGUI(QMainWindow):
             self.current_segment_models,
             translated_segments,
             srt_path,
+            save=False,
         )
         signature = self.build_current_translation_signature()
         if signature:
@@ -5708,7 +5749,7 @@ class VideoTranslatorGUI(QMainWindow):
             provider = getattr(self, "_last_translation_provider", "") or self._completed_translation_provider_label()
             if provider:
                 state.set_setting("translation_provider", provider)
-            self.project_service.save_project(state)
+        self.project_service.save_project(state)
         review = getattr(self, "result_review_controller", None)
         if review is not None:
             review.changed()
@@ -5789,32 +5830,33 @@ class VideoTranslatorGUI(QMainWindow):
     def persist_current_timeline_project_data(self, *, include_segments=True, sync_music=False):
         if getattr(self, "_is_cleaning_or_resetting", False):
             return
-        if include_segments:
-            state = self.ensure_current_project()
-        else:
+        video_path = self.video_path_edit.text().strip()
+        state = getattr(self, "current_project_state", None)
+        reuse_state = (
+            state is not None
+            and not getattr(self, "_pipeline_active", False)
+            and bool(video_path)
+            and os.path.normcase(os.path.abspath(state.input_video)) == os.path.normcase(os.path.abspath(video_path))
+        )
+        if not reuse_state:
             # Pipeline workers publish step/artifact updates on disk. Reload
-            # then; ordinary paused visual edits can reuse the UI's state.
-            state = (getattr(self, "current_project_state", None)
-                     if not getattr(self, "_pipeline_active", False) else None)
-            video_path = self.video_path_edit.text().strip()
-            if (state is None or not video_path
-                    or os.path.normcase(os.path.abspath(state.input_video)) != os.path.normcase(os.path.abspath(video_path))):
-                state = self.ensure_current_project(persist_presentation=False)
+            # then; ordinary paused edits can reuse the UI's state.
+            state = self.ensure_current_project(persist_presentation=False)
         if sync_music:
             self._sync_music_timeline_artifact(state)
         if not state:
             return
-        if not include_segments:
-            state.mode = self.get_output_mode_key()
-            state.translator_ai = self.is_ai_polish_enabled()
-            state.input_language = self.get_source_language_code()
-            state.target_language = self.get_target_language_code()
-            state.set_setting("audio_handling_mode", self.get_audio_handling_mode())
+        state.mode = self.get_output_mode_key()
+        state.translator_ai = self.is_ai_polish_enabled()
+        state.input_language = self.get_source_language_code()
+        state.target_language = self.get_target_language_code()
+        state.set_setting("audio_handling_mode", self.get_audio_handling_mode())
         if include_segments and self.current_segments:
             self.current_segment_models = self.project_bridge.persist_transcription(
                 state,
                 self.current_segments,
                 self.last_original_srt_path,
+                save=False,
             )
         if include_segments and self.current_translated_segments:
             self.current_translated_segment_models = self.project_bridge.persist_translation(
@@ -5822,6 +5864,7 @@ class VideoTranslatorGUI(QMainWindow):
                 self.current_segment_models,
                 self.current_translated_segments,
                 self.last_translated_srt_path,
+                save=False,
             )
             signature = self.build_current_translation_signature()
             if signature:
@@ -5850,7 +5893,11 @@ class VideoTranslatorGUI(QMainWindow):
             # Save timeline to a file in the project directory
             timeline_path = os.path.join(state.project_root, "timeline", "timeline.json")
             os.makedirs(os.path.dirname(timeline_path), exist_ok=True)
-            self.project_service._write_json_atomically(timeline_path, timeline_data, compact=True)
+            write_if_changed = getattr(self.project_service, "_write_json_if_changed", None)
+            if callable(write_if_changed):
+                write_if_changed(timeline_path, timeline_data, compact=True)
+            else:
+                self.project_service._write_json_atomically(timeline_path, timeline_data, compact=True)
             state.set_artifact("timeline", timeline_path)
             # Selection Range is an ephemeral editing aid. Never restore it
             # when reopening a project, where an old range can be confusing.
@@ -11048,7 +11095,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.text_inspector_size_spin.blockSignals(blocked)
         color = str(getattr(layer, "font_color", "#FFFFFF"))
         self.text_inspector_color_btn.setText(color)
-        self.text_inspector_color_btn.setStyleSheet(f"background-color: {color}; color: #fff;")
+        color_fg = "#0f172a" if QColor(color).lightness() >= 160 else "#fff"
+        self.text_inspector_color_btn.setStyleSheet(f"background-color: {color}; color: {color_fg};")
         layer_opacity = max(0, min(100, int(round(float(layer.opacity) * 100))))
         blocked = self.text_inspector_opacity_slider.blockSignals(True)
         self.text_inspector_opacity_slider.setValue(layer_opacity)
@@ -11137,7 +11185,8 @@ class VideoTranslatorGUI(QMainWindow):
             chosen = QColorDialog.getColor(QColor(getattr(layer, "font_color", "#FFFFFF")), self, t("Pick text color"))
             if layer and chosen.isValid():
                 layer.font_color = chosen.name(); self.text_inspector_color_btn.setText(layer.font_color)
-                self.text_inspector_color_btn.setStyleSheet(f"background-color: {layer.font_color}; color: #fff;"); changed()
+                color_fg = "#0f172a" if QColor(layer.font_color).lightness() >= 160 else "#fff"
+                self.text_inspector_color_btn.setStyleSheet(f"background-color: {layer.font_color}; color: {color_fg};"); changed()
         def background_changed():
             layer = selected()
             if layer is None: return
@@ -12235,6 +12284,10 @@ class VideoTranslatorGUI(QMainWindow):
                     refresh(force=False)
                 except Exception:
                     pass
+        else:
+            sync_ducking = getattr(self, "_sync_native_preview_ducking", None)
+            if callable(sync_ducking):
+                sync_ducking()
 
     def _apply_audio_mix_to_tracks(self, a1_val: int, a2_val: int):
         self._sync_audio_track_volume("A1 Audio", a1_val)
@@ -12818,6 +12871,8 @@ class VideoTranslatorGUI(QMainWindow):
             else:
                 self.timeline.redraw_track(text_track)
             self.timeline._selected_layer_id = layer.id
+            self._preview_edit_layer_id = layer.id
+            self._timed_layer_preview_signature = None
             self._show_text_inspector_for_track(text_track, layer)
             self._refresh_text_layer_preview(layer.id)
 
@@ -14561,6 +14616,283 @@ class VideoTranslatorGUI(QMainWindow):
         dialog = HybridTranscriptDialog(self)
         dialog.exec()
         dialog.deleteLater()
+
+    def open_ai_transcript_check(self):
+        has_cues = bool(
+            getattr(self, "current_translated_segments", None)
+            or getattr(self, "current_segments", None)
+        )
+        if not has_cues:
+            QMessageBox.information(
+                self,
+                t("AI Transcript Check"),
+                t("Create or import a transcript before running AI transcript check."),
+            )
+            return
+        review = getattr(self, "result_review_controller", None)
+        ai_qa = getattr(review, "ai_qa", None)
+        if ai_qa is None:
+            return
+        ai_qa.open(transcript_only=True)
+
+    def is_next_step_hints_enabled(self) -> bool:
+        settings = getattr(self, "settings", None)
+        if settings is None:
+            return True
+        cache = getattr(self, "_next_step_hints_enabled_cache", None)
+        if isinstance(cache, tuple) and len(cache) == 2 and cache[0] is settings:
+            return bool(cache[1])
+        try:
+            value = settings.value(NEXT_STEP_SETTINGS_KEY, True)
+        except Exception:
+            return True
+        result = parse_bool_setting(value, default=True)
+        self._next_step_hints_enabled_cache = (settings, result)
+        return result
+
+    def _sync_next_step_hints_checkbox(self) -> None:
+        checkbox = getattr(self, "next_step_hints_cb", None)
+        if checkbox is None:
+            return
+        try:
+            checked = bool(self.is_next_step_hints_enabled())
+            blocked = bool(checkbox.blockSignals(True))
+            try:
+                if bool(checkbox.isChecked()) != checked:
+                    checkbox.setChecked(checked)
+            finally:
+                checkbox.blockSignals(blocked)
+        except Exception:
+            pass
+
+    def set_next_step_hints_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        settings = getattr(self, "settings", None)
+        if settings is not None:
+            try:
+                settings.setValue(NEXT_STEP_SETTINGS_KEY, flag)
+            except Exception:
+                pass
+            sync = getattr(settings, "sync", None)
+            if callable(sync):
+                try:
+                    sync()
+                except Exception:
+                    pass
+        self._next_step_hints_enabled_cache = (settings, flag)
+        self._sync_next_step_hints_checkbox()
+        self._refresh_next_step_banner()
+
+    def _collect_next_step_state(self, known_state: dict | None = None) -> dict:
+        known = known_state if isinstance(known_state, dict) else {}
+
+        def _safe_bool_attr(name: str) -> bool:
+            try:
+                return bool(getattr(self, name, False))
+            except Exception:
+                return False
+
+        is_busy = _safe_bool_attr("_pipeline_active") or _safe_bool_attr("_styled_preview_running")
+        if not is_busy and bool(known.get("voice_running")):
+            is_busy = True
+        voice_workers = {"voice_thread", "voiceover_thread"}
+        if not is_busy:
+            for worker_name in (
+                "translation_thread",
+                "transcription_thread",
+                "voice_thread",
+                "voiceover_thread",
+                "rewrite_translation_thread",
+                "prepare_workflow_thread",
+                "export_thread",
+                "character_analysis_thread",
+            ):
+                if "voice_running" in known and worker_name in voice_workers:
+                    continue
+                worker = getattr(self, worker_name, None)
+                if worker is not None and _is_worker_running(worker):
+                    is_busy = True
+                    break
+
+        if "has_video" in known:
+            has_video = bool(known.get("has_video"))
+        else:
+            has_video = False
+            try:
+                edit = getattr(self, "video_path_edit", None)
+                if edit is not None and callable(getattr(edit, "text", None)):
+                    has_video = _is_valid_video_path(edit.text())
+            except Exception:
+                has_video = False
+
+        transcript_count = 0
+        try:
+            segments = getattr(self, "current_segments", None) or []
+            transcript_count = len(segments)
+            if transcript_count == 0:
+                translated = getattr(self, "current_translated_segments", None) or []
+                transcript_count = len(translated)
+        except Exception:
+            transcript_count = 0
+
+        if "is_translated" in known:
+            is_translated = bool(known.get("is_translated"))
+        else:
+            is_translated = False
+            try:
+                fn = getattr(self, "_translation_phase_complete", None)
+                if callable(fn):
+                    is_translated = bool(fn())
+            except Exception:
+                is_translated = False
+
+        if "mode" in known:
+            mode = str(known.get("mode") or "both").strip().lower() or "both"
+        else:
+            mode = "both"
+            try:
+                fn = getattr(self, "get_output_mode_key", None)
+                if callable(fn):
+                    value = fn()
+                    if value:
+                        mode = str(value).strip().lower()
+            except Exception:
+                mode = "both"
+
+        using_existing = False
+        try:
+            fn = getattr(self, "using_existing_audio_source", None)
+            if callable(fn):
+                using_existing = bool(fn())
+        except Exception:
+            using_existing = False
+        needs_voice = mode in ("voice", "both") and not using_existing
+
+        if "has_voice" in known:
+            has_voice = bool(known.get("has_voice"))
+        else:
+            selected_audio = ""
+            try:
+                fn = getattr(self, "resolve_selected_audio_path", None)
+                if callable(fn):
+                    selected_audio = str(fn() or "")
+            except Exception:
+                selected_audio = ""
+            has_voice = False
+            try:
+                has_voice = bool(selected_audio and os.path.exists(selected_audio))
+            except (OSError, TypeError, ValueError):
+                has_voice = False
+
+        dirty_tts_count = 0
+        if is_translated and needs_voice and has_voice:
+            try:
+                for row in list(getattr(self, "current_translated_segments", None) or []):
+                    if isinstance(row, dict) and row.get("_tts_dirty"):
+                        dirty_tts_count += 1
+            except Exception:
+                dirty_tts_count = 0
+
+        has_context = False
+        try:
+            state = getattr(self, "current_project_state", None)
+            root = str(getattr(state, "project_root", "") or "")
+        except Exception:
+            root = ""
+        if root:
+            try:
+                context_path = os.path.join(root, "analysis", "dialogue_context.json")
+                mtime_ns = os.stat(context_path).st_mtime_ns
+            except (OSError, ValueError, TypeError):
+                mtime_ns = None
+            cache = getattr(self, "_next_step_context_cache", None)
+            if (
+                isinstance(cache, tuple)
+                and len(cache) == 3
+                and cache[0] == root
+                and cache[1] == mtime_ns
+            ):
+                has_context = bool(cache[2])
+            elif mtime_ns is None:
+                has_context = False
+                self._next_step_context_cache = (root, mtime_ns, False)
+            else:
+                try:
+                    has_context = bool(ProjectService.load_dialogue_context(root))
+                except Exception:
+                    has_context = False
+                self._next_step_context_cache = (root, mtime_ns, has_context)
+
+        transcription_raw = ""
+        try:
+            transcription_raw = str(
+                os.getenv("CAPCAP_TRANSCRIPTION_ENGINE", "") or ""
+            ).strip().lower()
+            if not transcription_raw:
+                settings = getattr(self, "settings", None)
+                if settings is not None:
+                    transcription_raw = str(
+                        settings.value("transcription_engine", "") or ""
+                    ).strip().lower()
+        except Exception:
+            transcription_raw = ""
+        if "ocr" in transcription_raw:
+            transcription_label = "OCR"
+        elif "sense" in transcription_raw:
+            transcription_label = "SenseVoice"
+        else:
+            transcription_label = "Whisper"
+
+        translator_label = ""
+        try:
+            fn = getattr(self, "_selected_ai_provider_label", None)
+            if callable(fn):
+                translator_label = str(fn() or "").strip()
+        except Exception:
+            translator_label = ""
+
+        voice_label = ""
+        try:
+            combo = getattr(self, "voice_engine_combo", None)
+            if combo is not None and callable(getattr(combo, "currentText", None)):
+                voice_label = str(combo.currentText() or "").strip()
+        except Exception:
+            voice_label = ""
+
+        return {
+            "is_busy": bool(is_busy),
+            "has_video": bool(has_video),
+            "transcript_count": transcript_count,
+            "is_translated": bool(is_translated),
+            "mode": mode,
+            "needs_voice": bool(needs_voice),
+            "has_voice": bool(has_voice),
+            "dirty_tts_count": dirty_tts_count,
+            "has_context": bool(has_context),
+            "transcription_label": transcription_label,
+            "translator_label": translator_label,
+            "voice_label": voice_label,
+        }
+
+    def _refresh_next_step_banner(self, known_state: dict | None = None) -> None:
+        banner = getattr(self, "next_step_banner", None)
+        if banner is None:
+            return
+        enabled = self.is_next_step_hints_enabled()
+        if not enabled or getattr(self, "performance_mode", False):
+            try:
+                if not banner.isHidden():
+                    banner.hide()
+            except Exception:
+                pass
+            self._sync_next_step_hints_checkbox()
+            return
+        hint = compute_next_step_hint(self._collect_next_step_state(known_state))
+        try:
+            banner.apply_hint(hint, enabled=enabled)
+        except Exception:
+            pass
+        self._sync_next_step_hints_checkbox()
 
     def _apply_alternate_range_transcript(self, segments, start, end, mode):
         self._single_line_split_cache = None
@@ -20673,13 +21005,16 @@ class VideoTranslatorGUI(QMainWindow):
         v_ok = _is_valid_video_path(self.video_path_edit.text())
         a_ok = bool(self.audio_source_edit.text().strip()) and os.path.exists(self.audio_source_edit.text().strip())
         has_translated_text = bool(self.translated_text.toPlainText().strip())
+        has_transcript_text = bool(self.transcript_text.toPlainText().strip())
         translation_ready = self._translation_phase_complete()
         selected_audio_path = self.resolve_selected_audio_path()
         has_voice_audio = bool(selected_audio_path and os.path.exists(selected_audio_path))
         has_subtitle_track = bool(self.last_translated_srt_path and os.path.exists(self.last_translated_srt_path))
         mode = self.get_output_mode_key()
-        steps = getattr(getattr(self, "current_project_state", None), "steps", {}) or {}
-        voice_running = steps.get("generate_tts") == "running" or steps.get("mix_audio") == "running"
+        voice_running = (
+            _is_worker_running(getattr(self, "voice_thread", None))
+            or _is_worker_running(getattr(self, "voiceover_thread", None))
+        )
         actions = _edit_only_action_states(self, has_video=v_ok)
         # Regular desktop editing allows direct MP4 export and previews for any
         # valid loaded video without requiring transcript, subtitles, or voice.
@@ -20710,14 +21045,14 @@ class VideoTranslatorGUI(QMainWindow):
         self.vocal_sep_btn.setEnabled(a_ok)
 
         self.transcribe_btn.setEnabled(a_ok)
-        self.translate_btn.setEnabled(bool(self.transcript_text.toPlainText().strip()))
+        self.translate_btn.setEnabled(has_transcript_text)
         if hasattr(self, "character_controller"):
             self.refresh_saved_dialogue_context_button()
         self.apply_translated_btn.setEnabled(translation_ready and has_translated_text)
         if hasattr(self, "rewrite_translation_btn"):
             self.rewrite_translation_btn.setVisible(translation_ready)
             self.rewrite_translation_btn.setEnabled(
-                translation_ready and bool(self.transcript_text.toPlainText().strip()) and has_translated_text
+                translation_ready and has_transcript_text and has_translated_text
             )
         if hasattr(self, "subtitle_editor_btn"):
             self.subtitle_editor_btn.setVisible(translation_ready)
@@ -20728,7 +21063,7 @@ class VideoTranslatorGUI(QMainWindow):
         if hasattr(self, "rewrite_selected_segment_btn"):
             has_selected_segment = 0 <= int(getattr(self, "_selected_segment_index", -1)) < len(self.current_translated_segments or [])
             self.rewrite_selected_segment_btn.setEnabled(
-                translation_ready and bool(self.transcript_text.toPlainText().strip()) and has_translated_text and has_selected_segment
+                translation_ready and has_transcript_text and has_translated_text and has_selected_segment
             )
         has_segs = bool(self.current_segments or self.current_translated_segments)
         has_warps = bool(getattr(self, "video_time_warps", []))
@@ -20891,9 +21226,9 @@ class VideoTranslatorGUI(QMainWindow):
             self.preview_5s_action.setEnabled(can_preview_5s)
         self.export_btn.setEnabled(can_export)
         if hasattr(self, "download_subtitle_action"):
-            self.download_subtitle_action.setEnabled(bool(self.translated_text.toPlainText().strip()))
+            self.download_subtitle_action.setEnabled(has_translated_text)
         if hasattr(self, "download_original_action"):
-            self.download_original_action.setEnabled(bool(self.transcript_text.toPlainText().strip()))
+            self.download_original_action.setEnabled(has_transcript_text)
         if hasattr(self, "tabs"):
             self.tabs.setTabEnabled(1, v_ok)
             self.tabs.setTabEnabled(2, v_ok and mode in ("voice", "both"))
@@ -20905,6 +21240,13 @@ class VideoTranslatorGUI(QMainWindow):
         self.update_workflow_availability()
         self.update_guidance_panel()
         self._update_ocr_overlay()
+        self._refresh_next_step_banner(known_state={
+            "has_video": v_ok,
+            "is_translated": translation_ready,
+            "has_voice": has_voice_audio,
+            "mode": mode,
+            "voice_running": voice_running,
+        })
 
     def _update_generate_button_menu(self, has_data: bool):
         if not hasattr(self, "run_all_btn"):

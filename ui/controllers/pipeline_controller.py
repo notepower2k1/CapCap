@@ -425,7 +425,7 @@ class PipelineController:
             step_to_fail = "voiceover" if current_step == "voiceover" else ("preview" if current_step == "preview" else "ai_process")
             self.progress_dialog.fail_step(step_to_fail)
             self.progress_dialog.footer.setText(t("Pipeline stopped."))
-            self.progress_dialog.footer.setStyleSheet("color: #FFB86B; font-weight: bold; font-size: 14px; margin-top: 15px;")
+            self.progress_dialog.footer.setStyleSheet("color: #FFB86B; font-weight: bold; font-size: 12px;")
             self.progress_dialog.stop_btn.setEnabled(False)
             self.progress_dialog.stop_btn.setText(t("Stopped"))
         if hasattr(self.gui, "run_all_btn"):
@@ -749,7 +749,7 @@ class PipelineController:
             self.gui.log(f"[Pipeline] Phase: {label}")
             if self.progress_dialog:
                 self.progress_dialog.footer.setText(t("Prepare: {label}", label=label))
-                self.progress_dialog.footer.setStyleSheet("color: #9fb7d5; font-size: 13px; margin-top: 15px;")
+                self.progress_dialog.footer.setStyleSheet("color: #9fb7d5; font-size: 12px;")
         if step_id == "transcription":
             self._hide_whisper_download_dialog()
 
@@ -778,7 +778,7 @@ class PipelineController:
         # Update PipelineProgressDialog
         if self.progress_dialog:
             self.progress_dialog.footer.setText(t("Prepare: {label}", label=disp_text))
-            self.progress_dialog.footer.setStyleSheet("color: #9fb7d5; font-size: 13px; margin-top: 15px;")
+            self.progress_dialog.footer.setStyleSheet("color: #9fb7d5; font-size: 12px;")
             if pct is not None and "ai_process" in self.progress_dialog.steps:
                 self.progress_dialog.steps["ai_process"].status_label.setText(f"{pct}%")
                 self.progress_dialog.steps["ai_process"].status_label.setStyleSheet("color: #00E5FF; font-weight: bold;")
@@ -944,7 +944,7 @@ class PipelineController:
             self.progress_dialog.fail_step(current_step)
             # Show the error reason in the footer
             self.progress_dialog.footer.setText(f"{t('FAILED')}: {t(reason)}")
-            self.progress_dialog.footer.setStyleSheet("color: #FF4444; font-weight: bold;")
+            self.progress_dialog.footer.setStyleSheet("color: #FF4444; font-weight: bold; font-size: 12px;")
 
         # Restore UI
         overlay = getattr(self.gui, "ocr_region_overlay", None)

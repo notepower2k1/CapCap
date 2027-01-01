@@ -13,6 +13,21 @@ from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
 
+try:
+    from h264_encoding import (
+        HARDWARE_ENCODERS,
+        encoder_args,
+        is_hardware_command,
+        selected_encoder_name,
+    )
+except ImportError:
+    from app.h264_encoding import (
+        HARDWARE_ENCODERS,
+        encoder_args,
+        is_hardware_command,
+        selected_encoder_name,
+    )
+
 from app.services.media_sources import PRIMARY_SOURCE_ID, resolve_source_path
 from app.services.render_plan import (
     PLAN_EPS,
@@ -362,6 +377,10 @@ def _publish(staged, output):
             raise
 
 
+class _HardwareEncoderFallback(Exception):
+    pass
+
+
 def edited_video(path, plan, cache_dir, *, threads: int | None = None):
     """Return a cached video-only render when V1 changes its source mapping."""
     parts = _edited_parts(plan, "video")
@@ -421,16 +440,24 @@ def edited_video(path, plan, cache_dir, *, threads: int | None = None):
                            f"pad={width}:{height}:0:0,{transform_prefix}setsar={sar.replace(':', '/')},"
                            f"tpad=stop=-1:stop_mode=clone")
         thread_args = ["-threads", str(max(1, int(threads)))] if threads else []
-        _call_run([*_ffmpeg(), *input_args, "-map", "0:v:0", "-vf", filters, "-frames:v", str(count),
-                   "-an", *thread_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-                   *color_args, str(target)], low_priority=bool(threads))
+        cmd = [*_ffmpeg(), *input_args, "-map", "0:v:0", "-vf", filters, "-frames:v", str(count),
+               "-an", *thread_args, *encoder_args(encoder_state["name"], fast=True),
+               *color_args, str(target)]
+        try:
+            _call_run(cmd, low_priority=bool(threads))
+        except RuntimeError:
+            if encoder_state["name"] in HARDWARE_ENCODERS and is_hardware_command(cmd):
+                encoder_state["name"] = "libx264"
+                raise _HardwareEncoderFallback()
+            raise
+        encoder_state["built"] += 1
 
     def segment_key(part, count):
         from app.services.source_segment_cache import build_segment_key
 
         return build_segment_key(
             "video",
-            "v1-libx264-veryfast-crf18-yuv420p",
+            f"v2-{encoder_state['name']}-fast",
             source_sigs.get(part.source_id, source_sig),
             part.source_start,
             part.speed,
@@ -440,17 +467,32 @@ def edited_video(path, plan, cache_dir, *, threads: int | None = None):
              bool(part.freeze), part.transform),
         )
 
-    return _assemble(
-        parts,
-        output,
-        fps,
-        make_segment,
-        metadata_source=path,
-        segment_key=segment_key,
-        segment_kind="video",
-        threads=threads,
-        low_priority=bool(threads),
-    )
+    encoder_state = {"name": selected_encoder_name(_ffmpeg()[0]), "built": 0}
+    try:
+        return _assemble(
+            parts,
+            output,
+            fps,
+            make_segment,
+            metadata_source=path,
+            segment_key=segment_key,
+            segment_kind="video",
+            threads=threads,
+            low_priority=bool(threads),
+        )
+    except _HardwareEncoderFallback:
+        encoder_state["name"] = "libx264"
+        return _assemble(
+            parts,
+            output,
+            fps,
+            make_segment,
+            metadata_source=path,
+            segment_key=segment_key,
+            segment_kind="video",
+            threads=threads,
+            low_priority=bool(threads),
+        )
 
 
 def edited_audio(path, plan, cache_dir):

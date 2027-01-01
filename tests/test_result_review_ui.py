@@ -111,6 +111,25 @@ class ResultReviewUiTests(unittest.TestCase):
         self.assertTrue(review.stale)
         self.assertEqual(review.report, previous)
 
+    def test_restart_after_edit_skips_when_review_never_started(self):
+        gui = self.editor()
+        review = gui.result_review_controller
+        self.assertIsNone(review.report)
+        self.assertIsNone(review.job)
+        self.assertIsNone(review.dialog)
+        with patch("ui.controllers.result_review_controller.evaluate", wraps=evaluate) as engine:
+            review.restart_after_edit()
+            self.assertIsNone(review.job)
+            self.assertFalse(review.stale)
+            engine.assert_not_called()
+            review.start()
+            self.finish(review)
+            engine.reset_mock()
+            review.restart_after_edit()
+            self.assertIsNotNone(review.job)
+            self.finish(review)
+            self.assertEqual(engine.call_count, 1)
+
     def test_grouped_items_filter_by_each_category_and_priority_and_keep_navigation(self):
         gui = self.editor()
         wav = str(self.host.source("voice.wav"))
