@@ -399,6 +399,27 @@ class _MediaToolWorker(QThread):
 # Main Media Tools Dialog Window
 # =========================================================================
 
+def _checkmark_svg_url() -> str:
+    try:
+        from ui.views.editor_stylesheet import CHECKMARK_SVG_URL
+    except Exception:
+        try:
+            from views.editor_stylesheet import CHECKMARK_SVG_URL
+        except Exception:
+            CHECKMARK_SVG_URL = ""
+    if CHECKMARK_SVG_URL:
+        return CHECKMARK_SVG_URL
+    candidate = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "assets",
+        "icons",
+        "checkbox_check.svg",
+    )
+    return candidate.replace("\\", "/")
+
+
+_CHECKMARK_SVG_URL = _checkmark_svg_url()
+
 DIALOG_STYLE = """
 QDialog {
     background-color: #0f1724;
@@ -538,11 +559,50 @@ QProgressBar::chunk {
     border-radius: 3px;
 }
 QCheckBox, QRadioButton {
-    color: #d7e3f4;
+    color: #dbe5f3;
     font-size: 12px;
-    spacing: 8px;
+    spacing: 7px;
+    background: transparent;
 }
-"""
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1.5px solid #537396;
+    background-color: #0f1826;
+}
+QCheckBox::indicator:hover {
+    border-color: #6ee7d6;
+    background-color: #162436;
+}
+QCheckBox::indicator:checked {
+    background-color: #1e8f7f;
+    border-color: #4ed0b3;
+    image: url(__CHECK_SVG_URL__);
+}
+QCheckBox::indicator:disabled {
+    border-color: #2b3b50;
+    background-color: #0d1420;
+}
+QRadioButton::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 8px;
+    border: 1.5px solid #537396;
+    background-color: #0f1826;
+}
+QRadioButton::indicator:hover {
+    border-color: #6ee7d6;
+}
+QRadioButton::indicator:checked {
+    border: 1.5px solid #4ed0b3;
+    background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.44, fx:0.5, fy:0.5, stop:0 #6ee7d6, stop:0.62 #6ee7d6, stop:0.72 #0f1826, stop:1 #0f1826);
+}
+QRadioButton::indicator:disabled {
+    border-color: #2b3b50;
+    background-color: #0d1420;
+}
+""".replace("__CHECK_SVG_URL__", _CHECKMARK_SVG_URL)
 
 
 class MediaToolsDialog(QDialog):

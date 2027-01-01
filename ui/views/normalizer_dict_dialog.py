@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from ui.help import bind_help, create_help_button
 from ui.i18n import t
@@ -52,6 +52,11 @@ def show_normalizer_dict_dialog(gui):
     dialog.setStyleSheet("""
             QDialog { background-color: #0f1724; }
             QLabel { color: #d7e3f4; background-color: transparent; }
+            QLineEdit { background-color: #132033; color: #f8fbff; border: 1px solid #2f4868;
+                border-radius: 8px; padding: 7px 10px; font-size: 13px;
+                selection-background-color: #29405d; }
+            QLineEdit:focus { border-color: #4ed0b3; }
+            QLineEdit:disabled { background-color: #0f1724; color: #647b96; border-color: #243247; }
             QTableWidget { background-color: #132033; color: #d7e3f4; gridline-color: #2f4868;
                 border: 1px solid #2f4868; border-radius: 8px; font-size: 13px; }
             QTableWidget::item:selected { background-color: #29405d; color: #f8fbff; }
@@ -75,7 +80,7 @@ def show_normalizer_dict_dialog(gui):
     layout.setSpacing(12)
 
     title_row = QHBoxLayout()
-    title = QLabel("Manage Normalizer Dictionary", dialog)
+    title = QLabel(t("Manage Normalizer Dictionary"), dialog)
     title.setStyleSheet("color: #f8fbff; font-size: 16px; font-weight: 700;")
     title_row.addWidget(title, 1)
     title_row.addWidget(create_help_button(dialog, "normalizer_dict.dialog"))
@@ -116,11 +121,44 @@ def show_normalizer_dict_dialog(gui):
         series_note.setWordWrap(True)
         layout.addWidget(series_note)
 
+    search_edit = QLineEdit(dialog)
+    search_edit.setObjectName("normalizerDictSearchEdit")
+    search_edit.setClearButtonEnabled(True)
+    search_edit.setPlaceholderText(t("Filter entries..."))
+    layout.addWidget(search_edit)
+
     from PySide6.QtWidgets import QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView
     tabs = QTabWidget(dialog)
     layout.addWidget(tabs, 1)
 
     tables = {}
+
+    def _sync_empty_state(meta):
+        table = meta["table"]
+        empty_label = meta["empty_state"]
+        empty_label.setVisible(table.rowCount() == 0)
+
+    def _apply_filter(*_args):
+        query = search_edit.text().strip().casefold()
+        for meta in tables.values():
+            table = meta["table"]
+            for row in range(table.rowCount()):
+                item_a = table.item(row, 0)
+                item_b = table.item(row, 1)
+                text_a = item_a.text().casefold() if item_a is not None else ""
+                text_b = item_b.text().casefold() if item_b is not None else ""
+                matches = not query or query in text_a or query in text_b
+                table.setRowHidden(row, not matches)
+
+    def _on_add(meta):
+        _add_dictionary_row(meta["table"])
+        _sync_empty_state(meta)
+        _apply_filter()
+
+    def _on_remove(meta):
+        _remove_dictionary_rows(meta["table"])
+        _sync_empty_state(meta)
+        _apply_filter()
 
     for defn in DICT_DEFS:
         tab = QWidget(dialog)
@@ -136,21 +174,33 @@ def show_normalizer_dict_dialog(gui):
         table.verticalHeader().setVisible(False)
         tab_layout.addWidget(table, 1)
 
+        empty_state = QLabel(
+            t("No entries yet. Click '+ Add Row' to customize how a word is pronounced in TTS."),
+            dialog,
+        )
+        empty_state.setObjectName("emptyStateHint")
+        empty_state.setWordWrap(True)
+        empty_state.setStyleSheet("color: #9fb3ca; font-size: 12px; padding: 6px;")
+        tab_layout.addWidget(empty_state)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        add_btn = QPushButton("+ Add Row", dialog)
-        remove_btn = QPushButton("Remove Selected", dialog)
+        add_btn = QPushButton(t("+ Add Row"), dialog)
+        remove_btn = QPushButton(t("Remove Selected"), dialog)
         remove_btn.setObjectName("dangerBtn")
         btn_row.addWidget(add_btn)
         btn_row.addWidget(remove_btn)
         btn_row.addStretch()
         tab_layout.addLayout(btn_row)
 
-        add_btn.clicked.connect(lambda _checked=False, t=table: _add_dictionary_row(t))
-        remove_btn.clicked.connect(lambda _checked=False, t=table: _remove_dictionary_rows(t))
-
-        tables[defn["key"]] = {"table": table, "defn": defn}
+        meta = {"table": table, "defn": defn, "empty_state": empty_state}
+        tables[defn["key"]] = meta
+        add_btn.clicked.connect(lambda _checked=False, m=meta: _on_add(m))
+        remove_btn.clicked.connect(lambda _checked=False, m=meta: _on_remove(m))
         tabs.addTab(tab, defn["label"])
+
+    search_edit.textChanged.connect(_apply_filter)
+    tabs.currentChanged.connect(_apply_filter)
 
     bottom_row = QHBoxLayout()
     bottom_row.setSpacing(8)
@@ -183,6 +233,8 @@ def show_normalizer_dict_dialog(gui):
                     table.insertRow(r)
                     table.setItem(r, 0, QTableWidgetItem(a))
                     table.setItem(r, 1, QTableWidgetItem(b))
+            _sync_empty_state(meta)
+        _apply_filter()
 
     def _save_all():
         dictionary = {}

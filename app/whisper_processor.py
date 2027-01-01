@@ -20,7 +20,7 @@ except ModuleNotFoundError:
 from services.resource_download_service import ResourceDownloadService
 
 
-_WHISPER_MODEL_CACHE: dict[tuple[str, str, str], object] = {}
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, str, int], object] = {}
 _WHISPER_BATCHED_PIPELINE_CACHE: dict[int, object] = {}
 _WHISPER_MODEL_LOCK = threading.Lock()
 _WHISPER_TRANSCRIBE_LOCK = threading.Lock()
@@ -284,7 +284,21 @@ def _download_whisper_from_custom_repo(model_name: str) -> str | None:
     return None
 
 
-def _load_whisper_model(model_name):
+def _default_whisper_cpu_threads(worker_count: int = 1) -> int:
+    override = os.getenv("CAPCAP_WHISPER_CPU_THREADS", "").strip()
+    if override:
+        try:
+            val = int(override)
+            if val > 0:
+                return max(1, val)
+        except ValueError:
+            pass
+    logical = max(1, os.cpu_count() or 1)
+    budget = max(1, logical - 1)
+    return max(1, min(4, budget // max(1, int(worker_count or 1))))
+
+
+def _load_whisper_model(model_name, *, cpu_threads: int | None = None):
     _ensure_openmp_runtime_compat()
     _ensure_cuda_runtime_on_path()
     try:
@@ -295,10 +309,17 @@ def _load_whisper_model(model_name):
         ) from exc
 
     runtime = _detect_faster_whisper_runtime()
+    resolved_cpu_threads = (
+        max(1, int(cpu_threads))
+        if cpu_threads is not None
+        else _default_whisper_cpu_threads(1)
+    )
     model_kwargs = {
         "device": runtime["device"],
         "compute_type": runtime["compute_type"],
     }
+    if runtime["device"] == "cpu":
+        model_kwargs["cpu_threads"] = resolved_cpu_threads
     print(f"[Whisper] Model: {model_name}")
 
     original_name = str(model_name)
@@ -312,7 +333,12 @@ def _load_whisper_model(model_name):
                 f"Please open Resource Manager (Quản lý tài nguyên) and download Whisper {model_name} first."
             )
         model_kwargs["download_root"] = _faster_whisper_cache_dir()
-    cache_key = (str(model_name), str(model_kwargs["device"]), str(model_kwargs["compute_type"]))
+    cache_key = (
+        str(model_name),
+        str(model_kwargs["device"]),
+        str(model_kwargs["compute_type"]),
+        int(model_kwargs.get("cpu_threads", 0) or 0),
+    )
     with _WHISPER_MODEL_LOCK:
         cached_model = _WHISPER_MODEL_CACHE.get(cache_key)
         if cached_model is not None:
@@ -351,11 +377,17 @@ def _load_whisper_model(model_name):
                 fallback_kwargs = {
                     "device": "cpu",
                     "compute_type": "int8",
+                    "cpu_threads": resolved_cpu_threads,
                 }
                 if not os.path.isdir(str(model_name)):
                     fallback_kwargs["download_root"] = _faster_whisper_cache_dir()
                 print(f"[Whisper] CUDA load failed, falling back to CPU: {exc}")
-                fallback_key = (str(model_name), str(fallback_kwargs["device"]), str(fallback_kwargs["compute_type"]))
+                fallback_key = (
+                    str(model_name),
+                    str(fallback_kwargs["device"]),
+                    str(fallback_kwargs["compute_type"]),
+                    resolved_cpu_threads,
+                )
                 cached_fallback = _WHISPER_MODEL_CACHE.get(fallback_key)
                 if cached_fallback is not None:
                     return cached_fallback
@@ -383,9 +415,9 @@ def _load_whisper_model(model_name):
             raise
 
 
-def load_whisper_model(model_path):
+def load_whisper_model(model_path, *, cpu_threads: int | None = None):
     model_name = _resolve_model_name(model_path)
-    return _load_whisper_model(model_name)
+    return _load_whisper_model(model_name, cpu_threads=cpu_threads)
 
 
 def unload_whisper_models():
@@ -652,6 +684,7 @@ def transcribe_audio(
             cpu_kwargs = {
                 "device": "cpu",
                 "compute_type": "int8",
+                "cpu_threads": _default_whisper_cpu_threads(1),
             }
             if not os.path.isdir(str(model_name)):
                 cpu_kwargs["download_root"] = _faster_whisper_cache_dir()

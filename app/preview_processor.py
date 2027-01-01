@@ -4,6 +4,10 @@ import subprocess
 import tempfile
 
 from audio_output import audio_encoding_args
+try:
+    from audio_output import loudnorm_filter
+except ImportError:
+    from app.audio_output import loudnorm_filter
 from runtime_paths import bin_path, subprocess_text_kwargs
 from video_filter_chain import build_video_filter_chain, normalize_video_filter_state, escape_quoted_filter_path
 
@@ -408,6 +412,8 @@ def mux_audio_into_video_for_preview(
     on_progress=None,
     audio_quality=None,
     strip_source_metadata: bool = False,
+    faststart: bool = False,
+    target_lufs: str = "off",
 ) -> str:
     """Create a video by replacing audio.
 
@@ -461,6 +467,11 @@ def mux_audio_into_video_for_preview(
 
     is_temp_mux = os.path.basename(str(output_video_path)).startswith(("final_mux_", "preview_mux_"))
     metadata_args = ["-map_metadata", "-1", "-map_chapters", "-1"] if strip_source_metadata else []
+    lufs_filt = loudnorm_filter(target_lufs)
+    include_faststart = (not is_temp_mux) and (
+        bool(faststart)
+        or os.environ.get("CAPCAP_EXPORT_FASTSTART", "").strip().lower() in ("1", "true", "yes")
+    )
 
     if needs_encode:
         base_cmd = list(cmd)
@@ -472,11 +483,13 @@ def mux_audio_into_video_for_preview(
             *audio_encoding_args(audio_quality),
             "-shortest",
         ]
-        if not is_temp_mux:
+        if include_faststart:
             base_cmd += [
                 "-movflags",
                 "+faststart",
             ]
+        if lufs_filt:
+            base_cmd += ["-af", lufs_filt]
         base_cmd += metadata_args
         _run_ffmpeg_with_h264_fallback(
             ffmpeg,
@@ -495,11 +508,13 @@ def mux_audio_into_video_for_preview(
             *audio_encoding_args(audio_quality),
             "-shortest",
         ]
-        if not is_temp_mux:
+        if include_faststart:
             cmd += [
                 "-movflags",
                 "+faststart",
             ]
+        if lufs_filt:
+            cmd += ["-af", lufs_filt]
         cmd += metadata_args
         cmd += [output_video_path]
         try:
@@ -647,7 +662,9 @@ def render_subtitle_frame_preview(
     ]
     from app.subtitle_presentation import config
     presentation = config(subtitle_presentation)
-    if presentation["mode"] != "single":
+    if presentation["mode"] == "none":
+        pass
+    elif presentation["mode"] != "single":
         from app.subtitle_presentation import render_ass, read_srt, compose_ass, secondary_style, style_from_controls
         from app.services.time_warp_service import TimeWarpService
         primary = read_srt(srt_path) if presentation["mode"] == "bilingual" and srt_path else []
@@ -717,15 +734,17 @@ def render_subtitle_frame_preview(
         str(max(0.0, float(timestamp_seconds))),
         "-i",
         video_path,
-        "-vf",
-        vf,
+    ]
+    if vf:
+        cmd += ["-vf", vf]
+    cmd += [
         "-frames:v",
         "1",
         output_image_path,
     ]
     proc = subprocess.run(cmd, capture_output=True, **subprocess_text_kwargs())
     try:
-        if os.path.exists(ass_path):
+        if ass_path and os.path.exists(ass_path):
             os.remove(ass_path)
     except OSError:
         pass

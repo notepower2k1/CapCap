@@ -26,6 +26,7 @@ from worker_adapters import ContextExtractionWorker, RewriteTranslationWorker, T
 from services.gui_project_bridge import uses_original_subtitles
 from services.project_service import ProjectService
 from ui.help import bind_help, create_help_button
+from ui.widgets.supporter_translation_quota import SupporterQuotaMonitor
 from translation import (
     TranslationOrchestrator,
     clean_dialogue_context,
@@ -133,21 +134,40 @@ class TranslationPromptDialog(QDialog):
 
         self.provider_combo = QComboBox()
         self.provider_combo.addItem("Google AI Studio (Gemini)", "google_ai_studio")
-        self.provider_combo.addItem("OpenAI", "openai")
+        self.provider_combo.addItem("OpenAI (ChatGPT)", "openai")
+        self.provider_combo.addItem("DeepSeek", "deepseek")
+        self.provider_combo.addItem("xAI (Grok)", "grok")
+        self.provider_combo.addItem("OpenRouter", "openrouter")
+        self.provider_combo.addItem(t("Custom OpenAI-Compatible"), "custom_openai")
         self.provider_combo.addItem("Ollama (Local)", "ollama")
         self.provider_combo.addItem(t("Direct Browser AI (Gemini / ChatGPT Web)"), "browser_ai")
+        self.provider_combo.addItem(t("CapCap AI (Supporter)"), "supporter_ai")
+        self.provider_combo.addItem(t("Local AI (Index-Translate-2B, Offline)"), "local_ai")
         self.provider_combo.addItem("Google Translate (free, no key)", "google")
         self.provider_combo.addItem("Bing Translator (free, no key)", "bing")
 
         # Resolve active provider from Settings:
-        current_env = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "").strip().lower()
-        if current_env == "gemini":
-            current_env = "google_ai_studio"
-        if current_env not in ("google_ai_studio", "openai", "ollama", "browser_ai", "google", "bing"):
-            current_env = str(self.settings.value("translation_provider", "")).strip().lower()
-            if current_env == "gemini":
-                current_env = "google_ai_studio"
-        if current_env not in ("google_ai_studio", "openai", "ollama", "browser_ai", "google", "bing"):
+        def _normalize_provider(value):
+            normalized = str(value or "").strip().lower()
+            if normalized == "gemini":
+                return "google_ai_studio"
+            if normalized == "chatgpt":
+                return "openai"
+            if normalized == "xai":
+                return "grok"
+            if normalized in ("gemini_web", "chatgpt_web"):
+                return "browser_ai"
+            return normalized
+
+        valid_providers = (
+            "google_ai_studio", "openai", "deepseek", "grok", "openrouter",
+            "custom_openai", "ollama", "browser_ai", "supporter_ai", "local_ai",
+            "google", "bing",
+        )
+        current_env = _normalize_provider(os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "")
+        if current_env not in valid_providers:
+            current_env = _normalize_provider(self.settings.value("translation_provider", ""))
+        if current_env not in valid_providers:
             current_env = "google_ai_studio"
 
         self.selected_provider = current_env
@@ -166,6 +186,12 @@ class TranslationPromptDialog(QDialog):
         self.provider_hint.setObjectName("fieldHint")
         self.provider_hint.setWordWrap(True)
         layout.addWidget(self.provider_hint)
+        self.supporter_quota_label = QLabel()
+        self.supporter_quota_label.setObjectName("supporterTranslationQuotaLabel")
+        self.supporter_quota_label.setWordWrap(True)
+        layout.addWidget(self.supporter_quota_label)
+        self._supporter_quota_monitor = SupporterQuotaMonitor(self.supporter_quota_label, self)
+        self.finished.connect(lambda *_args: self._supporter_quota_monitor.shutdown())
 
         # Preset Selector
         self.preset_label = QLabel(t("Content / Prompt Preset:"))
@@ -210,6 +236,7 @@ class TranslationPromptDialog(QDialog):
         self.character_status = QLabel()
         self.character_status.setWordWrap(True)
         layout.addWidget(self.character_status)
+        self.use_context_cb.toggled.connect(self._update_character_status)
         self.open_characters_btn = QPushButton(qt_label("Review & edit characters"))
         self.open_characters_btn.clicked.connect(self._open_characters)
         layout.addWidget(self.open_characters_btn)
@@ -256,13 +283,51 @@ class TranslationPromptDialog(QDialog):
         state = getattr(parent, "current_project_state", None)
         root = str(getattr(state, "project_root", "") or "")
         available = bool(ProjectService.load_dialogue_context(root))
+        self._character_context_available = available
         self.use_context_cb.setEnabled(available)
         if not available:
             self.use_context_cb.setChecked(False)
-        self.character_status.setText(t("Using saved characters & context") if available else t("No character analysis yet."))
-        controller = getattr(parent, "character_controller", None)
-        if controller is not None and controller.workspace().get("stale"):
-            self.character_status.setText(t("Context & addressing rules need review after speaker changes."))
+        self._update_character_status()
+
+    def _update_character_status(self, *_args):
+        if not hasattr(self, "character_status"):
+            return
+        available = bool(
+            getattr(self, "_character_context_available", self.use_context_cb.isEnabled())
+        )
+        checked = bool(self.use_context_cb.isChecked())
+        provider = (
+            self.provider_combo.currentData()
+            if hasattr(self, "provider_combo")
+            else "google_ai_studio"
+        ) or "google_ai_studio"
+        if not available:
+            if provider == "supporter_ai":
+                self.character_status.setText(
+                    t("No saved context yet. CapCap AI only uses saved context.")
+                )
+            elif provider == "local_ai":
+                self.character_status.setText(
+                    t("No saved context yet. Local AI uses saved context when available.")
+                )
+            else:
+                self.character_status.setText(t("No character analysis yet."))
+            return
+        controller = getattr(self.parent(), "character_controller", None)
+        stale = False
+        if controller is not None:
+            try:
+                stale = bool(controller.workspace().get("stale"))
+            except Exception:
+                stale = False
+        if stale:
+            self.character_status.setText(
+                t("Context & addressing rules need review after speaker changes.")
+            )
+        elif checked:
+            self.character_status.setText(t("Using saved characters & context"))
+        else:
+            self.character_status.setText(t("Not using saved characters & context"))
 
     def _open_characters(self):
         controller = getattr(self.parent(), "character_controller", None)
@@ -300,8 +365,19 @@ class TranslationPromptDialog(QDialog):
             self.prompt_box_label.setVisible(not is_free_provider)
         if hasattr(self, "prompt_edit"):
             self.prompt_edit.setVisible(not is_free_provider)
+        if hasattr(self, "supporter_quota_label"):
+            if provider == "supporter_ai":
+                self.supporter_quota_label.setVisible(True)
+                self._supporter_quota_monitor.refresh()
+            else:
+                self._supporter_quota_monitor.show_idle()
 
-        if provider == "google":
+        if provider == "supporter_ai":
+            self.provider_hint.setText(t("CapCap AI (Supporter) translates subtitles only using your active Supporter key. No API key needed."))
+            self.prompt_edit.setEnabled(True)
+            self.preset_combo.setEnabled(True)
+            self._resize_for_prompt()
+        elif provider == "google":
             self.provider_hint.setText(t("💡 Google Translate translates directly via web API (free, no key). It does not use LLM system prompts."))
             self.resize(self.width(), 240)
         elif provider == "bing":
@@ -321,11 +397,44 @@ class TranslationPromptDialog(QDialog):
             self.prompt_edit.setEnabled(True)
             self.preset_combo.setEnabled(True)
             self._resize_for_prompt()
+        elif provider == "local_ai":
+            try:
+                from runtime_paths import workspace_root as _ws_root
+                try:
+                    from services.local_translate_resources import local_ai_status
+                except ImportError:
+                    from app.services.local_translate_resources import local_ai_status
+                variant = str(
+                    os.getenv("CAPCAP_LOCAL_AI_MODEL_VARIANT")
+                    or self.settings.value("local_ai_model", "auto")
+                    or "auto"
+                ).strip().lower()
+                device = str(
+                    os.getenv("CAPCAP_LOCAL_AI_DEVICE")
+                    or self.settings.value("local_ai_device", "auto")
+                    or "auto"
+                ).strip().lower()
+                st = local_ai_status(_ws_root(), variant=variant, device=device)
+                if st.get("ready"):
+                    self.provider_hint.setText(f"✓ {st.get('summary') or t('Local AI is ready.')}")
+                else:
+                    summary = st.get("summary") or t("Local AI model or runtime is missing.")
+                    self.provider_hint.setText(
+                        f"⚠ {summary} — {t('Open Manage Resources (Local AI Translation tab) to download.')}"
+                    )
+            except Exception as exc:
+                self.provider_hint.setText(
+                    t("⚠ Could not verify Local AI status: {error}", error=exc)
+                )
+            self.prompt_edit.setEnabled(True)
+            self.preset_combo.setEnabled(True)
+            self._resize_for_prompt()
         else:
             self.provider_hint.setText("")
             self.prompt_edit.setEnabled(True)
             self.preset_combo.setEnabled(True)
             self._resize_for_prompt()
+        self._update_character_status()
 
     def _resize_for_prompt(self):
         available = self.screen().availableGeometry()
@@ -1068,6 +1177,53 @@ class SubtitleController:
 
         self.gui._last_translation_provider = chosen_provider
 
+        if chosen_provider == "local_ai":
+            try:
+                from runtime_paths import workspace_root as _ws_root
+                try:
+                    from services.local_translate_resources import local_ai_status
+                except ImportError:
+                    from app.services.local_translate_resources import local_ai_status
+                _settings = getattr(self.gui, "settings", None) or QSettings("CapCap", "CapCap")
+                _ws = getattr(self.gui, "workspace_root", None) or _ws_root()
+                _variant = str(
+                    os.getenv("CAPCAP_LOCAL_AI_MODEL_VARIANT")
+                    or _settings.value("local_ai_model", "auto")
+                    or "auto"
+                ).strip().lower()
+                _device = str(
+                    os.getenv("CAPCAP_LOCAL_AI_DEVICE")
+                    or _settings.value("local_ai_device", "auto")
+                    or "auto"
+                ).strip().lower()
+                _local_status = local_ai_status(_ws, variant=_variant, device=_device)
+            except Exception as exc:
+                _local_status = {"ready": False, "summary": str(exc)}
+            if not _local_status.get("ready"):
+                box = QMessageBox(self.gui)
+                box.setIcon(QMessageBox.Warning)
+                box.setWindowTitle(t("Local AI Not Ready"))
+                box.setText(
+                    t(
+                        "Local AI Translation cannot start because required files are missing.\n\n{summary}",
+                        summary=_local_status.get("summary") or t("Local AI model or runtime is missing."),
+                    )
+                )
+                manage_btn = box.addButton(t("Manage Resources"), QMessageBox.AcceptRole)
+                box.addButton(t("Cancel"), QMessageBox.RejectRole)
+                box.exec()
+                if box.clickedButton() is manage_btn:
+                    try:
+                        from views.resource_manager import open_resource_manager
+                    except ImportError:
+                        from ui.views.resource_manager import open_resource_manager
+                    open_resource_manager(
+                        getattr(self.gui, "workspace_root", None),
+                        parent=self.gui,
+                        initial_tab="local_ai",
+                    )
+                return
+
         chosen_preset_id = os.getenv("CAPCAP_TRANSLATION_PRESET_ID") or "general_default"
         has_diarization = False
         speaker_count = 0
@@ -1115,7 +1271,11 @@ class SubtitleController:
 
         model_path = None
         enable_polish = False if chosen_provider in ("google", "bing") else (
-            True if chosen_provider in ("browser_ai", "gemini_web", "chatgpt_web", "google_ai_studio", "openai", "ollama")
+            True if chosen_provider in (
+                "browser_ai", "gemini_web", "chatgpt_web", "google_ai_studio", "openai",
+                "deepseek", "grok", "openrouter", "custom_openai", "ollama",
+                "supporter_ai", "local_ai",
+            )
             else bool(self.gui.is_ai_polish_enabled())
         )
         is_retranslation = bool(
@@ -1381,17 +1541,23 @@ class SubtitleController:
 
         fallback_text = ""
         actual_provider = getattr(self.gui, "_last_translation_provider", "")
+        clean_notice = ""
         if fallback_notice:
             if "BING_FALLBACK" in fallback_notice:
                 actual_provider = "bing"
                 self.gui._last_translation_provider = "bing"
+                clean_notice = fallback_notice.removeprefix("BING_FALLBACK\n").removeprefix("BING_FALLBACK").strip()
                 fallback_text = t("Translation completed using Bing Translator (AI Provider unavailable).")
+            elif "KEEP_ORIGINAL_FALLBACK" in fallback_notice:
+                clean_notice = fallback_notice.removeprefix("KEEP_ORIGINAL_FALLBACK\n").removeprefix("KEEP_ORIGINAL_FALLBACK").strip()
+                fallback_text = t("Translation completed (untranslated lines kept original text).")
             else:
                 actual_provider = "google"
                 self.gui._last_translation_provider = "google"
+                clean_notice = fallback_notice.strip()
                 fallback_text = t("Translation completed using Google Translate (AI Provider unavailable).")
-            notice = fallback_notice.removeprefix("BING_FALLBACK\n")
-            fallback_text = f"{fallback_text}\n{t(notice)}"
+            if clean_notice:
+                fallback_text = f"{fallback_text}\n{t(clean_notice)}"
 
         record_usage(
             "engine",
@@ -1402,7 +1568,7 @@ class SubtitleController:
         state = getattr(self.gui, "current_project_state", None)
         if state is not None:
             state.set_setting("character_translation_dirty_cues", [])
-            state.set_setting("translation_fallback_notice", fallback_notice.removeprefix("BING_FALLBACK\n"))
+            state.set_setting("translation_fallback_notice", clean_notice)
         self.gui.apply_edited_translation(show_message=False, force_apply=True, provider=actual_provider)
         final_srt = translated_srt
         if any(bool(seg.get("locked", False)) for seg in (self.gui.current_translated_segments or [])):
@@ -2169,7 +2335,7 @@ class SubtitleController:
         _update_preview_validity()
         dialog.exec()
 
-    def apply_edited_translation(self, show_message=True, force_apply=True, provider=None):
+    def apply_edited_translation(self, show_message=True, force_apply=True, provider=None, preserve_tts_metadata: bool = True):
         srt_text = self.gui.translated_text.toPlainText()
         locked_base = copy.deepcopy(list(getattr(self.gui, "current_translated_segments", None) or []))
         segments = []
@@ -2187,12 +2353,13 @@ class SubtitleController:
                         "manual_highlights": list(base.get("manual_highlights", [])),
                         "speaker": str(base.get("speaker", "") or ""),
                     }
-                    for fld in (
-                        "tts_text", "tts_group_id", "tts_group_start", "tts_group_end",
-                        "extended_duration", "time_warp_id", "_audio_end", "_wav_path",
-                    ):
-                        if fld in base:
-                            d[fld] = base[fld]
+                    if preserve_tts_metadata:
+                        for fld in (
+                            "tts_text", "tts_group_id", "tts_group_start", "tts_group_end",
+                            "extended_duration", "time_warp_id", "_audio_end", "_wav_path",
+                        ):
+                            if fld in base:
+                                d[fld] = base[fld]
                     if not provider:
                         for fld in ("provider", "translation_provider"):
                             if fld in base:
@@ -2229,12 +2396,13 @@ class SubtitleController:
                     speaker = str(metadata_base[idx].get("speaker", "") or "").strip()
                     if speaker:
                         segment["speaker"] = speaker
-                    for fld in (
-                        "tts_text", "tts_group_id", "tts_group_start", "tts_group_end",
-                        "extended_duration", "time_warp_id", "_audio_end", "_wav_path",
-                    ):
-                        if fld in metadata_base[idx] and fld not in segment:
-                            segment[fld] = metadata_base[idx][fld]
+                    if preserve_tts_metadata:
+                        for fld in (
+                            "tts_text", "tts_group_id", "tts_group_start", "tts_group_end",
+                            "extended_duration", "time_warp_id", "_audio_end", "_wav_path",
+                        ):
+                            if fld in metadata_base[idx] and fld not in segment:
+                                segment[fld] = metadata_base[idx][fld]
                     if not provider:
                         for fld in ("provider", "translation_provider"):
                             if fld in metadata_base[idx] and fld not in segment:

@@ -1,8 +1,24 @@
-﻿import sys
+﻿from contextlib import contextmanager
+import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-import video_processor as vp  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+_UI_IMPORT_PATHS = [str(ROOT / "ui"), str(ROOT / "app"), str(ROOT)]
+
+
+@contextmanager
+def _ui_import_paths():
+    """Temporarily match ui/main_window.py path order (ui before app) without leaking sys.path."""
+    original = list(sys.path)
+    sys.path[:] = _UI_IMPORT_PATHS + [p for p in sys.path if p not in _UI_IMPORT_PATHS]
+    try:
+        yield
+    finally:
+        sys.path[:] = original
+
+
+with _ui_import_paths():
+    import video_processor as vp  # noqa: E402
 
 
 def _r(x=0.1, y=0.8, w=0.8, h=0.12, start=0.0, end=0.0):
@@ -101,8 +117,9 @@ def test_blur_mode_switch_survives_preview_region_resync():
     from app.layers.blur import BlurLayer
     from app.layers.sync_bridge import sync_blur_regions_to_layers
     from app.layers.timeline import Timeline
-    from ui.main_window import VideoTranslatorGUI
-    from ui.utils.media_backend import MpvMediaPlayerBackend
+    with _ui_import_paths():
+        from ui.main_window import VideoTranslatorGUI
+        from ui.utils.media_backend import MpvMediaPlayerBackend
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     _app = QApplication.instance() or QApplication([])

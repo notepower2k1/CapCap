@@ -305,9 +305,17 @@ class ResultReviewController(QObject):
     def restart_after_edit(self):
         # A report already in flight describes the previous subtitle text.
         # Retire its token so a late reply cannot replace the new assessment.
+        had_review = (
+            self.report is not None
+            or self.job is not None
+            or self.dialog is not None
+        )
         self.cancel()
         self.job = None
         self.timer.stop()
+        if not had_review:
+            self.stale = False
+            return
         self.stale = self.report is not None
         self.start()
 

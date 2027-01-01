@@ -2,6 +2,7 @@ import os
 import concurrent.futures
 import hashlib
 import json
+import math
 import re
 import subprocess
 import time
@@ -74,26 +75,50 @@ class PrepareWorkflow:
                 return source
 
         ffmpeg = str(bin_path("ffmpeg", "ffmpeg.exe"))
-        if not os.path.exists(ffmpeg):
-            print("[ASR Audio] FFmpeg unavailable; skipping level normalization.")
-            return source
-        try:
-            probe = subprocess.run(
-                [ffmpeg, "-hide_banner", "-i", source, "-af", "volumedetect", "-f", "null", "-"],
-                capture_output=True,
-                check=False, **subprocess_text_kwargs(),
-            )
-            output = f"{probe.stdout}\n{probe.stderr}"
-            mean_match = re.search(r"mean_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB", output)
-            max_match = re.search(r"max_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB", output)
-            if not mean_match:
-                print("[ASR Audio] Could not measure audio level; using source audio.")
+        mean_db = None
+        peak_db = -99.0
+        if source.lower().endswith(".wav"):
+            try:
+                import numpy as np
+                import soundfile as sf
+
+                sum_sq = 0.0
+                total_samples = 0
+                max_abs = 0.0
+                for block in sf.blocks(source, blocksize=65536, dtype="float32", always_2d=False):
+                    sum_sq += float(np.sum(np.square(block, dtype=np.float64)))
+                    total_samples += int(block.size)
+                    if block.size:
+                        block_max = float(np.max(np.abs(block)))
+                        if block_max > max_abs:
+                            max_abs = block_max
+                if total_samples > 0:
+                    rms = math.sqrt(sum_sq / total_samples)
+                    mean_db = -99.0 if rms <= 1e-12 else 20.0 * math.log10(max(rms, 1e-12))
+                    peak_db = -99.0 if max_abs <= 1e-12 else 20.0 * math.log10(max(max_abs, 1e-12))
+            except Exception:
+                mean_db = None
+        if mean_db is None:
+            if not os.path.exists(ffmpeg):
+                print("[ASR Audio] FFmpeg unavailable; skipping level normalization.")
                 return source
-            mean_db = float(mean_match.group(1))
-            peak_db = float(max_match.group(1)) if max_match else -99.0
-        except Exception as exc:
-            print(f"[ASR Audio] Level analysis failed; using source audio: {exc}")
-            return source
+            try:
+                probe = subprocess.run(
+                    [ffmpeg, "-nostdin", "-hide_banner", "-vn", "-sn", "-dn", "-i", source, "-af", "volumedetect", "-f", "null", "-"],
+                    capture_output=True,
+                    check=False, **subprocess_text_kwargs(),
+                )
+                output = f"{probe.stdout}\n{probe.stderr}"
+                mean_match = re.search(r"mean_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB", output)
+                max_match = re.search(r"max_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB", output)
+                if not mean_match:
+                    print("[ASR Audio] Could not measure audio level; using source audio.")
+                    return source
+                mean_db = float(mean_match.group(1))
+                peak_db = float(max_match.group(1)) if max_match else -99.0
+            except Exception as exc:
+                print(f"[ASR Audio] Level analysis failed; using source audio: {exc}")
+                return source
 
         gain_db = 0.0
         if mean_db < self.ASR_NORMALIZE_TRIGGER_DB:
@@ -120,7 +145,8 @@ class PrepareWorkflow:
             try:
                 subprocess.run(
                     [
-                        ffmpeg, "-hide_banner", "-y", "-i", source,
+                        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                        "-vn", "-sn", "-dn", "-i", source,
                         "-af", f"volume={gain_db:.2f}dB",
                         "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", normalized_path,
                     ],
@@ -476,24 +502,53 @@ class PrepareWorkflow:
             return ProjectService.save_dialogue_context(project_state.project_root, context)
 
         def _character_translation_context():
-            from services.character_workspace import load_workspace
+            from services.character_workspace import guidance, load_workspace, source_signature
             from services.series_memory import applied_guidance
-            saved_guidance = applied_guidance(load_workspace(project_state.project_root), raw_segments,
-                                              source_language, target_language)
+            workspace = load_workspace(project_state.project_root)
+            saved_guidance = applied_guidance(workspace, raw_segments, source_language, target_language)
             if saved_guidance:
                 return saved_guidance
+            provider = str(
+                os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or ""
+            ).strip().lower()
+            supporter_selected = provider == "supporter_ai"
+
+            def saved_workspace_guidance(*, allow_missing_signature):
+                if workspace.get("stale"):
+                    return ""
+                workspace_signature = workspace.get("source_signature")
+                if not workspace_signature:
+                    if not allow_missing_signature:
+                        return ""
+                elif workspace_signature != source_signature(
+                    raw_segments, source_language, target_language
+                ):
+                    return ""
+                return guidance(workspace)
+
             if reuse_saved_analysis:
-                from services.character_workspace import guidance, source_signature
-                workspace = load_workspace(project_state.project_root)
-                if (not workspace.get("stale") and workspace.get("source_signature")
-                        == source_signature(raw_segments, source_language, target_language)):
-                    return guidance(workspace) or "__SKIP__"
+                workspace_context = saved_workspace_guidance(
+                    allow_missing_signature=supporter_selected
+                )
+                if workspace_context:
+                    return workspace_context
                 print("[Characters] No matching saved context. Analyze in the Context tab when needed.")
                 return "__SKIP__"
             if analyze_dialogue_context is None:
-                return ""
+                if not supporter_selected:
+                    return ""
+                return saved_workspace_guidance(allow_missing_signature=True)
             if not analyze_dialogue_context:
                 return "__SKIP__"
+            if supporter_selected:
+                workspace_context = saved_workspace_guidance(allow_missing_signature=True)
+                if workspace_context:
+                    return workspace_context
+                print(
+                    "[Characters] CapCap AI (Supporter) does not run AI character analysis; "
+                    "using saved context only."
+                )
+                return ""
             from services.character_workspace import prepare_guidance
             _report_step("translation", "Preparing characters and context...", 0)
             return prepare_guidance(project_state.project_root, raw_segments, source_language, target_language)
@@ -525,19 +580,82 @@ class PrepareWorkflow:
             self.project_service.save_project(project_state)
 
             audio_output_path = self.project_service.build_path(project_state, "source", "extracted_audio.wav")
-            os.makedirs(os.path.dirname(audio_output_path), exist_ok=True)
-            ffmpeg_bin = os.path.join(bin_path(), "ffmpeg", "ffmpeg.exe")
-            subprocess.run(
-                [ffmpeg_bin, "-y", "-i", video_path, "-vn", "-af", "aresample=async=1", "-acodec", "pcm_s16le",
-                 "-ar", "16000", "-ac", "1", audio_output_path],
-                capture_output=True, **subprocess_hidden_kwargs(),
-            )
-            if os.path.isfile(audio_output_path) and os.path.getsize(audio_output_path) > 0:
-                project_state.set_artifact("extracted_audio", audio_output_path)
+            extraction_signature = self.project_service.build_extraction_signature(video_path)
+            cached_extraction_signature = str(project_state.settings.get("extraction_signature", "") or "").strip()
+            cached_extracted_audio = project_state.artifacts.get("extracted_audio", "")
+            if (
+                cached_extraction_signature == extraction_signature
+                and cached_extracted_audio
+                and os.path.exists(cached_extracted_audio)
+                and os.path.getsize(cached_extracted_audio) > 0
+            ):
+                audio_output_path = cached_extracted_audio
+                print(f"[Prepare Workflow] Reusing cached extracted audio: {audio_output_path}")
                 project_state.set_step_status("extract_audio", "completed")
             else:
-                project_state.set_step_status("extract_audio", "skipped")
+                os.makedirs(os.path.dirname(audio_output_path), exist_ok=True)
+                extracted_ok = False
+                try:
+                    extracted_ok = bool(self.engine_runtime.extract_audio(video_path, audio_output_path))
+                except Exception as exc:
+                    print(f"[OCR] Audio extraction skipped: {exc}")
+                if extracted_ok and os.path.isfile(audio_output_path) and os.path.getsize(audio_output_path) > 0:
+                    project_state.set_setting("extraction_signature", extraction_signature)
+                    project_state.set_artifact("extracted_audio", audio_output_path)
+                    project_state.set_step_status("extract_audio", "completed")
+                else:
+                    project_state.set_step_status("extract_audio", "skipped")
             self.project_service.save_project(project_state)
+
+            audio_mode_key = str(audio_handling_mode or "fast").strip().lower()
+            if (
+                os.path.isfile(audio_output_path)
+                and os.path.getsize(audio_output_path) > 0
+                and mode in ("voice", "both")
+                and audio_mode_key == "clean"
+            ):
+                print("\n--- Step 1.5: Separating vocals/background ---")
+                _report_step("separation")
+                print("[Audio Handling] Clean Voice enabled: running Demucs stem separation before transcription.")
+                project_state.set_step_status("separate_audio", "running")
+                self.project_service.save_project(project_state)
+                separated_root = self.project_service.build_path(project_state, "audio", "separated")
+                separation_signature = self.project_service.build_separation_signature(
+                    audio_output_path,
+                    audio_handling_mode="clean",
+                )
+                cached_separation_signature = str(project_state.settings.get("separation_signature", "") or "").strip()
+                cached_vocal_path = project_state.artifacts.get("vocals", "")
+                cached_music_path = project_state.artifacts.get("music", "")
+                if (
+                    cached_separation_signature == separation_signature
+                    and cached_vocal_path
+                    and cached_music_path
+                    and os.path.exists(cached_vocal_path)
+                    and os.path.exists(cached_music_path)
+                ):
+                    vocal_path, music_path = cached_vocal_path, cached_music_path
+                    print("[Prepare Workflow] Reusing cached separated stems.")
+                else:
+                    try:
+                        vocal_path, music_path = self.engine_runtime.separate_vocals(
+                            audio_output_path,
+                            separated_root,
+                            on_progress=lambda pct, msg: _report_step("separation", msg, pct),
+                        )
+                    except Exception as exc:
+                        project_state.set_step_status("separate_audio", "failed")
+                        self.project_service.save_project(project_state)
+                        raise RuntimeError(f"Audio separation failed: {exc}") from exc
+                    if not vocal_path or not music_path:
+                        project_state.set_step_status("separate_audio", "failed")
+                        self.project_service.save_project(project_state)
+                        raise RuntimeError("Audio separation failed: Demucs did not return vocals/background stems.")
+                project_state.set_setting("separation_signature", separation_signature)
+                project_state.set_artifact("vocals", vocal_path)
+                project_state.set_artifact("music", music_path)
+                project_state.set_step_status("separate_audio", "done")
+                self.project_service.save_project(project_state)
 
             print("--- Step 2: Extracting subtitles via OCR ---")
             _report_step("transcription")
@@ -661,6 +779,7 @@ class PrepareWorkflow:
             working_audio_path = audio_output_path
             audio_mode_key = str(audio_handling_mode or "fast").strip().lower()
             print(f"[Audio Handling] Selected mode: {audio_mode_key}")
+            vocals_enhanced_applied = False
             if mode in ("voice", "both") and audio_mode_key == "clean":
                 print("\n--- Step 1.5: Separating vocals/background ---")
                 _report_step("separation")
@@ -701,28 +820,54 @@ class PrepareWorkflow:
                 working_audio_path = vocal_path
                 print(f"[Audio Handling] Using separated vocals for Whisper: {working_audio_path}")
                 print(f"[Audio Handling] Background music stem ready: {music_path}")
-                # Post-process vocals: denoise + loudness normalize for better transcription
+                # Post-process vocals: denoise + normalize for better transcription
                 processed_vocal_path = os.path.join(
                     os.path.dirname(vocal_path), "vocals_enhanced.wav"
                 )
+                enhanced_sig = ""
                 try:
-                    ffmpeg_cmd = [
-                        str(bin_path("ffmpeg", "ffmpeg.exe")),
-                        "-i", vocal_path,
-                        "-af", "afftdn,loudnorm=I=-16:LRA=11:TP=-1.5",
-                        "-ar", "16000",
-                        "-ac", "1",
-                        "-y",
-                        processed_vocal_path,
-                    ]
-                    subprocess.run(
-                        ffmpeg_cmd, check=True, capture_output=True,
-                        **subprocess_hidden_kwargs(),
-                    )
+                    v_stat = os.stat(vocal_path)
+                    enhanced_sig = hashlib.sha256(
+                        f"v2-dynaudnorm-16k|{os.path.abspath(vocal_path)}|{v_stat.st_size}|{v_stat.st_mtime_ns}".encode("utf-8")
+                    ).hexdigest()
+                except OSError:
+                    enhanced_sig = ""
+                cached_enhanced_sig = str(project_state.settings.get("vocals_enhanced_signature", "") or "").strip()
+                if (
+                    enhanced_sig
+                    and cached_enhanced_sig == enhanced_sig
+                    and os.path.isfile(processed_vocal_path)
+                    and os.path.getsize(processed_vocal_path) > 0
+                ):
                     working_audio_path = processed_vocal_path
-                    print(f"[Audio Handling] Enhanced vocals (denoise + loudnorm): {processed_vocal_path}")
-                except Exception as e:
-                    print(f"[Audio Handling] Enhancement skipped: {e}. Using raw vocals.")
+                    vocals_enhanced_applied = True
+                    print(f"[Audio Handling] Reusing cached enhanced vocals: {processed_vocal_path}")
+                else:
+                    try:
+                        _report_step("separation", "Optimizing vocals for speech recognition...", 99)
+                        ffmpeg_cmd = [
+                            str(bin_path("ffmpeg", "ffmpeg.exe")),
+                            "-nostdin", "-hide_banner", "-loglevel", "error",
+                            "-i", vocal_path,
+                            "-vn", "-sn", "-dn",
+                            "-af", "aresample=16000,highpass=f=80,afftdn=nf=-25,dynaudnorm=f=150:g=15:p=0.9",
+                            "-ar", "16000",
+                            "-ac", "1",
+                            "-c:a", "pcm_s16le",
+                            "-y",
+                            processed_vocal_path,
+                        ]
+                        subprocess.run(
+                            ffmpeg_cmd, check=True, capture_output=True,
+                            **subprocess_hidden_kwargs(),
+                        )
+                        working_audio_path = processed_vocal_path
+                        vocals_enhanced_applied = True
+                        if enhanced_sig:
+                            project_state.set_setting("vocals_enhanced_signature", enhanced_sig)
+                        print(f"[Audio Handling] Enhanced vocals (highpass + afftdn + dynaudnorm 16k): {processed_vocal_path}")
+                    except Exception as e:
+                        print(f"[Audio Handling] Enhancement skipped: {e}. Using raw vocals.")
                 print(f"[Timing] Demucs separation: {separation_elapsed:.2f}s")
                 project_state.set_step_status("separate_audio", "done")
                 project_state.set_artifact("vocals", vocal_path)
@@ -741,9 +886,12 @@ class PrepareWorkflow:
             # when the working audio is genuinely quiet.  The resulting path
             # participates in the transcription signature below, so cached
             # transcript/chunk results remain correct.
-            working_audio_path = self._prepare_asr_working_audio(
-                working_audio_path, project_state
-            )
+            if vocals_enhanced_applied:
+                print("[ASR Audio] Skipping redundant level analysis: enhanced vocals are already normalized.")
+            else:
+                working_audio_path = self._prepare_asr_working_audio(
+                    working_audio_path, project_state
+                )
 
             speaker_turns: list[dict] = []
             diarization_future = None

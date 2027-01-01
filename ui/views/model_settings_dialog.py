@@ -20,7 +20,24 @@ from utils.settings_utils import get_asr_filter_settings, persist_asr_filter_set
 from worker_adapters.elevenlabs_workers import ElevenLabsSettingsSyncWorker
 
 from .capcut_settings import build_capcut_stt_settings, build_capcut_tts_settings
+from .editor_stylesheet import CHECKMARK_SVG_URL
 from .translation_settings import build_translation_settings
+
+
+_OPENAI_COMPATIBLE_SAVE_SPECS = {
+    "google_ai_studio": (
+        "GOOGLE_AI_STUDIO", "google_ai_studio",
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+    ),
+    "openai": ("OPENAI", "openai", "https://api.openai.com/v1/"),
+    "deepseek": ("DEEPSEEK", "deepseek", "https://api.deepseek.com/v1"),
+    "grok": ("GROK", "grok", "https://api.x.ai/v1"),
+    "openrouter": ("OPENROUTER", "openrouter", "https://openrouter.ai/api/v1"),
+    "custom_openai": ("CUSTOM_OPENAI", "custom_openai", ""),
+}
+_ANALYSIS_PROVIDER_IDS = {
+    "browser_ai", "ollama", *_OPENAI_COMPATIBLE_SAVE_SPECS,
+}
 
 
 def _update_workers_combo_state(combo, tier: str = "free") -> None:
@@ -67,10 +84,20 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         dialog.setWindowIcon(gui.light_window_icon)
     dialog.setWindowTitle(t("Settings"))
     dialog.setModal(True)
-    dialog.setMinimumWidth(600)
-    dialog.setMinimumHeight(460)
-    dialog.resize(650, 560)
+    dialog.setMinimumSize(660, 540)
+    dialog.resize(740, 640)
     bind_help(dialog, "settings.dialog")
+    indicator_qss = (
+        " QCheckBox, QRadioButton { color: #dbe5f3; background: transparent; spacing: 7px; }"
+        " QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; border: 1.5px solid #537396; background-color: #0f1826; }"
+        " QCheckBox::indicator:hover { border-color: #6ee7d6; background-color: #162436; }"
+        f" QCheckBox::indicator:checked {{ background-color: #1e8f7f; border-color: #4ed0b3; image: url({CHECKMARK_SVG_URL}); }}"
+        " QCheckBox::indicator:disabled { border-color: #2b3b50; background-color: #0d1420; }"
+        " QRadioButton::indicator { width: 15px; height: 15px; border-radius: 8px; border: 1.5px solid #537396; background-color: #0f1826; }"
+        " QRadioButton::indicator:hover { border-color: #6ee7d6; }"
+        " QRadioButton::indicator:checked { border: 1.5px solid #4ed0b3; background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.44, fx:0.5, fy:0.5, stop:0 #6ee7d6, stop:0.62 #6ee7d6, stop:0.72 #0f1826, stop:1 #0f1826); }"
+        " QRadioButton::indicator:disabled { border-color: #2b3b50; background-color: #0d1420; }"
+    )
     dialog.setStyleSheet(
         """
             QDialog {
@@ -153,6 +180,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 background-color: #1d2d42;
             }
             """
+        + indicator_qss
     )
     main_dialog_layout = QVBoxLayout(dialog)
     main_dialog_layout.setContentsMargins(14, 16, 14, 12)
@@ -829,6 +857,26 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     new_model = translation_fields.model.text().strip()
     new_provider = str(translation_fields.provider.currentData()).strip()
     new_base_url = translation_fields.base_url.text().strip()
+    analysis_widget = getattr(translation_fields, "analysis_provider", None)
+    raw_analysis_provider = (
+        str(analysis_widget.currentData() or "same").strip().lower()
+        if analysis_widget is not None else "same"
+    )
+    if raw_analysis_provider == "gemini":
+        raw_analysis_provider = "google_ai_studio"
+    elif raw_analysis_provider == "chatgpt":
+        raw_analysis_provider = "openai"
+    elif raw_analysis_provider == "xai":
+        raw_analysis_provider = "grok"
+    elif raw_analysis_provider in ("gemini_web", "chatgpt_web"):
+        raw_analysis_provider = "browser_ai"
+    new_analysis_provider = (
+        raw_analysis_provider
+        if raw_analysis_provider in _ANALYSIS_PROVIDER_IDS
+        else ""
+    )
+    gui.settings.setValue("analysis_provider", new_analysis_provider or "same")
+    os.environ["CAPCAP_ANALYSIS_PROVIDER"] = new_analysis_provider
 
     gui.selected_whisper_model_name = new_whisper
     gui.settings.setValue("default_transcription_engine", new_engine)
@@ -944,6 +992,61 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         os.environ["CAPCAP_BROWSER_AI_GEMINI_ACCOUNT"] = new_browser_gemini_account
         os.environ["CAPCAP_BROWSER_AI_GEMINI_MODEL"] = new_browser_gemini_model
         os.environ["CAPCAP_BROWSER_AI_CHATGPT_MODEL"] = new_browser_chatgpt_model
+
+        prev_local_ai_model = str(
+            os.getenv("CAPCAP_LOCAL_AI_MODEL_VARIANT") or gui.settings.value("local_ai_model", "auto") or "auto"
+        ).strip().lower()
+        prev_local_ai_device = str(
+            os.getenv("CAPCAP_LOCAL_AI_DEVICE") or gui.settings.value("local_ai_device", "auto") or "auto"
+        ).strip().lower()
+        prev_local_ai_slots = str(
+            os.getenv("CAPCAP_LOCAL_AI_SLOTS") or gui.settings.value("local_ai_slots", "auto") or "auto"
+        ).strip().lower()
+
+        new_local_ai_model = (
+            str(translation_fields.local_ai_model.currentData() or "auto").strip().lower()
+            if translation_fields.local_ai_model is not None
+            else prev_local_ai_model
+        )
+        new_local_ai_device = (
+            str(translation_fields.local_ai_device.currentData() or "auto").strip().lower()
+            if translation_fields.local_ai_device is not None
+            else prev_local_ai_device
+        )
+        new_local_ai_batch_size = (
+            str(max(5, min(40, int(translation_fields.local_ai_batch_size.value()))))
+            if translation_fields.local_ai_batch_size is not None
+            else str(os.getenv("CAPCAP_LOCAL_AI_BATCH_SIZE") or gui.settings.value("local_ai_batch_size", "20") or "20").strip()
+        )
+        new_local_ai_slots = (
+            str(translation_fields.local_ai_slots.currentData() or "auto").strip().lower()
+            if translation_fields.local_ai_slots is not None
+            else prev_local_ai_slots
+        )
+
+        gui.settings.setValue("local_ai_model", new_local_ai_model)
+        gui.settings.setValue("local_ai_device", new_local_ai_device)
+        gui.settings.setValue("local_ai_batch_size", new_local_ai_batch_size)
+        gui.settings.setValue("local_ai_slots", new_local_ai_slots)
+        os.environ["CAPCAP_LOCAL_AI_MODEL_VARIANT"] = new_local_ai_model
+        os.environ["CAPCAP_LOCAL_AI_DEVICE"] = new_local_ai_device
+        os.environ["CAPCAP_LOCAL_AI_BATCH_SIZE"] = new_local_ai_batch_size
+        os.environ["CAPCAP_LOCAL_AI_SLOTS"] = new_local_ai_slots
+
+        if (
+            prev_local_ai_model != new_local_ai_model
+            or prev_local_ai_device != new_local_ai_device
+            or prev_local_ai_slots != new_local_ai_slots
+        ):
+            try:
+                try:
+                    from translation.providers.local_ai import unload_local_ai
+                except ImportError:
+                    from app.translation.providers.local_ai import unload_local_ai
+                unload_local_ai()
+            except Exception:
+                pass
+
         gui.settings.setValue("translation_provider", new_provider)
         gui.settings.setValue("translation_preset_id", new_preset)
         os.environ["OPENAI_PROVIDER"] = new_provider
@@ -966,16 +1069,34 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 "CAPCAP_BROWSER_AI_CHATGPT_MODEL": new_browser_chatgpt_model,
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
-        elif new_provider == "google_ai_studio":
-            gui.settings.setValue("google_ai_studio_api_key", new_key)
-            gui.settings.setValue("google_ai_studio_model", new_model or "gemini-3.7-flash")
-            gui.settings.setValue("google_ai_studio_base_url", new_base_url or "https://generativelanguage.googleapis.com/v1beta/openai/")
+        elif new_provider == "supporter_ai":
             updates = {
-                "AI_POLISHER_PROVIDER": "google_ai_studio",
-                "OPENAI_PROVIDER": "google_ai_studio",
-                "GOOGLE_AI_STUDIO_API_KEY": new_key,
-                "GOOGLE_AI_STUDIO_MODEL": new_model or "gemini-3.7-flash",
-                "GOOGLE_AI_STUDIO_BASE_URL": new_base_url or "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "AI_POLISHER_PROVIDER": "supporter_ai",
+                "OPENAI_PROVIDER": "supporter_ai",
+                "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
+            }
+        elif new_provider == "local_ai":
+            updates = {
+                "AI_POLISHER_PROVIDER": "local_ai",
+                "OPENAI_PROVIDER": "local_ai",
+                "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
+                "CAPCAP_LOCAL_AI_MODEL_VARIANT": new_local_ai_model,
+                "CAPCAP_LOCAL_AI_DEVICE": new_local_ai_device,
+                "CAPCAP_LOCAL_AI_BATCH_SIZE": new_local_ai_batch_size,
+                "CAPCAP_LOCAL_AI_SLOTS": new_local_ai_slots,
+            }
+        elif new_provider in _OPENAI_COMPATIBLE_SAVE_SPECS:
+            env_prefix, settings_prefix, default_base_url = _OPENAI_COMPATIBLE_SAVE_SPECS[new_provider]
+            saved_base_url = new_base_url or default_base_url
+            gui.settings.setValue(f"{settings_prefix}_api_key", new_key)
+            gui.settings.setValue(f"{settings_prefix}_model", new_model)
+            gui.settings.setValue(f"{settings_prefix}_base_url", saved_base_url)
+            updates = {
+                "AI_POLISHER_PROVIDER": new_provider,
+                "OPENAI_PROVIDER": new_provider,
+                f"{env_prefix}_API_KEY": new_key,
+                f"{env_prefix}_MODEL": new_model,
+                f"{env_prefix}_BASE_URL": saved_base_url,
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
         elif new_provider == "ollama":
@@ -987,21 +1108,35 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 "OPENAI_API_KEY": "ollama",
                 "OPENAI_MODEL": new_model,
                 "OPENAI_BASE_URL": new_base_url or "http://localhost:11434/v1",
+                "OLLAMA_MODEL": new_model,
+                "OLLAMA_BASE_URL": new_base_url or "http://localhost:11434/v1",
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
         else:
-            gui.settings.setValue("openai_api_key", new_key)
-            gui.settings.setValue("openai_model", new_model or "gpt-4o-mini")
-            gui.settings.setValue("openai_base_url", new_base_url or "https://api.openai.com/v1/")
+            env_prefix, settings_prefix, default_base_url = _OPENAI_COMPATIBLE_SAVE_SPECS["openai"]
+            saved_base_url = new_base_url or default_base_url
+            gui.settings.setValue(f"{settings_prefix}_api_key", new_key)
+            gui.settings.setValue(f"{settings_prefix}_model", new_model)
+            gui.settings.setValue(f"{settings_prefix}_base_url", saved_base_url)
             updates = {
-                "AI_POLISHER_PROVIDER": "openai",
-                "OPENAI_PROVIDER": "openai",
-                "OPENAI_API_KEY": new_key,
-                "OPENAI_MODEL": new_model or "gpt-4o-mini",
-                "OPENAI_BASE_URL": new_base_url or "https://api.openai.com/v1/",
+                "AI_POLISHER_PROVIDER": new_provider,
+                "OPENAI_PROVIDER": new_provider,
+                f"{env_prefix}_API_KEY": new_key,
+                f"{env_prefix}_MODEL": new_model,
+                f"{env_prefix}_BASE_URL": saved_base_url,
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
 
+        fallback_widget = getattr(translation_fields, "fallback_mode", None)
+        if fallback_widget is not None:
+            new_fallback = str(fallback_widget.currentData() or "google").strip().lower()
+            if new_fallback not in ("google", "bing", "keep_original", "stop"):
+                new_fallback = "google"
+            gui.settings.setValue("translation_fallback", new_fallback)
+            os.environ["CAPCAP_TRANSLATION_FALLBACK"] = new_fallback
+            updates["CAPCAP_TRANSLATION_FALLBACK"] = new_fallback
+
+    updates["CAPCAP_ANALYSIS_PROVIDER"] = new_analysis_provider
     updates.update(_engine_updates)
     updates.update(asr_env_updates)
 

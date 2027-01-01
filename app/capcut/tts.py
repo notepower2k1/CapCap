@@ -322,41 +322,65 @@ def synthesize_capcut_tts_wav_16k_mono(
     if on_progress:
         on_progress(f"[CapCut TTS] Synthesizing '{clean_text[:40]}...'")
 
-    client = CapCutTTSClient()
-    session = client.session
-    try:
-        try:
-            results = client.synthesize([clean_text], voice=voice_id, rate=rate_str, is_cancelled=is_cancelled)
-        except RuntimeError as exc:
-            if "TTSInvalidSpeaker" in str(exc) or "40402004" in str(exc):
-                try:
-                    from app.tts_processor import edge_tts_to_wav
-                    rate_pct = f"{int(round((speed - 1.0) * 100)):+d}%"
-                    return edge_tts_to_wav(
-                        text=clean_text,
-                        wav_path=wav_path,
-                        voice=clean_voice,
-                        rate=rate_pct,
-                        tmp_dir=tmp_dir,
-                    )
-                except Exception:
-                    pass
-            raise
+    max_attempts = 3
+    retry_delays = (0.6, 1.2)
+    for attempt in range(1, max_attempts + 1):
         if is_cancelled and is_cancelled():
             return ""
-        if not results or not results[0].get("speech_url"):
-            raise RuntimeError("CapCut TTS returned no audio url")
-        audio_url = results[0]["speech_url"]
-        # Download MP3 directly in memory
-        audio_data = _download_audio(session, audio_url, is_cancelled)
+        client = CapCutTTSClient()
+        session = client.session
+        try:
+            try:
+                results = client.synthesize([clean_text], voice=voice_id, rate=rate_str, is_cancelled=is_cancelled)
+            except RuntimeError as exc:
+                if "TTSInvalidSpeaker" in str(exc) or "40402004" in str(exc):
+                    try:
+                        from app.tts_processor import edge_tts_to_wav
+                        rate_pct = f"{int(round((speed - 1.0) * 100)):+d}%"
+                        return edge_tts_to_wav(
+                            text=clean_text,
+                            wav_path=wav_path,
+                            voice=clean_voice,
+                            rate=rate_pct,
+                            tmp_dir=tmp_dir,
+                        )
+                    except Exception:
+                        pass
+                raise
+            if is_cancelled and is_cancelled():
+                return ""
+            if not results or not results[0].get("speech_url"):
+                raise RuntimeError("CapCut TTS returned no audio url")
+            audio_url = results[0]["speech_url"]
+            # Download MP3 directly in memory
+            audio_data = _download_audio(session, audio_url, is_cancelled)
 
-        if audio_data is None or (is_cancelled and is_cancelled()):
-            return ""
-        convert_audio_data_to_wav(audio_data, wav_path)
-        return wav_path
-
-    finally:
-        session.close()
+            if audio_data is None or (is_cancelled and is_cancelled()):
+                return ""
+            convert_audio_data_to_wav(audio_data, wav_path)
+            if not is_valid_non_silent_wav(wav_path):
+                raise RuntimeError("CapCut TTS returned invalid or silent audio.")
+            return wav_path
+        except (CapCutVoiceError, ValueError):
+            raise
+        except Exception as exc:
+            if is_cancelled and is_cancelled():
+                return ""
+            if attempt < max_attempts:
+                print(f"[CapCut TTS] Single segment retry {attempt}/{max_attempts} after error: {exc}", flush=True)
+                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
+                deadline = time.monotonic() + delay
+                while time.monotonic() < deadline:
+                    if is_cancelled and is_cancelled():
+                        return ""
+                    time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+                continue
+            raise
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 def synthesize_capcut_tts_batch(

@@ -12,7 +12,11 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 from app.services.project_service import ProjectService
 from app.services.result_review import cue_key
 from app.subtitle_speakers import speaker_of
-from i18n import t
+from i18n import current_language, t
+try:
+    from translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
+except ImportError:
+    from app.translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
 from ui.widgets.ai_subtitle_qa_dialog import AiSubtitleQaDialog
 
 
@@ -87,8 +91,7 @@ class AiSubtitleQaController(QObject):
         return "current_translated_segments" if self.gui.current_translated_segments else "current_segments"
 
     def selected_provider(self):
-        return (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or
-                str(self.gui.settings.value("translation_provider", "google_ai_studio"))).strip().lower()
+        return resolve_analysis_provider(settings=self.gui.settings)
 
     def configuration(self):
         gui = self.gui
@@ -120,6 +123,33 @@ class AiSubtitleQaController(QObject):
         except (TypeError, ValueError):
             return 0.0
 
+    @staticmethod
+    def _row_has_generated_tts(row) -> bool:
+        if not isinstance(row, dict):
+            return False
+        if str(row.get("_wav_path") or "").strip():
+            return True
+        meta = row.get("metadata")
+        if isinstance(meta, dict) and str(meta.get("_wav_path") or "").strip():
+            return True
+        try:
+            if float(row.get("_audio_end", 0.0) or 0.0) > 0.0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        return False
+
+    def _has_generated_tts(self, rows=None, row=None) -> bool:
+        if self._row_has_generated_tts(row):
+            return True
+        voice_path = str(getattr(self.gui, "last_voice_vi_path", "") or "").strip()
+        if voice_path and os.path.exists(voice_path):
+            return True
+        for item in (rows or ()):
+            if self._row_has_generated_tts(item):
+                return True
+        return False
+
     def collect_cues(self):
         gui = self.gui
         translated_rows = gui.current_translated_segments or gui.current_segments or []
@@ -139,7 +169,7 @@ class AiSubtitleQaController(QObject):
         return cues
 
     @staticmethod
-    def compute_fingerprint(cues, context, source_language, target_language):
+    def compute_fingerprint(cues, context, source_language, target_language, mode=""):
         payload = {
             "cues": [{key: cue.get(key, "") for key in (
                 "id", "index", "start", "end", "speaker", "original", "translated")} for cue in cues],
@@ -147,6 +177,8 @@ class AiSubtitleQaController(QObject):
             "source_language": source_language,
             "target_language": target_language,
         }
+        if mode:
+            payload["mode"] = mode
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
@@ -203,7 +235,7 @@ class AiSubtitleQaController(QObject):
         except OSError:
             pass
 
-    def open(self):
+    def open(self, *, transcript_only: bool = False):
         if self.job is not None and self.dialog is not None:
             self.dialog.show()
             self.dialog.raise_()
@@ -222,10 +254,14 @@ class AiSubtitleQaController(QObject):
         self.config = self.configuration()
         _, self.source_language, self.target_language = self.config
         self.provider = self.selected_provider()
+        transcript_only = bool(transcript_only)
+        mode = "transcript_only" if transcript_only else ""
         self.fingerprint_value = self.compute_fingerprint(
-            self.cues, self.context, self.source_language, self.target_language)
-        self.dialog = AiSubtitleQaDialog(self, cues, self.provider)
+            self.cues, self.context, self.source_language, self.target_language, mode=mode)
+        self.dialog = AiSubtitleQaDialog(self, cues, self.provider, transcript_only=transcript_only)
         self.dialog.set_context_status(bool(self.context))
+        if transcript_only:
+            self.dialog.set_transcript_only_mode(True)
         cached = self.load_cache(self.fingerprint_value)
         if cached is not None:
             findings, processed, complete = cached
@@ -256,7 +292,7 @@ class AiSubtitleQaController(QObject):
             self.dialog.status.setText(
                 t("Pause playback and wait for the current workflow to finish before running AI content check."))
             return
-        if self.provider in {"google", "bing"}:
+        if self.provider in TRANSLATION_ONLY_PROVIDERS:
             self.dialog.status.setText(t("Select an AI provider in Settings to run AI content check."))
             return
         check_translation = self.dialog.check_translation_cb.isChecked()
@@ -264,6 +300,11 @@ class AiSubtitleQaController(QObject):
         if not check_translation and not check_transcript:
             self.dialog.status.setText(t("Select at least one check option above."))
             return
+        transcript_only = bool(check_transcript and not check_translation)
+        self.dialog.model.set_transcript_only(transcript_only)
+        mode = "transcript_only" if transcript_only else ""
+        self.fingerprint_value = self.compute_fingerprint(
+            self.cues, self.context, self.source_language, self.target_language, mode=mode)
         if not self.unchanged():
             self.dialog.status.setText(
                 t("Subtitles or context changed. Close this window and select the cues again."))
@@ -308,6 +349,7 @@ class AiSubtitleQaController(QObject):
             target_language=self.target_language,
             check_translation=check_translation,
             check_transcript=check_transcript,
+            ui_language=current_language(),
         )
         self.job = AiQaJob(
             source, self.provider,
@@ -348,8 +390,11 @@ class AiSubtitleQaController(QObject):
             return
         ProjectService.save_dialogue_context(self.root, context_text)
         self.context = context_text
+        mode = "transcript_only" if (
+            self.dialog is not None and self.dialog.is_transcript_only_mode()
+        ) else ""
         self.fingerprint_value = self.compute_fingerprint(
-            self.cues, self.context, self.source_language, self.target_language
+            self.cues, self.context, self.source_language, self.target_language, mode=mode
         )
         if self.dialog is not None:
             self.dialog.set_context_status(True)
@@ -492,9 +537,14 @@ class AiSubtitleQaController(QObject):
                     return False
             return False
 
+        if bool(self.dialog.is_transcript_only_mode()):
+            self._apply_transcript_only(model, _is_locked)
+            return
+
+        findings_by_id = {item.get("id"): item for item in model.findings}
         selected = []
         for cue_id in list(model.checked):
-            finding = next((item for item in model.findings if item.get("id") == cue_id), None)
+            finding = findings_by_id.get(cue_id)
             cue = self.cues_by_id.get(cue_id)
             if finding is None or cue is None:
                 continue
@@ -510,11 +560,14 @@ class AiSubtitleQaController(QObject):
             return
         before = self.review.shortening.capture({"primary"})
         bank = self.primary_bank()
-        rows = deepcopy(self.gui.get_active_segments())
+        active_rows = self.gui.get_active_segments()
+        has_tts = self._has_generated_tts(rows=active_rows)
+        rows = list(active_rows)
         setattr(self.gui, bank, rows)
         self.gui._single_line_split_cache = None
         dirty_groups = set()
         selected_indices = set()
+        copied_indices = set()
 
         for cue, text in selected:
             index = cue["index"]
@@ -523,6 +576,10 @@ class AiSubtitleQaController(QObject):
             row = rows[index]
             if _is_locked(index, row):
                 continue
+            if index not in copied_indices:
+                rows[index] = deepcopy(row)
+                copied_indices.add(index)
+                row = rows[index]
             selected_indices.add(index)
             row["text"] = text
             for alias in ("subtitle_vi", "final_text"):
@@ -539,18 +596,151 @@ class AiSubtitleQaController(QObject):
                 dirty_groups.add(row["tts_group_id"])
         for index, row in enumerate(rows):
             if (index in selected_indices or row.get("tts_group_id") in dirty_groups) and not _is_locked(index, row):
-                row.update(_tts_dirty=True, voice_edited=False)
+                if index not in copied_indices:
+                    rows[index] = deepcopy(row)
+                    copied_indices.add(index)
+                    row = rows[index]
+                if has_tts:
+                    row.update(_tts_dirty=True, voice_edited=False)
+                else:
+                    row.pop("_tts_dirty", None)
                 row.pop("_wav_path", None)
                 row.pop("pre_speed_ratio", None)
                 if isinstance(row.get("metadata"), dict):
                     row["metadata"].pop("_wav_path", None)
+        self.clear_cache()
+        self.dialog.accept()
         self.review.shortening.refresh({"primary"})
         after = self.review.shortening.capture({"primary"})
         self.gui._push_timeline_undo_entry(
             dict(type="ai_subtitle_qa", root=self.root, before=before, after=after))
         self.gui.log(f"[AI Subtitle QA] Applied cues={len(selected_indices)}")
+        self.review.restart_after_edit()
+
+    def _rewrite_original_srt(self):
+        srt_path = str(getattr(self.gui, "last_original_srt_path", "") or "")
+        segments = getattr(self.gui, "current_segments", None) or []
+        if not srt_path or not segments:
+            return
+        try:
+            try:
+                from subtitle_builder import generate_srt
+            except ImportError:
+                from app.subtitle_builder import generate_srt
+            generate_srt(segments, srt_path)
+        except Exception as exc:
+            try:
+                self.gui.log(f"[AI Subtitle QA] Could not rewrite original SRT: {exc}")
+            except Exception:
+                pass
+
+    def _apply_transcript_only(self, model, _is_locked):
+        orig_bank = getattr(self.gui, "current_segments", None) or []
+        trans_bank = getattr(self.gui, "current_translated_segments", None) or []
+        findings_by_id = {item.get("id"): item for item in model.findings}
+        selected = []
+        for cue_id in list(model.checked):
+            finding = findings_by_id.get(cue_id)
+            cue = self.cues_by_id.get(cue_id)
+            if finding is None or cue is None:
+                continue
+            index = int(cue.get("index", -1))
+            orig_row = orig_bank[index] if 0 <= index < len(orig_bank) else None
+            trans_row = trans_bank[index] if 0 <= index < len(trans_bank) else None
+            if _is_locked(index, orig_row) or _is_locked(index, trans_row):
+                continue
+            text = model.effective_suggestion(finding).strip()
+            if not text or text == model.current_text(cue_id).strip():
+                continue
+            selected.append((cue, text))
+        if not selected:
+            if model.checked:
+                self.dialog.status.setText(t("This subtitle cue is locked."))
+            return
+        before = self.review.shortening.capture({"primary"})
+        original_before = (
+            before["primary"]
+            if before.get("bank") == "current_segments"
+            else deepcopy(orig_bank)
+        )
+        has_tts = self._has_generated_tts(rows=trans_bank or orig_bank)
+        orig_rows = list(orig_bank)
+        trans_rows = list(trans_bank) if trans_bank else []
+        dirty_groups = set()
+        selected_indices = set()
+        copied_orig = set()
+        copied_trans = set()
+
+        for cue, text in selected:
+            index = cue["index"]
+            if 0 <= index < len(orig_rows) and not _is_locked(index, orig_rows[index]):
+                if index not in copied_orig:
+                    orig_rows[index] = deepcopy(orig_rows[index])
+                    copied_orig.add(index)
+                orig_rows[index]["text"] = text
+                orig_rows[index]["original_text"] = text
+                selected_indices.add(index)
+            if trans_rows and 0 <= index < len(trans_rows):
+                trow = trans_rows[index]
+                if not _is_locked(index, trow):
+                    if index not in copied_trans:
+                        trans_rows[index] = deepcopy(trow)
+                        copied_trans.add(index)
+                        trow = trans_rows[index]
+                    trow["original_text"] = text
+                    prev_orig = str(cue.get("original") or "").strip()
+                    prev_trans = str(trow.get("text") or "").strip()
+                    if not prev_trans or prev_trans == prev_orig:
+                        trow["text"] = text
+                        for alias in ("subtitle_vi", "final_text"):
+                            if alias in trow:
+                                trow[alias] = text
+                        trow["tts_text"] = text
+                        trow.pop("dubbing_vi", None)
+                        if trow.get("tts_group_id"):
+                            dirty_groups.add(trow["tts_group_id"])
+                        if has_tts:
+                            trow.update(_tts_dirty=True, voice_edited=False)
+                        else:
+                            trow.pop("_tts_dirty", None)
+                        trow.pop("_wav_path", None)
+                        trow.pop("pre_speed_ratio", None)
+                        if isinstance(trow.get("metadata"), dict):
+                            trow["metadata"].pop("_wav_path", None)
+        for index, trow in enumerate(trans_rows):
+            if not isinstance(trow, dict):
+                continue
+            if trow.get("tts_group_id") in dirty_groups and not _is_locked(index, trow):
+                if index not in copied_trans:
+                    trans_rows[index] = deepcopy(trow)
+                    copied_trans.add(index)
+                    trow = trans_rows[index]
+                if has_tts:
+                    trow.update(_tts_dirty=True, voice_edited=False)
+                else:
+                    trow.pop("_tts_dirty", None)
+                trow.pop("_wav_path", None)
+                trow.pop("pre_speed_ratio", None)
+                if isinstance(trow.get("metadata"), dict):
+                    trow["metadata"].pop("_wav_path", None)
+        self.gui.current_segments = orig_rows
+        if trans_rows:
+            self.gui.current_translated_segments = trans_rows
+        self.gui._single_line_split_cache = None
         self.clear_cache()
         self.dialog.accept()
+        self._rewrite_original_srt()
+        self.review.shortening.refresh({"primary"})
+        after = self.review.shortening.capture({"primary"})
+        original_after = (
+            after["primary"]
+            if after.get("bank") == "current_segments"
+            else deepcopy(getattr(self.gui, "current_segments", None))
+        )
+        self.gui._push_timeline_undo_entry(
+            dict(type="ai_subtitle_qa", root=self.root, before=before, after=after,
+                 transcript_only=True, original_before=original_before, original_after=original_after))
+        self.gui.log(f"[AI Subtitle QA] Applied transcript fixes cues={len(selected_indices)}")
         self.review.restart_after_edit()
 
     def apply_history(self, entry, *, use_after):
@@ -560,8 +750,18 @@ class AiSubtitleQaController(QObject):
             self.review.render_state()
             return False
         expected = entry["before" if use_after else "after"]
-        if (entry.get("root") != self.review.project_root()
-                or self.history_key(self.review.shortening.capture({"primary"})) != self.history_key(expected)):
+        state_matches = (
+            entry.get("root") == self.review.project_root()
+            and self.history_key(self.review.shortening.capture({"primary"})) == self.history_key(expected)
+        )
+        if state_matches and entry.get("transcript_only"):
+            expected_orig = entry.get("original_before" if use_after else "original_after")
+            current_orig = getattr(self.gui, "current_segments", None) or []
+            state_matches = (
+                self.history_key({"primary": current_orig})
+                == self.history_key({"primary": expected_orig or []})
+            )
+        if not state_matches:
             self.review.message = t(
                 "Subtitles changed after AI content check. Undo/Redo was not applied to avoid overwriting edits.")
             self.review.render_state()
@@ -569,6 +769,11 @@ class AiSubtitleQaController(QObject):
         state = deepcopy(entry["after" if use_after else "before"])
         setattr(self.gui, state["bank"], state["primary"])
         self.gui._single_line_split_cache = state["split"]
+        if entry.get("transcript_only"):
+            self.gui.current_segments = deepcopy(
+                entry.get("original_after" if use_after else "original_before")
+            )
+            self._rewrite_original_srt()
         self.review.shortening.refresh({"primary"})
         self.review.restart_after_edit()
         return True

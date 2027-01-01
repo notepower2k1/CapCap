@@ -1020,6 +1020,93 @@ class TestPreviewTransport(unittest.TestCase):
         self.assertEqual(backend._current_applied_speed, 1.0)
         self.assertEqual(mock_player.speed, 1.0)
 
+    def test_preview_audio_worker_ducking_attenuates_only_ducked_tracks(self):
+        import numpy as np
+        from ui.utils.preview_audio import _PreviewAudioWorker
+
+        def make_worker(ts1_muted=False):
+            worker = _PreviewAudioWorker.__new__(_PreviewAudioWorker)
+            worker.internal_sr = 16000
+            worker.block_size = 160
+            worker._warps = []
+            worker._warp_plan = []
+            worker._pcm_cache = MagicMock()
+            worker._pcm_cache.get.return_value = None
+            worker._generation_id = 1
+            worker._duck_windows = []
+            worker._duck_db = 0.0
+            worker._duck_attack_s = 0.15
+            worker._duck_release_s = 0.30
+            constants = {
+                "a1.wav": 0.20,
+                "music.wav": 0.10,
+                "voice.wav": 0.05,
+                "pip.wav": 0.03,
+            }
+            worker._readers = {}
+            for path, value in constants.items():
+                reader = MagicMock()
+                reader.read.side_effect = (
+                    lambda start, count, v=value: np.full(int(count), v, dtype=np.float32)
+                )
+                worker._readers[path] = reader
+            base_track = {
+                "start_ms": 0,
+                "end_ms": 10000,
+                "source_start_ms": 0,
+                "is_original_video": False,
+                "source_edit": False,
+                "current_gain": 1.0,
+                "target_gain": 1.0,
+                "muted": False,
+                "loop": False,
+            }
+            worker._tracks = [
+                dict(base_track, id="A1 Audio", path="a1.wav", duck=True),
+                dict(base_track, id="music_1", path="music.wav", duck=True),
+                dict(
+                    base_track,
+                    id="TS1",
+                    path="voice.wav",
+                    duck=False,
+                    muted=bool(ts1_muted),
+                    target_gain=0.0 if ts1_muted else 1.0,
+                    current_gain=0.0 if ts1_muted else 1.0,
+                ),
+                dict(base_track, id="pip:1", path="pip.wav", duck=False),
+            ]
+            return worker
+
+        def block_at(worker, seconds):
+            return float(worker._read_mixed_block(int(round(seconds * 16000)))[0])
+
+        worker = make_worker()
+        worker.set_ducking([{"start": 1.0, "end": 2.0}], -12.0)
+        self.assertTrue(worker._duck_windows)
+        duck_gain = 10.0 ** (-12.0 / 20.0)
+        expected_ducked = (0.20 + 0.10) * duck_gain + 0.05 + 0.03
+        expected_clear = 0.20 + 0.10 + 0.05 + 0.03
+        self.assertAlmostEqual(block_at(worker, 1.5), expected_ducked, places=4)
+        self.assertAlmostEqual(block_at(worker, 0.5), expected_clear, places=4)
+
+        # Clearing ducking restores unity gain inside the speech window.
+        worker.set_ducking([], 0.0)
+        self.assertEqual(worker._duck_windows, [])
+        self.assertEqual(worker._duck_db, 0.0)
+        self.assertAlmostEqual(block_at(worker, 1.5), expected_clear, places=4)
+
+        # Muted TS1 disables ducking even when windows are configured.
+        muted_worker = make_worker(ts1_muted=True)
+        muted_worker.set_ducking([{"start": 1.0, "end": 2.0}], -12.0)
+        self.assertAlmostEqual(
+            block_at(muted_worker, 1.5), 0.20 + 0.10 + 0.03, places=4
+        )
+
+        # A near-zero ducking amount clears active windows.
+        worker.set_ducking([{"start": 1.0, "end": 2.0}], 0.0)
+        self.assertEqual(worker._duck_windows, [])
+        self.assertEqual(worker._duck_db, 0.0)
+
     def test_preview_audio_slow_motion_not_frozen_and_resamples(self):
         """Verify _PreviewAudioWorker does not treat slow motion as freeze and resamples original audio."""
         import numpy as np

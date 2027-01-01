@@ -202,6 +202,17 @@ def _get_lock():
     return _OCR_ENGINE_LOCK
 
 
+def _default_ocr_cpu_threads() -> int:
+    raw = os.getenv("CAPCAP_OCR_CPU_THREADS", "").strip()
+    try:
+        val = int(raw)
+        if val > 0:
+            return max(1, val)
+    except (TypeError, ValueError):
+        pass
+    return max(1, min(4, (os.cpu_count() or 2) - 1))
+
+
 def _ffmpeg_path():
     return os.path.join(bin_path("ffmpeg"), "ffmpeg.exe")
 
@@ -497,6 +508,8 @@ def _load_ocr_engine(backend: str = "", lang: str = ""):
         base_params = {
             "Global.log_level": "error",
             "Global.model_root_dir": models_dir,
+            "EngineConfig.onnxruntime.intra_op_num_threads": _default_ocr_cpu_threads(),
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
         }
         if variant == "PP-OCRv4":
             # RapidOCR 3.x defaults to PP-OCRv6.  Select the legacy model

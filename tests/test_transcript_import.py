@@ -89,7 +89,7 @@ class TestTranscriptImport(unittest.TestCase):
         transcript_menu = step_menu.actions()[0].menu()
         self.assertEqual(transcript_menu.title(), "Run to Transcript")
         self.assertEqual([action.text() for action in transcript_menu.actions()],
-                         ["Auto Transcript", "Import Transcript File…"])
+                         ["Auto Transcript", "Import Transcript File…", "Extract Embedded Subtitle…"])
         self.gui._generate_transcript_action.trigger()
         self.gui.run_pipeline_to_stage.assert_called_once_with("transcript")
         self.gui._generate_import_original_srt_action.trigger()

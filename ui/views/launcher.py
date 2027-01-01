@@ -10,9 +10,10 @@ import subprocess
 
 import threading
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal, QThread
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal, QThread
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QFrame,
@@ -32,9 +33,9 @@ from PySide6.QtWidgets import (
 from runtime_paths import asset_path, subprocess_hidden_kwargs, subprocess_text_kwargs, workspace_root
 
 try:
-    from i18n import get_language, language_items, localize_widget_tree, set_language, t
+    from i18n import get_language, language_items, localize_widget_tree, restore_language, set_language, t
 except ImportError:
-    from ui.i18n import get_language, language_items, localize_widget_tree, set_language, t
+    from ui.i18n import get_language, language_items, localize_widget_tree, restore_language, set_language, t
 
 from ui.help import bind_help, create_help_button, open_help
 
@@ -67,6 +68,65 @@ except ImportError:
         summarize_core_resources,
     )
 
+
+
+_ABOUT_DIALOG_BUTTON_STYLE = (
+    "QDialogButtonBox QPushButton {"
+    " background-color: #1a2536; color: #eef4fc; border: 1px solid #2c3e57;"
+    " border-radius: 7px; padding: 5px 14px; font-weight: 600;"
+    " }"
+    "QDialogButtonBox QPushButton:hover {"
+    " background-color: #24354d; border-color: #466e99;"
+    " }"
+)
+
+
+def _apply_dark_title_bar(dialog) -> None:
+    try:
+        from utils.display_utils import apply_windows_dark_title_bar
+    except ImportError:
+        try:
+            from ui.utils.display_utils import apply_windows_dark_title_bar
+        except ImportError:
+            return
+    try:
+        apply_windows_dark_title_bar(dialog)
+    except Exception:
+        pass
+
+
+class _DarkDialogEventFilter(QObject):
+    """Apply the dark Windows titlebar to every non-file dialog on show."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show and isinstance(obj, QDialog) and not isinstance(obj, QFileDialog):
+            _apply_dark_title_bar(obj)
+            try:
+                title = str(obj.windowTitle() or "")
+                if obj.property("_capcap_manage_resources") or title in {
+                    "Manage Resources",
+                    t("Manage Resources"),
+                }:
+                    obj.resize(max(obj.width(), 760), max(obj.height(), 640))
+            except Exception:
+                pass
+        return False
+
+
+def _install_dark_dialog_filter(app=None):
+    app = app or QApplication.instance()
+    if app is None:
+        return None
+    existing = getattr(app, "_capcap_dark_dialog_filter", None)
+    if existing is not None:
+        return existing
+    dialog_filter = _DarkDialogEventFilter(app)
+    app._capcap_dark_dialog_filter = dialog_filter
+    app.installEventFilter(dialog_filter)
+    return dialog_filter
+
+
+install_dark_dialog_filter = _install_dark_dialog_filter
 
 
 def _recent_projects_path():
@@ -385,6 +445,27 @@ def _prepare_timeline_visual_cache(video_path: str, temp_root: str, progress_cb=
                 progress_cb(t("Ready to open project!"), 100)
             return
 
+        viewport_only_dur = float(os.environ.get("CAPCAP_VIEWPORT_ONLY_VISUALS_DURATION", 600.0))
+        if duration_s > viewport_only_dur:
+            print(f"[Launcher] Video duration ({duration_s:.1f}s > {viewport_only_dur:.0f}s): using viewport-only timeline visuals.")
+            manifest = {
+                "visual_version": 4,
+                "source": source,
+                "size": int(stat.st_size),
+                "mtime_ns": int(getattr(stat, "st_mtime_ns", 0)),
+                "duration_s": duration_s,
+                "waveform": [],
+                "thumbnails": [],
+            }
+            try:
+                with open(manifest_path, "w", encoding="utf-8") as handle:
+                    json.dump(manifest, handle, indent=2)
+            except OSError:
+                pass
+            if callable(progress_cb):
+                progress_cb(t("Ready to open project!"), 100)
+            return
+
         if is_cancelled and is_cancelled():
             return
 
@@ -411,7 +492,7 @@ def _prepare_timeline_visual_cache(video_path: str, temp_root: str, progress_cb=
         try:
             from app.media_decode import build_waveform as native_build_waveform
 
-            native_wf, native_dur = native_build_waveform(source)
+            native_wf, native_dur = native_build_waveform(source, is_cancelled=is_cancelled)
             if is_cancelled and is_cancelled():
                 return
             waveform = native_wf
@@ -558,7 +639,8 @@ class VisualCacheWorker(QThread):
 class LauncherWindow(QDialog):
     def __init__(self):
         super().__init__()
-        set_language(get_language())
+        _install_dark_dialog_filter(QApplication.instance())
+        restore_language()
         self.selected_video = ""
         self.selected_device = "cuda"
         self._welcome_checked = False
@@ -688,15 +770,20 @@ class LauncherWindow(QDialog):
 
         btn_style = """
             QPushButton {
-                color: #8ea3bb; border: 1px solid #2f4868; padding: 3px 10px;
-                font-size: 11px; font-weight: 600; border-radius: 0;
-                background-color: transparent;
+                color: #9fb5ce; background-color: #111a28;
+                border: 1px solid #355273; padding: 5px 12px;
+                font-size: 12px; font-weight: 600; border-radius: 0;
+            }
+            QPushButton:hover {
+                border-color: #6ee7d6;
             }
             QPushButton:checked {
-                background-color: #1a3a5c; color: #8ad7ff; border-color: #4ecdc4;
+                background-color: #184a63; color: #ffffff;
+                border: 1.5px solid #4ed0b3;
             }
             QPushButton:disabled {
-                color: #445566; border-color: #1e3045;
+                color: #445566; background-color: #0d1420;
+                border-color: #1e3045;
             }
         """
         self.cpu_btn.setStyleSheet(btn_style + "QPushButton { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }")
@@ -731,8 +818,15 @@ class LauncherWindow(QDialog):
         header_text.addLayout(device_row)
         header.addLayout(header_text, 1)
 
-        action_rows = QVBoxLayout()
-        action_rows.setSpacing(6)
+        from ui.widgets.horizontal_scroll_strip import HorizontalScrollStrip
+
+        self.header_actions_scroll = HorizontalScrollStrip(
+            self,
+            orientation="vertical",
+            min_viewport_width=240,
+            spacing=6,
+        )
+        action_rows = self.header_actions_scroll.content_layout
         action_row_one = QHBoxLayout()
         action_row_one.setSpacing(6)
         action_row_two = QHBoxLayout()
@@ -879,7 +973,8 @@ class LauncherWindow(QDialog):
         action_rows.addLayout(action_row_one)
         action_rows.addLayout(utility_row)
         action_rows.addLayout(action_row_two)
-        header.addLayout(action_rows)
+        self.header_actions_scroll.sync_height()
+        header.addWidget(self.header_actions_scroll, 0)
         root.addLayout(header)
 
         self.onboarding_tour = OnboardingTourOverlay(self)
@@ -1336,6 +1431,20 @@ class LauncherWindow(QDialog):
             super().accept()
             return
 
+        from app.video_processor import validate_video_file_fast
+        is_valid, reason = validate_video_file_fast(self.selected_video)
+        if not is_valid:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(
+                self,
+                t("Invalid or Corrupted Video"),
+                t(
+                    "The selected video file cannot be read or is corrupted. Please convert it to a standard MP4 file before opening.\n\nDetails: {reason}",
+                    reason=reason,
+                ),
+            )
+            return
+
         from services.project_work_mode import project_work_mode
         if project_work_mode(workspace_root(),self.selected_video)=="performance":
             from PySide6.QtWidgets import QMessageBox
@@ -1632,7 +1741,45 @@ class LauncherWindow(QDialog):
 
     def _on_manage_resources(self):
         from views.resource_manager import open_resource_manager
-        open_resource_manager(parent=self)
+
+        button = getattr(self, "resource_btn", None)
+        previous_text = button.text() if button is not None else ""
+        if button is not None:
+            button.setEnabled(False)
+            button.setText(t("Loading…"))
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        restored = {"done": False}
+
+        def _restore():
+            if restored["done"]:
+                return
+            restored["done"] = True
+            QApplication.restoreOverrideCursor()
+            if button is not None:
+                try:
+                    button.setText(previous_text or t("Manage Resources"))
+                    button.setEnabled(True)
+                except RuntimeError:
+                    pass
+
+        def _ensure_dialog_size():
+            dialog = QApplication.activeModalWidget()
+            if dialog is None or dialog is self:
+                return
+            try:
+                if dialog.windowTitle() in {"Manage Resources", t("Manage Resources")}:
+                    dialog.setProperty("_capcap_manage_resources", True)
+                    dialog.resize(max(dialog.width(), 760), max(dialog.height(), 640))
+            except Exception:
+                pass
+
+        QApplication.processEvents()
+        QTimer.singleShot(0, _restore)
+        QTimer.singleShot(0, _ensure_dialog_size)
+        try:
+            open_resource_manager(parent=self)
+        finally:
+            _restore()
         self._validate_resources_for_device()
         if hasattr(self, "onboarding_tour") and self.onboarding_tour.is_active():
             self._refresh_launcher_onboarding_status()
@@ -1913,6 +2060,7 @@ class LauncherWindow(QDialog):
             open_help("quickstart", context_widget=self)
         guide_btn.clicked.connect(_open_interactive_guide)
         buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.setStyleSheet(_ABOUT_DIALOG_BUTTON_STYLE)
         buttons.rejected.connect(dialog.reject)
         about_footer_row = QHBoxLayout()
         about_footer_row.addWidget(guide_btn)

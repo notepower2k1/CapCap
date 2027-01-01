@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import ExitStack
 from functools import wraps
 from tempfile import TemporaryDirectory
 import time
@@ -210,62 +211,97 @@ class ExportWorkflow:
         on_progress=None,
         audio_quality=None,
         strip_source_metadata: bool = False,
+        audio_input_path: str = "",
+        pip_layers=None,
+        target_lufs: str = "off",
     ):
+        from app.audio_output import normalize_target_lufs
         print(f"[Export] _export_subtitle_video: mask_regions={mask_regions}, logo_layers={logo_layers}")
         print(f"[Export] ass_path={ass_path}, exists={os.path.exists(ass_path) if ass_path else False}")
         effective_ass_path = ass_path if ass_path and os.path.exists(ass_path) else text_ass_path
         secondary_text_ass = text_ass_path if effective_ass_path != text_ass_path else ""
         warps = (subtitle_style or {}).get("video_time_warps")
         resolved_blur = blur_regions if blur_regions else (subtitle_style or {}).get("blur_region")
-        if effective_ass_path and os.path.exists(effective_ass_path):
-            ok = self.engine_runtime.embed_ass_subtitles(
-                video_path,
-                effective_ass_path,
-                output_path,
-                blur_region=resolved_blur,
-                mask_regions=mask_regions,
-                logo_layers=logo_layers,
-                text_ass_path=secondary_text_ass,
-                text_image_layers=text_image_layers,
-                target_width=target_width,
-                target_height=target_height,
-                output_scale_mode=output_scale_mode,
-                output_fill_focus_x=output_fill_focus_x,
-                output_fill_focus_y=output_fill_focus_y,
-                output_fps=output_fps,
-                video_filter_state=video_filter_state,
-                audio_gain_db=original_audio_gain_db,
-                audio_quality=audio_quality,
-                video_quality=video_quality,
-                video_time_warps=warps,
-                on_progress=on_progress,
-                strip_source_metadata=strip_source_metadata,
-            )
-        else:
-            ok = self.engine_runtime.embed_subtitles(
-                video_path,
-                srt_path,
-                output_path,
-                subtitle_style=self._subtitle_options(subtitle_style),
-                blur_region=resolved_blur,
-                blur_regions=resolved_blur,
-                mask_regions=mask_regions,
-                logo_layers=logo_layers,
-                text_image_layers=text_image_layers,
-                target_width=target_width,
-                target_height=target_height,
-                output_scale_mode=output_scale_mode,
-                output_fill_focus_x=output_fill_focus_x,
-                output_fill_focus_y=output_fill_focus_y,
-                output_fps=output_fps,
-                video_filter_state=video_filter_state,
-                audio_gain_db=original_audio_gain_db,
-                audio_quality=audio_quality,
-                video_quality=video_quality,
-                video_time_warps=warps,
-                on_progress=on_progress,
-                strip_source_metadata=strip_source_metadata,
-            )
+        from app.subtitle_presentation import config as _presentation_config
+        presentation_mode = _presentation_config((subtitle_style or {}).get("subtitle_presentation"))["mode"]
+        with ExitStack() as stack:
+            if not (effective_ass_path and os.path.exists(effective_ass_path)) and presentation_mode == "none":
+                from app.subtitle_presentation import presentation_ass
+                no_sub_dir = stack.enter_context(TemporaryDirectory(prefix="capcap-no-sub-"))
+                canvas_w = int(target_width or 0)
+                canvas_h = int(target_height or 0)
+                if not canvas_w or not canvas_h:
+                    source_w, source_h = self.engine_runtime.get_video_dimensions(video_path)
+                    canvas_w = canvas_w or int(source_w or 1920)
+                    canvas_h = canvas_h or int(source_h or 1080)
+                effective_ass_path = presentation_ass({"mode": "none"}, [], [], {}, canvas_w, canvas_h, no_sub_dir)
+            if effective_ass_path and os.path.exists(effective_ass_path):
+                embed_kwargs = dict(
+                    blur_region=resolved_blur,
+                    mask_regions=mask_regions,
+                    logo_layers=logo_layers,
+                    text_ass_path=secondary_text_ass,
+                    text_image_layers=text_image_layers,
+                    target_width=target_width,
+                    target_height=target_height,
+                    output_scale_mode=output_scale_mode,
+                    output_fill_focus_x=output_fill_focus_x,
+                    output_fill_focus_y=output_fill_focus_y,
+                    output_fps=output_fps,
+                    video_filter_state=video_filter_state,
+                    audio_gain_db=original_audio_gain_db,
+                    audio_quality=audio_quality,
+                    video_quality=video_quality,
+                    video_time_warps=warps,
+                    on_progress=on_progress,
+                    strip_source_metadata=strip_source_metadata,
+                )
+                if audio_input_path:
+                    embed_kwargs["audio_input_path"] = audio_input_path
+                if pip_layers:
+                    embed_kwargs["pip_layers"] = pip_layers
+                if normalize_target_lufs(target_lufs) != "off":
+                    embed_kwargs["target_lufs"] = target_lufs
+                ok = self.engine_runtime.embed_ass_subtitles(
+                    video_path,
+                    effective_ass_path,
+                    output_path,
+                    **embed_kwargs,
+                )
+            else:
+                embed_kwargs = dict(
+                    subtitle_style=self._subtitle_options(subtitle_style),
+                    blur_region=resolved_blur,
+                    blur_regions=resolved_blur,
+                    mask_regions=mask_regions,
+                    logo_layers=logo_layers,
+                    text_image_layers=text_image_layers,
+                    target_width=target_width,
+                    target_height=target_height,
+                    output_scale_mode=output_scale_mode,
+                    output_fill_focus_x=output_fill_focus_x,
+                    output_fill_focus_y=output_fill_focus_y,
+                    output_fps=output_fps,
+                    video_filter_state=video_filter_state,
+                    audio_gain_db=original_audio_gain_db,
+                    audio_quality=audio_quality,
+                    video_quality=video_quality,
+                    video_time_warps=warps,
+                    on_progress=on_progress,
+                    strip_source_metadata=strip_source_metadata,
+                )
+                if audio_input_path:
+                    embed_kwargs["audio_input_path"] = audio_input_path
+                if pip_layers:
+                    embed_kwargs["pip_layers"] = pip_layers
+                if normalize_target_lufs(target_lufs) != "off":
+                    embed_kwargs["target_lufs"] = target_lufs
+                ok = self.engine_runtime.embed_subtitles(
+                    video_path,
+                    srt_path,
+                    output_path,
+                    **embed_kwargs,
+                )
         if not ok:
             detail = ""
             try:
@@ -273,9 +309,14 @@ class ExportWorkflow:
                 detail = get_last_embed_error()
             except Exception:
                 detail = ""
+            base_msg = (
+                "Failed to render the output video."
+                if presentation_mode == "none"
+                else "Failed to burn subtitles into the output video."
+            )
             if detail:
-                raise RuntimeError(f"Failed to burn subtitles into the output video.\n\nFFmpeg: {detail}")
-            raise RuntimeError("Failed to burn subtitles into the output video.")
+                raise RuntimeError(f"{base_msg}\n\nFFmpeg: {detail}")
+            raise RuntimeError(base_msg)
 
     def _extract_overlay_layers(self, state):
         from app.layers.text import TEXT_LAYER_EXPORT_SCALE
@@ -607,6 +648,8 @@ class ExportWorkflow:
         """
         from app.subtitle_presentation import config, presentation_ass, map_to_timeline, read_srt
         presentation = config((subtitle_style or {}).get("subtitle_presentation"))
+        if presentation["mode"] == "none":
+            return ""
         if presentation["mode"] != "single":
             primary = read_srt(srt_path) if presentation["mode"] != "none" and srt_path and os.path.isfile(srt_path) else []
             secondary = presentation.get("secondary_segments", [])
@@ -697,16 +740,18 @@ class ExportWorkflow:
         state = self._load_state(project_state_path)
         requested = subtitle_style.get(KEY)
         saved = state.settings.get(KEY) if state else None
-        presentation = config(saved or requested)
-        if requested and saved and all(requested.get(key) == saved.get(key) for key in ("mode", "source", "language")):
+        explicit_none = isinstance(requested, dict) and str(requested.get("mode") or "").strip().lower() == "none"
+        presentation = config(requested if explicit_none else (saved or requested))
+        if not explicit_none and requested and saved and all(requested.get(key) == saved.get(key) for key in ("mode", "source", "language")):
             # Queue exports capture styles before Prepare creates the secondary
             # translation. Use the completed project data with those styles.
             presentation["styles"] = requested.get("styles", presentation["styles"])
             if requested.get("secondary_render_style"):
                 presentation["secondary_render_style"] = requested["secondary_render_style"]
+        is_edit_only = presentation["mode"] == "none"
         if presentation["mode"] != "single":
             subtitle_style = dict(subtitle_style, **{KEY: presentation})
-            if state:
+            if state and not is_edit_only:
                 presentation["original_srt"] = state.artifacts.get("subtitle_original_srt", "")
                 if presentation["original_srt"] and not os.path.isabs(presentation["original_srt"]):
                     presentation["original_srt"] = os.path.join(state.project_root, presentation["original_srt"])
@@ -779,6 +824,7 @@ class ExportWorkflow:
         print(f"[Export] Extracted {len(mask_regions)} mask(s), {len(logo_layers)} logo(s), {len(text_layers)} text layer(s), {len(blur_regions)} blur(s)")
 
         tmp_mux_path = ""
+        tmp_pip_path = ""
         tmp_warped_video = ""
         sequence_dir = None
         warps = []
@@ -835,6 +881,45 @@ class ExportWorkflow:
                 source_cache = subtitle_style.get("source_edits_cache") or os.path.join(project_temp_dir or self.workspace_root, "source_edits")
                 video_path = prepared_source(video_path, source_plan, source_cache, include_audio=mode == "subtitle")
                 video_filter_state = dict(video_filter_state or {}, video_gaps=video_gaps(source_plan, warps))
+            from app.audio_output import normalize_target_lufs, normalize_video_audio_lufs
+            target_lufs = (
+                normalize_target_lufs((getattr(state, "settings", {}) or {}).get("export_target_lufs") if state is not None else None)
+                if not preview_only
+                else "off"
+            )
+            inline_lufs = target_lufs if (not preview_only and not sequence_dir and target_lufs != "off") else "off"
+            lufs_applied_inline = False
+            pip_layers = (subtitle_style or {}).get("pip_layers")
+            if not pip_layers and state is not None:
+                from app.services.pip_and_transitions import extract_pip_layers
+
+                pip_layers = extract_pip_layers(getattr(state, "timeline", None))
+            has_visual_overlays = bool(text_image_layers or mask_regions or logo_layers or blur_regions)
+            can_inline_pip = bool(pip_layers) and not warps and (
+                mode in ("both", "subtitle") or (mode == "voice" and has_visual_overlays)
+            )
+            inline_pip_layers = pip_layers if can_inline_pip else None
+            render_start_pct = 15
+            if pip_layers and not can_inline_pip:
+                from app.services.pip_and_transitions import apply_pip_layers
+
+                pip_dir = project_temp_dir or os.path.dirname(output_path) or self.workspace_root
+                os.makedirs(pip_dir, exist_ok=True)
+                pip_out = os.path.join(pip_dir, f"pip_composited_{os.getpid()}.mp4")
+                tmp_pip_path = pip_out
+                self._emit_progress(on_progress, 10, "Compositing PiP layers...")
+                video_path = apply_pip_layers(
+                    video_path,
+                    pip_layers,
+                    pip_out,
+                    window_start=0.0,
+                    window_duration=None,
+                    include_audio=(mode == "subtitle"),
+                    on_progress=lambda pct, msg: self._emit_progress(
+                        on_progress, int(10 + (pct / 100.0) * 35), msg
+                    ),
+                )
+                render_start_pct = 45 if video_path == pip_out else 15
             if mode == "subtitle":
                 video_for_sub = video_path
                 effective_style = subtitle_style
@@ -861,11 +946,15 @@ class ExportWorkflow:
                         video_for_sub = tmp_warped_video
                         effective_style = {**(subtitle_style or {}), "video_time_warps": None}
 
-                self._emit_progress(on_progress, 15, "Burning subtitles into the video...")
+                self._emit_progress(
+                    on_progress,
+                    render_start_pct,
+                    "Exporting video..." if is_edit_only else "Burning subtitles into the video...",
+                )
                 if abs(float(original_audio_gain_db or 0.0)) > 0.001:
                     print(f"[Export] Applying A1 Original audio gain: {float(original_audio_gain_db):.2f} dB")
                 def _sub_prog_s(pct, msg):
-                    scaled = int(15 + (pct / 100.0) * 80)
+                    scaled = int(render_start_pct + (pct / 100.0) * (95 - render_start_pct))
                     self._emit_progress(on_progress, scaled, msg)
                 self._export_subtitle_video(
                     video_path=video_for_sub,
@@ -889,7 +978,10 @@ class ExportWorkflow:
                     audio_quality=audio_quality,
                     on_progress=_sub_prog_s,
                     strip_source_metadata=effective_strip_metadata,
+                    pip_layers=inline_pip_layers,
+                    target_lufs=inline_lufs,
                 )
+                lufs_applied_inline = (inline_lufs != "off")
             elif mode == "voice":
                 video_for_mux = video_path
                 effective_style = subtitle_style
@@ -908,36 +1000,49 @@ class ExportWorkflow:
                     effective_style = dict(subtitle_style or {})
                     effective_style["video_time_warps"] = None
 
-                self._emit_progress(on_progress, 25, "Muxing Vietnamese audio into the video...")
-                voice_output = output_path
-                if text_image_layers or mask_regions or logo_layers or blur_regions:
-                    tmp_mux_path = self._build_temp_mux_path(project_temp_dir)
-                    voice_output = tmp_mux_path
-                def _mux_prog_v(pct, msg):
-                    mux_end = 49 if voice_output != output_path else 94
-                    self._emit_progress(on_progress, int(25 + (pct / 100.0) * (mux_end - 25)), msg)
-                self.engine_runtime.mux_audio_for_preview(
-                    video_for_mux,
-                    audio_path,
-                    voice_output,
-                    target_width=None if voice_output != output_path else target_w,
-                    target_height=None if voice_output != output_path else target_h,
-                    output_scale_mode=output_scale_mode,
-                    focus_x=output_fill_focus_x,
-                    focus_y=output_fill_focus_y,
-                    output_fps=None if voice_output != output_path else target_fps,
-                    video_filter_state={} if voice_output != output_path else video_filter_state,
-                    video_quality=video_quality,
-                    on_progress=_mux_prog_v if callable(on_progress) else None,
-                    audio_quality=audio_quality,
-                    strip_source_metadata=(effective_strip_metadata if voice_output == output_path else False),
+                self._emit_progress(
+                    on_progress,
+                    render_start_pct,
+                    "Muxing audio into the video..." if is_edit_only else "Muxing Vietnamese audio into the video...",
                 )
-                if voice_output != output_path:
+                has_visual_overlays = bool(
+                    text_image_layers or mask_regions or logo_layers or blur_regions
+                )
+                if not has_visual_overlays:
+                    def _mux_prog_v(pct, msg):
+                        self._emit_progress(
+                            on_progress,
+                            int(render_start_pct + (pct / 100.0) * (94 - render_start_pct)),
+                            msg,
+                        )
+                    mux_kwargs = dict(
+                        target_width=target_w,
+                        target_height=target_h,
+                        output_scale_mode=output_scale_mode,
+                        focus_x=output_fill_focus_x,
+                        focus_y=output_fill_focus_y,
+                        output_fps=target_fps,
+                        video_filter_state=video_filter_state,
+                        video_quality=video_quality,
+                        on_progress=_mux_prog_v if callable(on_progress) else None,
+                        audio_quality=audio_quality,
+                        strip_source_metadata=effective_strip_metadata,
+                    )
+                    if inline_lufs != "off":
+                        mux_kwargs["target_lufs"] = inline_lufs
+                    self.engine_runtime.mux_audio_for_preview(
+                        video_for_mux,
+                        audio_path,
+                        output_path,
+                        **mux_kwargs,
+                    )
+                    lufs_applied_inline = (inline_lufs != "off")
+                else:
                     def _sub_prog_v(pct, msg):
-                        scaled = int(50 + (pct / 100.0) * 45)
+                        scaled = int(render_start_pct + (pct / 100.0) * (95 - render_start_pct))
                         self._emit_progress(on_progress, scaled, msg)
                     self._export_subtitle_video(
-                        video_path=voice_output,
+                        video_path=video_for_mux,
                         srt_path=srt_path,
                         ass_path=ass_path,
                         output_path=output_path,
@@ -954,9 +1059,14 @@ class ExportWorkflow:
                         blur_regions=blur_regions,
                         text_image_layers=text_image_layers,
                         video_quality=video_quality,
+                        audio_quality=audio_quality,
+                        audio_input_path=audio_path,
                         on_progress=_sub_prog_v,
                         strip_source_metadata=effective_strip_metadata,
+                        pip_layers=inline_pip_layers,
+                        target_lufs=inline_lufs,
                     )
+                    lufs_applied_inline = (inline_lufs != "off")
             elif mode == "both":
                 video_for_mux = video_path
                 effective_style = subtitle_style
@@ -975,28 +1085,16 @@ class ExportWorkflow:
                     effective_style = dict(subtitle_style or {})
                     effective_style["video_time_warps"] = None
 
-                tmp_mux_path = self._build_temp_mux_path(project_temp_dir)
-                self._emit_progress(on_progress, 20, "Muxing Vietnamese audio with the source video...")
-                def _mux_prog_b(pct, msg):
-                    self._emit_progress(on_progress, int(20 + (pct / 100.0) * 29), msg)
-                # Scaling and FPS conversion belong to the final subtitle render.
-                self.engine_runtime.mux_audio_for_preview(
-                    video_for_mux,
-                    audio_path,
-                    tmp_mux_path,
-                    output_scale_mode=output_scale_mode,
-                    focus_x=output_fill_focus_x,
-                    focus_y=output_fill_focus_y,
-                    video_quality=video_quality,
-                    on_progress=_mux_prog_b if callable(on_progress) else None,
-                    audio_quality=audio_quality,
+                self._emit_progress(
+                    on_progress,
+                    render_start_pct,
+                    "Exporting video..." if is_edit_only else "Burning styled subtitles into the final video...",
                 )
-                self._emit_progress(on_progress, 50, "Burning styled subtitles into the final video...")
                 def _sub_prog_b(pct, msg):
-                    scaled = int(50 + (pct / 100.0) * 45)
+                    scaled = int(render_start_pct + (pct / 100.0) * (95 - render_start_pct))
                     self._emit_progress(on_progress, scaled, msg)
                 self._export_subtitle_video(
-                    video_path=tmp_mux_path,
+                    video_path=video_for_mux,
                     srt_path=srt_path,
                     ass_path=ass_path,
                     output_path=output_path,
@@ -1013,9 +1111,14 @@ class ExportWorkflow:
                     blur_regions=blur_regions,
                     text_image_layers=text_image_layers,
                     video_quality=video_quality,
+                    audio_quality=audio_quality,
+                    audio_input_path=audio_path,
                     on_progress=_sub_prog_b,
                     strip_source_metadata=effective_strip_metadata,
+                    pip_layers=inline_pip_layers,
+                    target_lufs=inline_lufs,
                 )
+                lufs_applied_inline = (inline_lufs != "off")
             else:
                 raise ValueError(f"Unsupported export mode: {mode}")
 
@@ -1035,19 +1138,13 @@ class ExportWorkflow:
                 output_path = final_path
             if is_canceled and is_canceled():
                 raise InterruptedError("Export canceled")
-            if not preview_only:
-                from app.audio_output import normalize_target_lufs, normalize_video_audio_lufs
-                target_lufs = normalize_target_lufs(
-                    (getattr(state, "settings", {}) or {}).get("export_target_lufs")
-                    if state is not None else None
+            if not preview_only and target_lufs != "off" and not lufs_applied_inline:
+                self._emit_progress(on_progress, 94, f"Normalizing output loudness ({target_lufs} LUFS)...")
+                normalize_video_audio_lufs(
+                    output_path,
+                    target_lufs,
+                    audio_quality=audio_quality,
                 )
-                if target_lufs != "off":
-                    self._emit_progress(on_progress, 94, f"Normalizing output loudness ({target_lufs} LUFS)...")
-                    normalize_video_audio_lufs(
-                        output_path,
-                        target_lufs,
-                        audio_quality=audio_quality,
-                    )
             if preview_only:
                 self._emit_progress(on_progress, 100, "Preview ready.")
                 return output_path
@@ -1165,6 +1262,11 @@ class ExportWorkflow:
             if tmp_mux_path and os.path.exists(tmp_mux_path):
                 try:
                     os.remove(tmp_mux_path)
+                except OSError:
+                    pass
+            if tmp_pip_path and os.path.exists(tmp_pip_path):
+                try:
+                    os.remove(tmp_pip_path)
                 except OSError:
                     pass
             for item in text_image_layers:

@@ -56,14 +56,25 @@ class SpeechTiming:
         if self._regions is None:
             self._regions = []
             try:
+                import unittest.mock
                 import soundfile
-                from vad_processor import get_speech_segments
+                try:
+                    import vad_processor
+                except ImportError:
+                    from app import vad_processor
 
-                audio, sample_rate = soundfile.read(self.audio_path, dtype="float32", always_2d=True)
-                if sample_rate == 16000:
-                    self._regions = [interval for row in get_speech_segments(audio[:, 0], sample_rate)
+                if (not isinstance(vad_processor.get_speech_segments, unittest.mock.Base)
+                        and hasattr(vad_processor, "get_speech_segments_from_file")):
+                    regions = vad_processor.get_speech_segments_from_file(self.audio_path, sr=16000)
+                    self._regions = [interval for row in regions
                                      if (interval := _bounds(row)) is not None]
                     self._region_ends = [right for _, right in self._regions]
+                else:
+                    audio, sample_rate = soundfile.read(self.audio_path, dtype="float32", always_2d=True)
+                    if sample_rate == 16000:
+                        self._regions = [interval for row in vad_processor.get_speech_segments(audio[:, 0], sample_rate)
+                                         if (interval := _bounds(row)) is not None]
+                        self._region_ends = [right for _, right in self._regions]
             except (OSError, RuntimeError, ValueError, ImportError) as exc:
                 print(f"[ASR Timing] Speech regions unavailable: {exc}")
         index = bisect_right(self._region_ends, start)

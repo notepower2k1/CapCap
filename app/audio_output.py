@@ -97,15 +97,16 @@ def normalize_video_audio_lufs(
     root, ext = os.path.splitext(video_path)
     tmp_path = f"{root}.lufs_tmp{ext or '.mp4'}"
     cmd = [
-        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
         "-i", video_path,
         "-map", "0:v?", "-map", "0:a",
         "-c:v", "copy",
         "-af", filt,
         *audio_encoding_args(audio_quality),
-        "-movflags", "+faststart",
-        tmp_path,
     ]
+    if os.environ.get("CAPCAP_EXPORT_FASTSTART", "").strip().lower() in ("1", "true", "yes"):
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(tmp_path)
     kwargs = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)

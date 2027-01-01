@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout, QHBoxLayout, Q
 from main_window import VideoTranslatorGUI
 from runtime_paths import bin_path, subprocess_hidden_kwargs
 from i18n import t
+from app.services.media_sources import resolve_source_path
 from ui.help import bind_help, open_help
 
 
@@ -481,12 +482,18 @@ class PerformanceEditor(VideoTranslatorGUI):
         folder.mkdir(parents=True,exist_ok=True)
         requested = self._frame_time.value()
         source_time = requested
+        clip_video = video
         plan = self.source_edits.plan()
         if plan:
             # Keep layer timing on the project clock while reading a moved clip.
-            source_time = next((clip["source_start"] + requested - clip["start"]
-                                for clip in plan["video"] if clip["start"] <= requested < clip["end"]), 0)
-        worker = StillFrameWorker(video,str(folder/(uuid4().hex+".jpg")),source_time,self)
+            clip = next((item for item in plan["video"]
+                         if item["start"] <= requested < item["end"]), None)
+            if clip is not None:
+                source_time = clip["source_start"] + (requested - clip["start"]) * float(clip.get("speed", 1.0))
+                clip_video = resolve_source_path(clip.get("source_id"), plan.get("sources"), video) or video
+            else:
+                source_time = 0
+        worker = StillFrameWorker(clip_video,str(folder/(uuid4().hex+".jpg")),source_time,self)
         self._frame_worker = worker
         self._frame_button.setEnabled(False)
         def ready(path,error):

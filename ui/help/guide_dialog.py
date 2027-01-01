@@ -458,8 +458,9 @@ class HelpGuideDialog(QDialog):
         # Left Pane
         left_pane = QWidget()
         left_pane.setObjectName("helpLeftPane")
-        left_pane.setMinimumWidth(280)
-        left_pane.setMaximumWidth(420)
+        left_pane.setMinimumWidth(310)
+        left_pane.setMaximumWidth(480)
+        self.left_pane = left_pane
         left_layout = QVBoxLayout(left_pane)
         left_layout.setContentsMargins(12, 12, 10, 12)
         left_layout.setSpacing(10)
@@ -476,6 +477,9 @@ class HelpGuideDialog(QDialog):
         self.nav_tree.setIndentation(14)
         self.nav_tree.setWordWrap(True)
         self.nav_tree.setTextElideMode(Qt.ElideNone)
+        self.nav_tree.setUniformRowHeights(False)
+        self.nav_tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.nav_tree.header().setStretchLastSection(True)
         self.nav_tree.itemClicked.connect(self._on_tree_item_clicked)
         left_layout.addWidget(self.nav_tree, 1)
 
@@ -491,7 +495,7 @@ class HelpGuideDialog(QDialog):
         self.right_stack.addWidget(self.detail_page)
 
         self.splitter.addWidget(self.right_stack)
-        self.splitter.setSizes([310, max(650, self._default_width - 310)])
+        self.splitter.setSizes([360, max(620, self._default_width - 360)])
 
         outer.addWidget(self.splitter, 1)
 
@@ -867,6 +871,7 @@ class HelpGuideDialog(QDialog):
             if not cat_scenarios:
                 continue
             cat_item = QTreeWidgetItem([scenario_category_label(cat, lang)])
+            cat_item.setToolTip(0, cat_item.text(0))
             cat_item.setFlags(cat_item.flags() & ~Qt.ItemIsSelectable)
             font = cat_item.font(0)
             font.setBold(True)
@@ -888,6 +893,7 @@ class HelpGuideDialog(QDialog):
                 entries_item = QTreeWidgetItem(
                     [_tr("Controls & Popups", "Nút & Hộp thoại", lang=lang)]
                 )
+                entries_item.setToolTip(0, entries_item.text(0))
                 entries_item.setFlags(entries_item.flags() & ~Qt.ItemIsSelectable)
                 font = entries_item.font(0)
                 font.setBold(True)

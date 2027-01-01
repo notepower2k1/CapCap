@@ -5,10 +5,16 @@ from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from .advanced_tabs import build_advanced_group
+from .assistant_dialog import AssistantButton, assistant_text, can_use_assistant
 from .preview_panel import build_preview_panel
 from .start_panel import build_start_group
 from ui.help import bind_help, create_help_button, open_help, start_inspect_mode
 from ui.i18n import t
+
+try:
+    from ui.widgets.next_step_banner import NextStepBanner
+except ImportError:
+    from widgets.next_step_banner import NextStepBanner
 
 try:
     from onboarding import OnboardingTourOverlay, build_editor_onboarding_steps
@@ -36,8 +42,8 @@ def build_main_window_ui(gui):
     central_widget.setObjectName("centralWidget")
     gui.setCentralWidget(central_widget)
     root_layout = QVBoxLayout(central_widget)
-    root_layout.setContentsMargins(15, 15, 15, 15)
-    root_layout.setSpacing(15)
+    root_layout.setContentsMargins(6, 6, 6, 6)
+    root_layout.setSpacing(6)
     gui.root_layout = root_layout
 
     sidebar_widget = _build_left_panel(gui)
@@ -45,7 +51,7 @@ def build_main_window_ui(gui):
     gui.onboarding_tour = OnboardingTourOverlay(gui)
 
     content_layout = QHBoxLayout()
-    content_layout.setSpacing(15)
+    content_layout.setSpacing(6)
     gui.content_layout = content_layout
     right_panel = build_preview_panel(gui)
 
@@ -53,11 +59,16 @@ def build_main_window_ui(gui):
     content_layout.addWidget(right_panel, 1)
     gui.right_panel = right_panel
     root_layout.addLayout(content_layout, 1)
+    gui.next_step_banner = NextStepBanner(central_widget)
+    gui.next_step_banner.dismiss_requested.connect(lambda: gui.set_next_step_hints_enabled(False))
+    gui.next_step_banner.hide()
 
     _connect_ui_signals(gui)
     if hasattr(gui, "left_panel_stack"):
         gui.left_panel_stack.currentChanged.connect(gui.sync_runtime_log_view)
     _initialize_ui_state(gui)
+    if hasattr(gui, "_refresh_next_step_banner"):
+        gui._refresh_next_step_banner()
     QTimer.singleShot(0, gui, gui.sync_left_panel_container_width)
     QTimer.singleShot(0, gui.sync_runtime_log_view)
     # Configure the static responsive profile before the editor is shown.
@@ -72,17 +83,19 @@ def _build_header_bar(gui):
     header.setObjectName("statusCard")
     header.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
     layout = QHBoxLayout(header)
-    layout.setContentsMargins(18, 14, 18, 14)
-    layout.setSpacing(12)
+    layout.setContentsMargins(12, 6, 12, 6)
+    layout.setSpacing(8)
     gui.header_bar = header
     gui.header_layout = layout
     from ui.controllers.supporter_controller import application_supporter_controller
     from ui.views.notification_center import NotificationBell
-    gui.notification_bell = NotificationBell(application_supporter_controller(), header)
+    supporter_controller = application_supporter_controller()
+    gui.notification_bell = NotificationBell(supporter_controller, header)
     bind_help(gui.notification_bell, "launcher.notifications")
+    gui.assistant_btn = AssistantButton(supporter_controller, gui, header)
 
     logo_label = QLabel()
-    logo_label.setFixedSize(34, 34)
+    logo_label.setFixedSize(28, 28)
     logo_label.setAlignment(Qt.AlignCenter)
     raw_logo = getattr(gui, "logo_path", "")
     png_logo = os.path.splitext(raw_logo)[0] + ".png" if raw_logo else ""
@@ -91,45 +104,57 @@ def _build_header_bar(gui):
         logo_pixmap = QPixmap(effective_logo)
         if not logo_pixmap.isNull():
             white_logo = _tint_pixmap(logo_pixmap, QColor("#FFFFFF"))
-            logo_label.setPixmap(white_logo.scaled(30, 30, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            logo_label.setPixmap(white_logo.scaled(24, 24, Qt.KeepAspectRatio, Qt.SmoothTransformation))
     layout.addWidget(logo_label)
     gui.header_logo_label = logo_label
 
     brand_label = QLabel("CapCap")
     brand_label.setObjectName("heroTitle")
-    brand_label.setStyleSheet("color: #ffffff; font-size: 18px; font-weight: 800;")
+    brand_label.setStyleSheet("color: #ffffff; font-size: 16px; font-weight: 800;")
     layout.addWidget(brand_label)
     gui.header_brand_label = brand_label
 
     gui.project_title_label = QLabel("Project: No video selected")
     gui.project_title_label.setObjectName("statusHeadline")
+    gui.project_title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
     layout.addWidget(gui.project_title_label, 1)
+    layout.addWidget(gui.assistant_btn)
     layout.addWidget(gui.notification_bell)
-    gui.run_all_btn.setMinimumHeight(42)
-    layout.addWidget(gui.run_all_btn)
+
+    from ui.widgets.horizontal_scroll_strip import HorizontalScrollStrip
+
+    gui.header_actions_scroll = HorizontalScrollStrip(
+        header,
+        align_right=True,
+        min_viewport_width=140,
+        spacing=8,
+    )
+    actions_layout = gui.header_actions_scroll.content_layout
+    gui.run_all_btn.setMinimumHeight(34)
+    actions_layout.addWidget(gui.run_all_btn)
     gui.export_btn.setObjectName("secondaryActionBtn")
-    gui.export_btn.setMinimumHeight(42)
-    layout.addWidget(gui.export_btn)
+    gui.export_btn.setMinimumHeight(34)
+    actions_layout.addWidget(gui.export_btn)
     gui.preview_5s_btn.setObjectName("secondaryActionBtn")
-    gui.preview_5s_btn.setMinimumHeight(42)
+    gui.preview_5s_btn.setMinimumHeight(34)
     gui.preview_5s_btn.setMinimumWidth(140)
-    gui.preview_5s_btn.setToolTip("Render five seconds with final export subtitle styling")
-    layout.addWidget(gui.preview_5s_btn)
+    gui.preview_5s_btn.setToolTip("Render five seconds with current edits, framing, layers, audio, and optional subtitles")
+    actions_layout.addWidget(gui.preview_5s_btn)
 
     gui.toggle_panel_btn = QPushButton("Control")
     gui.toggle_panel_btn.setObjectName("secondaryActionBtn")
-    gui.toggle_panel_btn.setMinimumHeight(42)
+    gui.toggle_panel_btn.setMinimumHeight(34)
     gui.toggle_panel_btn.setMinimumWidth(180)
     gui.toggle_panel_btn.setToolTip("Toggle side panel")
     gui.toggle_panel_btn.setText("Controls")
     gui.toggle_panel_btn.clicked.connect(gui.toggle_controls_panel)
     # Hide the toggle button - the workflow panel is always visible.
     gui.toggle_panel_btn.setVisible(False)
-    layout.addWidget(gui.toggle_panel_btn)
+    actions_layout.addWidget(gui.toggle_panel_btn)
 
     gui.more_actions_btn = QPushButton("More")
     gui.more_actions_btn.setObjectName("secondaryActionBtn")
-    gui.more_actions_btn.setMinimumHeight(42)
+    gui.more_actions_btn.setMinimumHeight(34)
     gui.more_actions_btn.setMinimumWidth(180)
     more_menu = QMenu(gui.more_actions_btn)
     more_menu.setObjectName("headerMoreMenu")
@@ -161,6 +186,12 @@ def _build_header_bar(gui):
     gui.feedback_action = more_menu.addAction("Feedback")
     gui.feedback_action.triggered.connect(gui.open_feedback_dialog)
     more_menu.addSeparator()
+    gui.assistant_action = more_menu.addAction(
+        assistant_text("Ask CapCap Assistant", "Hỏi trợ lý CapCap")
+    )
+    gui.assistant_action.triggered.connect(
+        lambda _checked=False: gui.assistant_btn.open_panel()
+    )
     gui.help_guide_action = more_menu.addAction(t("Help Guide (F1)"))
     gui.help_guide_action.triggered.connect(lambda: open_help(None, context_widget=gui))
     gui.inspect_ui_action = more_menu.addAction(t("Inspect UI (Shift+F1)"))
@@ -168,10 +199,38 @@ def _build_header_bar(gui):
     gui.quick_start_guide_action = more_menu.addAction(t("Quick Start Guide"))
     gui.quick_start_guide_action.triggered.connect(lambda _checked=False: gui.start_editor_onboarding())
     gui.more_actions_btn.setMenu(more_menu)
-    layout.addWidget(gui.more_actions_btn)
+
+    def _sync_assistant_action(status=None):
+        if status is None:
+            status = supporter_controller.status
+        allowed = can_use_assistant(status)
+        # Always available: ineligible users get the Supporter benefit/activation gate.
+        gui.assistant_action.setVisible(True)
+        gui.assistant_action.setEnabled(True)
+        gui.assistant_action.setText(
+            assistant_text("Ask CapCap Assistant", "Hỏi trợ lý CapCap")
+        )
+        if allowed:
+            tip = assistant_text(
+                "Open the CapCap Assistant chat panel.",
+                "Mở khung trò chuyện Trợ lý CapCap.",
+            )
+        else:
+            tip = assistant_text(
+                "Open CapCap Assistant (verified, active Supporter key required).",
+                "Mở Trợ lý CapCap (cần key Supporter đã xác minh và còn hiệu lực).",
+            )
+        gui.assistant_action.setToolTip(tip)
+
+    supporter_controller.changed.connect(_sync_assistant_action)
+    _sync_assistant_action(supporter_controller.status)
+    gui._sync_assistant_action = _sync_assistant_action
+    actions_layout.addWidget(gui.more_actions_btn)
     gui.help_btn = create_help_button(header, "editor.window", compact=False)
-    gui.help_btn.setFixedSize(42, 42)
-    layout.addWidget(gui.help_btn)
+    gui.help_btn.setFixedSize(34, 34)
+    actions_layout.addWidget(gui.help_btn)
+    gui.header_actions_scroll.sync_height()
+    layout.addWidget(gui.header_actions_scroll, 0)
     bind_help(gui.run_all_btn, "editor.run_all")
     bind_help(gui.export_btn, "editor.export")
     bind_help(gui.preview_5s_btn, "editor.preview_5s")
@@ -205,7 +264,7 @@ def _build_left_panel(gui):
     gui.left_panel_scroll_area = scroll_area
     scroll_area.setObjectName("leftPanelArea")
     scroll_area.setWidgetResizable(True)
-    scroll_area.setFixedWidth(420)
+    scroll_area.setFixedWidth(360)
     scroll_area.setAlignment(Qt.AlignTop | Qt.AlignLeft)
     scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     scroll_area.setFrameShape(QFrame.NoFrame)
@@ -214,32 +273,52 @@ def _build_left_panel(gui):
     left_panel_container.setObjectName("leftPanelContainer")
     gui.left_panel_container = left_panel_container
     left_layout = QVBoxLayout(left_panel_container)
-    left_layout.setContentsMargins(10, 0, 10, 0)
-    left_layout.setSpacing(12)
+    left_layout.setContentsMargins(6, 0, 6, 0)
+    left_layout.setSpacing(8)
     scroll_area.setWidget(left_panel_container)
     scroll_area.installEventFilter(gui)
     scroll_area.viewport().installEventFilter(gui)
     scroll_area.verticalScrollBar().installEventFilter(gui)
 
-    build_start_group(gui, left_layout)
+    left_column = QWidget()
+    left_column.setObjectName("leftPanelColumn")
+    left_column.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+    left_column_layout = QVBoxLayout(left_column)
+    left_column_layout.setContentsMargins(0, 0, 0, 0)
+    left_column_layout.setSpacing(0)
+    gui.left_panel_column = left_column
+
+    header_widget = QWidget()
+    header_widget.setObjectName("leftPanelHeader")
+    header_widget.setFixedWidth(360)
+    header_layout = QVBoxLayout(header_widget)
+    header_layout.setContentsMargins(6, 4, 6, 4)
+    header_layout.setSpacing(0)
+    gui.left_panel_header_widget = header_widget
+    left_column_layout.addWidget(header_widget)
+    left_column_layout.addWidget(scroll_area, 1)
+
+    build_start_group(gui, left_layout, pinned_header_layout=header_layout)
     build_advanced_group(gui, left_layout)
 
-    # Wrap scroll_area in an outer container so we can add a toggle tab
-    # on the right edge that collapses/expands the sidebar.
+    # Wrap the pinned workflow header and scroll_area in an outer container so
+    # we can add a toggle tab on the right edge that collapses/expands the sidebar.
     sidebar_wrapper = QWidget()
     sidebar_wrapper.setObjectName("sidebarWrapper")
     sidebar_wrapper.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
     wrapper_layout = QHBoxLayout(sidebar_wrapper)
     wrapper_layout.setContentsMargins(0, 0, 0, 0)
     wrapper_layout.setSpacing(0)
-    wrapper_layout.addWidget(scroll_area)
+    wrapper_layout.addWidget(left_column)
 
     # Collapse tab: a narrow vertical strip on the right edge of the sidebar
     gui.sidebar_collapse_tab = QPushButton("\u25c0")
     gui.sidebar_collapse_tab.setObjectName("sidebarCollapseTab")
-    gui.sidebar_collapse_tab.setFixedWidth(16)
+    gui.sidebar_collapse_tab.ensurePolished()
+    gui.sidebar_collapse_tab.setFixedWidth(20)
+    gui.sidebar_collapse_tab.setCursor(Qt.PointingHandCursor)
     gui.sidebar_collapse_tab.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
-    gui.sidebar_collapse_tab.setToolTip("Hide/show sidebar")
+    gui.sidebar_collapse_tab.setToolTip(t("Hide/show AI panel"))
     gui.sidebar_collapse_tab.setCheckable(True)
     gui.sidebar_collapse_tab.setChecked(True)  # visible by default
     gui.sidebar_collapse_tab.clicked.connect(gui.toggle_sidebar_panel)

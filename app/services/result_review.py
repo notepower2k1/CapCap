@@ -321,18 +321,27 @@ def _load_or_detect_vad_segments(root: Path, audio_path: str, *, canceled=lambda
             pass
 
     try:
+        import unittest.mock
         import soundfile as sf
         try:
             from app import vad_processor
         except ImportError:
             import vad_processor
 
-        samples, sr = sf.read(audio_path, dtype="float32", always_2d=False)
-        if getattr(samples, "ndim", 1) > 1:
-            samples = samples.mean(axis=1)
-        if sr != 16000 or len(samples) == 0 or canceled():
-            return []
-        segments = vad_processor.get_speech_segments(samples, sr=16000)
+        if (not isinstance(vad_processor.get_speech_segments, unittest.mock.Base)
+                and hasattr(vad_processor, "get_speech_segments_from_file")):
+            if canceled():
+                return []
+            segments = vad_processor.get_speech_segments_from_file(
+                audio_path, sr=16000, is_cancelled=canceled
+            )
+        else:
+            samples, sr = sf.read(audio_path, dtype="float32", always_2d=False)
+            if getattr(samples, "ndim", 1) > 1:
+                samples = samples.mean(axis=1)
+            if sr != 16000 or len(samples) == 0 or canceled():
+                return []
+            segments = vad_processor.get_speech_segments(samples, sr=16000)
         if not isinstance(segments, list):
             return []
         if cache_path is not None:

@@ -94,8 +94,20 @@ def supports_encoder(ffmpeg, encoder):
     return supported
 
 
+def selected_encoder_name(ffmpeg, *, probe=supports_encoder) -> str:
+    return next((name for name in HARDWARE_ENCODERS if probe(ffmpeg, name)), "libx264")
+
+
+def is_hardware_command(command) -> bool:
+    tokens = list(command)
+    for idx, token in enumerate(tokens):
+        if token == "-c:v" and idx + 1 < len(tokens) and tokens[idx + 1] in HARDWARE_ENCODERS:
+            return True
+    return False
+
+
 def preferred_args(ffmpeg, *, fast=False, video_quality="medium", probe=supports_encoder):
-    encoder = next((name for name in HARDWARE_ENCODERS if probe(ffmpeg, name)), "libx264")
+    encoder = selected_encoder_name(ffmpeg, probe=probe)
     return encoder_args(encoder, fast=fast, video_quality=video_quality)
 
 

@@ -25,7 +25,22 @@ from app.capcut.draft_audio import apply_envelope, apply_ducking_keyframes
 from app.audio_mixer import build_ducking_windows
 from app.capcut.draft_fonts import apply_font
 from app.capcut.draft_clips import source_clip_parts
+from app.services.media_sources import PRIMARY_SOURCE_ID, resolve_source_path
+from app.services.render_plan import PLAN_EPS, warped_source_segments
 from app.services.source_render import has_source_edits, source_parts, warped_source_parts, window_video_filters
+
+try:
+    from h264_encoding import (
+        cpu_fallback_command,
+        is_hardware_command,
+        preferred_args,
+    )
+except ImportError:
+    from app.h264_encoding import (
+        cpu_fallback_command,
+        is_hardware_command,
+        preferred_args,
+    )
 
 
 class ExportCancelled(Exception):
@@ -84,6 +99,16 @@ class DraftExporter:
                     stderr.seek(0)
                     raise RuntimeError(stderr.read()[-3000:].decode("utf-8", "replace"))
         return output
+
+    def _run_video_encode(self, command, *, timeout=120):
+        try:
+            return self._run(command, timeout=timeout)
+        except ExportCancelled:
+            raise
+        except RuntimeError:
+            if not is_hardware_command(command):
+                raise
+            return self._run(cpu_fallback_command(command, fast=False), timeout=timeout)
 
     def _probe(self, path):
         key = str(Path(path).resolve())
@@ -163,8 +188,8 @@ class DraftExporter:
                 graph = 'hflip,' + graph
             baked = self.staging / 'layout_base.mp4'
             self.progress('Preparing video layout')
-            self._run([self.ffmpeg,'-v','error','-i',source,'-vf',graph,'-map','0:v:0',
-                       '-an','-c:v','libx264','-crf','18','-preset','fast','-y',str(baked)], timeout=max(120,info['duration']*12))
+            self._run_video_encode([self.ffmpeg,'-v','error','-i',source,'-vf',graph,'-map','0:v:0',
+                       '-an',*preferred_args(self.ffmpeg, fast=False),'-y',str(baked)], timeout=max(120,info['duration']*12))
             self._layout_asset = baked
         _, (_,_,dw,dh) = geometry(cfg,cw,ch,sw,sh,mode,focus)
         tracks = snapshot['timeline']['tracks']
@@ -202,7 +227,7 @@ class DraftExporter:
         comp.update(width=cw,height=ch)
         self.warnings.append('Video layout background, rounded corners and shadow are baked into the base video; text, subtitles, logos and audio remain editable.')
 
-    def _layout_clip(self, snapshot, info, source, start, duration, speed, freeze, fps):
+    def _layout_clip(self, snapshot, info, source, start, duration, speed, freeze, fps, source_path=None):
         from app.video_layout import filter_chain
 
         cfg, cw, ch, sw, sh, mode, focus, mirror = self._timed_source_layout
@@ -215,9 +240,9 @@ class DraftExporter:
         if mirror:
             timing += ",hflip"
         baked = self.staging / f"layout_clip_{uuid4().hex}.mp4"
-        self._run([self.ffmpeg, "-v", "error", "-ss", str(source), "-i", snapshot["source_video"],
-                   "-vf", f"{timing},{graph}", "-t", str(duration), "-an", "-c:v", "libx264", "-crf", "18",
-                   "-preset", "fast", "-y", str(baked)], timeout=max(120, duration * 12))
+        self._run_video_encode([self.ffmpeg, "-v", "error", "-ss", str(source), "-i", source_path or snapshot["source_video"],
+                   "-vf", f"{timing},{graph}", "-t", str(duration), "-an",
+                   *preferred_args(self.ffmpeg, fast=False), "-y", str(baked)], timeout=max(120, duration * 12))
         material, _ = self._material(baked, "video")
         baked.unlink()
         return material
@@ -228,7 +253,11 @@ class DraftExporter:
         fallback = dict(cfg or {"color": "#000000"})
         layers = fallback.get("_background_layers", [])
         materials = {}
-        for source, start, duration, _, _ in parts:
+        for part in parts:
+            if len(part) == 6:
+                _, source, start, duration, _, _ = part
+            else:
+                source, start, duration, _, _ = part
             if source is not None:
                 continue
             end = start + duration
@@ -590,13 +619,19 @@ class DraftExporter:
         timeline = snapshot["timeline"]
         all_layers = {layer["id"]: layer for track in timeline.get("tracks", []) for layer in track.get("layers", []) if layer.get("id")}
         source_tracks = {t.get("name"): t for t in timeline.get("tracks", []) if t.get("name") in ("V1 Video", "A1 Audio")}
+        source_plan = snapshot.get("source_edits") or {}
+        source_entries = source_plan.get("sources") or {}
+        allowed_sources = [snapshot["source_video"], snapshot.get("original_audio", "")]
+        for entry in source_entries.values():
+            value = entry.get("path") if isinstance(entry, dict) else entry
+            if value:
+                allowed_sources.append(str(value))
         for track in source_tracks.values():
             for clip in track.get("clips", []):
                 if clip.get("layer_id") not in all_layers:
                     raise ValueError(f"Missing layer for source track clip: {clip.get('layer_id')}")
                 path = all_layers[clip["layer_id"]].get("source", "")
-                allowed = (snapshot["source_video"], snapshot.get("original_audio", ""))
-                if path and not any(str(Path(path).resolve()).casefold() == str(Path(p).resolve()).casefold() for p in allowed if p):
+                if path and not any(str(Path(path).resolve()).casefold() == str(Path(p).resolve()).casefold() for p in allowed_sources if p):
                     raise ValueError("Source track clip must reference the project source; use an overlay track for other media")
         comp = timeline.get("composition", {})
         width, height = int(comp.get("width", 1920)), int(comp.get("height", 1080))
@@ -614,44 +649,91 @@ class DraftExporter:
             raise ValueError("Source file has no usable video dimensions")
         if info["duration"] <= 0:
             raise ValueError("Cannot determine source video duration")
-        source_plan = snapshot.get("source_edits") or {}
         duration = float(source_plan.get("duration", info["duration"]))
         full_parts = video_parts(duration, snapshot.get("warps", []), self.warnings.append)
         clock_duration = max(start + length for _, start, length, _, _ in full_parts)
         v1, a1 = source_tracks.get("V1 Video", {}), source_tracks.get("A1 Audio", {})
+
+        def range_at(ranges, output_start):
+            if not ranges:
+                return None
+            project_t = output_start
+            for media, target, length, clock_speed, clock_freeze in full_parts:
+                if target - PLAN_EPS <= output_start < target + length - PLAN_EPS:
+                    if clock_freeze:
+                        project_t = min(media, max(0.0, ranges[-1].end - PLAN_EPS))
+                    else:
+                        project_t = media + (output_start - target) * clock_speed
+                    break
+            for part in ranges:
+                if part.start - PLAN_EPS <= project_t < part.end - PLAN_EPS:
+                    return part
+            if abs(project_t - ranges[-1].end) <= PLAN_EPS:
+                return ranges[-1]
+            return None
+
         if "video" in source_plan:
             video_ranges = source_parts(source_plan, "video", merge=False)
-            specs = [(part, None) for part in warped_source_parts(video_ranges, full_parts)]
+            if any(part.transform is not None for part in video_ranges):
+                warning = "Per-clip transform/flip on V1 is not mapped directly to CapCut draft; export MP4 to preserve exact framing."
+                if warning not in self.warnings:
+                    self.warnings.append(warning)
+            specs = []
+            for source_id, source, start, length, speed, freeze in warped_source_segments(video_ranges, full_parts):
+                if not freeze and source is not None:
+                    clip_part = range_at(video_ranges, start)
+                    if clip_part is not None and clip_part.freeze:
+                        freeze = True
+                        speed = 1.0
+                specs.append(((source_id, source, start, length, speed, freeze), None))
         else:
-            specs = source_clip_parts(full_parts, v1["clips"]) if v1.get("clips") else [(part, None) for part in full_parts]
-        gap_specs = [part for part, _ in specs if part[0] is None]
+            raw_specs = source_clip_parts(full_parts, v1["clips"]) if v1.get("clips") else [(part, None) for part in full_parts]
+            specs = [((PRIMARY_SOURCE_ID, *part), clip) for part, clip in raw_specs]
+        gap_specs = [part for part, _ in specs if part[1] is None]
         base_layer = {"type": "video", "mirror_horizontal": snapshot.get("mirror_horizontal", False),
                       "_framing": snapshot.get("framing", {})}
         video_segments = []
+        video_materials: dict[str, tuple[dict, dict]] = {}
         main = None
-        for (source, start, duration, speed, freeze), source_clip in specs:
+        for part_spec, source_clip in specs:
+            source_id, source, start, duration, speed, freeze = part_spec
             if source is None or not v1.get("visible", True):
+                continue
+            clip_path = resolve_source_path(source_id, source_plan.get("sources"), snapshot["source_video"])
+            if not clip_path or not os.path.isfile(clip_path):
+                warning = f"Missing media source '{source_id}': {clip_path}"
+                if warning not in self.warnings:
+                    self.warnings.append(warning)
                 continue
             current = dict(base_layer)
             if source_clip:
                 current.update(copy.deepcopy(all_layers[source_clip["layer_id"]]))
                 current.update(base_layer)
             current.update(_keyframe_offset=source, _keyframe_rate=0. if freeze else speed)
+            if clip_path not in video_materials:
+                primary_match = (clip_path == snapshot["source_video"]
+                                 or os.path.normcase(os.path.abspath(clip_path)) == os.path.normcase(os.path.abspath(snapshot["source_video"])))
+                if primary_match:
+                    if main is None:
+                        main, _ = self._material(snapshot["source_video"], "video")
+                    video_materials[clip_path] = (main, info)
+                else:
+                    clip_info = self._probe(clip_path)
+                    clip_material, _ = self._material(clip_path, "video")
+                    video_materials[clip_path] = (clip_material, clip_info)
+            material, clip_info = video_materials[clip_path]
             if self._timed_source_layout:
-                material = self._layout_clip(snapshot, info, source, start, duration, speed, freeze, fps)
+                material = self._layout_clip(snapshot, clip_info, source, start, duration, speed, freeze, fps,
+                                             source_path=clip_path)
                 source, speed = 0., 1.
             elif freeze:
                 image = self.staging / f"freeze_{uuid4().hex}.png"
                 self.progress("Preparing freeze frame")
-                self._run([self.ffmpeg, "-v", "error", "-ss", str(max(0, min(source, info["duration"] - 1. / fps))),
-                           "-i", snapshot["source_video"], "-frames:v", "1", "-y", str(image)])
+                self._run([self.ffmpeg, "-v", "error", "-ss", str(max(0, min(source, clip_info["duration"] - 1. / fps))),
+                           "-i", clip_path, "-frames:v", "1", "-y", str(image)])
                 material, _ = self._material(image, "photo")
                 image.unlink()
                 source = 0.
-            else:
-                if main is None:
-                    main, _ = self._material(snapshot["source_video"], "video")
-                material = main
             video_segments.append(self._segment(material, start, duration, source, speed, 0., current))
         if v1.get("visible", True):
             self._track("V1 Video", "video", video_segments)
@@ -661,28 +743,48 @@ class DraftExporter:
         self._regional_tracks(timeline, all_layers, video_segments if v1.get("visible", True) else [],
                               regional_size, snapshot.get("framing", {}))
         original = snapshot.get("original_audio")
+        audio_probe_cache = {}
+        audio_ranges = None
+        if "audio" in source_plan:
+            audio_ranges = source_parts(source_plan, "audio", merge=False)
+            audio_specs = [(part, None) for part in warped_source_segments(audio_ranges, full_parts)]
+        elif a1.get("clips"):
+            audio_specs = [((PRIMARY_SOURCE_ID, *part), clip) for part, clip in source_clip_parts(full_parts, a1["clips"])]
+        else:
+            audio_specs = [(part, None) for part, _ in specs]
+        has_secondary_audio = any(part[0] != PRIMARY_SOURCE_ID for part, _ in audio_specs)
         if original and not self._probe(original)["has_audio"]:
             self.warnings.append("Source has no original audio stream; exported video and other audio tracks.")
             original = ""
-        if original and float(snapshot.get("original_volume", 1)) > 0 and a1.get("visible", True) and not (a1.get("muted") or a1.get("metadata", {}).get("_muted")):
+        if (original or has_secondary_audio) and float(snapshot.get("original_volume", 1)) > 0 and a1.get("visible", True) and not (a1.get("muted") or a1.get("metadata", {}).get("_muted")):
             original_segments = []
-            if "audio" in source_plan:
-                audio_ranges = source_parts(source_plan, "audio", merge=False)
-                audio_specs = [(part, None) for part in warped_source_parts(audio_ranges, full_parts)]
-            elif a1.get("clips"):
-                audio_specs = source_clip_parts(full_parts, a1["clips"])
-            else:
-                audio_specs = [(part, None) for part, _ in specs]
-            for (source, start, duration, speed, freeze), source_clip in audio_specs:
-                if source is not None and not freeze:
-                    layer = copy.deepcopy(all_layers[source_clip["layer_id"]]) if source_clip else {}
-                    if layer.get("muted") or not layer.get("visible", True):
-                        continue
-                    layer.update(_audio_layer_start=float(source_clip.get("track_start", 0)) if source_clip else 0.,
-                                 _audio_layer_end=float(source_clip.get("track_start", 0))+float(source_clip["duration"]) if source_clip else clock_duration,
-                                 _keyframe_offset=source, _keyframe_rate=speed)
-                    original_segments.extend(self._audio(original, start, duration, source, speed,
-                        float(snapshot.get("original_volume", 1))*float(layer.get("volume", 1)), layer=layer, metadata=a1.get("metadata", {})))
+            for part_spec, source_clip in audio_specs:
+                source_id, source, start, duration, speed, freeze = part_spec
+                if source is None or freeze:
+                    continue
+                audio_part = range_at(audio_ranges, start) if audio_ranges is not None else None
+                if audio_part is not None and (audio_part.muted or audio_part.freeze):
+                    continue
+                audio_src = resolve_source_path(source_id, source_plan.get("sources"), original)
+                if not audio_src or not os.path.isfile(audio_src):
+                    warning = f"Missing media source '{source_id}': {audio_src}"
+                    if warning not in self.warnings:
+                        self.warnings.append(warning)
+                    continue
+                if audio_src not in audio_probe_cache:
+                    audio_probe_cache[audio_src] = self._probe(audio_src)
+                if not audio_probe_cache[audio_src]["has_audio"]:
+                    continue
+                layer = copy.deepcopy(all_layers[source_clip["layer_id"]]) if source_clip else {}
+                if layer.get("muted") or not layer.get("visible", True):
+                    continue
+                layer.update(_audio_layer_start=float(source_clip.get("track_start", 0)) if source_clip else 0.,
+                             _audio_layer_end=float(source_clip.get("track_start", 0))+float(source_clip["duration"]) if source_clip else clock_duration,
+                             _keyframe_offset=source, _keyframe_rate=speed)
+                clip_volume = audio_part.volume if audio_part is not None else 1.0
+                original_segments.extend(self._audio(audio_src, start, duration, source, speed,
+                    float(snapshot.get("original_volume", 1))*float(layer.get("volume", 1))*clip_volume,
+                    layer=layer, metadata=a1.get("metadata", {})))
             self._duckable_segments.extend(original_segments)
             self._track("A1 Original", "audio", original_segments)
         voice = snapshot.get("voice_audio", "")

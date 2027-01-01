@@ -7,10 +7,11 @@ from dataclasses import dataclass
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from ui.i18n import t
+from ui.widgets.supporter_translation_quota import SupporterQuotaMonitor
 
 try:
     from translation.providers import browser_bridge_provider as _browser_bridge_provider
@@ -70,6 +71,75 @@ def _resolve_bridge_callable(attr_name):
     return local_current
 
 
+_API_PROVIDER_META = {
+    "google_ai_studio": {
+        "label": "Google AI Studio (Gemini)",
+        "env_prefix": "GOOGLE_AI_STUDIO",
+        "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "model_placeholder": "e.g. gemini-3.8-flash",
+        "hint": "Use a Google AI Studio Gemini API key: https://aistudio.google.com/apikey",
+    },
+    "openai": {
+        "label": "OpenAI (ChatGPT)",
+        "env_prefix": "OPENAI",
+        "default_base_url": "https://api.openai.com/v1/",
+        "model_placeholder": "e.g. gpt-4o-mini, gpt-4.1-mini",
+        "hint": "Get an API key at https://platform.openai.com/api-keys",
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "env_prefix": "DEEPSEEK",
+        "default_base_url": "https://api.deepseek.com/v1",
+        "model_placeholder": "e.g. deepseek-chat, deepseek-reasoner",
+        "hint": "Use a DeepSeek API key: https://platform.deepseek.com/api_keys",
+    },
+    "grok": {
+        "label": "xAI (Grok)",
+        "env_prefix": "GROK",
+        "default_base_url": "https://api.x.ai/v1",
+        "model_placeholder": "e.g. grok-3-mini, grok-3",
+        "hint": "Use an xAI (Grok) API key: https://console.x.ai/",
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "env_prefix": "OPENROUTER",
+        "default_base_url": "https://openrouter.ai/api/v1",
+        "model_placeholder": "e.g. google/gemini-2.5-flash, anthropic/claude-sonnet-4",
+        "hint": "Use an OpenRouter API key: https://openrouter.ai/keys",
+    },
+    "custom_openai": {
+        "label": "Custom OpenAI-Compatible",
+        "env_prefix": "CUSTOM_OPENAI",
+        "default_base_url": "",
+        "model_placeholder": "e.g. your-model-name",
+        "hint": (
+            "Use any OpenAI-compatible endpoint (LM Studio, proxy, relay, vLLM). "
+            "Enter its API key, model name, and base URL."
+        ),
+    },
+}
+_API_PROVIDER_ORDER = (
+    "google_ai_studio", "openai", "deepseek", "grok", "openrouter", "custom_openai",
+)
+_VALID_UI_PROVIDERS = frozenset({
+    "google", "bing", "browser_ai", "supporter_ai", "local_ai", "ollama",
+    *_API_PROVIDER_ORDER,
+})
+
+
+def _normalize_ui_provider_id(value) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized == "gemini":
+        return "google_ai_studio"
+    if normalized == "chatgpt":
+        return "openai"
+    if normalized == "xai":
+        return "grok"
+    if normalized in ("gemini_web", "chatgpt_web"):
+        return "browser_ai"
+    return normalized
+
+
 class _ScanSignals(QObject):
     finished = Signal(str, str, dict)
     accounts_finished = Signal(dict)
@@ -88,6 +158,14 @@ class TranslationSettingsFields:
     browser_gemini_account: QComboBox
     browser_model: QComboBox
     browser_models: dict
+    supporter_quota: QLabel | None = None
+    local_ai_model: QComboBox | None = None
+    local_ai_device: QComboBox | None = None
+    local_ai_batch_size: QSpinBox | None = None
+    local_ai_slots: QComboBox | None = None
+    local_ai_status: QLabel | None = None
+    fallback_mode: QComboBox | None = None
+    analysis_provider: QComboBox | None = None
 
 
 def _normalize_ui_account_index(value) -> str:
@@ -123,15 +201,17 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
     provider_combo.addItem("Google Translate (free, no key)", "google")
     provider_combo.addItem("Bing Translator (free, no key)", "bing")
     provider_combo.addItem(t("Direct Browser AI (Gemini / ChatGPT Web)"), "browser_ai")
-    provider_combo.addItem("Google AI Studio", "google_ai_studio")
-    provider_combo.addItem("OpenAI", "openai")
+    provider_combo.addItem(t("CapCap AI (Supporter)"), "supporter_ai")
+    provider_combo.addItem(t("Local AI (Index-Translate-2B, Offline)"), "local_ai")
+    for provider_id in _API_PROVIDER_ORDER:
+        provider_combo.addItem(t(_API_PROVIDER_META[provider_id]["label"]), provider_id)
     provider_combo.addItem("Ollama (Local)", "ollama")
-    current_provider = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or settings.value("translation_provider", "google")).strip().lower()
-    if current_provider == "gemini":
-        current_provider = "google_ai_studio"
-    elif current_provider in ("gemini_web", "chatgpt_web"):
-        current_provider = "browser_ai"
-    if current_provider not in {"google", "bing", "google_ai_studio", "openai", "ollama", "browser_ai"}:
+    current_provider = _normalize_ui_provider_id(
+        os.getenv("OPENAI_PROVIDER")
+        or os.getenv("AI_POLISHER_PROVIDER")
+        or settings.value("translation_provider", "google")
+    )
+    if current_provider not in _VALID_UI_PROVIDERS:
         current_provider = "google"
     idx = provider_combo.findData(current_provider)
     if idx >= 0:
@@ -140,6 +220,19 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
     layout.addLayout(provider_layout)
 
     def _provider_values(provider):
+        if provider in ("supporter_ai", "local_ai"):
+            return ("", "", "")
+        if provider == "ollama":
+            return (
+                "",
+                os.getenv("OLLAMA_MODEL", "") or os.getenv("OPENAI_MODEL", "") or str(settings.value("ollama_model", "") or "gemma4:31b-cloud"),
+                os.getenv("OLLAMA_BASE_URL", "") or os.getenv("OPENAI_BASE_URL", "") or str(settings.value("ollama_base_url", "") or "http://localhost:11434/v1"),
+            )
+        meta = _API_PROVIDER_META.get(provider)
+        if meta is None:
+            return ("", "", "")
+        env_prefix = meta["env_prefix"]
+        settings_prefix = env_prefix.lower()
         if provider == "google_ai_studio":
             legacy = str(os.getenv("OPENAI_PROVIDER") or "").strip().lower() == "gemini"
             return (
@@ -147,16 +240,10 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
                 os.getenv("GOOGLE_AI_STUDIO_MODEL", "") or (os.getenv("OPENAI_MODEL", "") if legacy else "") or str(settings.value("google_ai_studio_model", "") or ""),
                 os.getenv("GOOGLE_AI_STUDIO_BASE_URL", "") or (os.getenv("OPENAI_BASE_URL", "") if legacy else "") or str(settings.value("google_ai_studio_base_url", "") or ""),
             )
-        elif provider == "ollama":
-            return (
-                "",
-                os.getenv("OLLAMA_MODEL", "") or os.getenv("OPENAI_MODEL", "") or str(settings.value("ollama_model", "") or "gemma4:31b-cloud"),
-                os.getenv("OLLAMA_BASE_URL", "") or os.getenv("OPENAI_BASE_URL", "") or str(settings.value("ollama_base_url", "") or "http://localhost:11434/v1"),
-            )
         return (
-            os.getenv("OPENAI_API_KEY", "") or str(settings.value("openai_api_key", "") or ""),
-            os.getenv("OPENAI_MODEL", "") or str(settings.value("openai_model", "") or ""),
-            os.getenv("OPENAI_BASE_URL", "") or str(settings.value("openai_base_url", "") or ""),
+            os.getenv(f"{env_prefix}_API_KEY", "") or str(settings.value(f"{settings_prefix}_api_key", "") or ""),
+            os.getenv(f"{env_prefix}_MODEL", "") or str(settings.value(f"{settings_prefix}_model", "") or ""),
+            os.getenv(f"{env_prefix}_BASE_URL", "") or str(settings.value(f"{settings_prefix}_base_url", "") or ""),
         )
 
     initial_key, initial_model, initial_base_url = _provider_values(current_provider)
@@ -825,6 +912,254 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
 
     layout.addWidget(browser_ai_widget)
 
+    supporter_ai_widget = QWidget(content)
+    supporter_ai_layout = QVBoxLayout(supporter_ai_widget)
+    supporter_ai_layout.setContentsMargins(0, 0, 0, 0)
+    supporter_ai_layout.setSpacing(4)
+    supporter_quota_label = QLabel(supporter_ai_widget)
+    supporter_quota_label.setObjectName("supporterTranslationQuotaLabel")
+    supporter_quota_label.setWordWrap(True)
+    supporter_quota_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    supporter_ai_layout.addWidget(supporter_quota_label)
+    supporter_ai_widget.setVisible(False)
+    layout.addWidget(supporter_ai_widget)
+    supporter_quota_monitor = SupporterQuotaMonitor(supporter_quota_label, dialog)
+    dialog.finished.connect(lambda *_args: supporter_quota_monitor.shutdown())
+
+    local_ai_widget = QWidget(content)
+    local_ai_layout = QVBoxLayout(local_ai_widget)
+    local_ai_layout.setContentsMargins(0, 0, 0, 0)
+    local_ai_layout.setSpacing(8)
+
+    local_ai_model_row = QHBoxLayout()
+    local_ai_model_row.addWidget(QLabel(t("Model Version:"), local_ai_widget))
+    local_ai_model_combo = QComboBox(local_ai_widget)
+    local_ai_model_combo.setObjectName("localAiModelCombo")
+    local_ai_model_combo.addItem(t("Auto (Best installed)"), "auto")
+    local_ai_model_combo.addItem(t("Balanced — Q6_K (1.50 GB, Recommended)"), "q6_k")
+    local_ai_model_combo.addItem(t("High Quality — Q8_0 (1.93 GB)"), "q8_0")
+    local_ai_model_combo.addItem(t("Light — Q4_K_M (1.22 GB)"), "q4_k_m")
+    initial_local_ai_model = str(
+        os.getenv("CAPCAP_LOCAL_AI_MODEL_VARIANT") or settings.value("local_ai_model", "auto") or "auto"
+    ).strip().lower()
+    idx_lm = local_ai_model_combo.findData(initial_local_ai_model)
+    local_ai_model_combo.setCurrentIndex(idx_lm if idx_lm >= 0 else 0)
+    local_ai_model_row.addWidget(local_ai_model_combo, 1)
+    local_ai_layout.addLayout(local_ai_model_row)
+
+    local_ai_device_row = QHBoxLayout()
+    local_ai_device_row.addWidget(QLabel(t("Device:"), local_ai_widget))
+    local_ai_device_combo = QComboBox(local_ai_widget)
+    local_ai_device_combo.setObjectName("localAiDeviceCombo")
+    local_ai_device_combo.addItem(t("Auto"), "auto")
+    local_ai_device_combo.addItem(t("GPU (CUDA / Vulkan)"), "gpu")
+    local_ai_device_combo.addItem(t("CPU"), "cpu")
+    initial_local_ai_device = str(
+        os.getenv("CAPCAP_LOCAL_AI_DEVICE") or settings.value("local_ai_device", "auto") or "auto"
+    ).strip().lower()
+    idx_ld = local_ai_device_combo.findData(initial_local_ai_device)
+    local_ai_device_combo.setCurrentIndex(idx_ld if idx_ld >= 0 else 0)
+    local_ai_device_row.addWidget(local_ai_device_combo, 1)
+    local_ai_layout.addLayout(local_ai_device_row)
+
+    local_ai_batch_row = QHBoxLayout()
+    local_ai_batch_row.addWidget(QLabel(t("Lines per batch:"), local_ai_widget))
+    local_ai_batch_spin = QSpinBox(local_ai_widget)
+    local_ai_batch_spin.setObjectName("localAiBatchSpin")
+    local_ai_batch_spin.setRange(5, 40)
+    local_ai_batch_spin.setToolTip(
+        t("15–25 lines per request is optimal for Index-Translate-2B accuracy and numbering stability.")
+    )
+    raw_batch = os.getenv("CAPCAP_LOCAL_AI_BATCH_SIZE") or settings.value("local_ai_batch_size", "20")
+    try:
+        initial_local_ai_batch = int(str(raw_batch).strip())
+    except (TypeError, ValueError):
+        initial_local_ai_batch = 20
+    local_ai_batch_spin.setValue(max(5, min(40, initial_local_ai_batch)))
+    local_ai_batch_row.addWidget(local_ai_batch_spin, 1)
+    local_ai_layout.addLayout(local_ai_batch_row)
+
+    local_ai_slots_row = QHBoxLayout()
+    local_ai_slots_row.addWidget(QLabel(t("Parallel slots:"), local_ai_widget))
+    local_ai_slots_combo = QComboBox(local_ai_widget)
+    local_ai_slots_combo.setObjectName("localAiSlotsCombo")
+    local_ai_slots_combo.addItem(t("Auto (Recommended)"), "auto")
+    local_ai_slots_combo.addItem(t("1 (Low memory / CPU)"), "1")
+    local_ai_slots_combo.addItem(t("2 (6 GB GPU)"), "2")
+    local_ai_slots_combo.addItem(t("4 (8+ GB GPU)"), "4")
+    initial_local_ai_slots = str(
+        os.getenv("CAPCAP_LOCAL_AI_SLOTS") or settings.value("local_ai_slots", "auto") or "auto"
+    ).strip().lower()
+    idx_ls = local_ai_slots_combo.findData(initial_local_ai_slots)
+    local_ai_slots_combo.setCurrentIndex(idx_ls if idx_ls >= 0 else 0)
+    local_ai_slots_row.addWidget(local_ai_slots_combo, 1)
+    local_ai_layout.addLayout(local_ai_slots_row)
+
+    local_ai_status_row = QHBoxLayout()
+    local_ai_status_label = QLabel(local_ai_widget)
+    local_ai_status_label.setObjectName("localAiStatusLabel")
+    local_ai_status_label.setWordWrap(True)
+    local_ai_status_row.addWidget(local_ai_status_label, 1)
+    local_ai_manage_btn = QPushButton(t("Download / Manage Local AI..."), local_ai_widget)
+    local_ai_manage_btn.setObjectName("localAiManageBtn")
+    local_ai_status_row.addWidget(local_ai_manage_btn)
+    local_ai_layout.addLayout(local_ai_status_row)
+
+    def _refresh_local_ai_status(*_args):
+        variant = str(local_ai_model_combo.currentData() or "auto")
+        device = str(local_ai_device_combo.currentData() or "auto")
+        try:
+            try:
+                from runtime_paths import workspace_root as _ws_root
+                ws = _ws_root()
+            except Exception:
+                ws = os.getcwd()
+            try:
+                from services.local_translate_resources import local_ai_status
+            except ImportError:
+                from app.services.local_translate_resources import local_ai_status
+            st = local_ai_status(ws, variant=variant, device=device)
+            if st.get("ready"):
+                local_ai_status_label.setStyleSheet("color: #7bf5c1; font-size: 12px; font-weight: 500;")
+                local_ai_status_label.setText(f"✓ {st.get('summary') or t('Local AI is ready.')}")
+            else:
+                local_ai_status_label.setStyleSheet("color: #ffd08a; font-size: 12px; font-weight: 500;")
+                local_ai_status_label.setText(f"⚠ {st.get('summary') or t('Local AI model or runtime is missing.')}")
+        except Exception as exc:
+            local_ai_status_label.setStyleSheet("color: #ffd08a; font-size: 12px; font-weight: 500;")
+            local_ai_status_label.setText(t("Could not check Local AI status: {error}", error=exc))
+
+    def _open_local_ai_resources():
+        try:
+            from views.resource_manager import open_resource_manager
+        except ImportError:
+            from ui.views.resource_manager import open_resource_manager
+        open_resource_manager(parent=dialog, initial_tab="local_ai", on_finished=_refresh_local_ai_status)
+
+    local_ai_model_combo.currentIndexChanged.connect(_refresh_local_ai_status)
+    local_ai_device_combo.currentIndexChanged.connect(_refresh_local_ai_status)
+    local_ai_manage_btn.clicked.connect(_open_local_ai_resources)
+    local_ai_widget.setVisible(False)
+    layout.addWidget(local_ai_widget)
+
+    analysis_row = QHBoxLayout()
+    analysis_label = QLabel(t("AI for analysis & advanced tasks:"), content)
+    analysis_tooltip = t(
+        "Used for Context & Characters, Video Summary, Trailer, and Subtitle QA. "
+        "Leave on 'Same as translator' unless your translator is Local AI, CapCap AI, Google, or Bing."
+    )
+    analysis_label.setToolTip(analysis_tooltip)
+    analysis_provider_combo = QComboBox(content)
+    analysis_provider_combo.setObjectName("analysisProviderCombo")
+    analysis_provider_combo.setToolTip(analysis_tooltip)
+    analysis_provider_combo.addItem(t("Same as translator (Default)"), "same")
+    analysis_provider_combo.addItem(t("Direct Browser AI (Gemini / ChatGPT Web)"), "browser_ai")
+    for provider_id in _API_PROVIDER_ORDER:
+        analysis_provider_combo.addItem(t(_API_PROVIDER_META[provider_id]["label"]), provider_id)
+    analysis_provider_combo.addItem("Ollama (Local)", "ollama")
+
+    raw_analysis_provider = _normalize_ui_provider_id(
+        os.getenv("CAPCAP_ANALYSIS_PROVIDER") or settings.value("analysis_provider", "same") or "same"
+    )
+    analysis_valid_values = {"same", *_VALID_UI_PROVIDERS}
+    if raw_analysis_provider not in analysis_valid_values:
+        raw_analysis_provider = "same"
+    idx_analysis = analysis_provider_combo.findData(raw_analysis_provider)
+    analysis_provider_combo.setCurrentIndex(idx_analysis if idx_analysis >= 0 else 0)
+    analysis_row.addWidget(analysis_label)
+    analysis_row.addWidget(analysis_provider_combo, 1)
+    layout.addLayout(analysis_row)
+
+    analysis_status_label = QLabel(content)
+    analysis_status_label.setObjectName("helperLabel")
+    analysis_status_label.setWordWrap(True)
+    analysis_status_label.setVisible(False)
+    layout.addWidget(analysis_status_label)
+
+    _analysis_provider_labels = {
+        "browser_ai": t("Direct Browser AI (Gemini / ChatGPT Web)"),
+        "ollama": "Ollama (Local)",
+        **{
+            provider_id: t(_API_PROVIDER_META[provider_id]["label"])
+            for provider_id in _API_PROVIDER_ORDER
+        },
+    }
+
+    def _provider_has_credentials(provider):
+        meta = _API_PROVIDER_META.get(provider)
+        if meta is None:
+            return True
+        env_prefix = meta["env_prefix"]
+        settings_prefix = env_prefix.lower()
+        api_key = str(
+            os.getenv(f"{env_prefix}_API_KEY", "")
+            or settings.value(f"{settings_prefix}_api_key", "")
+            or ""
+        ).strip()
+        if provider == "google_ai_studio" and not api_key:
+            if str(os.getenv("OPENAI_PROVIDER") or "").strip().lower() == "gemini":
+                api_key = str(os.getenv("OPENAI_API_KEY", "") or settings.value("openai_api_key", "") or "").strip()
+        active_provider = _normalize_ui_provider_id(provider_combo.currentData())
+        if active_provider == provider and key_edit.text().strip():
+            api_key = key_edit.text().strip()
+        if not api_key:
+            return False
+        if provider == "custom_openai":
+            base_url = str(
+                os.getenv("CUSTOM_OPENAI_BASE_URL", "")
+                or settings.value("custom_openai_base_url", "")
+                or ""
+            ).strip()
+            if active_provider == provider and base_url_edit.text().strip():
+                base_url = base_url_edit.text().strip()
+            if not base_url:
+                return False
+        return True
+
+    def _update_analysis_status(*_args):
+        selected = _normalize_ui_provider_id(analysis_provider_combo.currentData() or "same")
+        translator = _normalize_ui_provider_id(provider_combo.currentData())
+        effective = translator if selected == "same" else selected
+        if effective in {"local_ai", "supporter_ai", "google", "bing"}:
+            message = t(
+                "Selected translator only translates subtitles. "
+                "Pick an Analysis AI provider above to use Context, Summary, and QA."
+            )
+            color = "#fbbf24"
+        elif (
+            selected != "same"
+            and selected in _API_PROVIDER_META
+            and not _provider_has_credentials(selected)
+        ):
+            provider_label = _analysis_provider_labels.get(selected, selected)
+            message = t(
+                "API key for {provider} is not set yet. "
+                "Select it in Translator Provider once to enter its key, then switch back.",
+                provider=provider_label,
+            )
+            color = "#fbbf24"
+        elif selected != "same":
+            provider_label = _analysis_provider_labels.get(selected, selected)
+            message = t(
+                "Context, Summary, and QA will use {provider}.",
+                provider=provider_label,
+            )
+            color = "#6ee7d6"
+        else:
+            message = ""
+            color = ""
+        analysis_status_label.setText(message)
+        if message:
+            analysis_status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+            analysis_status_label.setVisible(True)
+        else:
+            analysis_status_label.setStyleSheet("")
+            analysis_status_label.setVisible(False)
+
+    analysis_provider_combo.currentIndexChanged.connect(_update_analysis_status)
+    key_edit.textChanged.connect(_update_analysis_status)
+    base_url_edit.textChanged.connect(_update_analysis_status)
+
     # Translation Prompt Preset Selector
     preset_layout = QVBoxLayout()
     preset_layout.setSpacing(4)
@@ -872,6 +1207,30 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
     preset_layout.addWidget(translation_preset_combo)
     preset_layout.addWidget(preset_desc_label)
     layout.addLayout(preset_layout)
+
+    fallback_widget = QWidget(content)
+    fallback_widget.setObjectName("translationFallbackWidget")
+    fallback_layout = QHBoxLayout(fallback_widget)
+    fallback_layout.setContentsMargins(0, 0, 0, 0)
+    fallback_label = QLabel(t("On AI translation error (Fallback):"), fallback_widget)
+    fallback_combo = QComboBox(fallback_widget)
+    fallback_combo.setObjectName("translationFallbackCombo")
+    fallback_combo.addItem(t("Google Translate"), "google")
+    fallback_combo.addItem(t("Bing Translator"), "bing")
+    fallback_combo.addItem(t("Keep original text"), "keep_original")
+    fallback_combo.addItem(t("Stop and show error"), "stop")
+    raw_fallback = str(
+        os.getenv("CAPCAP_TRANSLATION_FALLBACK") or settings.value("translation_fallback", "") or ""
+    ).strip().lower()
+    if raw_fallback in ("google", "bing", "keep_original", "stop"):
+        initial_fallback = raw_fallback
+    else:
+        initial_fallback = "stop" if current_provider == "local_ai" else "google"
+    idx_fb = fallback_combo.findData(initial_fallback)
+    fallback_combo.setCurrentIndex(idx_fb if idx_fb >= 0 else 0)
+    fallback_layout.addWidget(fallback_label)
+    fallback_layout.addWidget(fallback_combo, 1)
+    layout.addWidget(fallback_widget)
 
     provider_hint = QLabel("Get an API key at https://aistudio.google.com/apikey", content)
     provider_hint.setObjectName("helperLabel")
@@ -923,21 +1282,28 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
     def update_provider_fields():
         p = provider_combo.currentData()
         model_edit.setPlaceholderText("")
+        base_url_edit.setPlaceholderText("")
         is_browser_ai = p == "browser_ai"
+        is_supporter_ai = p == "supporter_ai"
+        is_local_ai = p == "local_ai"
         is_ai = p not in ("google", "bing")
-        is_google_ai_studio = p == "google_ai_studio"
-        is_openai = p == "openai"
-        key_section_widget.setVisible(is_google_ai_studio or is_openai)
-        base_url_label.setVisible(is_ai and not is_browser_ai)
-        base_url_edit.setVisible(is_ai and not is_browser_ai)
+        is_api_provider = p in _API_PROVIDER_META
+        key_section_widget.setVisible(is_api_provider)
+        base_url_label.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
+        base_url_edit.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
         preset_label.setVisible(is_ai)
         translation_preset_combo.setVisible(is_ai)
         preset_desc_label.setVisible(is_ai)
-        test_btn.setVisible(is_ai and not is_browser_ai)
-        test_status.setVisible(is_ai and not is_browser_ai)
-        model_label.setVisible(is_ai and not is_browser_ai)
-        model_edit.setVisible(is_ai and not is_browser_ai)
+        fallback_widget.setVisible(is_ai and not is_supporter_ai)
+        test_btn.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
+        test_status.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
+        model_label.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
+        model_edit.setVisible(is_ai and not is_browser_ai and not is_supporter_ai and not is_local_ai)
         browser_ai_widget.setVisible(is_browser_ai)
+        supporter_ai_widget.setVisible(is_supporter_ai)
+        local_ai_widget.setVisible(is_local_ai)
+        if not is_supporter_ai:
+            supporter_quota_monitor.show_idle()
         if p == "google":
             provider_hint.setText(t("Free Google web translate, no API key needed. Lower quality than AI translation."))
             key_edit.clear()
@@ -951,35 +1317,47 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
         elif is_browser_ai:
             provider_hint.setText(t("Translates directly using your logged-in Google Gemini or ChatGPT browser tab via the CapCap Extension. Free, no API key needed."))
             refresh_extension_status()
-        elif is_google_ai_studio:
+        elif is_supporter_ai:
+            provider_hint.setText(t("CapCap AI (Supporter) translates subtitles only using your active Supporter key. No API key needed."))
+            key_edit.clear()
+            model_edit.clear()
+            base_url_edit.clear()
+            supporter_quota_monitor.refresh()
+        elif is_local_ai:
+            provider_hint.setText(t("Offline AI subtitle translation via Index-Translate-2B and llama.cpp. Supports 150 languages with zero API cost. Flash Attention and prompt caching are enabled automatically."))
+            key_edit.clear()
+            model_edit.clear()
+            base_url_edit.clear()
+            _refresh_local_ai_status()
+        elif is_api_provider:
+            meta = _API_PROVIDER_META[p]
             model_label.setText(t("AI Model:"))
             key, model, base_url = _provider_values(p)
             key_edit.setText(key)
             model_edit.setText(model)
-            base_url_edit.setText(base_url or "https://generativelanguage.googleapis.com/v1beta/openai/")
-            if not model_edit.text().strip():
-                model_edit.setText("gemini-3.7-flash")
-            provider_hint.setText(t("Use a Google AI Studio Gemini API key: https://aistudio.google.com/apikey"))
-        elif is_openai:
-            model_label.setText(t("AI Model:"))
-            key, model, base_url = _provider_values(p)
-            key_edit.setText(key)
-            model_edit.setText(model)
-            base_url_edit.setText(base_url or "https://api.openai.com/v1/")
-            if not model_edit.text().strip():
-                model_edit.setText("gpt-4o-mini")
-            provider_hint.setText(t("Get an API key at https://platform.openai.com/api-keys"))
+            model_edit.setPlaceholderText(meta["model_placeholder"])
+            if p == "custom_openai":
+                base_url_edit.setText(base_url)
+                base_url_edit.setPlaceholderText("https://your-api-endpoint/v1")
+            else:
+                base_url_edit.setText(base_url or meta["default_base_url"])
+                base_url_edit.setPlaceholderText(meta["default_base_url"])
+            provider_hint.setText(t(meta["hint"]))
         elif p == "ollama":
             model_label.setText(t("AI Model:"))
             key, model, base_url = _provider_values(p)
             base_url_edit.setText(base_url or "http://localhost:11434/v1")
+            base_url_edit.setPlaceholderText("http://localhost:11434/v1")
             key_edit.clear()
             model_edit.setText(model or "gemma4:31b-cloud")
+            model_edit.setPlaceholderText("e.g. gemma4:31b-cloud")
             provider_hint.setText(t("Requires a running Ollama server. Speed depends on your hardware; tasks will fail/fallback if timeout expires."))
         model_edit.setReadOnly(False)
+        _update_analysis_status()
 
     provider_combo.currentIndexChanged.connect(update_provider_fields)
     update_provider_fields()
+    _update_analysis_status()
 
     layout.addStretch(1)
     return TranslationSettingsFields(
@@ -994,4 +1372,12 @@ def build_translation_settings(dialog, content, layout, settings, log) -> Transl
         browser_gemini_account=browser_gemini_account_combo,
         browser_model=browser_model_combo,
         browser_models=browser_models,
+        supporter_quota=supporter_quota_label,
+        local_ai_model=local_ai_model_combo,
+        local_ai_device=local_ai_device_combo,
+        local_ai_batch_size=local_ai_batch_spin,
+        local_ai_slots=local_ai_slots_combo,
+        local_ai_status=local_ai_status_label,
+        fallback_mode=fallback_combo,
+        analysis_provider=analysis_provider_combo,
     )

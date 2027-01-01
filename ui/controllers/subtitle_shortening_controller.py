@@ -10,6 +10,10 @@ from i18n import t
 from app.services.project_service import ProjectService
 from app.services.result_review import cue_key
 from app.subtitle_speakers import speaker_of
+try:
+    from translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
+except ImportError:
+    from app.translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
 from ui.widgets.subtitle_shortening_dialog import SubtitleShorteningDialog
 
 SHORTENABLE_CODES = {"long_text", "text_overflow", "read_speed", "voice_overflow"}
@@ -64,8 +68,7 @@ class SubtitleShorteningController(QObject):
         return "current_translated_segments" if self.gui.current_translated_segments else "current_segments"
 
     def selected_provider(self):
-        return (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or
-                str(self.gui.settings.value("translation_provider", "google_ai_studio"))).strip().lower()
+        return resolve_analysis_provider(settings=self.gui.settings)
 
     def configuration(self):
         cfg = self.gui.subtitle_presentation_controller.cfg
@@ -172,7 +175,7 @@ class SubtitleShorteningController(QObject):
         if self.workflow_busy() or not self.unchanged():
             self.dialog.status.setText(t("Subtitles or context changed. Close this window and select the cues again."))
             return
-        if self.provider in {"google", "bing"}:
+        if self.provider in TRANSLATION_ONLY_PROVIDERS:
             self.dialog.status.setText(t("Select an AI provider in Settings to shorten subtitles."))
             return
         pending = [cue for cue in self.cues if cue["id"] not in self.dialog.model.proposals]

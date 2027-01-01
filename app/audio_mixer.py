@@ -1,6 +1,8 @@
 import math
 import os
+import shutil
 import subprocess
+import threading
 import uuid
 import wave
 
@@ -16,6 +18,76 @@ def _ffmpeg_path():
 
 def _ffprobe_path():
     return bin_path("ffmpeg", "ffprobe.exe")
+
+
+_AUDIO_CHANNELS_CACHE: dict[tuple[str, int, int], int] = {}
+
+
+def _probe_audio_channels(path: str) -> int:
+    """Return the source channel count for an audio/container file, or 0."""
+    if not path:
+        return 0
+    try:
+        channels = int(sf.info(path).channels)
+        if channels > 0:
+            return channels
+    except Exception:
+        pass
+    cache_key = None
+    try:
+        st = os.stat(path)
+        cache_key = (
+            os.path.normcase(os.path.abspath(path)),
+            int(st.st_mtime_ns),
+            int(st.st_size),
+        )
+    except OSError:
+        cache_key = None
+    if cache_key is not None:
+        cached = _AUDIO_CHANNELS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    ffprobe = _ffprobe_path()
+    if not ffprobe or not os.path.isfile(ffprobe):
+        ffprobe = shutil.which("ffprobe") or ""
+    if not ffprobe:
+        ffmpeg = _ffmpeg_path()
+        if ffmpeg:
+            sibling = os.path.join(
+                os.path.dirname(ffmpeg),
+                os.path.basename(ffmpeg).replace("ffmpeg", "ffprobe"),
+            )
+            if os.path.isfile(sibling):
+                ffprobe = sibling
+    if not ffprobe:
+        return 0
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=channels",
+                "-of", "csv=p=0",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **subprocess_hidden_kwargs(),
+        )
+        lines = str(result.stdout or "").strip().splitlines()
+        if not lines:
+            return 0
+        channels = int(lines[0].strip())
+        if channels > 0:
+            if cache_key is not None:
+                _AUDIO_CHANNELS_CACHE[cache_key] = channels
+            return channels
+    except Exception:
+        pass
+    return 0
 
 
 def _subprocess_run_kwargs() -> dict:
@@ -43,6 +115,340 @@ def _probe_wav_duration_seconds(wav_path: str) -> float:
         return max(0.0, float(frame_count) / float(frame_rate))
     except Exception:
         return 0.0
+
+
+def _probe_audio_duration_ms(path: str) -> int:
+    """Return audio duration in milliseconds without loading the file into RAM."""
+    if not path or not os.path.exists(path):
+        return 0
+    try:
+        info = sf.info(path)
+        if info.samplerate and info.samplerate > 0:
+            return max(0, int(round(info.frames * 1000.0 / float(info.samplerate))))
+    except Exception:
+        pass
+    try:
+        ffprobe = ""
+        ffmpeg = _ffmpeg_path()
+        if ffmpeg:
+            sibling = os.path.join(os.path.dirname(ffmpeg), "ffprobe.exe")
+            if os.path.isfile(sibling):
+                ffprobe = sibling
+        if not ffprobe:
+            try:
+                candidate = bin_path("ffmpeg", "ffprobe.exe")
+                if candidate and os.path.isfile(candidate):
+                    ffprobe = candidate
+            except Exception:
+                pass
+        if not ffprobe:
+            ffprobe = "ffprobe"
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True,
+            timeout=15,
+            **subprocess_hidden_kwargs(),
+        )
+        if result.returncode != 0:
+            return 0
+        raw = result.stdout
+        if isinstance(raw, (bytes, bytearray)):
+            raw = bytes(raw).decode("utf-8", errors="replace")
+        text = str(raw or "").strip()
+        if not text:
+            return 0
+        seconds = float(text.splitlines()[0].strip())
+        if not math.isfinite(seconds) or seconds <= 0.0:
+            return 0
+        return int(round(seconds * 1000.0))
+    except Exception:
+        return 0
+
+
+def _read_exact(stream, nbytes: int) -> bytes:
+    """Read exactly ``nbytes`` bytes from a binary stream unless EOF arrives first."""
+    remaining = max(0, int(nbytes))
+    if remaining <= 0:
+        return b""
+    chunks = []
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+    return b"".join(chunks)
+
+
+def _mix_stream_threshold() -> int:
+    raw = os.environ.get("CAPCAP_MIX_STREAM_THRESHOLD")
+    if raw is None or not str(raw).strip():
+        return 4_000_000
+    try:
+        return max(0, int(float(str(raw).strip())))
+    except (TypeError, ValueError):
+        return 4_000_000
+
+
+class _StreamingTrackReader:
+    """Sequential bounded-memory float32 reader for one audio track.
+
+    WAV/FLAC/OGG files already at the target sample rate are read directly via
+    SoundFile.  Container files (MP4/AAC/MP3) or sample-rate mismatches are
+    decoded and resampled by a single FFmpeg child process streaming f32le PCM
+    over a pipe.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        sample_rate: int,
+        channels: int,
+        *,
+        seek_s: float = 0.0,
+        loop: bool = False,
+        track_duration_s: float = 0.0,
+    ):
+        self.path = str(path or "")
+        self.sample_rate = int(sample_rate)
+        self.channels = int(channels)
+        self._ffmpeg_channels = self.channels
+        self.loop = bool(loop)
+        self.track_duration_s = max(0.0, float(track_duration_s or 0.0))
+        self._closed = False
+        self._sf = None
+        self._frames = 0
+        self._proc = None
+        self._stdout = None
+
+        seek_s = max(0.0, float(seek_s or 0.0))
+        handle = None
+        try:
+            handle = sf.SoundFile(self.path)
+        except Exception:
+            handle = None
+        source_channels = 0
+        if handle is not None:
+            try:
+                source_channels = int(handle.channels)
+            except Exception:
+                source_channels = 0
+            try:
+                if int(handle.samplerate) == self.sample_rate:
+                    self._sf = handle
+                    self._frames = int(handle.frames)
+                    seek_frame = min(
+                        max(0, int(round(seek_s * self.sample_rate))),
+                        max(0, self._frames),
+                    )
+                    if self.loop and self._frames > 0 and seek_frame >= self._frames:
+                        seek_frame %= self._frames
+                    try:
+                        self._sf.seek(seek_frame)
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                pass
+            try:
+                handle.close()
+            except Exception:
+                pass
+        elif self.channels == 2:
+            source_channels = _probe_audio_channels(self.path)
+        if self.channels == 2 and source_channels == 1:
+            self._ffmpeg_channels = 1
+        self._start_ffmpeg(seek_s)
+
+    def _start_ffmpeg(self, seek_s: float) -> None:
+        args = [_ffmpeg_path(), "-nostdin", "-v", "error"]
+        if seek_s > 0.001:
+            args.extend(["-ss", f"{seek_s:.6f}"])
+        args.extend([
+            "-i", self.path,
+            "-map", "0:a:0",
+            "-vn", "-sn", "-dn",
+            "-ac", str(self._ffmpeg_channels),
+            "-ar", str(self.sample_rate),
+            "-f", "f32le",
+            "pipe:1",
+        ])
+        self._proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            **subprocess_hidden_kwargs(),
+        )
+        self._stdout = self._proc.stdout
+
+    def _stop_ffmpeg(self) -> None:
+        stdout = self._stdout
+        proc = self._proc
+        self._stdout = None
+        self._proc = None
+        if stdout is not None:
+            try:
+                stdout.close()
+            except Exception:
+                pass
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+    def _restart_ffmpeg(self) -> None:
+        self._stop_ffmpeg()
+        self._start_ffmpeg(0.0)
+
+    def _fit_channels(self, data: np.ndarray) -> np.ndarray:
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            return np.zeros((0, self.channels), dtype=np.float32)
+        source_channels = arr.shape[1]
+        if self.channels == 1:
+            if source_channels == 1:
+                return np.ascontiguousarray(arr[:, :1], dtype=np.float32)
+            return np.mean(arr, axis=1, dtype=np.float32).reshape(-1, 1)
+        if source_channels == 1:
+            return np.repeat(arr, 2, axis=1).astype(np.float32, copy=False)
+        if source_channels == 2:
+            return arr
+        return np.ascontiguousarray(arr[:, :2], dtype=np.float32)
+
+    def _empty(self) -> np.ndarray:
+        if self.channels == 1:
+            return np.empty(0, dtype=np.float32)
+        return np.empty((0, self.channels), dtype=np.float32)
+
+    def _finish(self, parts: list[np.ndarray]) -> np.ndarray:
+        if not parts:
+            return self._empty()
+        if len(parts) == 1:
+            out = parts[0]
+        else:
+            out = np.concatenate(parts, axis=0)
+        out = np.asarray(out, dtype=np.float32)
+        if self.channels == 1:
+            return out.reshape(-1)
+        return out
+
+    def read(self, n_frames: int) -> np.ndarray:
+        n_frames = max(0, int(n_frames))
+        if self._closed or n_frames == 0:
+            return self._empty()
+
+        if self._sf is not None:
+            parts: list[np.ndarray] = []
+            got = 0
+            wrapped = False
+            try:
+                while got < n_frames:
+                    need = n_frames - got
+                    try:
+                        data = self._sf.read(need, dtype="float32", always_2d=True)
+                    except Exception:
+                        break
+                    if data is None or len(data) == 0:
+                        if self.loop and self._frames > 0 and not wrapped:
+                            try:
+                                self._sf.seek(0)
+                            except Exception:
+                                break
+                            wrapped = True
+                            continue
+                        break
+                    wrapped = False
+                    arr = self._fit_channels(data)
+                    if len(arr) == 0:
+                        break
+                    parts.append(arr)
+                    got += len(arr)
+            except Exception:
+                pass
+            return self._finish(parts)
+
+        parts = []
+        got = 0
+        empty_restarts = 0
+        frame_bytes = self._ffmpeg_channels * 4
+        try:
+            while got < n_frames:
+                if self._stdout is None:
+                    break
+                need = n_frames - got
+                try:
+                    raw = _read_exact(self._stdout, need * frame_bytes)
+                except Exception:
+                    break
+                frames = len(raw) // frame_bytes
+                if frames <= 0:
+                    if self.loop and empty_restarts < 1:
+                        empty_restarts += 1
+                        try:
+                            self._restart_ffmpeg()
+                        except Exception:
+                            break
+                        continue
+                    break
+                empty_restarts = 0
+                usable = raw[: frames * frame_bytes]
+                arr = (
+                    np.frombuffer(usable, dtype="<f4")
+                    .reshape(-1, self._ffmpeg_channels)
+                    .astype(np.float32, copy=True)
+                )
+                if self._ffmpeg_channels != self.channels:
+                    arr = self._fit_channels(arr)
+                parts.append(arr)
+                got += frames
+        except Exception:
+            pass
+        return self._finish(parts)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        handle = self._sf
+        self._sf = None
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+        self._stop_ffmpeg()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
 
 def _atomic_write_wav(output_wav_path: str, data: np.ndarray, sample_rate: int = 16000, *, subtype: str = "PCM_16") -> str:
@@ -256,7 +662,22 @@ def fit_wav_to_duration(
             if source_duration <= target_duration:
                 return input_wav_path
             target_samples = max(1, int(round(target_duration * sr)))
-            out_pcm = mono[:target_samples]
+            speed_ratio = min(1.6, source_duration / target_duration)
+            try:
+                sped = change_pcm_speed(mono, sample_rate=sr, speed_ratio=speed_ratio)
+                if sped is None or len(sped) == 0:
+                    sped = mono
+            except Exception:
+                sped = mono
+            if len(sped) > target_samples:
+                out_pcm = np.array(sped[:target_samples], copy=True)
+                fade_n = min(int(round(0.015 * sr)), len(out_pcm))
+                if fade_n > 1:
+                    out_pcm[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+            elif len(sped) < target_samples:
+                out_pcm = np.pad(sped, (0, target_samples - len(sped)))
+            else:
+                out_pcm = sped
             return _atomic_write_wav(output_wav_path, out_pcm, sample_rate=sr)
 
         elif mode_key == "smart":
@@ -697,9 +1118,18 @@ def _read_stereo_audio(path, sample_rate):
     except (OSError, RuntimeError):
         pass
 
+    if _probe_audio_channels(path) == 1:
+        result = subprocess.run(
+            [_ffmpeg_path(), "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
+             "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(sample_rate), "-f", "f32le", "pipe:1"],
+            capture_output=True, check=True, **subprocess_hidden_kwargs(),
+        )
+        mono = np.frombuffer(result.stdout, dtype="<f4")
+        return np.repeat(mono[:, None], 2, axis=1)
+
     result = subprocess.run(
-        [_ffmpeg_path(), "-v", "error", "-i", path, "-map", "0:a:0",
-         "-ac", "2", "-ar", str(sample_rate), "-f", "f32le", "pipe:1"],
+        [_ffmpeg_path(), "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
+         "-vn", "-sn", "-dn", "-ac", "2", "-ar", str(sample_rate), "-f", "f32le", "pipe:1"],
         capture_output=True, check=True, **subprocess_hidden_kwargs(),
     )
     return np.frombuffer(result.stdout, dtype="<f4").reshape(-1, 2)
@@ -754,6 +1184,169 @@ def normalize_tts_clip_loudness(
     return scaled
 
 
+def _build_voice_track_streaming(
+    *,
+    segments: list,
+    tts_wav_paths: list,
+    output_wav_path: str,
+    target_sr: int,
+    linear_gain: float,
+    balance_loudness: bool,
+    total_samples: int,
+) -> str:
+    """Bounded-memory streaming placement for long dubbed timelines."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_wav_path)) or ".", exist_ok=True)
+    tmp_path = f"{output_wav_path}.tmp_{os.getpid()}_{threading.get_ident()}.wav"
+    window_frames = max(1, int(target_sr) * 30)
+    est_bytes = max(0, int(total_samples)) * 2
+    wav_format = "RF64" if est_bytes >= 3_800_000_000 else "WAV"
+
+    entries = []
+    for original_idx, (seg, wav_path) in enumerate(zip(segments, tts_wav_paths)):
+        start_ms = int(float(seg.get("start", 0.0)) * 1000)
+        start_sample = max(0, int(start_ms * target_sr / 1000))
+        entries.append((start_sample, original_idx, seg, wav_path))
+    entries.sort(key=lambda item: (item[0], item[1]))
+
+    out_sf = None
+    flushed_samples = 0
+    buf = np.zeros(0, dtype=np.float32)
+    success = False
+    try:
+        try:
+            out_sf = sf.SoundFile(
+                tmp_path,
+                mode="w",
+                samplerate=target_sr,
+                channels=1,
+                subtype="PCM_16",
+                format=wav_format,
+            )
+        except Exception:
+            if wav_format != "WAV":
+                out_sf = sf.SoundFile(
+                    tmp_path,
+                    mode="w",
+                    samplerate=target_sr,
+                    channels=1,
+                    subtype="PCM_16",
+                    format="WAV",
+                )
+            else:
+                raise
+
+        def _write_clipped(frames: np.ndarray) -> None:
+            if frames is None or len(frames) == 0:
+                return
+            for offset in range(0, len(frames), window_frames):
+                part = np.array(frames[offset:offset + window_frames], dtype=np.float32, copy=True)
+                np.clip(part, -1.0, 1.0, out=part)
+                out_sf.write(part)
+
+        def _write_zeros(count: int) -> None:
+            remaining = max(0, int(count))
+            while remaining > 0:
+                n = min(remaining, window_frames)
+                out_sf.write(np.zeros(n, dtype=np.float32))
+                remaining -= n
+
+        def _flush_until(target_sample: int) -> None:
+            nonlocal flushed_samples, buf
+            if target_sample < flushed_samples:
+                target_sample = flushed_samples
+            available_end = flushed_samples + len(buf)
+            if target_sample <= available_end:
+                n = target_sample - flushed_samples
+                if n > 0:
+                    _write_clipped(buf[:n])
+                    if n < len(buf):
+                        buf = np.ascontiguousarray(buf[n:], dtype=np.float32)
+                    else:
+                        buf = np.zeros(0, dtype=np.float32)
+                    flushed_samples += n
+                return
+            if len(buf) > 0:
+                _write_clipped(buf)
+                flushed_samples += len(buf)
+                buf = np.zeros(0, dtype=np.float32)
+            pad = target_sample - flushed_samples
+            _write_zeros(pad)
+            flushed_samples += pad
+
+        for start_sample, original_idx, seg, wav_path in entries:
+            if not wav_path or not os.path.exists(wav_path):
+                continue
+            start_ms = int(float(seg.get("start", 0.0)) * 1000)
+            end_ms = int(float(seg.get("end", 0.0)) * 1000)
+            max_len = max(0, end_ms - start_ms)
+
+            clip_data, _ = _read_audio_to_mono_float32(wav_path, target_sr=target_sr)
+            if clip_data.size == 0:
+                continue
+
+            if balance_loudness:
+                clip_data = normalize_tts_clip_loudness(clip_data)
+
+            if linear_gain != 1.0:
+                clip_data = clip_data * linear_gain
+
+            clip_len_ms = int(round(len(clip_data) * 1000.0 / target_sr))
+
+            if max_len > 0 and clip_len_ms < max_len:
+                gap_ms = max_len - clip_len_ms
+                clip_end_ms = start_ms + clip_len_ms
+                if original_idx + 1 < len(segments):
+                    next_start_ms = int(float(segments[original_idx + 1].get("start", 0.0)) * 1000)
+                    next_gap = next_start_ms - clip_end_ms
+                    if 0 < next_gap <= 20:
+                        overlap_ms = 10
+                        extend_ms = min(next_gap + overlap_ms, clip_len_ms)
+                        fade_samples = int(extend_ms * target_sr / 1000)
+                        if 0 < fade_samples <= len(clip_data):
+                            fade_curve = np.linspace(1.0, 0.0, fade_samples, endpoint=True, dtype=np.float32)
+                            clip_data[-fade_samples:] *= fade_curve
+                        gap_ms = 0
+                if gap_ms > 0:
+                    fade_ms = min(gap_ms, 50)
+                    fade_samples = int(fade_ms * target_sr / 1000)
+                    if 0 < fade_samples <= len(clip_data):
+                        fade_curve = np.linspace(1.0, 0.0, fade_samples, endpoint=True, dtype=np.float32)
+                        clip_data[-fade_samples:] *= fade_curve
+
+            _flush_until(start_sample)
+            if len(buf) < len(clip_data):
+                buf = np.pad(buf, (0, len(clip_data) - len(buf)))
+            buf[:len(clip_data)] += clip_data
+
+        if len(buf) > 0:
+            _write_clipped(buf)
+            flushed_samples += len(buf)
+            buf = np.zeros(0, dtype=np.float32)
+        if flushed_samples < total_samples:
+            pad = total_samples - flushed_samples
+            _write_zeros(pad)
+            flushed_samples += pad
+
+        try:
+            out_sf.close()
+        finally:
+            out_sf = None
+        os.replace(tmp_path, output_wav_path)
+        success = True
+        return output_wav_path
+    finally:
+        if out_sf is not None:
+            try:
+                out_sf.close()
+            except Exception:
+                pass
+        if not success and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def build_voice_track_from_srt_segments(
     *,
     segments: list,
@@ -786,6 +1379,16 @@ def build_voice_track_from_srt_segments(
         init_duration_ms = int(max_end * 1000) + 500
 
     total_samples = int(init_duration_ms * target_sr / 1000)
+    if total_samples > _mix_stream_threshold():
+        return _build_voice_track_streaming(
+            segments=segments,
+            tts_wav_paths=tts_wav_paths,
+            output_wav_path=output_wav_path,
+            target_sr=target_sr,
+            linear_gain=linear_gain,
+            balance_loudness=balance_loudness,
+            total_samples=total_samples,
+        )
     base_buffer = np.zeros(max(0, total_samples), dtype=np.float32)
 
     for idx, (seg, wav_path) in enumerate(zip(segments, tts_wav_paths)):
@@ -1105,6 +1708,399 @@ def apply_ducking_envelope_np(
     return result.astype(np.float32)
 
 
+def _build_track_warp_info(warps: list, effective_source_duration_s: float) -> dict:
+    """Precompile time-warp plan and cut points for one source audio track."""
+    from app.services.time_warp_service import TimeWarpService
+
+    norm_warps = TimeWarpService.normalize_warps(warps)
+    warp_plan = TimeWarpService.compile_plan(norm_warps)
+    source_duration_s = max(0.0, float(effective_source_duration_s or 0.0))
+    warped_duration_s = TimeWarpService.media_to_timeline_time(source_duration_s, warp_plan)
+    cut_times = {0.0, warped_duration_s}
+    shift = 0.0
+    for warp in sorted(norm_warps, key=lambda w: float(w.get("media_start", w.get("time", 0.0)))):
+        added = float(warp.get("duration", 0.0))
+        if added <= 0:
+            continue
+        if warp.get("type", "freeze") == "slow":
+            media_start = float(warp.get("media_start", warp.get("time", 0.0)))
+            media_end = float(warp.get("media_end", media_start))
+            start = media_start + shift
+            end = start + max(0.001, media_end - media_start) + added
+        else:
+            start = float(warp.get("time", 0.0)) + shift
+            end = start + added
+        cut_times.update(t for t in (start, end) if 0.0 < t < warped_duration_s)
+        shift += added
+    return {
+        "norm_warps": norm_warps,
+        "warp_plan": warp_plan,
+        "warped_duration_s": max(0.0, float(warped_duration_s)),
+        "cut_times": tuple(sorted(cut_times)),
+    }
+
+
+def _render_warped_track_chunk(
+    info: dict,
+    warp_info: dict,
+    ov_start: int,
+    ov_end: int,
+    sample_rate: int,
+    channels: int,
+    *,
+    is_cancelled=None,
+) -> np.ndarray:
+    """Render one bounded-memory chunk for a time-warped track."""
+    from app.services.time_warp_service import TimeWarpService
+
+    n_out = max(0, int(ov_end - ov_start))
+    if channels == 1:
+        out_data = np.zeros((n_out,), dtype=np.float32)
+        empty_clip = np.empty(0, dtype=np.float32)
+    else:
+        out_data = np.zeros((n_out, channels), dtype=np.float32)
+        empty_clip = np.empty((0, channels), dtype=np.float32)
+    if n_out <= 0:
+        return out_data
+
+    track_start_frame = int(info["track_start_frame"])
+    plan = warp_info["warp_plan"]
+    cut_times = warp_info["cut_times"]
+    tl_start_s = (ov_start - track_start_frame) / float(sample_rate)
+    tl_end_s = (ov_end - track_start_frame) / float(sample_rate)
+    if tl_end_s <= tl_start_s:
+        return out_data
+
+    sub_cuts = [float(tl_start_s)]
+    for cut in cut_times:
+        cut_val = float(cut)
+        if tl_start_s < cut_val < tl_end_s:
+            sub_cuts.append(cut_val)
+    sub_cuts.append(float(tl_end_s))
+    sub_cuts = sorted(set(sub_cuts))
+    if len(sub_cuts) < 2:
+        return out_data
+
+    endpoints = [TimeWarpService.timeline_to_media_time(t, plan) for t in sub_cuts]
+    m_min = max(0.0, min(endpoints))
+    m_max = max(0.0, max(endpoints)) + 2.0 / float(sample_rate)
+    want_frames = int(math.ceil(max(0.0, m_max - m_min) * sample_rate)) + 4
+    trim_offset_s = 0.0 if info.get("loop") else float(info.get("source_start_s", 0.0))
+
+    clip = empty_clip
+    reader = None
+    try:
+        reader = _StreamingTrackReader(
+            info["path"],
+            sample_rate,
+            channels,
+            seek_s=trim_offset_s + m_min,
+        )
+        clip = reader.read(max(0, want_frames))
+    except Exception:
+        clip = empty_clip
+    finally:
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
+    clip = np.asarray(clip, dtype=np.float32)
+    if clip.ndim == 0 or clip.size == 0:
+        clip = empty_clip
+
+    frame_offset = ov_start - track_start_frame
+    for sub_s, sub_e in zip(sub_cuts, sub_cuts[1:]):
+        if is_cancelled and is_cancelled():
+            raise InterruptedError("Export canceled")
+        if sub_e <= sub_s:
+            continue
+        out_lo = int(round(sub_s * sample_rate)) - frame_offset
+        out_hi = int(round(sub_e * sample_rate)) - frame_offset
+        out_lo = max(0, min(n_out, out_lo))
+        out_hi = max(0, min(n_out, out_hi))
+        if out_hi <= out_lo:
+            continue
+        src_s = TimeWarpService.timeline_to_media_time(sub_s, plan) - m_min
+        src_e = TimeWarpService.timeline_to_media_time(sub_e, plan) - m_min
+        src_start = max(0, int(round(src_s * sample_rate)))
+        src_end = max(0, int(round(src_e * sample_rate)))
+        clip_seg = clip[src_start:src_end]
+        count = out_hi - out_lo
+        if count <= 0 or len(clip_seg) == 0:
+            continue
+        positions = np.linspace(0, len(clip_seg) - 1, count)
+        frames = np.arange(len(clip_seg))
+        if channels == 1:
+            if clip_seg.ndim > 1:
+                clip_seg = clip_seg.reshape(-1)
+            out_data[out_lo:out_hi] = np.interp(positions, frames, clip_seg)
+        else:
+            if clip_seg.ndim == 1:
+                clip_seg = clip_seg.reshape(-1, 1)
+            if clip_seg.shape[1] == 1:
+                clip_seg = np.repeat(clip_seg, 2, axis=1)
+            out_data[out_lo:out_hi, :] = np.column_stack([
+                np.interp(positions, frames, channel) for channel in clip_seg.T[:channels]
+            ])
+    return out_data
+
+
+def _apply_soft_limiter(buf: np.ndarray) -> np.ndarray:
+    if buf.size:
+        knee = np.float32(0.85)
+        headroom = np.float32(0.14)
+        abs_buf = np.abs(buf)
+        over = abs_buf > knee
+        if np.any(over):
+            buf[over] = np.sign(buf[over]) * (
+                knee + headroom * np.tanh((abs_buf[over] - knee) / headroom)
+            )
+    np.clip(buf, -1.0, 1.0, out=buf)
+    return buf
+
+
+def _mix_audio_tracks_streaming(
+    *,
+    normalized_tracks: list,
+    output_wav_path: str,
+    sample_rate: int,
+    channels: int,
+    prevent_clipping: bool,
+    ducking_segments,
+    ducking_amount_db: float,
+    ducking_attack_s: float,
+    ducking_release_s: float,
+    est_max_end_ms: int,
+    on_progress=None,
+    is_cancelled=None,
+    window_start_s: float | None = None,
+    window_duration_s: float | None = None,
+    precompiled_warps=None,
+) -> str:
+    windowed = window_start_s is not None and window_duration_s is not None
+    if windowed:
+        mix_start_frame = max(0, int(round(float(window_start_s) * sample_rate)))
+        mix_total_frames = max(1, int(round(float(window_duration_s) * sample_rate)))
+    else:
+        mix_start_frame = 0
+        mix_total_frames = max(1, int(est_max_end_ms * sample_rate / 1000))
+    mix_end_frame = mix_start_frame + mix_total_frames
+    chunk_frames = max(sample_rate, sample_rate * 10)
+
+    est_bytes = mix_total_frames * channels * 2
+    wav_format = "RF64" if est_bytes >= 3_800_000_000 else "WAV"
+
+    duck_windows = (
+        build_ducking_windows(ducking_segments, attack_s=ducking_attack_s, release_s=ducking_release_s)
+        if (ducking_segments and float(ducking_amount_db) < -0.1)
+        else []
+    )
+
+    track_infos = []
+    for track_idx, (raw, path, volume, start_ms, end_ms, source_start_ms) in enumerate(normalized_tracks):
+        probed_ms = _probe_audio_duration_ms(path)
+        loop_flag = bool(raw.get("loop", False) and end_ms > start_ms)
+        warps = raw.get("time_warps") or []
+        warp_info = None
+        if warps:
+            if (
+                precompiled_warps is not None
+                and track_idx < len(precompiled_warps)
+                and precompiled_warps[track_idx] is not None
+            ):
+                warp_info = precompiled_warps[track_idx]
+            else:
+                probed_dur_s = max(0.0, probed_ms / 1000.0)
+                source_start_s = source_start_ms / 1000.0
+                effective_source_s = (
+                    probed_dur_s if loop_flag else max(0.0, probed_dur_s - source_start_s)
+                )
+                warp_info = _build_track_warp_info(warps, effective_source_s)
+        track_start_frame = start_ms * sample_rate // 1000
+        if end_ms > start_ms:
+            track_end_ms = end_ms
+        elif warp_info is not None:
+            track_end_ms = start_ms + int(round(warp_info["warped_duration_s"] * 1000.0))
+        else:
+            track_end_ms = start_ms + max(0, probed_ms - source_start_ms)
+        track_end_frame = track_end_ms * sample_rate // 1000
+        if track_end_frame <= track_start_frame:
+            continue
+        track_infos.append({
+            "path": path,
+            "volume": float(volume),
+            "track_start_frame": track_start_frame,
+            "track_end_frame": track_end_frame,
+            "source_start_s": source_start_ms / 1000.0,
+            "loop": loop_flag,
+            "probed_dur_s": max(0.0, probed_ms / 1000.0),
+            "duck": bool(raw.get("duck", False)),
+            "warps": warp_info,
+        })
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_wav_path)) or ".", exist_ok=True)
+    tmp_path = f"{output_wav_path}.tmp_{os.getpid()}_{threading.get_ident()}.wav"
+    out_sf = None
+    readers = [None] * len(track_infos)
+    success = False
+    has_audio = False
+    try:
+        try:
+            out_sf = sf.SoundFile(
+                tmp_path,
+                mode="w",
+                samplerate=sample_rate,
+                channels=channels,
+                subtype="PCM_16",
+                format=wav_format,
+            )
+        except Exception:
+            if wav_format != "WAV":
+                out_sf = sf.SoundFile(
+                    tmp_path,
+                    mode="w",
+                    samplerate=sample_rate,
+                    channels=channels,
+                    subtype="PCM_16",
+                    format="WAV",
+                )
+            else:
+                raise
+
+        chunk_start = mix_start_frame
+        processed = 0
+        while chunk_start < mix_end_frame:
+            if is_cancelled and is_cancelled():
+                raise InterruptedError("Export canceled")
+            chunk_end = min(chunk_start + chunk_frames, mix_end_frame)
+            n_frames = chunk_end - chunk_start
+            if channels == 1:
+                mix_buf = np.zeros((n_frames,), dtype=np.float32)
+            else:
+                mix_buf = np.zeros((n_frames, channels), dtype=np.float32)
+
+            for idx, info in enumerate(track_infos):
+                t_start = info["track_start_frame"]
+                t_end = info["track_end_frame"]
+                if chunk_end <= t_start or chunk_start >= t_end:
+                    continue
+                ov_start = max(chunk_start, t_start)
+                ov_end = min(chunk_end, t_end)
+                if ov_end <= ov_start:
+                    if chunk_end >= t_end and readers[idx] is not None:
+                        try:
+                            readers[idx].close()
+                        except Exception:
+                            pass
+                        readers[idx] = None
+                    continue
+
+                warp_info = info.get("warps")
+                if warp_info is not None:
+                    chunk_data = _render_warped_track_chunk(
+                        info,
+                        warp_info,
+                        ov_start,
+                        ov_end,
+                        sample_rate,
+                        channels,
+                        is_cancelled=is_cancelled,
+                    )
+                    got = len(chunk_data)
+                else:
+                    reader = readers[idx]
+                    if reader is None:
+                        seek_s = info["source_start_s"] + max(0.0, (chunk_start - t_start) / float(sample_rate))
+                        if info["loop"] and info["probed_dur_s"] > 0.0:
+                            seek_s = seek_s % info["probed_dur_s"]
+                        try:
+                            reader = _StreamingTrackReader(
+                                info["path"],
+                                sample_rate,
+                                channels,
+                                seek_s=seek_s,
+                                loop=info["loop"],
+                                track_duration_s=info["probed_dur_s"],
+                            )
+                        except Exception:
+                            reader = None
+                        readers[idx] = reader
+                    if reader is None:
+                        continue
+                    want = ov_end - ov_start
+                    chunk_data = reader.read(want)
+                    got = len(chunk_data)
+                    if chunk_end >= t_end:
+                        try:
+                            reader.close()
+                        except Exception:
+                            pass
+                        readers[idx] = None
+                if got > 0:
+                    chunk_data = np.asarray(chunk_data, dtype=np.float32)
+                    gain = info["volume"] / 100.0
+                    if abs(gain - 1.0) > 0.001:
+                        chunk_data = chunk_data * np.float32(gain)
+                    if duck_windows and info["duck"]:
+                        chunk_data = apply_ducking_envelope_np(
+                            chunk_data,
+                            sample_rate,
+                            track_start_s=ov_start / float(sample_rate),
+                            duck_windows=duck_windows,
+                            duck_db=float(ducking_amount_db),
+                            attack_s=ducking_attack_s,
+                            release_s=ducking_release_s,
+                        )
+                    offset = ov_start - chunk_start
+                    take = min(got, n_frames - offset)
+                    if take > 0:
+                        if channels == 1:
+                            mono_chunk = chunk_data.reshape(-1) if chunk_data.ndim > 1 else chunk_data
+                            mix_buf[offset:offset + take] += mono_chunk[:take]
+                        else:
+                            mix_buf[offset:offset + take, :] += chunk_data[:take]
+                        has_audio = True
+
+            if prevent_clipping:
+                _apply_soft_limiter(mix_buf)
+            else:
+                np.clip(mix_buf, -1.0, 1.0, out=mix_buf)
+            out_sf.write(mix_buf)
+            processed += n_frames
+            if callable(on_progress):
+                on_progress(int(min(100, round(100.0 * processed / mix_total_frames))))
+            chunk_start = chunk_end
+
+        if not has_audio and not windowed:
+            raise ValueError("Active audio tracks contain no audio.")
+        try:
+            out_sf.close()
+        finally:
+            out_sf = None
+        os.replace(tmp_path, output_wav_path)
+        success = True
+        return output_wav_path
+    finally:
+        for idx, reader in enumerate(readers):
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+                readers[idx] = None
+        if out_sf is not None:
+            try:
+                out_sf.close()
+            except Exception:
+                pass
+        if not success and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def mix_audio_tracks(
     *,
     tracks: list[dict],
@@ -1117,6 +2113,10 @@ def mix_audio_tracks(
     ducking_amount_db: float = 0.0,
     ducking_attack_s: float = 0.15,
     ducking_release_s: float = 0.30,
+    on_progress=None,
+    is_cancelled=None,
+    window_start_s: float | None = None,
+    window_duration_s: float | None = None,
 ) -> str:
     """Mix timeline audio tracks into one PCM WAV.
 
@@ -1162,6 +2162,56 @@ def mix_audio_tracks(
 
     if not normalized_tracks:
         raise ValueError("No active audio tracks to mix.")
+
+    precompiled_warps = []
+    est_max_end_ms = max_end_ms
+    for raw, path, volume, start_ms, end_ms, source_start_ms in normalized_tracks:
+        warps = raw.get("time_warps") or []
+        probed_ms = None
+        warp_info = None
+        if warps:
+            probed_ms = _probe_audio_duration_ms(path)
+            loop_flag = bool(raw.get("loop", False) and end_ms > start_ms)
+            probed_dur_s = max(0.0, probed_ms / 1000.0)
+            source_start_s = source_start_ms / 1000.0
+            effective_source_s = (
+                probed_dur_s if loop_flag else max(0.0, probed_dur_s - source_start_s)
+            )
+            warp_info = _build_track_warp_info(warps, effective_source_s)
+        precompiled_warps.append(warp_info)
+        if end_ms > start_ms:
+            track_end_ms = end_ms
+        else:
+            if probed_ms is None:
+                probed_ms = _probe_audio_duration_ms(path)
+            if warp_info is not None:
+                track_end_ms = start_ms + int(round(warp_info["warped_duration_s"] * 1000.0))
+            else:
+                track_end_ms = start_ms + max(0, probed_ms - source_start_ms)
+        if track_end_ms > est_max_end_ms:
+            est_max_end_ms = track_end_ms
+
+    windowed = window_start_s is not None and window_duration_s is not None
+    if windowed or (
+        int(est_max_end_ms * sample_rate / 1000) * channels > _mix_stream_threshold()
+    ):
+        return _mix_audio_tracks_streaming(
+            normalized_tracks=normalized_tracks,
+            output_wav_path=output_wav_path,
+            sample_rate=sample_rate,
+            channels=channels,
+            prevent_clipping=prevent_clipping,
+            ducking_segments=ducking_segments,
+            ducking_amount_db=ducking_amount_db,
+            ducking_attack_s=ducking_attack_s,
+            ducking_release_s=ducking_release_s,
+            est_max_end_ms=est_max_end_ms,
+            on_progress=on_progress,
+            is_cancelled=is_cancelled,
+            window_start_s=window_start_s,
+            window_duration_s=window_duration_s,
+            precompiled_warps=precompiled_warps,
+        )
 
     shape = () if channels == 1 else (2,)
     base_buffer = np.zeros((int(max_end_ms * sample_rate / 1000), *shape), dtype=np.float32)
@@ -1270,11 +2320,10 @@ def mix_audio_tracks(
         raise ValueError("Active audio tracks contain no audio.")
     base_buffer = base_buffer[:int(max_end_ms * sample_rate / 1000)]
 
-    if prevent_clipping and base_buffer.size:
-        peak = max(float(np.max(base_buffer)), -float(np.min(base_buffer)))
-        if peak > 1.0:
-            base_buffer *= 0.999 / peak
-    np.clip(base_buffer, -1.0, 1.0, out=base_buffer)
+    if prevent_clipping:
+        _apply_soft_limiter(base_buffer)
+    else:
+        np.clip(base_buffer, -1.0, 1.0, out=base_buffer)
 
     return _atomic_write_wav(output_wav_path, base_buffer, sample_rate)
 

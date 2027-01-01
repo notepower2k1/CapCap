@@ -43,20 +43,20 @@ class GUIProjectBridge:
             target_language=target_language,
         )
 
-    def update_step(self, state, step_name: str, status: str):
+    def update_step(self, state, step_name: str, status: str, *, save: bool = True):
         if not state:
             return None
-        return self.project_service.update_step(state, step_name, status)
+        return self.project_service.update_step(state, step_name, status, save=save)
 
-    def update_artifact(self, state, artifact_name: str, path: str):
+    def update_artifact(self, state, artifact_name: str, path: str, *, save: bool = True):
         if not state or not path:
             return None
-        return self.project_service.update_artifact(state, artifact_name, path)
+        return self.project_service.update_artifact(state, artifact_name, path, save=save)
 
     def dict_segments_to_models(self, segments, *, translated: bool = False):
         return self.segment_service.segment_dicts_to_models(segments, translated=translated)
 
-    def persist_transcription(self, state, raw_segments, srt_path: str = ""):
+    def persist_transcription(self, state, raw_segments, srt_path: str = "", *, save: bool = True):
         if not state:
             return []
         segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
@@ -65,52 +65,71 @@ class GUIProjectBridge:
             "transcript_raw",
             os.path.join("analysis", "transcript_raw.json"),
             raw_segments,
+            save=False,
+            compact=True,
         )
         self.project_service.save_segment_artifact(
             state,
             "transcript_segments",
             os.path.join("analysis", "transcript_segments.json"),
             segment_models,
+            save=False,
+            compact=True,
         )
         if srt_path:
-            self.update_artifact(state, "subtitle_original_srt", srt_path)
-        self.update_step(state, "transcribe", "done")
+            self.update_artifact(state, "subtitle_original_srt", srt_path, save=False)
+        self.update_step(state, "transcribe", "done", save=False)
+        if save:
+            self.project_service.save_project(state)
         return segment_models
 
-    def persist_translation(self, state, base_models, translated_segments, srt_path: str = ""):
+    def persist_translation(self, state, base_models, translated_segments, srt_path: str = "", *, save: bool = True):
         if not state:
             return []
+        try:
+            from core.models import coerce_segments
+        except ImportError:
+            from app.core.models import coerce_segments
         if uses_original_subtitles(state):
             if not translated_segments:
                 return []
             state.set_setting("use_original_subtitles", False)
         models = self.segment_service.apply_translations(base_models, translated_segments)
+        serialized_models = [segment.to_dict() for segment in coerce_segments(models)]
 
-        self.project_service.save_segment_artifact(
+        self.project_service.save_json_artifact(
             state,
             "translation_final",
             os.path.join("translation", "translation_final.json"),
-            models,
+            serialized_models,
+            save=False,
+            compact=True,
         )
         if any(model.refined_translation for model in models):
-            self.project_service.save_segment_artifact(
+            self.project_service.save_json_artifact(
                 state,
                 "translation_refined",
                 os.path.join("translation", "translation_refined.json"),
-                models,
+                serialized_models,
+                save=False,
+                compact=True,
             )
-            self.update_step(state, "refine_translation", "done")
+            self.update_step(state, "refine_translation", "done", save=False)
         else:
-            self.project_service.save_segment_artifact(
+            self.project_service.save_json_artifact(
                 state,
                 "translation_raw",
                 os.path.join("translation", "translation_raw.json"),
-                models,
+                serialized_models,
+                save=False,
+                compact=True,
             )
-            self.update_step(state, "refine_translation", "skipped")
+            self.update_step(state, "refine_translation", "skipped", save=False)
         if srt_path:
-            self.update_artifact(state, "subtitle_translated_srt", srt_path)
-        self.update_step(state, "translate_raw", "done")
+            self.update_artifact(state, "subtitle_translated_srt", srt_path, save=False)
+        self.update_step(state, "translate_raw", "done", save=False)
+        if save:
+            self.project_service.save_project(state)
         return models
 
     def load_context(self, state):

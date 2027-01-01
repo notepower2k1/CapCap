@@ -111,6 +111,14 @@ class SeriesMemoryDialog(QDialog):
         helper.setWordWrap(True)
         helper.setObjectName("helperLabel")
         ep_layout.addWidget(helper)
+        self.empty_series_hint = QLabel(t("No series selected. Choose an existing series above or click 'Create new series' to share character names, voices, and rules across episodes."))
+        self.empty_series_hint.setObjectName("helperLabel")
+        self.empty_series_hint.setWordWrap(True)
+        self.empty_series_hint.setStyleSheet(
+            "background: #142132; border: 1px solid #2b4463; border-radius: 6px;"
+            " padding: 10px; color: #b7c9e0;"
+        )
+        ep_layout.addWidget(self.empty_series_hint)
         self.voice_status = QLabel()
         self.voice_status.setWordWrap(True)
         self.voice_status.setTextFormat(Qt.PlainText)
@@ -124,9 +132,9 @@ class SeriesMemoryDialog(QDialog):
         self.detection_button = QPushButton(self.detection_label())
         self.detection_button.clicked.connect(self.request_speakers)
         ep_layout.addWidget(self.detection_button)
-        links = QWidget()
-        links.setObjectName("seriesPane")
-        links_layout = QVBoxLayout(links)
+        self.links_container = QWidget()
+        self.links_container.setObjectName("seriesPane")
+        links_layout = QVBoxLayout(self.links_container)
         self.links = QTableWidget(0, 3)
         bind_help(self.links, "series_memory.voice_matching")
         links_layout.addWidget(QLabel(t("Who is this character in the series?")))
@@ -140,7 +148,7 @@ class SeriesMemoryDialog(QDialog):
         self.preview.setReadOnly(True)
         self.preview.setMinimumHeight(85)
         links_layout.addWidget(self.preview, 1)
-        ep_layout.addWidget(links, 1)
+        ep_layout.addWidget(self.links_container, 1)
         self.optional_toggle = QToolButton()
         self.optional_toggle.setText(t("Terminology and shared rules (optional)"))
         self.optional_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -434,6 +442,12 @@ class SeriesMemoryDialog(QDialog):
         self.tabs.setTabEnabled(2, self.series is not None)
         if self.series is None and self.tabs.currentIndex() in (1, 2):
             self.tabs.setCurrentIndex(0)
+        self._update_empty_series_state()
+
+    def _update_empty_series_state(self):
+        has_series = self.series is not None
+        self.empty_series_hint.setVisible(not has_series)
+        self.links_container.setVisible(has_series)
 
     def draft(self):
         data = deepcopy(self.series)
@@ -642,6 +656,7 @@ class SeriesMemoryDialog(QDialog):
     def render_preview(self):
         if self.loading:
             return
+        self._update_empty_series_state()
         self.publish_button.setEnabled(self.series is not None and not self.voice.busy)
         self.create_button.setEnabled(not self.voice.busy)
         self.apply_button.setEnabled(self.series is not None)

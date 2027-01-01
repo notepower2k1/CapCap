@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 
 from i18n import t
 from translation import TranslationOrchestrator
+from translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
 from translation.video_recap import is_saved_recap, summary_fingerprint
 from translation.video_summary import transcript_snapshot
 from services.recap_render import upgrade_scene_ranges
@@ -245,9 +246,8 @@ class VideoSummaryController(QObject):
         if based_on_summary and (self.result is None or self.result["transcript_digest"] != digest):
             self._update_status(rows, digest)
             return
-        provider = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER")
-                    or str(self.gui.settings.value("translation_provider", "google_ai_studio"))).strip().lower()
-        if provider in {"google", "bing"}:
+        provider = resolve_analysis_provider(settings=self.gui.settings)
+        if provider in TRANSLATION_ONLY_PROVIDERS:
             self.message = t({
                 "summary": "Select an AI provider in Settings to summarize this video.",
                 "hooks": "Select an AI provider in Settings to generate hooks.",

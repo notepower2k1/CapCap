@@ -11,7 +11,7 @@ for p in (PROJECT_ROOT, APP_DIR, UI_DIR):
         sys.path.insert(0, p)
 
 from types import SimpleNamespace
-from PySide6.QtCore import QEvent, QObject, Signal, SignalInstance
+from PySide6.QtCore import QEvent, QObject, QRectF, Signal, SignalInstance
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication, QWidget
 from widgets.loading_overlay import MainWindowLoadingOverlay
@@ -310,6 +310,141 @@ class TestMainWindowLoadingOverlay(unittest.TestCase):
             else:
                 gui.schedule_viewport_thumbnail_refresh.assert_not_called()
                 gui.schedule_viewport_waveform_refresh.assert_not_called()
+
+    def _make_timed_preview_gui(self, *, loading, media_position_ms=0):
+        from app.layers.text import TextLayer
+        from app.layers.transform import Transform
+
+        gui = MagicMock(spec=VideoTranslatorGUI)
+        gui._project_loading_in_progress = loading
+        gui._initial_visuals_loading = loading
+        gui._timed_layer_preview_signature = None
+        gui._timed_layer_preview_interval = None
+        gui._logo_track_preview_visible = True
+        gui._text_track_preview_visible = True
+        gui._preview_edit_layer_id = ""
+        gui._active_freeze_warp = None
+        gui.video_time_warps = []
+        gui.performance_mode = False
+        gui._pending_editor_tour = False
+        gui._loading_overlay = MagicMock(spec=MainWindowLoadingOverlay)
+        gui.video_layout_controller = None
+
+        gui.media_player = MagicMock()
+        gui.media_player.position.return_value = int(media_position_ms)
+        gui.media_player.is_playing.return_value = False
+
+        gui.video_view = MagicMock()
+        gui.video_view.text_overlay = MagicMock()
+        gui.video_view.overlay_order = []
+        gui.video_view.subtitle_render_height = 720
+        gui.video_view.get_preview_canvas_rect.return_value = QRectF(0, 0, 640, 360)
+        gui.video_view.get_video_content_rect.return_value = QRectF(0, 0, 640, 360)
+
+        text_layer = TextLayer(
+            id="text_1",
+            name="text_1",
+            start=0.0,
+            end=8.0,
+            text="Hello",
+            transform=Transform(x=0.5, y=0.5),
+        )
+        text_track = SimpleNamespace(
+            id="track_text", name="T1", type="text", layers=[text_layer]
+        )
+        gui.timeline = MagicMock()
+        gui.timeline._timeline = SimpleNamespace(tracks=[text_track], overlay_order=[])
+        gui.timeline._selected_layer_id = ""
+        gui._overlay_stack_order.return_value = []
+
+        gui._text_layers = VideoTranslatorGUI._text_layers.__get__(gui)
+        gui._layer_is_active_at_preview_time = (
+            VideoTranslatorGUI._layer_is_active_at_preview_time.__get__(gui)
+        )
+        real_refresh_text = VideoTranslatorGUI._refresh_text_layer_preview.__get__(gui)
+        gui._refresh_text_layer_preview = MagicMock(side_effect=real_refresh_text)
+        gui.refresh_timed_layer_preview = (
+            VideoTranslatorGUI.refresh_timed_layer_preview.__get__(gui)
+        )
+        gui._preview_is_playing.return_value = False
+        gui._deferred_effect_layer_id_for.return_value = None
+        gui._current_mask_regions_payload.return_value = []
+        gui._blur_effect_enabled.return_value = True
+        return gui, text_layer
+
+    def test_refresh_timed_layer_preview_during_loading_does_not_cache_or_render_text(self):
+        for cache_state in ("empty", "matching_interval", "matching_signature"):
+            with self.subTest(cache_state=cache_state):
+                gui, _text_layer = self._make_timed_preview_gui(loading=True)
+                signature = (("text_1", True),)
+                tracks_key = (1, (("track_text", "T1", 1),))
+                if cache_state == "matching_interval":
+                    gui._timed_layer_preview_signature = signature
+                    gui._timed_layer_preview_interval = {
+                        "signature": signature,
+                        "tracks_key": tracks_key,
+                        "overlay_order": [],
+                        "in_video_gap": False,
+                        "stable_start": 0.0,
+                        "stable_end": 8.0,
+                    }
+                elif cache_state == "matching_signature":
+                    gui._timed_layer_preview_signature = signature
+
+                VideoTranslatorGUI.refresh_timed_layer_preview(gui, position_ms=0)
+
+                gui.video_view.text_overlay.hide.assert_called_once()
+                gui.video_view.set_text_layers.assert_not_called()
+                self.assertIsNone(gui._timed_layer_preview_signature)
+                self.assertIsNone(gui._timed_layer_preview_interval)
+
+    def test_hide_loading_overlay_clears_timed_preview_cache_and_refreshes_after_loading(self):
+        for loading, perf in ((True, False), (True, True), (False, False)):
+            with self.subTest(loading=loading, performance_mode=perf):
+                gui = MagicMock(spec=VideoTranslatorGUI)
+                gui._loading_overlay = MagicMock(spec=MainWindowLoadingOverlay)
+                gui._project_loading_in_progress = loading
+                gui.performance_mode = perf
+                gui._timed_layer_preview_signature = ("old",)
+                gui._timed_layer_preview_interval = {"old": True}
+                gui._pending_editor_tour = False
+                gui._initial_visuals_loading = loading
+
+                VideoTranslatorGUI.hide_loading_overlay(gui, fade=False)
+
+                gui._loading_overlay.dismiss.assert_called_once_with(fade=False)
+                if loading:
+                    self.assertIsNone(gui._timed_layer_preview_signature)
+                    self.assertIsNone(gui._timed_layer_preview_interval)
+                    gui.refresh_timed_layer_preview.assert_called_once_with()
+                else:
+                    gui.refresh_timed_layer_preview.assert_not_called()
+
+    def test_text_layer_renders_after_reload_and_seek_without_selecting_track(self):
+        gui, _text_layer = self._make_timed_preview_gui(loading=True, media_position_ms=9000)
+
+        VideoTranslatorGUI.refresh_timed_layer_preview(gui, position_ms=0)
+        gui.video_view.text_overlay.hide.assert_called_once()
+        gui.video_view.set_text_layers.assert_not_called()
+        self.assertIsNone(gui._timed_layer_preview_signature)
+        self.assertIsNone(gui._timed_layer_preview_interval)
+
+        gui.video_view.text_overlay.hide.reset_mock()
+        VideoTranslatorGUI.hide_loading_overlay(gui, fade=False)
+        self.assertFalse(gui._project_loading_in_progress)
+        gui.video_view.text_overlay.hide.assert_not_called()
+
+        gui._refresh_text_layer_preview.reset_mock()
+        gui.video_view.set_text_layers.reset_mock()
+        VideoTranslatorGUI.refresh_timed_layer_preview(gui, position_ms=3000)
+
+        gui._refresh_text_layer_preview.assert_called_once_with("", time_seconds=3.0)
+        gui.video_view.set_text_layers.assert_called_once()
+        items, active_id = gui.video_view.set_text_layers.call_args.args
+        self.assertEqual(active_id, "")
+        self.assertEqual([item["id"] for item in items], ["text_1"])
+        self.assertEqual(items[0]["text"], "Hello")
+        self.assertEqual(gui.timeline._selected_layer_id, "")
 
     def test_mpv_emit_media_ready_slot_and_queued_file_loaded(self):
         from ui.utils.media_backend import MpvMediaPlayerBackend

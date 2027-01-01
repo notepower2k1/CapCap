@@ -19,13 +19,32 @@ from PySide6.QtCore import QObject, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 
 from app.services.project_service import ProjectService
-from translation.ai_subtitle_qa import QA_ISSUE_TYPES, _parse_qa_reply, run_ai_subtitle_qa
+from translation.ai_subtitle_qa import (
+    QA_ISSUE_TYPES,
+    _parse_qa_reply,
+    build_qa_system_prompt,
+    run_ai_subtitle_qa,
+)
 from translation.errors import TranslationConfigError, TranslationValidationError
 from translation.orchestrator import TranslationOrchestrator
 from ui.controllers.ai_subtitle_qa_controller import AiSubtitleQaController
+from ui.i18n import t
 
 
 class AiSubtitleQaTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(
+            os.environ,
+            {
+                "CAPCAP_ANALYSIS_PROVIDER": "",
+                "OPENAI_PROVIDER": "",
+                "AI_POLISHER_PROVIDER": "",
+            },
+            clear=False,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
     @staticmethod
     def source(count=2):
         return dict(
@@ -142,6 +161,75 @@ class AiSubtitleQaTests(unittest.TestCase):
         self.assertEqual(clean_callbacks[0][1], [f"cue:{i}" for i in range(30)])
         self.assertEqual(clean_callbacks[1][1], [f"cue:{i}" for i in range(35)])
 
+    def test_ai_qa_transcript_only_prompt_and_payload_strip_translation(self):
+        source = self.source(32)
+        source["check_translation"] = False
+        source["check_transcript"] = True
+        calls = []
+
+        def generate_text(**kwargs):
+            calls.append((kwargs, json.loads(kwargs["user_msg"])))
+            return '{"findings": []}'
+
+        result = run_ai_subtitle_qa(
+            source,
+            generate_text,
+            progress=lambda *_: None,
+            is_canceled=lambda: False,
+        )
+
+        self.assertEqual(result, [])
+        self.assertEqual(len(calls), 2)
+        first_kwargs, first_payload = calls[0]
+        second_kwargs, second_payload = calls[1]
+        system = first_kwargs["system_msg"]
+        self.assertIn("OCR/ASR garbage", system)
+        self.assertIn("source language", system.lower())
+        self.assertIn("zh-Hans", system)
+        self.assertIn("NEVER translated", system)
+        self.assertIn("Vietnamese", system)
+        self.assertNotIn("replacement subtitle in the target language", system)
+        self.assertEqual(second_kwargs["system_msg"], system)
+        for payload in (first_payload, second_payload):
+            self.assertEqual(payload["source_language"], "zh-Hans")
+            self.assertTrue(payload["cues"])
+            for cue in payload["cues"]:
+                self.assertNotIn("translated", cue)
+                self.assertIn("original", cue)
+        self.assertEqual(
+            [cue["id"] for cue in second_payload["context_before"]],
+            ["cue:28", "cue:29"],
+        )
+        for cue in second_payload["context_before"]:
+            self.assertNotIn("translated", cue)
+            self.assertIn("original", cue)
+        for cue in source["cues"]:
+            self.assertIn("translated", cue)
+        self.assertEqual(
+            first_payload["response_schema"]["findings"][0]["issue_type"],
+            "transcript_suspect",
+        )
+
+    def test_ai_qa_prompt_reason_language_follows_ui_language(self):
+        base = dict(
+            source_language="zh-Hans",
+            target_language="zh-Hans",
+            check_translation=False,
+            check_transcript=True,
+        )
+        prompt = build_qa_system_prompt(dict(base, ui_language="vi"))
+        self.assertIn("reason: concise, in Vietnamese.", prompt)
+
+        prompt = build_qa_system_prompt(
+            dict(base, target_language="vi", check_translation=True, ui_language="en")
+        )
+        self.assertIn("reason: concise, in English.", prompt)
+
+        prompt = build_qa_system_prompt(dict(base, target_language="vi"))
+        self.assertIn("reason: concise, in Vietnamese.", prompt)
+        prompt = build_qa_system_prompt(dict(base, target_language="en"))
+        self.assertIn("reason: concise, in English.", prompt)
+
     def test_ai_qa_parser_normalizes_issue_type_aliases(self):
         cues = self.source(2)["cues"]
         allowed = {"pronoun", "mistranslation", "terminology", "unnatural", "transcript_suspect"}
@@ -169,6 +257,85 @@ class AiSubtitleQaTests(unittest.TestCase):
         by_id = {finding["id"]: finding for finding in parsed}
         self.assertEqual(by_id["cue:0"]["issue_type"], "transcript_suspect")
         self.assertEqual(by_id["cue:1"]["issue_type"], "mistranslation")
+
+    def test_ai_qa_parser_repairs_invalid_escapes_and_fused_id_keys(self):
+        cues = self.source(2)["cues"]
+        cues[0] = dict(cues[0], id="cue:857")
+        cues[1] = dict(cues[1], id="cue:858")
+        allowed = {"transcript_suspect", "pronoun", "mistranslation", "terminology", "unnatural"}
+        reply = (
+            '{"findings":['
+            '{"id":"cue:857","issue_type":"pronoun","severity":"high",'
+            '"reason":"Dùng \\\'em\\\' không đúng, chỗ \\\'我\\\' sai cách gọi.",'
+            '"suggested_text":"Em đi đâu?"},'
+            '{"id:858","issue_type":"transcript_suspect","severity":"high",'
+            '"reason":"ASR lỗi rõ ràng.","suggested_text":""}'
+            ']}'
+        )
+        parsed = _parse_qa_reply(reply, cues, allowed)
+        by_id = {finding["id"]: finding for finding in parsed}
+        self.assertEqual(set(by_id), {"cue:857", "cue:858"})
+        self.assertEqual(by_id["cue:857"]["issue_type"], "pronoun")
+        self.assertEqual(by_id["cue:857"]["severity"], "high")
+        self.assertEqual(
+            by_id["cue:857"]["reason"],
+            "Dùng 'em' không đúng, chỗ '我' sai cách gọi.",
+        )
+        self.assertEqual(by_id["cue:857"]["suggested_text"], "Em đi đâu?")
+        self.assertEqual(by_id["cue:858"]["issue_type"], "transcript_suspect")
+        self.assertEqual(by_id["cue:858"]["severity"], "high")
+        self.assertEqual(by_id["cue:858"]["reason"], "ASR lỗi rõ ràng.")
+        self.assertEqual(by_id["cue:858"]["suggested_text"], "")
+
+    def test_ai_qa_parser_maps_bare_numeric_ids(self):
+        cues = self.source(6)["cues"]
+        allowed = {"mistranslation", "pronoun", "transcript_suspect"}
+        reply = json.dumps(
+            {
+                "findings": [
+                    dict(
+                        id="5",
+                        issue_type="mistranslation",
+                        severity="high",
+                        reason="Sai nghĩa.",
+                        suggested_text="Đúng nghĩa.",
+                    )
+                ]
+            },
+            ensure_ascii=False,
+        )
+        parsed = _parse_qa_reply(reply, cues, allowed)
+        self.assertEqual([finding["id"] for finding in parsed], ["cue:5"])
+        self.assertEqual(parsed[0]["index"], 5)
+        self.assertEqual(parsed[0]["reason"], "Sai nghĩa.")
+
+    def test_ai_qa_parser_salvages_complete_rows_from_truncated_reply(self):
+        cues = self.source(2)["cues"]
+        allowed = {"pronoun", "mistranslation", "transcript_suspect"}
+        reply = (
+            '{"findings":['
+            '{"id":"cue:0","issue_type":"pronoun","severity":"high",'
+            '"reason":"Sai xưng hô.","suggested_text":"Em"},'
+            '{"id":"cue:1","issue_type":"mistranslation","severity":"medium",'
+            '"reason":"Bị cắt giữa chừng'
+        )
+        parsed = _parse_qa_reply(reply, cues, allowed)
+        self.assertEqual([finding["id"] for finding in parsed], ["cue:0"])
+        self.assertEqual(parsed[0]["reason"], "Sai xưng hô.")
+        self.assertEqual(parsed[0]["suggested_text"], "Em")
+
+    def test_ai_qa_parser_rejects_non_json_and_missing_findings(self):
+        cues = self.source(2)["cues"]
+        allowed = {"pronoun", "mistranslation", "transcript_suspect"}
+        for reply in (
+            "not json at all",
+            "<html>502 Bad Gateway</html>",
+            '{"summary":"no findings here"}',
+            '{"findings": "not a list"}',
+        ):
+            with self.subTest(reply=reply):
+                with self.assertRaises(TranslationValidationError):
+                    _parse_qa_reply(reply, cues, allowed)
 
     def test_ai_qa_parser_validates_dedupes_and_retries_once(self):
         source = self.source(2)
@@ -375,6 +542,108 @@ class AiSubtitleQaDialogTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_ai_qa_controller_passes_ui_language_into_ai_qa_job_source(self):
+        from ui.controllers import ai_subtitle_qa_controller as controller_module
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name) / "project"
+        root.mkdir(parents=True, exist_ok=True)
+        source = AiSubtitleQaTests.source(2)
+        gui = _StubGui(
+            [dict(start=cue["start"], end=cue["end"], text=cue["original"]) for cue in source["cues"]],
+            [dict(start=cue["start"], end=cue["end"], text=cue["translated"]) for cue in source["cues"]],
+        )
+        self.addCleanup(gui.deleteLater)
+        review = _StubReview(gui, root)
+        qa = AiSubtitleQaController(review)
+        self.addCleanup(qa.clear)
+        qa.root = str(root)
+        qa.cues = qa.collect_cues()
+        qa.cues_by_id = {cue["id"]: cue for cue in qa.cues}
+        qa.context = ""
+        qa.config = qa.configuration()
+        _, qa.source_language, qa.target_language = qa.config
+        qa.provider = "openai"
+        created = []
+
+        class _FakeSignal:
+            def connect(self, *_):
+                pass
+
+        class _FakeSignals:
+            def __init__(self):
+                self.progress = _FakeSignal()
+                self.batch_ready = _FakeSignal()
+                self.completed = _FakeSignal()
+                self.status_message = _FakeSignal()
+                self.context_ready = _FakeSignal()
+
+        class _FakeCanceled:
+            def __init__(self):
+                self.value = False
+
+            def is_set(self):
+                return self.value
+
+            def set(self):
+                self.value = True
+
+        class _FakeJob:
+            def __init__(self, job_source, provider, **kwargs):
+                self.source = job_source
+                self.provider = provider
+                self.signals = _FakeSignals()
+                self.token = "tok"
+                self.canceled = _FakeCanceled()
+                created.append(self)
+
+        class _StubCheckBox:
+            def isChecked(self):
+                return self.value
+
+        class _FakeDialog:
+            def __init__(self_):
+                self_.check_translation_cb = _StubCheckBox()
+                self_.check_translation_cb.value = True
+                self_.check_transcript_cb = _StubCheckBox()
+                self_.check_transcript_cb.value = True
+                self_.analyze_context_cb = _StubCheckBox()
+                self_.analyze_context_cb.value = False
+                self_.model = type(
+                    "M", (), {"set_transcript_only": lambda self, _v: None,
+                              "set_findings": lambda self, _v: None})()
+                self_.status = type("S", (), {"setText": lambda self, _v: None})()
+                self_.progress = type("P", (), {"setRange": lambda self, *_a: None,
+                                               "setValue": lambda self, *_a: None})()
+                self_.cancel_btn = type("B", (), {"setEnabled": lambda self, _v: None})()
+
+            def set_provider(self, *args):
+                pass
+
+            def set_busy(self, *args):
+                pass
+
+            def close(self):
+                pass
+
+            def deleteLater(self):
+                pass
+
+        qa.dialog = _FakeDialog()
+        qa.job = None
+        with patch.object(controller_module, "AiQaJob", _FakeJob), \
+                patch.object(controller_module.QThreadPool, "globalInstance") as pool, \
+                patch.object(controller_module, "current_language", return_value="vi"), \
+                patch.object(qa, "selected_provider", return_value="openai"), \
+                patch.object(qa, "workflow_busy", return_value=False), \
+                patch.object(qa, "unchanged", return_value=True):
+            qa.run_check()
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].source.get("ui_language"), "vi")
+        self.assertEqual(created[0].source.get("target_language"), "vi")
+        pool.return_value.start.assert_called_once_with(created[0])
+
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
@@ -384,7 +653,11 @@ class AiSubtitleQaDialogTests(unittest.TestCase):
         ProjectService.save_dialogue_context(str(self.root), self.context)
         self.env = patch.dict(
             os.environ,
-            {"OPENAI_PROVIDER": "", "AI_POLISHER_PROVIDER": ""},
+            {
+                "CAPCAP_ANALYSIS_PROVIDER": "",
+                "OPENAI_PROVIDER": "",
+                "AI_POLISHER_PROVIDER": "",
+            },
             clear=False,
         )
         self.env.start()
@@ -747,3 +1020,301 @@ class AiSubtitleQaDialogTests(unittest.TestCase):
             self.wait_until(lambda: qa3.job is None and len(qa3.processed_ids) == 2)
             extract_mock3.assert_not_called()
         self.assertEqual(audit_contexts3, [self.context])
+
+    def test_ai_qa_transcript_only_open_apply_and_undo_redo(self):
+        original_source = [
+            dict(start=0.0, end=2.0, text="原?一", speaker="SPEAKER_00"),
+            dict(start=2.0, end=4.0, text="原?二", speaker="SPEAKER_01"),
+        ]
+        original_translated = [
+            dict(start=0.0, end=2.0, text="Cũ một", speaker="SPEAKER_00", _wav_path="keep1.wav"),
+            dict(
+                start=2.0,
+                end=4.0,
+                text="原?二",
+                speaker="SPEAKER_01",
+                _wav_path="old2.wav",
+                subtitle_vi="原?二",
+                final_text="原?二",
+                metadata={"_wav_path": "old2.wav"},
+            ),
+        ]
+        before_orig = deepcopy(original_source)
+        before_trans = deepcopy(original_translated)
+        gui = _StubGui(original_source, original_translated)
+        self.addCleanup(gui.deleteLater)
+        review = _StubReview(gui, self.root)
+        qa = AiSubtitleQaController(review)
+        self.addCleanup(qa.clear)
+
+        findings = [
+            dict(
+                id="cue:0",
+                index=0,
+                issue_type="transcript_suspect",
+                severity="high",
+                reason="OCR lỗi.",
+                suggested_text="原文一",
+            ),
+            dict(
+                id="cue:1",
+                index=1,
+                issue_type="transcript_suspect",
+                severity="high",
+                reason="OCR lỗi.",
+                suggested_text="原文二",
+            ),
+        ]
+
+        def fake_audit(source, **kwargs):
+            kwargs["progress"]("ai_qa", len(source["cues"]), len(source["cues"]))
+            return deepcopy(findings)
+
+        qa.open(transcript_only=True)
+        self.assertIsNotNone(qa.dialog)
+        self.assertFalse(qa.dialog.check_translation_cb.isChecked())
+        self.assertTrue(qa.dialog.check_transcript_cb.isChecked())
+        self.assertFalse(qa.dialog.analyze_context_cb.isChecked())
+        self.assertTrue(qa.dialog.is_transcript_only_mode())
+        self.assertTrue(qa.dialog.model.transcript_only)
+        self.assertEqual(qa.dialog.model.current_text("cue:0"), "原?一")
+        self.assertEqual(qa.dialog.suggested_label.text(), t("Suggested original transcript"))
+        self.assertEqual(
+            qa.dialog.status.text(),
+            t("Click Run AI check to audit OCR/ASR errors in the original transcript before translating."),
+        )
+        self.assertEqual(
+            qa.fingerprint_value,
+            qa.compute_fingerprint(
+                qa.cues, qa.context, qa.source_language, qa.target_language, mode="transcript_only"
+            ),
+        )
+        self.assertNotEqual(
+            qa.fingerprint_value,
+            qa.compute_fingerprint(qa.cues, qa.context, qa.source_language, qa.target_language),
+        )
+
+        with patch("translation.TranslationOrchestrator.audit_subtitles", side_effect=fake_audit):
+            qa.dialog.run_btn.click()
+            self.wait_until(lambda: qa.job is None and qa.dialog.model.rowCount() == 2)
+
+        model = qa.dialog.model
+        self.assertTrue(model.transcript_only)
+        self.assertEqual(model.checked, {"cue:0", "cue:1"})
+        qa.apply()
+        after_orig = deepcopy(gui.current_segments)
+        after_trans = deepcopy(gui.current_translated_segments)
+        self.assertEqual(after_orig[0]["text"], "原文一")
+        self.assertEqual(after_orig[0]["original_text"], "原文一")
+        self.assertEqual(after_orig[1]["text"], "原文二")
+        self.assertEqual(after_orig[1]["original_text"], "原文二")
+        # Already-translated cue keeps its translation while updating original_text.
+        self.assertEqual(after_trans[0]["text"], "Cũ một")
+        self.assertEqual(after_trans[0]["original_text"], "原文一")
+        # Untranslated cue mirrors the corrected original and is marked dirty.
+        self.assertEqual(after_trans[1]["text"], "原文二")
+        self.assertEqual(after_trans[1]["original_text"], "原文二")
+        self.assertEqual(after_trans[1]["subtitle_vi"], "原文二")
+        self.assertEqual(after_trans[1]["final_text"], "原文二")
+        self.assertEqual(after_trans[1]["tts_text"], "原文二")
+        self.assertTrue(after_trans[1]["_tts_dirty"])
+        self.assertFalse(after_trans[1]["voice_edited"])
+        self.assertNotIn("_wav_path", after_trans[1])
+        self.assertNotIn("_wav_path", after_trans[1]["metadata"])
+
+        self.assertEqual(len(gui.undo_entries), 1)
+        entry = gui.undo_entries[0]
+        self.assertEqual(entry["type"], "ai_subtitle_qa")
+        self.assertTrue(entry["transcript_only"])
+        self.assertIn("original_before", entry)
+        self.assertIn("original_after", entry)
+
+        self.assertTrue(qa.apply_history(entry, use_after=False))
+        self.assertEqual(gui.current_segments, before_orig)
+        self.assertEqual(gui.current_translated_segments, before_trans)
+        self.assertTrue(qa.apply_history(entry, use_after=True))
+        self.assertEqual(gui.current_segments, after_orig)
+        self.assertEqual(gui.current_translated_segments, after_trans)
+
+    def test_ai_qa_transcript_only_without_tts_does_not_mark_tts_dirty(self):
+        findings = [
+            dict(
+                id="cue:0",
+                index=0,
+                issue_type="transcript_suspect",
+                severity="high",
+                reason="OCR lỗi.",
+                suggested_text="原文一",
+            )
+        ]
+
+        def fake_audit(source, **kwargs):
+            kwargs["progress"]("ai_qa", len(source["cues"]), len(source["cues"]))
+            return deepcopy(findings)
+
+        # (a) Pre-translation: only the original transcript bank exists.
+        original_source = [
+            dict(start=0.0, end=2.0, text="原?一", speaker="SPEAKER_00"),
+            dict(start=2.0, end=4.0, text="原?二", speaker="SPEAKER_01"),
+        ]
+        gui = _StubGui(deepcopy(original_source), [])
+        self.addCleanup(gui.deleteLater)
+        review = _StubReview(gui, self.root)
+        qa = AiSubtitleQaController(review)
+        self.addCleanup(qa.clear)
+
+        qa.open(transcript_only=True)
+        with patch("translation.TranslationOrchestrator.audit_subtitles", side_effect=fake_audit):
+            qa.dialog.run_btn.click()
+            self.wait_until(lambda: qa.job is None and qa.dialog.model.rowCount() == 1)
+
+        before_orig = deepcopy(gui.current_segments)
+        qa.apply()
+        after_orig = deepcopy(gui.current_segments)
+        self.assertEqual(after_orig[0]["text"], "原文一")
+        self.assertEqual(after_orig[0]["original_text"], "原文一")
+        self.assertFalse(after_orig[0].get("_tts_dirty", False))
+        self.assertEqual(gui.current_translated_segments, [])
+        entry = gui.undo_entries[-1]
+        self.assertTrue(qa.apply_history(entry, use_after=False))
+        self.assertEqual(gui.current_segments, before_orig)
+        self.assertTrue(qa.apply_history(entry, use_after=True))
+        self.assertEqual(gui.current_segments, after_orig)
+
+        # (b) Translated bank present but cue is still untranslated and has no TTS.
+        original_translated = [
+            dict(
+                start=0.0,
+                end=2.0,
+                text="原?一",
+                speaker="SPEAKER_00",
+                subtitle_vi="原?一",
+                final_text="原?一",
+                tts_text="原?一",
+            )
+        ]
+        gui2 = _StubGui(deepcopy(original_source[:1]), deepcopy(original_translated))
+        self.addCleanup(gui2.deleteLater)
+        review2 = _StubReview(gui2, self.root)
+        qa2 = AiSubtitleQaController(review2)
+        self.addCleanup(qa2.clear)
+
+        qa2.open(transcript_only=True)
+        with patch("translation.TranslationOrchestrator.audit_subtitles", side_effect=fake_audit):
+            qa2.dialog.run_btn.click()
+            self.wait_until(lambda: qa2.job is None and qa2.dialog.model.rowCount() == 1)
+
+        before_orig2 = deepcopy(gui2.current_segments)
+        before_trans2 = deepcopy(gui2.current_translated_segments)
+        qa2.apply()
+        after_orig2 = deepcopy(gui2.current_segments)
+        after_trans2 = deepcopy(gui2.current_translated_segments)
+        self.assertEqual(after_orig2[0]["text"], "原文一")
+        self.assertEqual(after_orig2[0]["original_text"], "原文一")
+        trow = after_trans2[0]
+        self.assertEqual(trow["text"], "原文一")
+        self.assertEqual(trow["original_text"], "原文一")
+        self.assertEqual(trow["subtitle_vi"], "原文一")
+        self.assertEqual(trow["final_text"], "原文一")
+        self.assertEqual(trow["tts_text"], "原文一")
+        self.assertFalse(trow.get("_tts_dirty", False))
+        entry2 = gui2.undo_entries[-1]
+        self.assertTrue(qa2.apply_history(entry2, use_after=False))
+        self.assertEqual(gui2.current_segments, before_orig2)
+        self.assertEqual(gui2.current_translated_segments, before_trans2)
+        self.assertTrue(qa2.apply_history(entry2, use_after=True))
+        self.assertEqual(gui2.current_segments, after_orig2)
+        self.assertEqual(gui2.current_translated_segments, after_trans2)
+
+    def test_ai_qa_full_apply_without_tts_does_not_mark_tts_dirty(self):
+        original_source = [
+            dict(start=0.0, end=2.0, text="原文一", speaker="SPEAKER_00"),
+            dict(start=2.0, end=4.0, text="原文二", speaker="SPEAKER_01"),
+        ]
+        original_translated = [
+            dict(start=0.0, end=2.0, text="Cũ một", speaker="SPEAKER_00", tts_group_id="group-1"),
+            dict(start=2.0, end=4.0, text="Cũ hai", speaker="SPEAKER_01", tts_group_id="group-1"),
+        ]
+        findings = [
+            dict(
+                id="cue:0",
+                index=0,
+                issue_type="pronoun",
+                severity="high",
+                reason="Sai cách xưng hô.",
+                suggested_text="Em đi đâu?",
+            )
+        ]
+
+        def fake_audit(source, **kwargs):
+            kwargs["progress"]("ai_qa", len(source["cues"]), len(source["cues"]))
+            return deepcopy(findings)
+
+        gui = _StubGui(deepcopy(original_source), deepcopy(original_translated))
+        self.addCleanup(gui.deleteLater)
+        review = _StubReview(gui, self.root)
+        qa = AiSubtitleQaController(review)
+        self.addCleanup(qa.clear)
+
+        qa.open()
+        with patch("translation.TranslationOrchestrator.audit_subtitles", side_effect=fake_audit):
+            qa.dialog.run_btn.click()
+            self.wait_until(lambda: qa.job is None and qa.dialog.model.rowCount() == 1)
+
+        before = deepcopy(gui.current_translated_segments)
+        qa.apply()
+        after = deepcopy(gui.current_translated_segments)
+        self.assertEqual(after[0]["text"], "Em đi đâu?")
+        self.assertEqual(after[0]["tts_text"], "Em đi đâu?")
+        self.assertEqual(after[1]["text"], "Cũ hai")
+        self.assertFalse(after[0].get("_tts_dirty", False))
+        self.assertFalse(after[1].get("_tts_dirty", False))
+        entry = gui.undo_entries[-1]
+        self.assertTrue(qa.apply_history(entry, use_after=False))
+        self.assertEqual(gui.current_translated_segments, before)
+        self.assertTrue(qa.apply_history(entry, use_after=True))
+        self.assertEqual(gui.current_translated_segments, after)
+
+
+class AiTranscriptCheckEntryPointTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_entry_buttons_and_gui_handler(self):
+        from ui.main_window import VideoTranslatorGUI
+
+        with patch("ui.main_window.QTimer.singleShot"), \
+                patch("ui.main_window.apply_windows_dark_title_bar_impl"), \
+                patch.object(VideoTranslatorGUI, "_preload_active_voice_if_needed"):
+            gui = VideoTranslatorGUI()
+        self.addCleanup(gui.deleteLater)
+        self.addCleanup(gui._terminate_workers)
+
+        self.assertTrue(hasattr(gui, "language_check_transcript_btn"))
+        self.assertTrue(hasattr(gui, "tools_check_transcript_btn"))
+        self.assertEqual(gui.language_check_transcript_btn.text(), t("Check transcript (AI)"))
+        self.assertEqual(gui.tools_check_transcript_btn.text(), t("Check transcript (AI)"))
+        self.assertEqual(
+            gui.tools_check_transcript_btn.toolTip(),
+            t("Inspect and fix suspected OCR/ASR errors in the original transcript with AI before translating."),
+        )
+
+        gui.current_segments = []
+        gui.current_translated_segments = []
+        with patch.object(gui.result_review_controller.ai_qa, "open") as open_mock:
+            with patch("ui.main_window.QMessageBox.information") as info:
+                gui.open_ai_transcript_check()
+                info.assert_called_once()
+                open_mock.assert_not_called()
+            gui.current_segments = [dict(start=0.0, end=1.0, text="原文")]
+            with patch("ui.main_window.QMessageBox.information") as info:
+                gui.open_ai_transcript_check()
+                info.assert_not_called()
+            open_mock.assert_called_once_with(transcript_only=True)
+            open_mock.reset_mock()
+            gui.language_check_transcript_btn.clicked.emit()
+            gui.tools_check_transcript_btn.clicked.emit()
+            self.assertEqual(open_mock.call_count, 2)
+            for call in open_mock.call_args_list:
+                self.assertEqual(call.kwargs, {"transcript_only": True})

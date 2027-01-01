@@ -160,7 +160,7 @@ class HelpSystemTests(unittest.TestCase):
             for rid in step.related_ids:
                 self.assertIn(rid, HELP_CATALOG)
 
-        self.assertEqual(len(HELP_SCENARIOS), 31)
+        self.assertEqual(len(HELP_SCENARIOS), 34)
         for sid, scenario in HELP_SCENARIOS.items():
             self.assertIn(scenario.category, SCENARIO_CATEGORY_ORDER)
             for lang_code in ("en", "vi"):
@@ -185,6 +185,53 @@ class HelpSystemTests(unittest.TestCase):
 
         export_ids = [e.id for e in search_entries("export")]
         self.assertIn("editor.export", export_ids)
+
+        pip_ids = [e.id for e in search_entries("pip")]
+        self.assertTrue(
+            {"editor.preview_tools", "editor.timeline", "editor.inspector"}.issubset(set(pip_ids))
+        )
+        chroma_ids = [e.id for e in search_entries("chroma key")]
+        self.assertIn("editor.preview_tools", chroma_ids)
+
+        local_ai_ids = [e.id for e in search_entries("local ai")]
+        self.assertIn("settings.dialog", local_ai_ids)
+        grok_ids = [e.id for e in search_entries("grok")]
+        self.assertIn("settings.dialog", grok_ids)
+        nvenc_ids = [e.id for e in search_entries("nvenc")]
+        self.assertIn("editor.export", nvenc_ids)
+
+        self.assertIn(
+            "scenario.pip_video_overlay_chroma_key",
+            [s.id for s in search_scenarios("xóa phông xanh", "vi")],
+        )
+        self.assertIn(
+            "scenario.pip_video_overlay_chroma_key",
+            [s.id for s in search_scenarios("chroma key", "en")],
+        )
+        self.assertIn(
+            "scenario.ai_providers_and_analysis_split",
+            [s.id for s in search_scenarios("grok", "en")],
+        )
+        self.assertIn(
+            "scenario.ai_providers_and_analysis_split",
+            [s.id for s in search_scenarios("openrouter", "vi")],
+        )
+        self.assertIn(
+            "scenario.ai_providers_and_analysis_split",
+            [s.id for s in search_scenarios("local ai", "en")],
+        )
+        self.assertIn(
+            "scenario.timeline_gestures_and_live_progress",
+            [s.id for s in search_scenarios("cảnh báo ổ đĩa", "vi")],
+        )
+        self.assertIn(
+            "scenario.timeline_gestures_and_live_progress",
+            [s.id for s in search_scenarios("nvenc", "en")],
+        )
+        self.assertIn(
+            "scenario.timeline_gestures_and_live_progress",
+            [s.id for s in search_scenarios("shift kéo", "vi")],
+        )
 
         set_language("en")
         host = self._track(QWidget())

@@ -7,6 +7,10 @@ from PySide6.QtCore import QObject, QThread, Signal, Qt
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from i18n import t, qt_label
+try:
+    from translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
+except ImportError:
+    from app.translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
 from services.character_workspace import analyze_characters, cue_key, load_workspace, save_workspace, speaker_of, with_speakers
 from services.project_service import ProjectService
 from widgets.translation_progress_dialog import TranslationProgressDialog
@@ -93,16 +97,24 @@ class CharacterController(QObject):
         self.gui.speaker_diarization_cb.setChecked(False)
         self.gui.speaker_diarization_cb.toggled.connect(self.options_changed)
         layout.addWidget(self.gui.speaker_diarization_cb)
-        mode_row = QHBoxLayout()
+        mode_row = QVBoxLayout()
         mode_row.setContentsMargins(18, 0, 0, 0)
+        mode_row.setSpacing(3)
         self.diarization_mode_label = QLabel(t("Mode:"))
         self.gui.speaker_diarization_mode_combo = QComboBox()
-        self.gui.speaker_diarization_mode_combo.addItem(t("Standard (≤4 speakers, fast)"), "standard")
-        self.gui.speaker_diarization_mode_combo.addItem(t("Many speakers (>4 speakers)"), "multi")
-        self.gui.speaker_diarization_mode_combo.addItem(t("2 voices: Male / Female"), "gender_2")
-        self.gui.speaker_diarization_mode_combo.currentIndexChanged.connect(self.options_changed)
+        combo = self.gui.speaker_diarization_mode_combo
+        combo.addItem(t("Standard (≤4 speakers, fast)"), "standard")
+        combo.addItem(t("Many speakers (>4 speakers)"), "multi")
+        combo.addItem(t("2 voices: Male / Female"), "gender_2")
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(10)
+        for index in range(combo.count()):
+            combo.setItemData(index, combo.itemText(index), Qt.ToolTipRole)
+        combo.currentIndexChanged.connect(self._sync_diarization_mode_tooltip)
+        combo.currentIndexChanged.connect(self.options_changed)
+        self._sync_diarization_mode_tooltip()
         mode_row.addWidget(self.diarization_mode_label)
-        mode_row.addWidget(self.gui.speaker_diarization_mode_combo, 1)
+        mode_row.addWidget(combo)
         layout.addLayout(mode_row)
         self.gui.character_context_cb = QCheckBox(qt_label("Context & addressing analysis"))
         self.gui.character_context_cb.setChecked(False)
@@ -444,9 +456,15 @@ class CharacterController(QObject):
         mode_enabled = not self.busy and self.gui.speaker_diarization_cb.isChecked()
         self.gui.speaker_diarization_mode_combo.setEnabled(mode_enabled)
         self.diarization_mode_label.setEnabled(mode_enabled)
-        self.gui.speaker_diarization_mode_combo.setToolTip(t(
+        self.diarization_mode_label.setToolTip(t(
             "Standard: fast offline detection up to 4 speakers. Many speakers: chunks long audio and clusters 5+ voices with 3D-Speaker. 2 voices: groups all speakers into 1 Male and 1 Female voice using voice embeddings + pitch."
         ))
+        self._sync_diarization_mode_tooltip()
+
+    def _sync_diarization_mode_tooltip(self, _index: int = -1) -> None:
+        combo = getattr(self.gui, "speaker_diarization_mode_combo", None)
+        if combo is not None:
+            combo.setToolTip(combo.currentText())
 
     def _selected_diarization_mode(self) -> str:
         combo = getattr(self.gui, "speaker_diarization_mode_combo", None)
@@ -513,6 +531,30 @@ class CharacterController(QObject):
         if not self.transcript_ready():
             QMessageBox.information(self.gui, t("Characters & context"), t("Create or import a transcript first."))
             return
+        provider = str(getattr(self.gui, "_last_translation_provider", "") or "").strip().lower()
+        if context:
+            effective_provider = resolve_analysis_provider(
+                provider, settings=getattr(self.gui, "settings", None)
+            )
+            if effective_provider in TRANSLATION_ONLY_PROVIDERS:
+                if effective_provider == "local_ai":
+                    message = t(
+                        "Local AI (Index-Translate-2B) only translates subtitles. "
+                        "Choose an Analysis AI provider in Settings → AI Translation."
+                    )
+                elif effective_provider == "supporter_ai":
+                    message = t(
+                        "CapCap AI (Supporter) only translates subtitles. "
+                        "Choose an Analysis AI provider in Settings → AI Translation."
+                    )
+                else:
+                    message = t(
+                        "Select an Analysis AI provider in Settings → AI Translation "
+                        "to run context & character analysis."
+                    )
+                QMessageBox.information(self.gui, t("Characters & context"), message)
+                return
+            provider = effective_provider
         root = self.root()
         diarization_mode = self._selected_diarization_mode()
         audio = str(state.artifacts.get("extracted_audio") or state.artifacts.get("audio_extracted")
@@ -534,9 +576,6 @@ class CharacterController(QObject):
         progress.canceled.connect(self.cancel)
         progress.show()
         self.dialog = progress
-        provider = str(getattr(self.gui, "_last_translation_provider", "") or "")
-        if provider in ("google", "bing"):
-            provider = ""
         worker = CharacterAnalysisWorker(
             cues, self.gui.video_path_edit.text().strip(), audio, speakers, context,
             self.gui.get_source_language_code(), self.gui.get_target_language_code(), provider, self.gui,
@@ -599,6 +638,26 @@ class CharacterController(QObject):
                         profile["name"] = default_name
                     if not profile.get("gender"):
                         profile["gender"] = gender
+            detected_ids = {
+                str(turn.get("speaker") or "").strip()
+                for turn in (result.get("turns") or [])
+                if turn.get("speaker")
+            } | {
+                speaker_of(cue) for cue in (cues or []) if speaker_of(cue)
+            }
+            if detected_ids and isinstance(data.get("profiles"), dict):
+                data["profiles"] = {
+                    speaker_id: profile
+                    for speaker_id, profile in data["profiles"].items()
+                    if speaker_id in detected_ids
+                }
+                for profile in data["profiles"].values():
+                    if isinstance(profile, dict) and isinstance(profile.get("relations"), dict):
+                        profile["relations"] = {
+                            other: rule
+                            for other, rule in profile["relations"].items()
+                            if other in detected_ids
+                        }
             if not result["workspace"]:
                 data["stale"] = bool(data.get("context"))
         self.busy = False

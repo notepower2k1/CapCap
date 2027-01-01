@@ -9,11 +9,22 @@ from i18n import t
 
 def provider_label(provider):
     return {
-        "google_ai_studio": "Google AI Studio", "openai": "OpenAI", "ollama": "Ollama",
+        "google_ai_studio": "Google AI Studio (Gemini)",
+        "gemini": "Google AI Studio (Gemini)",
+        "openai": "OpenAI (ChatGPT)",
+        "chatgpt": "OpenAI (ChatGPT)",
+        "deepseek": "DeepSeek",
+        "grok": "xAI (Grok)",
+        "xai": "xAI (Grok)",
+        "openrouter": "OpenRouter",
+        "custom_openai": "Custom OpenAI-Compatible",
+        "ollama": "Ollama",
         "google": "Google Translate", "google-web": "Google Translate",
         "bing": "Bing Translator", "bing-web": "Bing Translator",
         "browser_ai": "ChatGPT Web" if os.getenv("CAPCAP_BROWSER_AI_PLATFORM", "gemini").lower() == "chatgpt" else "Gemini Web",
         "gemini_web": "Gemini Web", "chatgpt_web": "ChatGPT Web",
+        "supporter_ai": "CapCap AI (Supporter)",
+        "local_ai": "Local AI (Index-Translate-2B)",
     }.get(provider, provider)
 
 
@@ -76,6 +87,18 @@ class TranslationProgressDialog(QProgressDialog):
         if hasattr(parent, "_register_progress_dialog"):
             parent._register_progress_dialog(self)
 
+    def _ensure_fits_contents(self) -> None:
+        hint = self.sizeHint()
+        target_w = max(self.width(), hint.width())
+        target_h = max(self.height(), hint.height())
+        if target_w != self.width() or target_h != self.height():
+            self.resize(target_w, target_h)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._ensure_fits_contents()
+        QTimer.singleShot(0, self, self._ensure_fits_contents)
+
     def refresh_label(self):
         elapsed = int(time.monotonic() - self._started_at)
         notice = f"\n{t(self._status_msg)}" if self._status_msg else ""
@@ -86,6 +109,7 @@ class TranslationProgressDialog(QProgressDialog):
         self.setLabelText(
             f"{t(self._action)} {t(self._subject)} — {self._provider}...{notice}\n"
             f"{progress}{t('Elapsed')}: {elapsed // 60:02d}:{elapsed % 60:02d}{hint}{browser_hint}")
+        self._ensure_fits_contents()
 
     def set_status(self, provider, message=""):
         if provider:

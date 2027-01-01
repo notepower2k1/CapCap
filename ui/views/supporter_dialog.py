@@ -2,7 +2,10 @@
 from datetime import datetime
 from PySide6.QtCore import Qt, Slot, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QMessageBox, QGroupBox, QFormLayout
+from PySide6.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QMessageBox, QGroupBox, QFormLayout, QScrollArea, QWidget, QFrame,
+)
 from ui.help import bind_help, create_help_button
 from ui.i18n import get_language
 
@@ -23,15 +26,85 @@ ERRORS = {
 }
 
 
+def benefits_text():
+    if get_language() == "vi":
+        return (
+            "Quyền lợi Supporter\n"
+            "• Trợ lý CapCap — hỏi cách dùng và tìm nhanh tính năng trong ứng dụng khi dịch vụ được bật.\n"
+            "• Dịch phụ đề CapCap AI — mặc định 50.000 ký tự/tuần khi dịch vụ được bật; giới hạn hiện tại hiển thị trong Cài đặt dịch.\n"
+            "• Quyền truy cập sớm (Early Access) — dùng thử bản mới trước khi phát hành công khai.\n"
+            "• Hỗ trợ ưu tiên — yêu cầu hỗ trợ được ưu tiên xem xét.\n"
+            "• Bình chọn tính năng — bình chọn tính năng CapCap làm tiếp theo.\n"
+            "• Thông báo — thông báo phát hành và thông báo chung."
+        )
+    return (
+        "Supporter benefits\n"
+        "• CapCap Assistant — ask how to use and quickly find features in the app when the service is enabled.\n"
+        "• CapCap AI subtitle translation — default 50,000 characters/week when the service is enabled; the current limit is shown in Translation Settings.\n"
+        "• Early Access — try new builds before public release.\n"
+        "• Priority support — support requests are prioritized.\n"
+        "• Feature voting — vote on upcoming CapCap features.\n"
+        "• Notifications — release updates and announcements."
+    )
+
+
+_ACTIVE_SUPPORTER_DIALOG = None
+
+
+def _live_active_dialog():
+    global _ACTIVE_SUPPORTER_DIALOG
+    dialog = _ACTIVE_SUPPORTER_DIALOG
+    if dialog is None:
+        return None
+    try:
+        dialog.objectName()
+    except RuntimeError:
+        _ACTIVE_SUPPORTER_DIALOG = None
+        return None
+    return dialog
+
+
+def show_supporter_dialog(controller, parent=None, *, assistant=False):
+    """Show one shared, non-modal Supporter dialog (including the Assistant gate)."""
+    global _ACTIVE_SUPPORTER_DIALOG
+    existing = _live_active_dialog()
+    if existing is not None and getattr(existing, "controller", None) is controller:
+        was_visible = existing.isVisible()
+        existing.set_assistant_mode(assistant)
+        if not was_visible:
+            existing.prepare_for_reopen()
+        existing.show()
+        existing.raise_()
+        existing.activateWindow()
+        return existing
+    if existing is not None:
+        try:
+            existing.close()
+        except RuntimeError:
+            pass
+    dialog = SupporterDialog(controller, parent, assistant=assistant)
+    dialog.setModal(False)
+    dialog.setWindowModality(Qt.NonModal)
+    dialog.setAttribute(Qt.WA_DeleteOnClose, False)
+    _ACTIVE_SUPPORTER_DIALOG = dialog
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
+    return dialog
+
+
 class SupporterDialog(QDialog):
-    def __init__(self, controller, parent=None):
+    def __init__(self, controller, parent=None, *, assistant=False):
         super().__init__(parent)
         self.controller = controller
-        self.setWindowTitle("CapCap Supporter")
-        self.setMinimumWidth(500)
-        self.resize(580, 460)
+        self.assistant = bool(assistant)
+        self.setWindowTitle(text("CapCap Supporter", "CapCap Supporter"))
+        self.setMinimumSize(500, 420)
+        self.resize(600, 640)
         self.setStyleSheet("""
             QDialog {background:#0a101e; color:#cfe6ff;}
+            QScrollArea#supporterScroll {background:#0a101e; border:0;}
+            QWidget#supporterContent, QWidget#supporterFooter {background:#0a101e;}
             QLabel {color:#cfe6ff;}
             QGroupBox {border:1px solid #29405d; border-radius:8px; margin-top:12px; padding:16px;}
             QGroupBox::title {subcontrol-origin:margin; left:12px; padding:0 5px; color:#8ad7ff;}
@@ -41,8 +114,21 @@ class SupporterDialog(QDialog):
             QPushButton:disabled {color:#65778c; background:#152034;}
             QPushButton#activateSupporter {background:#4ecdc4; color:#08131e; font-weight:600;}
         """)
-        root = QVBoxLayout(self)
-        root.setSpacing(14)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.scroll_area = QScrollArea(self)
+        self.scroll_area.setObjectName("supporterScroll")
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        outer.addWidget(self.scroll_area, 1)
+        content = QWidget()
+        content.setObjectName("supporterContent")
+        self.scroll_area.setWidget(content)
+        root = QVBoxLayout(content)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(10)
         bind_help(self, "supporter.dialog")
         heading_row = QHBoxLayout()
         heading = QLabel("CapCap Supporter")
@@ -54,6 +140,18 @@ class SupporterDialog(QDialog):
                                   "Nhập key do admin cấp. Thời hạn bắt đầu từ lần kích hoạt thành công đầu tiên."))
         description.setWordWrap(True)
         root.addWidget(description)
+        self.assistant_gate_title = QLabel()
+        self.assistant_gate_title.setObjectName("supporterAssistantGateTitle")
+        self.assistant_gate_title.setTextFormat(Qt.PlainText)
+        self.assistant_gate_title.setWordWrap(True)
+        self.assistant_gate_title.setStyleSheet("color:#6ee7d6; font-size:14px; font-weight:700;")
+        root.addWidget(self.assistant_gate_title)
+        self.assistant_gate_help = QLabel()
+        self.assistant_gate_help.setObjectName("supporterAssistantGateHelp")
+        self.assistant_gate_help.setTextFormat(Qt.PlainText)
+        self.assistant_gate_help.setWordWrap(True)
+        self.assistant_gate_help.setStyleSheet("color:#cfe6ff; font-size:12px;")
+        root.addWidget(self.assistant_gate_help)
         status_box = QGroupBox(text("Activation", "Kích hoạt"))
         form = QFormLayout(status_box)
         self.status_label = QLabel()
@@ -97,28 +195,110 @@ class SupporterDialog(QDialog):
         for button in (self.activate_button, self.refresh_button, self.forget_button):
             row.addWidget(button)
         root.addLayout(row)
+        self.benefits_label = QLabel(benefits_text())
+        self.benefits_label.setObjectName("supporterBenefits")
+        self.benefits_label.setTextFormat(Qt.PlainText)
+        self.benefits_label.setWordWrap(True)
+        self.benefits_label.setStyleSheet("color:#b7d8ef; font-size:12px; background:#101b2c; border:1px solid #29405d; border-radius:8px; padding:8px;")
+        root.addWidget(self.benefits_label)
         note = QLabel(text("Each key activates one installation only. For a new computer or lost activation data, ask the administrator for a replacement. Removing a key does not restore its activation attempt.",
                            "Mỗi key chỉ kích hoạt một bản cài đặt. Khi đổi máy hoặc mất dữ liệu kích hoạt, liên hệ admin để cấp lại. Gỡ key không khôi phục lượt kích hoạt."))
         note.setWordWrap(True)
         note.setStyleSheet("color:#91a6bf; font-size:12px;")
         root.addWidget(note)
-        footer = QHBoxLayout()
-        website = QPushButton(text("Supporter website", "Trang Supporter"))
-        website.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(controller.client.endpoint + ("/vi/account/" if get_language() == "vi" else "/account/"))))
+        # Keep the account CTA, support access, and Close button pinned below
+        # the scroll area so they stay visible on short screens.
+        self.footer_widget = QWidget(self)
+        self.footer_widget.setObjectName("supporterFooter")
+        footer = QHBoxLayout(self.footer_widget)
+        footer.setContentsMargins(22, 10, 22, 14)
+        footer.setSpacing(8)
+        self.website_button = QPushButton(text("Become a Supporter", "Trở thành Supporter"))
+        self.website_button.setObjectName("supporterWebsite")
+        self.website_button.clicked.connect(self._open_account_website)
         close = QPushButton(text("Close", "Đóng"))
         close.clicked.connect(self.close)
-        footer.addWidget(website)
+        footer.addWidget(self.website_button)
         from ui.views.support_report_dialog import SupportReportButton
-        self.support_button = SupportReportButton(self, controller=controller, compact=True)
+        self.support_button = SupportReportButton(self.footer_widget, controller=controller, compact=True)
         footer.addWidget(self.support_button)
         footer.addStretch()
         footer.addWidget(close)
-        root.addLayout(footer)
+        outer.addWidget(self.footer_widget, 0)
         controller.changed.connect(self.render)
         self.render(controller.status)
 
+    def _open_account_website(self):
+        endpoint = getattr(getattr(self.controller, "client", None), "endpoint", "") or ""
+        path = "/vi/account/" if get_language() == "vi" else "/account/"
+        QDesktopServices.openUrl(QUrl(endpoint.rstrip("/") + path))
+
+    def showEvent(self, event):
+        # Keep the dialog usable on 1366x768 and smaller screens.
+        screen = self.screen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            width = min(max(self.width(), self.minimumWidth()), max(self.minimumWidth(), available.width() - 32))
+            height = min(max(self.height(), self.minimumHeight()), max(self.minimumHeight(), available.height() - 48))
+            if (width, height) != (self.width(), self.height()):
+                self.resize(width, height)
+        super().showEvent(event)
+
+    def prepare_for_reopen(self):
+        self.key_input.clear()
+        self.scroll_area.verticalScrollBar().setValue(0)
+
+    def closeEvent(self, event):
+        self.key_input.clear()
+        super().closeEvent(event)
+
+    def set_assistant_mode(self, assistant):
+        self.assistant = bool(assistant)
+        self.render(self.controller.status)
+
+    def _assistant_gate_copy(self, status, eligible, configured):
+        if eligible:
+            return (
+                text("CapCap Assistant is ready", "Trợ lý CapCap đã sẵn sàng"),
+                text("Your Supporter key is verified. Close this window and open CapCap Assistant from the editor.",
+                     "Key Supporter đã được xác minh. Đóng cửa sổ này và mở Trợ lý CapCap từ cửa sổ biên tập."),
+            )
+        if configured:
+            if status.get("busy"):
+                return (
+                    text("Checking your Supporter key…", "Đang kiểm tra key Supporter…"),
+                    text("Please wait for verification to finish before using CapCap Assistant.",
+                         "Vui lòng đợi xác minh hoàn tất trước khi dùng Trợ lý CapCap."),
+                )
+            state = status.get("status")
+            if state in ("expired", "suspended", "revoked", "invalid", "storage_error"):
+                return (
+                    text("Your saved Supporter key is not active", "Key Supporter đã lưu không còn hiệu lực"),
+                    text("Press Refresh to check the key again or open your Supporter account for details. CapCap Assistant becomes available after the key is verified and active.",
+                         "Nhấn Làm mới để kiểm tra lại key hoặc mở tài khoản Supporter để xem chi tiết. Trợ lý CapCap sẽ dùng được sau khi key được xác minh và còn hiệu lực."),
+                )
+            return (
+                text("Your saved Supporter key is not verified online",
+                     "Key Supporter đã lưu nhưng chưa được xác minh trực tuyến"),
+                text("Check your internet connection, then press Refresh to verify the saved key again. Do not enter a new key unless you have a replacement.",
+                     "Kiểm tra kết nối mạng, sau đó nhấn Làm mới để xác minh lại key đã lưu. Không nhập key mới trừ khi bạn có key thay thế."),
+            )
+        return (
+            text("CapCap Assistant is a Supporter benefit.",
+                 "Trợ lý CapCap là quyền lợi dành cho Supporter."),
+            text("Review the Supporter benefits below, then enter your key or choose Become a Supporter to activate it.",
+                 "Xem các quyền lợi Supporter bên dưới, sau đó nhập key hoặc chọn Trở thành Supporter để kích hoạt."),
+        )
+
     @Slot(dict)
     def render(self, status):
+        status = status if isinstance(status, dict) else {}
+        configured = bool(status.get("configured"))
+        eligible = False
+        if self.assistant:
+            from ui.views.assistant_dialog import can_use_assistant
+
+            eligible = can_use_assistant(status)
         names = {
             "active": text("Active", "Đang hiệu lực"), "expired": text("Expired", "Đã hết hạn"),
             "suspended": text("Suspended", "Đã tạm khóa"), "revoked": text("Revoked", "Đã thu hồi"),
@@ -148,6 +328,20 @@ class SupporterDialog(QDialog):
         self.update_status.setText(info)
         self.message.setText(text(*ERRORS.get(error, ("Service unavailable. Please try again.", "Dịch vụ chưa sẵn sàng. Vui lòng thử lại."))) if error else "")
         self.message.setVisible(bool(error))
+        self.assistant_gate_title.setVisible(self.assistant)
+        self.assistant_gate_help.setVisible(self.assistant)
+        if self.assistant:
+            title, help_text = self._assistant_gate_copy(status, eligible, configured)
+            self.assistant_gate_title.setText(title)
+            self.assistant_gate_help.setText(help_text)
+        # In the Assistant gate, do not pitch Supporter benefits again to a
+        # saved key that is merely offline, busy, or needs verification.
+        self.benefits_label.setText(benefits_text())
+        self.benefits_label.setVisible((not self.assistant) or not configured)
+        if configured:
+            self.website_button.setText(text("Supporter account", "Tài khoản Supporter"))
+        else:
+            self.website_button.setText(text("Become a Supporter", "Trở thành Supporter"))
         busy = status.get("busy", False)
         self.activate_button.setEnabled(not busy)
         self.refresh_button.setEnabled(not busy and bool(status.get("configured") or status.get("device_inbox_available")))

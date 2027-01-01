@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -77,7 +78,7 @@ class Track:
     locked: bool = False
     muted: bool = False
     solo: bool = False
-    height: int = 80
+    height: int = 48
     clips: list[Clip] = field(default_factory=list)
     layers: list[BaseLayer] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -107,7 +108,7 @@ class Track:
             locked=bool(data.get("locked", False)),
             muted=bool(data.get("muted", False)),
             solo=bool(data.get("solo", False)),
-            height=int(data.get("height", 80)),
+            height=int(data.get("height", 48)),
             clips=[Clip.from_dict(c) for c in data.get("clips", [])],
             layers=[layer_from_dict(l) for l in data.get("layers", [])],
         )
@@ -128,9 +129,10 @@ class Timeline:
     composition_height: int = 1080
     fps: float = 30.0
     overlay_order: list[str] = field(default_factory=list)
+    media_sources: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "duration": self.duration,
             "tracks": [t.to_dict() for t in self.tracks],
             "overlay_order": list(self.overlay_order),
@@ -140,6 +142,9 @@ class Timeline:
                 "fps": self.fps,
             },
         }
+        if self.media_sources:
+            data["media_sources"] = deepcopy(self.media_sources)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Timeline:
@@ -152,6 +157,7 @@ class Timeline:
             composition_height=int(comp.get("height", 1080)),
             fps=float(comp.get("fps", 30.0)),
             overlay_order=overlay_order(data.get("overlay_order")),
+            media_sources=deepcopy(dict(data.get("media_sources") or {})),
         )
         sync_overlay_rows(timeline)
         return timeline

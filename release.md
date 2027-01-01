@@ -1,3 +1,44 @@
+# RELEASE NOTES — V10.1.0
+
+Ngày cập nhật 02/01/2027
+
+Bản cập nhật lớn tổng hợp toàn bộ tính năng, tối ưu hiệu năng và sửa lỗi trên nhánh sau V10.0.0 — tập trung vào AI dịch nội bộ (Local AI), dựng video đa nguồn & PiP kiểu CapCut, xuất video 1 pass cho video dài (1–2 tiếng), đồng bộ âm lượng Preview ↔ Export và ổn định trải nghiệm trên máy cấu hình yếu.
+
+## 1. Tính năng mới
+
+- **Dịch AI chạy hoàn toàn offline (Local AI — Index-Translate-2B):** Thêm tab **Quản lý tài nguyên** tải model GGUF (`Q4_K_M / Q6_K / Q8_0`) và runtime CUDA/Vulkan/CPU, tự giải phóng VRAM sau khi dịch xong, ánh xạ nhân vật từ ngữ cảnh đã chốt và tự chia nhỏ batch phục hồi khi lỗi.
+- **Trợ lý CapCap (CapCap Assistant) & Dịch AI Supporter:** Hỏi đáp hướng dẫn ngay trong ứng dụng kèm tìm kiếm theo từ đồng nghĩa và tùy chọn dịch qua Supporter AI.
+- **Mở rộng nhà cung cấp API AI & tách riêng AI phân tích:** Cho phép chọn riêng provider cho **Phân tích nhân vật / Ngữ cảnh / QA** độc lập với provider dịch; bổ sung nhiều API tương thích OpenAI (**OpenAI/ChatGPT, DeepSeek, Grok, Gemini API, Custom**); thêm **Chính sách xử lý lỗi batch AI** (`Google Translate`, `Bing`, `Giữ nguyên gốc`, `Dừng lại`).
+- **Trình dựng video đa nguồn & chế độ Edit-only:** Dựng video trực tiếp không cần dịch/phụ đề; chèn nhiều video nguồn lên track V1, **Relink** file bị di chuyển, hiện thumbnail riêng theo từng nguồn + tên clip, phát thử tức thì không cần encode (`mpv edl://`); đầy đủ thao tác **trim, sao chép/dán/nhân bản, xóa dồn (Ripple Delete), khóa clip/track, undo/redo, chỉnh tốc độ/đóng băng/transform/âm lượng riêng từng clip** và **chuyển cảnh giữa các clip (`xfade`/`acrossfade`)**.
+- **Lớp Video phủ (PiP / Video Overlay):** Nút thêm nhanh ngay trên thanh công cụ video preview, xem trước trực tiếp (15fps + thumbnail thật trên track `P1 PiP`), **xóa phông xanh (Chroma Key)**, trộn âm thanh PiP, preset **Toàn màn hình**, kéo thả/resize trực tiếp trên preview và bảng Layer Inspector riêng.
+- **Nghe thử giọng đọc ngay trong lúc đang tạo (Progressive TTS):** Thanh nghe thử gọn (`Nghe tiếp / Câu chọn / Dừng`) cho phép nghe từng câu hoặc nghe nối tiếp ngay khi các câu đầu vừa tạo xong mà không cần chờ xong toàn bộ video.
+- **Xem trước khung hình trực tiếp khi xuất (Live Export Preview) & kiểm tra dung lượng đĩa:** Hiển thị khung hình đang encode ngay trong popup tiến trình (có nút Ẩn/Hiện, tự căn giữa popup), cảnh báo trước khi xuất nếu dung lượng ổ đĩa gần đầy.
+- **Kiểm tra lời thoại bằng AI trước khi dịch (AI Transcript Check):** Kiểm tra chất lượng transcript gốc trước bước dịch, tự sửa phản hồi JSON bị lỗi định dạng và trả lý do theo đúng **ngôn ngữ giao diện**.
+- **Nhập phụ đề đa định dạng & phụ đề nhúng:** Hỗ trợ nhiều định dạng/bảng mã (SRT, ASS, VTT, UTF-8/UTF-16/CP1258...), trích xuất **phụ đề mềm nhúng sẵn trong file video** (MP4/MKV) và kết hợp OCR giọng sạch.
+- **Thẻ gợi ý bước tiếp theo nổi trên UI:** Hiển thị gợi ý ngắn gọn ở góc trên-trái (mặc định bật, bật/tắt linh hoạt) giúp người mới biết ngay cần làm gì tiếp theo mà không làm vỡ bố cục.
+
+## 2. Cải tiến giao diện & hiệu năng
+
+- **Xuất video 1 pass siêu nhanh cho video dài (1–2 tiếng):** Tăng tốc mã hóa phần cứng H.264 (`NVENC / QSV / AMF`), tăng tốc tạo giọng Piper TTS đa luồng thích ứng; ghép **PiP + phụ đề + logo/chữ/blur + audio ngoài + chuẩn hóa LUFS (`loudnorm`)** trong **1 pass duy nhất** (loại bỏ file tạm `final_mux_*.mp4`, `pip_composited_*.mp4`, `.lufs_tmp.mp4` nặng hàng GB).
+- **Bỏ mặc định `-movflags +faststart` & cắt triệt để Disk 100% / Not Responding:** Đóng file MP4 trong `< 1 giây` ở 100% (vẫn bật lại được qua `CAPCAP_EXPORT_FASTSTART=1`), cache `ffprobe` (`dimensions`, `fps`, `has_audio`, `channels`), ghi JSON dự án/segment dạng compact chỉ khi nội dung thay đổi và gộp còn 1 lần lưu `project.json` duy nhất trước khi xuất.
+- **Tối ưu RAM & tốc độ cho video dài / máy cấu hình yếu:** Trộn audio streaming giới hạn RAM (hỗ trợ time-warp, voice assembly, VAD, đo âm lượng, tách giọng song song), dựng hình theo vùng nhìn thấy trên timeline (viewport-only), cảnh báo nhẹ cho video dài và bỏ timeout đọc worker local.
+- **Đồng bộ âm lượng Preview ↔ Export:** Sửa lỗi tụt `-3.01 dB` khi nâng audio mono → stereo lúc Export streaming, áp đủ `_gain_db` cho `A1 Audio` và `TS1 / A2 Dub`, thống nhất soft-limiter (`0.85 / 0.14`) và bổ sung **Auto-ducking thời gian thực** ngay trong Native Audio Preview.
+- **Giao diện gọn kiểu CapCut & màn hình nhỏ:** Thu gọn mật độ timeline/sidebar/inspector, đồng bộ kích thước các hộp thoại phụ, thêm thanh cuộn ngang chống mất nút trên màn hình nhỏ, thêm hiệu ứng hover menu chuột phải timeline, tìm kiếm phím tắt, thẻ tiến trình nổi gọn ở góc dưới-phải và cập nhật **CapCap Guide** + từ khóa trợ lý AI.
+
+## 3. Sửa lỗi
+
+- Sửa lỗi live export preview bị đơ cứng tại 1 frame trên Windows khi GPU encode nhanh (chuyển sang chuỗi file đánh số không khóa + tự dọn frame cũ) và lỗi tiến trình kẹt ở 7% / nhảy ngược về 0%.
+- Sửa lỗi **mất âm thanh PiP** khi xuất video, rò rỉ file tạm `pip_composited_<pid>.mp4`, lỗi **video PiP Long-GOP** đứng hình/thiếu khung khi preview và lỗi mất nút bên phải trên PiP Inspector.
+- Sửa lỗi tách nhiều người nói chế độ **Many** bị đứng và tạo ra ~200 nhân vật bất thường, đồng thời tự dọn hồ sơ nhân vật cũ.
+- Sửa lỗi thiếu câu khi tạo voiceover từ file SRT nhập vào, lỗi đơ giao diện trên máy yếu và lỗi mất âm thanh khi video nguồn có gói tin AAC hỏng (tự khôi phục audio).
+- Sửa lỗi lớp **Mask** lệch vị trí trên video tỉ lệ `4:3` hoặc pixel không vuông (SAR/DAR).
+- Sửa lỗi **lớp Text mới thêm** không hiển thị ngay trên preview cho tới khi đổi màu chữ.
+- Sửa lỗi popup tiến trình bị cắt mép dưới / mất nút Đóng, lỗi chế độ **Chạy nền** tự hiện lại popup và lỗi **lag + tự gắn nhầm "Cần tạo TTS"** sau khi áp dụng đề xuất AI Subtitle QA.
+
+Sau khi cập nhật lên **V10.1.0**, hãy mở `chrome://extensions` hoặc `edge://extensions` và bấm **Reload** cho extension CapCap nếu sử dụng dịch AI qua trình duyệt.
+
+---
+
 # RELEASE NOTES — V10.0.0
 
 Ngày cập nhật 24/12/2026

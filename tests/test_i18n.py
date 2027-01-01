@@ -1,5 +1,10 @@
 import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -30,6 +35,37 @@ class I18nTests(unittest.TestCase):
     def tearDown(self):
         i18n.set_language("en", MemorySettings())
 
+    def test_startup_reads_without_overwriting_language(self):
+        settings = MemorySettings()
+        with patch.object(i18n, "_settings", return_value=settings):
+            self.assertEqual(i18n.restore_language(), "en")
+            self.assertEqual(settings.values, {})
+            settings.values["ui_language"] = "vi-VN"
+            self.assertEqual(i18n.restore_language(), "vi")
+            self.assertEqual(settings.values["ui_language"], "vi-VN")
+
+    def test_language_survives_process_restart(self):
+        script = """
+import sys
+from PySide6.QtCore import QSettings
+from ui import i18n
+i18n._settings = lambda: QSettings(sys.argv[1], QSettings.IniFormat)
+if sys.argv[2] == 'select':
+    i18n.set_language(sys.argv[3])
+else:
+    i18n.restore_language()
+assert i18n.current_language() == sys.argv[3]
+assert i18n.get_language() == sys.argv[3]
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "language.ini")
+            for code in ("vi", "en"):
+                for action in ("select", "restart"):
+                    subprocess.run(
+                        [sys.executable, "-c", script, path, action, code],
+                        cwd=Path(__file__).resolve().parents[1], check=True, timeout=20,
+                    )
+
     def test_vietnamese_translation_and_template_formatting(self):
         settings = MemorySettings()
         i18n.set_language("vi", settings)
@@ -50,7 +86,7 @@ class I18nTests(unittest.TestCase):
             "Text": "Text",
             "Undo": "Undo",
             "Redo": "Redo",
-            "Split": "Split",
+            "Split": "Tách đoạn",
             "Layers": "Layers",
             "Fit": "Fit",
             "Auto-Fit All Voice": "Khớp giọng đọc toàn bộ",

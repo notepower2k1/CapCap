@@ -31,7 +31,7 @@ def _is_own_overlay_window(target_view, widget) -> bool:
         return False
     if getattr(widget, "_target_view", None) is target_view:
         return True
-    for attr in ("_overlay_host", "subtitle_item", "blur_overlay", "mask_overlay", "logo_overlay", "text_overlay", "crop_overlay"):
+    for attr in ("_overlay_host", "subtitle_item", "blur_overlay", "pip_overlay", "mask_overlay", "logo_overlay", "text_overlay", "crop_overlay"):
         if getattr(target_view, attr, None) is widget:
             return True
     return False
@@ -215,9 +215,10 @@ class _PreviewOverlayHost(QWidget):
             )
             if self.geometry() != target_geom:
                 self.setGeometry(target_geom)
-        if not self.isVisible():
+        was_visible = self.isVisible()
+        if not was_visible:
             self.show()
-        if self._embedded:
+        if self._embedded or not was_visible:
             self.raise_()
         return True
 
@@ -329,7 +330,7 @@ def _overlay_host_for(widget) -> _PreviewOverlayHost | None:
     return parent if isinstance(parent, _PreviewOverlayHost) else None
 
 
-def _draw_layer_badge(painter: QPainter, rect: QRectF, label: str, accent_color: QColor, active: bool = False) -> None:
+def _draw_layer_badge(painter: QPainter, rect: QRectF, label: str, accent_color: QColor, active: bool = False, *, above: bool = False) -> None:
     if not label or rect.width() < 24 or rect.height() < 16:
         return
     painter.save()
@@ -341,7 +342,11 @@ def _draw_layer_badge(painter: QPainter, rect: QRectF, label: str, accent_color:
     badge_h = 16.0
     badge_w = min(float(rect.width() - 4.0), float(text_w + 12.0))
     bx = float(rect.left() + 3.0)
-    by = float(rect.top() + 3.0)
+    if above and float(rect.top()) >= 22.0:
+        # Place the badge just outside the top edge so it never covers text.
+        by = float(rect.top() - badge_h - 3.0)
+    else:
+        by = float(rect.top() + 3.0)
     badge_rect = QRectF(bx, by, max(16.0, badge_w), badge_h)
     bg = QColor(accent_color.red(), accent_color.green(), accent_color.blue(), 230 if active else 175)
     painter.setPen(Qt.NoPen)
@@ -1221,8 +1226,14 @@ class _BlurRegionOverlayWindow(QWidget):
                 from app.video_layout import geometry
                 view = self._target_view
                 canvas = view.get_preview_canvas_rect()
+                getter = getattr(view, "_effective_display_dimensions", None)
+                if callable(getter):
+                    display_w, display_h = getter()
+                else:
+                    display_w = getattr(view, "video_source_width", 0)
+                    display_h = getattr(view, "video_source_height", 0)
                 slot, displayed = geometry(view.video_layout, canvas.width(), canvas.height(),
-                    view.video_source_width, view.video_source_height, view.preview_scale_mode, view.get_preview_fill_focus())
+                    display_w, display_h, view.preview_scale_mode, view.get_preview_fill_focus())
                 return QRectF(canvas.left()+slot[0], canvas.top()+slot[1], slot[2], slot[3])
             rect = self._target_view.get_preview_canvas_rect()
             if rect.width() > 0 and rect.height() > 0:
@@ -1261,11 +1272,18 @@ class _BlurRegionOverlayWindow(QWidget):
         visible_rect = self._visible_canvas_rect()
         width = max(1.0, float(content_rect.width()))
         height = max(1.0, float(content_rect.height()))
+        outside_source = getattr(self, "allow_outside_source", False)
         # Stored geometry remains source-normalized, but editing is bounded
-        # by the output canvas. In Fill mode the source display rect is wider
-        # or taller than the canvas, so using it as the bound exposed areas
-        # that export later crops away.
-        bounds = visible_rect if visible_rect.width() > 0 and visible_rect.height() > 0 else content_rect
+        # by the output canvas. Blur and Mask also stay inside the visible
+        # portion of the source (letterboxed/pillarboxed matte is excluded).
+        if not outside_source:
+            if visible_rect.width() > 0 and visible_rect.height() > 0:
+                inter = content_rect.intersected(visible_rect)
+                bounds = inter if inter.width() > 0 and inter.height() > 0 else content_rect
+            else:
+                bounds = content_rect
+        else:
+            bounds = visible_rect if visible_rect.width() > 0 and visible_rect.height() > 0 else content_rect
         bounded = QRectF(rect)
         min_width = min(float(self.MIN_WIDTH), max(1.0, bounds.width()))
         min_height = min(float(self.MIN_HEIGHT), max(1.0, bounds.height()))
@@ -1284,11 +1302,14 @@ class _BlurRegionOverlayWindow(QWidget):
         if bounded.bottom() > bounds.bottom():
             bounded.moveBottom(bounds.bottom())
 
-        outside_source = getattr(self, "allow_outside_source", False)
         nx, ny = (bounded.x() - content_rect.x()) / width, (bounded.y() - content_rect.y()) / height
         nw, nh = bounded.width() / width, bounded.height() / height
-        self._regions[index] = QRectF(nx if outside_source else max(0., nx), ny if outside_source else max(0., ny),
-                                    nw if outside_source else min(1., nw), nh if outside_source else min(1., nh))
+        if not outside_source:
+            nx = max(0.0, min(1.0, nx))
+            ny = max(0.0, min(1.0, ny))
+            nw = max(0.0, min(1.0 - nx, nw))
+            nh = max(0.0, min(1.0 - ny, nh))
+        self._regions[index] = QRectF(nx, ny, nw, nh)
         if callable(self._on_region_changed):
             self._on_region_changed()
         self.update()
@@ -2290,7 +2311,7 @@ class _TextLayerOverlayWindow(QWidget):
                 self.setGeometry(local_geom)
             self._update_input_mask()
             self.show()
-            host.update_visibility_and_input(sync_geometry=False)
+            host.update_visibility_and_input(sync_geometry=True)
             self.update()
             return
         if _should_suppress_overlay(self._target_view):
@@ -2315,16 +2336,19 @@ class _TextLayerOverlayWindow(QWidget):
 
     def _update_input_mask(self):
         """Let clicks pass through unused parts of this full-canvas tool window."""
-        region = QRegion()
         if not self._editable:
-            self.setMask(region)
+            self.clearMask()
             return
+        region = QRegion()
         ox = getattr(self, "_offset_x", 0.0)
         oy = getattr(self, "_offset_y", 0.0)
         for item in self._items:
             rect, *_ = self._rect_for(item)
-            region |= QRegion(rect.translated(ox, oy).adjusted(-4, -4, 4, 4).toAlignedRect())
+            region |= QRegion(rect.translated(ox, oy).adjusted(-4, -24, 4, 4).toAlignedRect())
         self.setMask(region)
+
+    def _update_mask(self):
+        self._update_input_mask()
 
     def _has_animated_items(self) -> bool:
         from app.layers.logo_motion import is_logo_motion_active
@@ -2400,7 +2424,9 @@ class _TextLayerOverlayWindow(QWidget):
                 painter.setPen(QPen(QColor("#6ee7d6"), 1.5, Qt.DashLine))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRect(rect)
-                _draw_layer_badge(painter, rect, "Text", QColor("#6ee7d6"), active=True)
+                _draw_layer_badge(
+                    painter, rect, "Text", QColor("#6ee7d6"), active=True, above=True
+                )
         if self._drag_id and (getattr(self, "_snap_x", False) or getattr(self, "_snap_y", False)):
             painter.save()
             painter.setPen(QPen(QColor("#6ee7d6"), 1, Qt.DashLine))
@@ -2517,6 +2543,440 @@ class _TextLayerOverlayWindow(QWidget):
         super().hideEvent(event)
 
 
+class _PipLayerOverlayWindow(QWidget):
+    """Read-only translucent overlay that paints live PiP frames."""
+
+    pipRectChanged = Signal(str, float, float, float, float)
+    pipEditFinished = Signal(str)
+
+    def __init__(self, parent=None):
+        window_flags = Qt.Widget if parent is not None else (
+            Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
+        )
+        super().__init__(parent, window_flags)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        if parent is None:
+            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._items: list[dict] = []
+        self._target_view = None
+        self._offset_x = 0.0
+        self._offset_y = 0.0
+        self._logical_visible = True
+        self._suspended = False
+        self._main_window = None
+        self._active_id = ""
+        self._editable = False
+        self._drag_mode = None
+        self._drag_start_pos = None
+        self._drag_start_rect = None
+        self._drag_start_values = None
+        self._last_bounds = QRectF()
+        self.hide()
+
+    def attach_to_view(self, view):
+        if self._target_view is not None and _is_valid_qobject(self._target_view):
+            try:
+                self._target_view.destroyed.disconnect(self._on_target_view_destroyed)
+            except Exception:
+                pass
+            try:
+                self._target_view.removeEventFilter(self)
+            except Exception:
+                pass
+        self._target_view = view
+        if view is None:
+            return
+        if hasattr(view, "destroyed"):
+            try:
+                view.destroyed.connect(self._on_target_view_destroyed)
+            except Exception:
+                pass
+        if _overlay_host_for(self) is None:
+            try:
+                view.installEventFilter(self)
+            except Exception:
+                pass
+            try:
+                win = view.window()
+            except Exception:
+                win = None
+            if win is not None:
+                if self._main_window is not None and self._main_window is not win:
+                    try:
+                        self._main_window.removeEventFilter(self)
+                    except Exception:
+                        pass
+                self._main_window = win
+                try:
+                    self._main_window.removeEventFilter(self)
+                    self._main_window.installEventFilter(self)
+                except Exception:
+                    pass
+
+    def _on_target_view_destroyed(self):
+        self._target_view = None
+        self.hide()
+
+    def set_suppressed(self, suppressed: bool):
+        self._suspended = bool(suppressed)
+        if self._suspended:
+            self.hide()
+        else:
+            self.sync_to_view()
+
+    def set_items(self, items: list[dict], *, active_id: str = "", editable: bool = False):
+        self._items = [dict(item) for item in (items or []) if isinstance(item, dict)]
+        self._active_id = str(active_id or "")
+        self._editable = bool(editable and self._active_id)
+        self._drag_mode = None
+        self._drag_start_pos = None
+        self._drag_start_rect = None
+        self._drag_start_values = None
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, not self._editable)
+        self.setCursor(Qt.OpenHandCursor if self._editable else Qt.ArrowCursor)
+        if not self._items:
+            self.hide()
+            self.update()
+        else:
+            self.sync_to_view()
+            self.update()
+        host = _overlay_host_for(self)
+        if host is not None:
+            host.update_visibility_and_input(sync_geometry=False)
+
+    def clear_items(self):
+        self._items = []
+        self._drag_mode = None
+        self._drag_start_pos = None
+        self._drag_start_rect = None
+        self._drag_start_values = None
+        self._editable = False
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.hide()
+        self.update()
+        host = _overlay_host_for(self)
+        if host is not None:
+            host.update_visibility_and_input(sync_geometry=False)
+
+    def _on_sync_timer(self):
+        self.sync_to_view()
+
+    def eventFilter(self, watched, event):
+        if not _is_valid_qobject(self):
+            return False
+        try:
+            if self._target_view is not None and watched is self._target_view:
+                if event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
+                    self.sync_to_view()
+            elif self._main_window is not None and watched is self._main_window:
+                if event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
+                    self.sync_to_view()
+                elif event.type() == QEvent.Hide:
+                    self.hide()
+        except (RuntimeError, ReferenceError):
+            return False
+        return False
+
+    def sync_to_view(self):
+        if not _is_valid_qobject(self._target_view):
+            self.hide()
+            return
+        host = _overlay_host_for(self)
+        if host is not None:
+            if _should_suppress_overlay(self._target_view):
+                self._suspended = True
+                self.hide()
+                host.sync_to_view()
+                return
+            self._suspended = False
+            if not self._logical_visible or not self._items:
+                self.hide()
+                return
+            host.sync_to_view()
+            target_rect = self._target_view.rect()
+            clipped_rect = _clipped_view_local_rect(self._target_view, target_rect)
+            if clipped_rect.width() <= 2 or clipped_rect.height() <= 2:
+                self.hide()
+                return
+            self._offset_x = float(target_rect.left() - clipped_rect.left())
+            self._offset_y = float(target_rect.top() - clipped_rect.top())
+            local_geom = clipped_rect.translated(-host.clipped_origin())
+            if self.geometry() != local_geom:
+                self.setGeometry(local_geom)
+            self.show()
+            host.update_visibility_and_input(sync_geometry=False)
+            self.update()
+            return
+        if _should_suppress_overlay(self._target_view):
+            self._suspended = True
+            self.hide()
+            return
+        self._suspended = False
+        if (not self._logical_visible or not self._items
+                or not self._target_view.isVisible()):
+            self.hide()
+            return
+        target_rect = self._target_view.rect()
+        clipped_rect = _clipped_view_local_rect(self._target_view, target_rect)
+        if clipped_rect.width() <= 2 or clipped_rect.height() <= 2:
+            self.hide()
+            return
+        self._offset_x = float(target_rect.left() - clipped_rect.left())
+        self._offset_y = float(target_rect.top() - clipped_rect.top())
+        top_left = self._target_view.mapToGlobal(clipped_rect.topLeft())
+        geometry = QRect(top_left, clipped_rect.size())
+        if self.geometry() != geometry:
+            self.setGeometry(geometry)
+        self.show()
+        if hasattr(self._target_view, "_sync_overlay_stack_order"):
+            self._target_view._sync_overlay_stack_order()
+        else:
+            self.raise_()
+        self.update()
+
+    def _item_target_rect(self, item: dict, bounds: QRectF) -> QRectF:
+        try:
+            x = float(item.get("x", 0.0))
+            y = float(item.get("y", 0.0))
+            scale_x = float(item.get("scale_x", 0.3))
+            scale_y = float(item.get("scale_y", 0.3))
+        except (TypeError, ValueError):
+            return None
+        if item.get("normalized", True):
+            rx = bounds.x() + x * bounds.width()
+            ry = bounds.y() + y * bounds.height()
+            rw = scale_x * bounds.width()
+            rh = scale_y * bounds.height()
+        else:
+            try:
+                source_w = float(getattr(self._target_view, "video_source_width", 0.0) or 0.0)
+                source_h = float(getattr(self._target_view, "video_source_height", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                source_w = source_h = 0.0
+            if source_w > 0.0 and source_h > 0.0:
+                factor_x = bounds.width() / source_w
+                factor_y = bounds.height() / source_h
+                rx = bounds.x() + x * factor_x
+                ry = bounds.y() + y * factor_y
+                rw = scale_x * factor_x
+                rh = scale_y * factor_y
+            else:
+                rx = bounds.x() + x
+                ry = bounds.y() + y
+                rw = scale_x
+                rh = scale_y
+        return QRectF(rx, ry, max(1.0, rw), max(1.0, rh))
+
+    def _active_item(self) -> dict | None:
+        if not self._active_id:
+            return None
+        for item in self._items:
+            if str(item.get("id", "") or "") == self._active_id:
+                return item
+        return None
+
+    def _draw_pip_edit_frame(self, painter: QPainter, target_rect: QRectF) -> None:
+        painter.save()
+        painter.setOpacity(1.0)
+        pen = QPen(QColor("#38bdf8"), 1.5, Qt.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRect(target_rect)
+        corners = (
+            target_rect.topLeft(),
+            target_rect.topRight(),
+            target_rect.bottomLeft(),
+            target_rect.bottomRight(),
+        )
+        painter.setPen(QPen(QColor("#0f172a"), 1))
+        painter.setBrush(QColor("#38bdf8"))
+        for point in corners:
+            handle_rect = QRectF(point.x() - 5.0, point.y() - 5.0, 10.0, 10.0)
+            painter.drawRect(handle_rect)
+        _draw_layer_badge(painter, target_rect, "PiP", QColor("#38bdf8"), active=True)
+        painter.restore()
+
+    def mousePressEvent(self, event):
+        if not self._editable or event.button() != Qt.LeftButton:
+            event.ignore()
+            return
+        item = self._active_item()
+        if item is None:
+            event.ignore()
+            return
+        target_rect = self._item_target_rect(item, self._last_bounds)
+        if target_rect is None:
+            event.ignore()
+            return
+        pos = QPointF(event.position())
+        corners = (
+            ("tl", target_rect.topLeft()),
+            ("tr", target_rect.topRight()),
+            ("bl", target_rect.bottomLeft()),
+            ("br", target_rect.bottomRight()),
+        )
+        mode = None
+        for name, point in corners:
+            if abs(pos.x() - point.x()) <= 14.0 and abs(pos.y() - point.y()) <= 14.0:
+                mode = name
+                break
+        if mode is None and target_rect.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pos):
+            mode = "move"
+        if mode is None:
+            event.ignore()
+            return
+        self._drag_mode = mode
+        self._drag_start_pos = pos
+        self._drag_start_rect = QRectF(target_rect)
+        self._drag_start_values = (
+            float(item.get("x", 0.0)),
+            float(item.get("y", 0.0)),
+            float(item.get("scale_x", 0.3)),
+            float(item.get("scale_y", 0.3)),
+        )
+        try:
+            self.grabMouse()
+        except Exception:
+            pass
+        self.setCursor(Qt.ClosedHandCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if not self._editable or self._drag_mode is None:
+            event.ignore()
+            return
+        item = self._active_item()
+        if item is None or self._drag_start_pos is None or self._drag_start_values is None:
+            event.ignore()
+            return
+        bounds = self._last_bounds
+        bw = float(bounds.width())
+        bh = float(bounds.height())
+        if bw <= 1e-6 or bh <= 1e-6:
+            event.ignore()
+            return
+        pos = QPointF(event.position())
+        dx = (pos.x() - self._drag_start_pos.x()) / bw
+        dy = (pos.y() - self._drag_start_pos.y()) / bh
+        x0, y0, sx0, sy0 = self._drag_start_values
+        x, y, sx, sy = x0, y0, sx0, sy0
+        mode = self._drag_mode
+        if mode == "move":
+            x = x0 + dx
+            y = y0 + dy
+        elif mode == "tl":
+            x = x0 + dx
+            y = y0 + dy
+            sx = sx0 - dx
+            sy = sy0 - dy
+        elif mode == "tr":
+            y = y0 + dy
+            sx = sx0 + dx
+            sy = sy0 - dy
+        elif mode == "bl":
+            x = x0 + dx
+            sx = sx0 - dx
+            sy = sy0 + dy
+        elif mode == "br":
+            sx = sx0 + dx
+            sy = sy0 + dy
+        sx = max(0.05, min(1.0, sx))
+        sy = max(0.05, min(1.0, sy))
+        x = max(-0.5, min(0.95, x))
+        y = max(-0.5, min(0.95, y))
+        item["x"] = x
+        item["y"] = y
+        item["scale_x"] = sx
+        item["scale_y"] = sy
+        self.update()
+        self.pipRectChanged.emit(self._active_id, x, y, sx, sy)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_mode is None or event.button() != Qt.LeftButton:
+            event.ignore()
+            return
+        try:
+            if self.mouseGrabber() is self:
+                self.releaseMouse()
+        except Exception:
+            pass
+        self._drag_mode = None
+        self._drag_start_pos = None
+        self._drag_start_rect = None
+        self._drag_start_values = None
+        self.setCursor(Qt.OpenHandCursor if self._editable else Qt.ArrowCursor)
+        self.update()
+        if self._active_id:
+            self.pipEditFinished.emit(self._active_id)
+        event.accept()
+
+    def paintEvent(self, event):
+        if not _is_valid_qobject(self._target_view):
+            return
+        try:
+            from ui.utils.video_geometry import layer_bounds_rect
+            bounds = layer_bounds_rect(self._target_view)
+        except Exception:
+            bounds = QRectF(self._target_view.rect())
+        if bounds is None:
+            bounds = QRectF(self._target_view.rect())
+        elif not isinstance(bounds, QRectF):
+            bounds = QRectF(bounds)
+        bounds = bounds.translated(self._offset_x, self._offset_y)
+        self._last_bounds = QRectF(bounds)
+        painter = QPainter(self)
+        if self.parentWidget() is None:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for item in sorted(self._items, key=lambda it: int(it.get("z_index", 0))):
+            target_rect = self._item_target_rect(item, bounds)
+            if target_rect is None:
+                continue
+            painter.save()
+            try:
+                opacity = float(item.get("opacity", 1.0))
+            except (TypeError, ValueError):
+                opacity = 1.0
+            painter.setOpacity(max(0.0, min(1.0, opacity)))
+            pixmap = item.get("pixmap")
+            if isinstance(pixmap, QPixmap) and not pixmap.isNull():
+                src_rect = QRectF(pixmap.rect())
+                crop = item.get("crop")
+                if isinstance(crop, dict) and "w" in crop and "h" in crop:
+                    try:
+                        cx = float(crop.get("x", 0.0))
+                        cy = float(crop.get("y", 0.0))
+                        cw = float(crop.get("w", 0.0))
+                        ch = float(crop.get("h", 0.0))
+                    except (TypeError, ValueError):
+                        cx = cy = cw = ch = 0.0
+                    if cw > 0.0 and ch > 0.0:
+                        pw = float(pixmap.width())
+                        ph = float(pixmap.height())
+                        if all(value <= 1.01 for value in (cx, cy, cw, ch)):
+                            src_rect = QRectF(cx * pw, cy * ph, cw * pw, ch * ph)
+                        else:
+                            src_rect = QRectF(cx, cy, cw, ch)
+                        src_rect = src_rect.intersected(QRectF(pixmap.rect()))
+                        if src_rect.isEmpty():
+                            src_rect = QRectF(pixmap.rect())
+                painter.drawPixmap(target_rect, pixmap, src_rect)
+            else:
+                painter.fillRect(target_rect, QColor(15, 23, 42, 160))
+                painter.setPen(QPen(QColor("#38bdf8"), 1))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRect(target_rect)
+            painter.restore()
+            if self._editable and str(item.get("id", "") or "") == self._active_id:
+                self._draw_pip_edit_frame(painter, target_rect)
+
+
 class MpvVideoView(QWidget):
     """Hosts an MPV video surface and overlays."""
     blurRegionChanged = Signal()
@@ -2537,6 +2997,8 @@ class MpvVideoView(QWidget):
     cropEditFinished = Signal()
     textLayerSelected = Signal(str)
     textLayerMoved = Signal(str, float, float)
+    pipRectChanged = Signal(str, float, float, float, float)
+    pipEditFinished = Signal(str)
 
     def __init__(self, parent=None, *, native_surface=True):
         super().__init__(parent)
@@ -2545,6 +3007,8 @@ class MpvVideoView(QWidget):
         self.setMinimumSize(320, 180)
         self.video_source_width = 0
         self.video_source_height = 0
+        self.video_display_width = 0
+        self.video_display_height = 0
         # Subtitle layout follows the final export canvas, which can differ
         # from the input media when an output quality or ratio is selected.
         self.subtitle_render_width = 0
@@ -2648,12 +3112,14 @@ class MpvVideoView(QWidget):
             self.logo_overlay.sync_to_view()
         if getattr(self, "text_overlay", None) is not None:
             self.text_overlay.sync_to_view()
+        if getattr(self, "pip_overlay", None) is not None:
+            self.pip_overlay.sync_to_view()
         self._sync_overlay_stack_order()
 
     def _sync_overlay_stack_order(self):
         explicit_order = getattr(self, "overlay_order", ())
         order = explicit_order or ("mask", "logo", "text")
-        overlays = [getattr(self, "blur_overlay", None)]
+        overlays = [getattr(self, "blur_overlay", None), getattr(self, "pip_overlay", None)]
         overlays.extend(getattr(self, group + "_overlay", None) for group in order)
         valid_overlays = [o for o in overlays if o is not None and _is_valid_qobject(o)]
         subtitle = getattr(self, "subtitle_item", None)
@@ -2678,6 +3144,11 @@ class MpvVideoView(QWidget):
             host.update_visibility_and_input(sync_geometry=True)
 
         visible = [o for o in valid_overlays if o.isVisible()]
+        if host is not None and _is_valid_qobject(host) and host.isVisible() and not host.is_embedded() and visible:
+            try:
+                host.raise_()
+            except Exception:
+                pass
         if explicit_order:
             # Subtitles can show, hide or move at each cue. Raising every
             # native overlay in response briefly exposes an obscured logo
@@ -2793,15 +3264,62 @@ class MpvVideoView(QWidget):
         self.text_overlay.set_items(layers, active_id)
         self._sync_overlay_stack_order()
 
-    def set_video_dimensions(self, width: int, height: int):
+    def set_pip_items(self, items: list[dict], *, active_id: str = "", editable: bool = False):
+        """Show live PiP frames; create the overlay only when needed."""
+        if not items:
+            self.clear_pip()
+            return
+        overlay = getattr(self, "pip_overlay", None)
+        if overlay is None or not _is_valid_qobject(overlay):
+            host = getattr(self, "_overlay_host", None)
+            overlay = _PipLayerOverlayWindow(parent=host)
+            if host is not None and _is_valid_qobject(host):
+                host.attach_child(overlay)
+            self.pip_overlay = overlay
+            overlay.attach_to_view(self)
+            overlay.pipRectChanged.connect(self.pipRectChanged.emit)
+            overlay.pipEditFinished.connect(self.pipEditFinished.emit)
+        overlay.set_items(items, active_id=active_id, editable=editable)
+        self._sync_overlay_stack_order()
+
+    def clear_pip(self):
+        overlay = getattr(self, "pip_overlay", None)
+        if overlay is not None and _is_valid_qobject(overlay):
+            overlay.clear_items()
+
+    def set_video_dimensions(
+        self,
+        width: int,
+        height: int,
+        *,
+        display_width: int | None = None,
+        display_height: int | None = None,
+    ):
         self.video_source_width = max(0, int(width or 0))
         self.video_source_height = max(0, int(height or 0))
-        content_rect = self.get_video_content_rect().toRect()
+        self.video_display_width = max(0, int(display_width or width or 0))
+        self.video_display_height = max(0, int(display_height or height or 0))
         self.video_surface.setGeometry(self._video_surface_rect())
         self._sync_preview_stack()
         self._update_ratio_badge()
         self._last_subtitle_reposition_state = None
         self.reposition_subtitle()
+        if getattr(self, "blur_overlay", None) is not None:
+            self.blur_overlay.sync_to_view()
+        if getattr(self, "mask_overlay", None) is not None:
+            self.mask_overlay.sync_to_view()
+        if getattr(self, "logo_overlay", None) is not None:
+            self.logo_overlay.sync_to_view()
+        if getattr(self, "text_overlay", None) is not None:
+            self.text_overlay.sync_to_view()
+        if getattr(self, "crop_overlay", None) is not None:
+            self.crop_overlay.sync_to_view()
+
+    def _effective_display_dimensions(self) -> tuple[int, int]:
+        return (
+            int(getattr(self, "video_display_width", 0) or getattr(self, "video_source_width", 0) or 0),
+            int(getattr(self, "video_display_height", 0) or getattr(self, "video_source_height", 0) or 0),
+        )
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -3101,8 +3619,14 @@ class MpvVideoView(QWidget):
         ratio = canvas_ratio(getattr(self, "preview_aspect_key", "source"))
         if ratio:
             return ratio[0] / ratio[1]
-        if self.video_source_width and self.video_source_height:
-            return self.video_source_width / self.video_source_height
+        getter = getattr(self, "_effective_display_dimensions", None)
+        if callable(getter):
+            display_w, display_h = getter()
+        else:
+            display_w = getattr(self, "video_display_width", 0) or getattr(self, "video_source_width", 0) or 0
+            display_h = getattr(self, "video_display_height", 0) or getattr(self, "video_source_height", 0) or 0
+        if display_w and display_h:
+            return display_w / display_h
         return None
 
     def get_preview_canvas_rect(self) -> QRectF:
@@ -3130,15 +3654,21 @@ class MpvVideoView(QWidget):
         canvas_rect = self.get_preview_canvas_rect()
         if canvas_rect.width() <= 0 or canvas_rect.height() <= 0:
             return QRectF(0, 0, 0, 0)
-        if not self.video_source_width or not self.video_source_height:
+        getter = getattr(self, "_effective_display_dimensions", None)
+        if callable(getter):
+            display_w, display_h = getter()
+        else:
+            display_w = int(getattr(self, "video_display_width", 0) or getattr(self, "video_source_width", 0) or 0)
+            display_h = int(getattr(self, "video_display_height", 0) or getattr(self, "video_source_height", 0) or 0)
+        if not display_w or not display_h:
             return canvas_rect
 
         if getattr(self, "video_layout", None):
             from app.video_layout import geometry
             _, (x, y, w, h) = geometry(self.video_layout, canvas_rect.width(), canvas_rect.height(),
-                self.video_source_width, self.video_source_height, self.preview_scale_mode, self.get_preview_fill_focus())
+                display_w, display_h, self.preview_scale_mode, self.get_preview_fill_focus())
             return QRectF(canvas_rect.left()+x, canvas_rect.top()+y, w, h)
-        source_ratio = self.video_source_width / self.video_source_height
+        source_ratio = display_w / display_h
         canvas_ratio = canvas_rect.width() / canvas_rect.height() if canvas_rect.height() else source_ratio
         scale_mode = str(getattr(self, "preview_scale_mode", "fit") or "fit").strip().lower()
         if scale_mode == "fill":

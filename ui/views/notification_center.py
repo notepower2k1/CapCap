@@ -124,9 +124,29 @@ class NotificationPopup(QFrame):
             label=QLabel(('●  ' if item['unread'] else '')+title(item));label.setTextFormat(Qt.PlainText);label.setWordWrap(True);label.setMaximumHeight(38)
             label.setStyleSheet('font-size:13px; font-weight:600; color:'+('#e4f3ff' if item['unread'] else '#9caec2')+';');layout.addWidget(label)
             preview_text=re.sub(r'CCSP-[A-F0-9]{48}','CCSP-…',' '.join(content(item).split()),flags=re.IGNORECASE)[:100]
-            preview=QLabel(preview_text);preview.setTextFormat(Qt.PlainText);preview.setWordWrap(True);preview.setMaximumHeight(32);preview.setStyleSheet('font-size:11px; color:#91a7bf;');layout.addWidget(preview)
+            preview=QLabel(preview_text);preview.setTextFormat(Qt.PlainText);preview.setWordWrap(True);preview.setMaximumHeight(36);preview.setStyleSheet('font-size:12px; color:#91a7bf;');layout.addWidget(preview)
             stamp=QLabel(' · '.join(filter(None,[category(item),date(item.get('created_at',''))])));stamp.setStyleSheet('font-size:10px; color:#70bdb9;');layout.addWidget(stamp)
             card.setAttribute(Qt.WA_TransparentForMouseEvents);self.list.setItemWidget(entry,card)
+
+    def preferred_height(self,max_height=440):
+        if self.layout() is not None:
+            self.layout().activate()
+        margins=self.layout().contentsMargins() if self.layout() is not None else None
+        vertical_margins=(margins.top()+margins.bottom()) if margins is not None else 26
+        spacing=self.layout().spacing() if self.layout() is not None else 10
+        heading_height=max(self.heading.sizeHint().height(),self.refresh.sizeHint().height(),32)
+        chrome=vertical_margins+heading_height+spacing+self.read_all.sizeHint().height()+spacing
+        if not self.items:
+            content_height=self.empty.sizeHint().height()
+        else:
+            content_height=4
+            for index in range(self.list.count()):
+                entry=self.list.item(index)
+                widget=self.list.itemWidget(entry)
+                row_height=widget.sizeHint().height() if widget is not None else entry.sizeHint().height()
+                content_height+=max(64,row_height)+(self.list.spacing() if index else 0)
+        total=chrome+content_height+4
+        return max(160,min(440,int(max_height),int(total)))
 
     def open_item(self,entry):
         if self.controller.busy or not self.isVisible():return
@@ -159,7 +179,8 @@ class NotificationBell(QToolButton):
         if self.popup is None:self.popup=NotificationPopup(self)
         if self.popup.isVisible():self.popup.hide();return
         self.popup.render(self.controller.status)
-        screen=self.screen().availableGeometry();width=min(440,screen.width()-24);height=min(520,screen.height()-64)
+        screen=self.screen().availableGeometry();width=min(440,screen.width()-24)
+        height=self.popup.preferred_height(min(440,screen.height()-64))
         self.popup.resize(width,height)
         point=self.mapToGlobal(QPoint(self.width()-width,self.height()+8))
         x=max(screen.left()+8,min(point.x(),screen.right()-width-8));y=max(screen.top()+8,min(point.y(),screen.bottom()-height-8))

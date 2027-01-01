@@ -12,6 +12,8 @@ from PySide6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView, QMenu, QPus
 from app.layers.base import BaseLayer, LayerType
 from app.layers.timeline import Timeline, Track, Clip
 from app.layers.dub_subtitle import DubSubtitleLayer
+from app.services.media_sources import PRIMARY_SOURCE_ID, resolve_source_path
+from app.services.render_plan import layer_source_id, layer_speed
 from app.services.time_warp_service import TimeWarpService
 from app.voice_timing_status import layer_voice_timing_status
 from app.runtime_paths import subprocess_hidden_kwargs
@@ -31,6 +33,7 @@ class EditorTimeline(QGraphicsView):
     scrubFinished = Signal(int)
     layerSelected = Signal(str)
     sourceMoveRequested = Signal(str, float)
+    sourceTrimRequested = Signal(str, str, float)
     segmentRippleMoveRequested = Signal(int, float, float, float, float)  # idx, orig_start, new_start, push_anchor, push
     overlayRippleMoveRequested = Signal(str, str, object, object)  # track_id, layer_id, before_layers, after_layers
     layerMoved = Signal(str, float, float)
@@ -59,16 +62,24 @@ class EditorTimeline(QGraphicsView):
     # width.
     CONTENT_LEFT_PAD = 8
     TRACK_LABEL_H = 24
-    TRACK_MIN_H = 32
-    TRACK_DEFAULT_H = 56
-    CHILD_TRACK_H = 48
+    TRACK_MIN_H = 28
+    TRACK_DEFAULT_H = 42
+    CHILD_TRACK_H = 38
     CHROME_H = 24
     HANDLE_W = 8
     MIN_DUR = 0.1
     SNAP_THRESHOLD = 0.05
     DEFAULT_PPS = 100
-    MIN_PPS = 30
+    MIN_PPS = 10
     MAX_PPS = 500
+    _CONTEXT_MENU_STYLESHEET = (
+        "QMenu { background-color: #131b29; color: #e6eef9; border: 1px solid #30425b; padding: 5px; }"
+        "QMenu::item { background-color: transparent; color: #e6eef9; padding: 7px 20px 7px 12px; border-radius: 5px; }"
+        "QMenu::item:selected { background-color: #26486e; color: #ffffff; }"
+        "QMenu::item:disabled { color: #6e8096; background-color: transparent; }"
+        "QMenu::item:disabled:selected { background-color: transparent; color: #6e8096; }"
+        "QMenu::separator { height: 1px; background: #2b425c; margin: 5px 8px; }"
+    )
 
     def __init__(self, parent=None, *, data_only=False):
         super().__init__(parent)
@@ -76,7 +87,7 @@ class EditorTimeline(QGraphicsView):
         self._batch_depth = 0
         self._redraw_pending = False
         self.setFrameShape(QFrame.NoFrame)
-        self.setStyleSheet("background-color: #0d1220; border: none;")
+        self.setStyleSheet("QGraphicsView { background-color: #0d1220; border: none; }")
         self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
@@ -140,6 +151,8 @@ class EditorTimeline(QGraphicsView):
         self._waveform_tile_cache: OrderedDict = OrderedDict()
         self._video_thumbnails: list[tuple[float, object]] = []
         self._thumbnail_signature: list[tuple[float, int]] = []
+        self._source_video_thumbnails: dict[str, list[tuple[float, object]]] = {}
+        self._source_thumbnail_signatures: dict[str, list[tuple[float, int]]] = {}
         self._thumbnails_pixmap_cache: tuple | None = None  # tuple: (key, QPixmap)
         self._thumbnails_clip_pixmap_cache: OrderedDict = OrderedDict()
         self._thumbnails_tile_cache: OrderedDict = OrderedDict()
@@ -207,8 +220,8 @@ class EditorTimeline(QGraphicsView):
     def _init_default_tracks(self) -> None:
         self._timeline = Timeline(duration=self._duration)
         self._timeline.tracks = [
-            Track(name="V1 Video", type=LayerType.VIDEO, height=80),
-            Track(name="A1 Audio", type=LayerType.AUDIO, height=80),
+            Track(name="V1 Video", type=LayerType.VIDEO, height=54),
+            Track(name="A1 Audio", type=LayerType.AUDIO, height=44),
         ]
         for t in self._timeline.tracks:
             self._track_heights[t.id] = t.height
@@ -238,6 +251,8 @@ class EditorTimeline(QGraphicsView):
         self._waveform_tile_cache.clear()
         self._video_thumbnails = []
         self._thumbnail_signature = []
+        self._source_video_thumbnails.clear()
+        self._source_thumbnail_signatures.clear()
         self._thumbnails_pixmap_cache = None
         self._thumbnails_clip_pixmap_cache.clear()
         self._thumbnails_tile_cache.clear()
@@ -768,12 +783,156 @@ class EditorTimeline(QGraphicsView):
         media_end = TimeWarpService.timeline_to_media_time(end, plan)
         ranges = []
         for layer in track.layers:
+            if layer_source_id(layer) != PRIMARY_SOURCE_ID:
+                continue
             clip_start, clip_end = max(layer.start, media_start), min(layer.end, media_end)
             if not layer.visible or clip_end < clip_start:
                 continue
-            offset = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0))) - layer.start
-            ranges.append((clip_start + offset, clip_end + offset))
+            source_start = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+            speed = layer_speed(layer)
+            ranges.append((
+                source_start + (clip_start - layer.start) * speed,
+                source_start + (clip_end - layer.start) * speed,
+            ))
         return ranges
+
+    @staticmethod
+    def _normalize_thumb_source_key(source_path: str) -> str:
+        raw = str(source_path or "").strip()
+        if not raw:
+            return ""
+        try:
+            return os.path.normcase(os.path.abspath(raw))
+        except Exception:
+            return raw
+
+    def _resolve_layer_source_path(self, layer, sid: str) -> str:
+        source_path = str(getattr(layer, "source", "") or "")
+        sources = getattr(self._timeline, "media_sources", None) if self._timeline is not None else None
+        try:
+            return resolve_source_path(sid, sources, default_path=source_path) or source_path
+        except Exception:
+            return source_path
+
+    def set_source_video_thumbnails(self, source_path: str, thumbnails: list) -> None:
+        key = self._normalize_thumb_source_key(source_path)
+        if not key:
+            return
+        normalized = [
+            (max(0.0, float(timestamp)), pixmap)
+            for timestamp, pixmap in (thumbnails or [])
+            if pixmap is not None and not getattr(pixmap, "isNull", lambda: True)()
+        ]
+        normalized.sort(key=lambda item: item[0])
+        signature = [
+            (timestamp, pixmap.cacheKey() if isinstance(pixmap, QPixmap) else id(pixmap))
+            for timestamp, pixmap in normalized
+        ]
+        if not normalized:
+            if key not in self._source_video_thumbnails:
+                return
+            self._source_video_thumbnails.pop(key, None)
+            self._source_thumbnail_signatures.pop(key, None)
+        else:
+            if signature == self._source_thumbnail_signatures.get(key):
+                return
+            self._source_video_thumbnails[key] = normalized
+            self._source_thumbnail_signatures[key] = signature
+        self._thumbnails_pixmap_cache = None
+        self._thumbnails_clip_pixmap_cache.clear()
+        self._thumbnails_tile_cache.clear()
+        self._invalidate_viewport_cache()
+        self.viewport().update()
+
+    def clear_source_video_thumbnails(self) -> None:
+        if not self._source_video_thumbnails and not self._source_thumbnail_signatures:
+            return
+        self._source_video_thumbnails.clear()
+        self._source_thumbnail_signatures.clear()
+        self._thumbnails_pixmap_cache = None
+        self._thumbnails_clip_pixmap_cache.clear()
+        self._thumbnails_tile_cache.clear()
+        self._invalidate_viewport_cache()
+        self.viewport().update()
+
+    def visible_secondary_video_ranges(self, *, ahead: bool = False) -> list[tuple[str, str, float, list[tuple[float, float]]]]:
+        start, end, _ = self.visible_time_range()
+        if self._timeline is None:
+            return []
+        tracks: list[tuple[object, bool]] = []
+        for track_name, is_pip in (("V1 Video", False), ("P1 PiP", True)):
+            track = next((item for item in self._timeline.tracks if item.name == track_name), None)
+            if track is not None and self.is_track_shown_on_timeline(track):
+                tracks.append((track, is_pip))
+        if not tracks:
+            return []
+        if ahead:
+            end = min(self._duration, end + max(0.0, end - start))
+        plan = TimeWarpService.compile_plan(self._video_time_warps)
+        media_start = TimeWarpService.timeline_to_media_time(start, plan)
+        media_end = TimeWarpService.timeline_to_media_time(end, plan)
+        media_sources = getattr(self._timeline, "media_sources", None)
+        grouped: dict[str, list] = {}
+        for track, is_pip in tracks:
+            for layer in track.layers:
+                if not layer.visible:
+                    continue
+                sid = layer_source_id(layer)
+                if is_pip:
+                    resolved = str(getattr(layer, "source", "") or "").strip()
+                    if not (resolved and os.path.isfile(resolved)):
+                        continue
+                else:
+                    if sid == PRIMARY_SOURCE_ID:
+                        continue
+                    resolved = self._resolve_layer_source_path(layer, sid)
+                    if not (resolved and os.path.isfile(resolved)):
+                        continue
+                clip_start = max(layer.start, media_start)
+                clip_end = min(layer.end, media_end)
+                if clip_end < clip_start:
+                    continue
+                metadata = getattr(layer, "metadata", {}) or {}
+                source_start = float(metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+                speed = layer_speed(layer)
+                if is_pip:
+                    src_dur = 0.0
+                    if isinstance(media_sources, dict):
+                        if isinstance(media_sources.get(sid), dict):
+                            src_dur = float(media_sources.get(sid, {}).get("duration", 0.0) or 0.0)
+                        if src_dur <= 0.0:
+                            resolved_key = self._normalize_thumb_source_key(resolved)
+                            for source_entry in media_sources.values():
+                                if not isinstance(source_entry, dict):
+                                    continue
+                                candidate = str(source_entry.get("path") or "")
+                                if candidate and self._normalize_thumb_source_key(candidate) == resolved_key:
+                                    src_dur = float(source_entry.get("duration", 0.0) or 0.0)
+                                    break
+                elif (
+                    isinstance(media_sources, dict)
+                    and isinstance(media_sources.get(sid), dict)
+                ):
+                    src_dur = float(media_sources.get(sid, {}).get("duration", 0.0) or 0.0)
+                else:
+                    src_dur = 0.0
+                norm_key = self._normalize_thumb_source_key(resolved)
+                group = grouped.get(norm_key)
+                if group is None:
+                    group = [sid, resolved, src_dur, []]
+                    grouped[norm_key] = group
+                elif group[2] <= 0.0 and src_dur > 0.0:
+                    group[2] = src_dur
+                group[3].append((
+                    source_start + (clip_start - layer.start) * speed,
+                    source_start + (clip_end - layer.start) * speed,
+                ))
+        result = []
+        for sid, resolved, src_dur, ranges in grouped.values():
+            if src_dur <= 0.0 and ranges:
+                src_dur = max(b for _, b in ranges)
+            result.append((sid, resolved, float(src_dur), ranges))
+        return result
 
     def visible_waveform_source_range(self) -> tuple[float, float]:
         ranges = self.visible_source_ranges("A1 Audio")
@@ -942,8 +1101,14 @@ class EditorTimeline(QGraphicsView):
         end_x = self.CONTENT_LEFT_PAD + end * self.pixels_per_second - scroll_x
         return start_x - 2 <= pos.x() <= end_x + 2
 
-    def _build_range_context_menu(self) -> QMenu:
+    def _create_context_menu(self) -> QMenu:
         menu = QMenu(self)
+        menu.setObjectName("timelineContextMenu")
+        menu.setStyleSheet(self._CONTEXT_MENU_STYLESHEET)
+        return menu
+
+    def _build_range_context_menu(self) -> QMenu:
+        menu = self._create_context_menu()
         can_edit = not self._playing
         has_range = self._selection_range is not None
         if not has_range:
@@ -964,10 +1129,104 @@ class EditorTimeline(QGraphicsView):
         clear_action.triggered.connect(lambda _checked=False: self.clear_selection_range())
         return menu
 
+    def _track_at_pos(self, pos):
+        if not self._timeline:
+            return None
+        click_y = pos.y() + self.verticalScrollBar().value()
+        y = self.RULER_HEIGHT
+        for track in self._timeline.tracks:
+            if not self.is_track_shown_on_timeline(track):
+                continue
+            th = self._track_heights.get(track.id, self.TRACK_DEFAULT_H)
+            if y <= click_y <= y + th:
+                return track
+            y += th
+        return None
+
+    def _invoke_window_method(self, name: str) -> None:
+        host = self.window()
+        callback = getattr(host, name, None) if host is not None else None
+        if not callable(callback):
+            gui = getattr(self, "gui", None)
+            callback = getattr(gui, name, None) if gui is not None else None
+        if callable(callback):
+            callback()
+
+    def _build_source_track_context_menu(self) -> QMenu:
+        menu = self._create_context_menu()
+        add_action = menu.addAction(t("Add Video Clip…"))
+        add_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("add_video_clip_to_timeline")
+        )
+        relink_action = menu.addAction(t("Relink Source…"))
+        relink_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("relink_selected_source_clip")
+        )
+        menu.addSeparator()
+        copy_action = menu.addAction(t("Copy Clip"))
+        copy_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("copy_selected_source_clips")
+        )
+        duplicate_action = menu.addAction(t("Duplicate Clip"))
+        duplicate_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("duplicate_selected_source_clips")
+        )
+        paste_action = menu.addAction(t("Paste at Playhead"))
+        paste_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("paste_source_clips_at_playhead")
+        )
+        ripple_delete_action = menu.addAction(t("Ripple Delete"))
+        ripple_delete_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("ripple_delete_selected_source_clips")
+        )
+        menu.addSeparator()
+        speed_action = menu.addAction(t("Clip Speed…"))
+        speed_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_speed")
+        )
+        volume_action = menu.addAction(t("Clip Volume…"))
+        volume_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_volume")
+        )
+        transform_action = menu.addAction(t("Clip Transform…"))
+        transform_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_transform")
+        )
+        freeze_action = menu.addAction(t("Insert Freeze Frame"))
+        freeze_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("insert_freeze_frame_at_playhead")
+        )
+        insert_clip_action = menu.addAction(t("Insert Clip at Playhead…"))
+        insert_clip_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("insert_video_clip_at_playhead")
+        )
+        replace_source_action = menu.addAction(t("Replace Clip Source…"))
+        replace_source_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("replace_selected_source_clip_source")
+        )
+        menu.addSeparator()
+        transition_action = menu.addAction(t("Clip Transition…"))
+        transition_action.triggered.connect(
+            lambda _checked=False: self._invoke_window_method("edit_selected_source_clip_transition")
+        )
+        return menu
+
     def contextMenuEvent(self, event) -> None:
         pos = event.pos()
         scroll_x = self.horizontalScrollBar().value()
         if not self._in_range_context_region(pos, scroll_x):
+            track = self._track_at_pos(pos)
+            if track is not None and track.name in self.SOURCE_TRACK_NAMES:
+                scroll_y = self.verticalScrollBar().value()
+                hit_id = self._hit_test_layer(pos, scroll_x, scroll_y)
+                if hit_id and hit_id not in self._selected_layer_ids:
+                    self.select_layer(hit_id)
+                    self.layerSelected.emit(hit_id)
+                menu = self._build_source_track_context_menu()
+                menu.exec(event.globalPos())
+                menu.deleteLater()
+                event.accept()
+                return
             super().contextMenuEvent(event)
             return
         menu = self._build_range_context_menu()
@@ -2403,20 +2662,137 @@ class EditorTimeline(QGraphicsView):
             # uses only the cached data and clips to the current viewport, so
             # playback never decodes video or reads audio samples.
             source_start = None
+            speed = 1.0
             if self.source_tracks_edited and source_track:
                 source_start = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+                speed = layer_speed(layer)
+            sid = layer_source_id(layer)
             if track.name == "V1 Video":
-                self._draw_video_thumbnails(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
-                                            media_start=start, draw_start=draw_start, source_plan=source_plan)
+                if sid == PRIMARY_SOURCE_ID:
+                    self._draw_video_thumbnails(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
+                                                media_start=start, draw_start=draw_start, source_plan=source_plan,
+                                                speed=speed)
+                else:
+                    sec_resolved = self._resolve_layer_source_path(layer, sid)
+                    sec_missing = not (sec_resolved and os.path.isfile(sec_resolved))
+                    sec_thumbs = (
+                        self._source_video_thumbnails.get(self._normalize_thumb_source_key(sec_resolved))
+                        if not sec_missing else None
+                    )
+                    if sec_thumbs:
+                        if source_start is not None:
+                            sec_source_start = source_start
+                            sec_speed = speed
+                        else:
+                            sec_source_start = float(layer.metadata.get("source_start", getattr(layer, "source_start", 0.0)))
+                            sec_speed = layer_speed(layer)
+                        self._draw_video_thumbnails(
+                            painter, x, bar_y, w, bar_h, view_w,
+                            source_start=sec_source_start, media_start=start,
+                            draw_start=draw_start, source_plan=source_plan,
+                            speed=sec_speed, thumbnails=sec_thumbs,
+                        )
+                    self._draw_secondary_source_pill(
+                        painter, layer, x, bar_y, w, bar_h, view_w, sid,
+                        has_thumbnails=bool(sec_thumbs),
+                    )
             elif track.name == "A1 Audio":
-                self._draw_waveform(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
-                                    media_start=start, draw_start=draw_start, source_plan=source_plan)
+                if sid == PRIMARY_SOURCE_ID:
+                    self._draw_waveform(painter, x, bar_y, w, bar_h, view_w, source_start=source_start,
+                                        media_start=start, draw_start=draw_start, source_plan=source_plan,
+                                        speed=speed)
+                else:
+                    self._draw_secondary_source_pill(painter, layer, x, bar_y, w, bar_h, view_w, sid)
+            elif track.name == "P1 PiP":
+                pip_path = str(getattr(layer, "source", "") or "").strip()
+                pip_missing = not (pip_path and os.path.isfile(pip_path))
+                pip_thumbs = (
+                    self._source_video_thumbnails.get(self._normalize_thumb_source_key(pip_path))
+                    if not pip_missing else None
+                )
+                if pip_thumbs:
+                    pip_source_start = float(
+                        (getattr(layer, "metadata", {}) or {}).get(
+                            "source_start", getattr(layer, "source_start", 0.0)
+                        )
+                    )
+                    pip_speed = layer_speed(layer)
+                    self._draw_video_thumbnails(
+                        painter, x, bar_y, w, bar_h, view_w,
+                        source_start=pip_source_start, media_start=start,
+                        draw_start=draw_start, source_plan=(),
+                        speed=pip_speed, thumbnails=pip_thumbs,
+                    )
+                    self._draw_secondary_source_pill(
+                        painter, layer, x, bar_y, w, bar_h, view_w, sid,
+                        has_thumbnails=True,
+                    )
+                elif pip_missing:
+                    self._draw_secondary_source_pill(
+                        painter, layer, x, bar_y, w, bar_h, view_w, sid,
+                        has_thumbnails=False,
+                    )
             if is_selected and track.type in (LayerType.VIDEO, LayerType.AUDIO):
                 painter.setPen(QPen(QColor(SELECTED_LAYER_ACCENT), 2))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRoundedRect(QRectF(x, bar_y, w, bar_h), 4, 4)
             if locked:
                 self._draw_locked_layer(painter, x, bar_y, w, bar_h, view_w, is_selected)
+
+    def _draw_secondary_source_pill(
+        self, painter: QPainter, layer, x, y, w, h, view_w, sid: str,
+        *, has_thumbnails: bool = False,
+    ) -> None:
+        source_path = str(getattr(layer, "source", "") or "")
+        resolved = self._resolve_layer_source_path(layer, sid)
+        missing = not (resolved and os.path.isfile(resolved))
+        label = str(getattr(layer, "name", "") or "").strip()
+        if label:
+            base = os.path.basename(label)
+            if base:
+                label = base
+        if not label:
+            label = os.path.basename(source_path)
+        if missing:
+            label = f"[Missing] {label}".strip()
+        rect = QRectF(x, y, max(1, w), h)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 4, 4)
+        painter.save()
+        if has_thumbnails and not missing:
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#38bdf8"), 1))
+            painter.drawPath(path)
+            if w > 24 and h > 16:
+                chip_x = max(x + 4, 4)
+                max_chip_w = min(x + w - 4, view_w - 4) - chip_x
+                if max_chip_w > 12:
+                    painter.setFont(self._font_bar_label)
+                    fm = painter.fontMetrics()
+                    text_w = fm.horizontalAdvance(label)
+                    chip_w = min(max_chip_w, max(20, text_w + 10))
+                    chip_h = 16
+                    chip_y = y + 4
+                    chip_rect = QRectF(chip_x, chip_y, chip_w, chip_h)
+                    chip_path = QPainterPath()
+                    chip_path.addRoundedRect(chip_rect, 3, 3)
+                    painter.fillPath(chip_path, QColor(15, 23, 42, 175))
+                    painter.setPen(QColor("#e0f2fe"))
+                    text_rect = QRectF(chip_x + 5, chip_y, max(1, chip_w - 10), chip_h)
+                    elided = fm.elidedText(label, Qt.ElideRight, int(text_rect.width()))
+                    painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+        else:
+            painter.fillPath(path, QColor(56, 189, 248, 55))
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#ef4444") if missing else QColor("#38bdf8"), 2 if missing else 1))
+            painter.drawPath(path)
+            if w > 4 and h > 4:
+                painter.setPen(QColor("#fecaca") if missing else QColor("#e0f2fe"))
+                painter.setFont(self._font_bar_label)
+                text_rect = QRectF(x + 5, y, max(1, w - 10), h)
+                elided = painter.fontMetrics().elidedText(label, Qt.ElideRight, int(text_rect.width()))
+                painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
+        painter.restore()
 
     def _draw_waveform(self, painter: QPainter, *args, **kwargs) -> None:
         if len(args) == 6:
@@ -2438,6 +2814,10 @@ class EditorTimeline(QGraphicsView):
         samples = self._waveform_samples
         duration_s = self._waveform_duration_s or self._duration
         source_start = kwargs.get("source_start")
+        raw_speed = kwargs.get("speed", 1.0)
+        clip_speed = 1.0 if source_start is None or raw_speed is None else float(raw_speed)
+        if clip_speed <= 0.0:
+            return
         sample_start = source_start if source_start is not None else 0.0
         seconds_per_pixel = 1.0 / self.pixels_per_second if source_start is not None else duration_s / max(1, w)
         source_plan = kwargs.get("source_plan", ())
@@ -2460,7 +2840,7 @@ class EditorTimeline(QGraphicsView):
             offset = local_x * seconds_per_pixel
             if source_plan:
                 offset = TimeWarpService.timeline_to_media_time(draw_start + offset, source_plan) - media_start
-            return sample_start + offset
+            return sample_start + offset * clip_speed
 
         def _sample_amplitude(time_s: float, max_amp: float) -> float:
             if detail is not None and detail[0] <= time_s <= detail[1] and detail[2]:
@@ -2478,7 +2858,7 @@ class EditorTimeline(QGraphicsView):
             return raw_amp * max_amp
 
         cache_key = (int(w), int(h), round(float(self.pixels_per_second), 3), n_samples, id(samples),
-                     detail_sig, source_start, duration_s, source_plan, media_start)
+                     detail_sig, source_start, duration_s, source_plan, media_start, round(clip_speed, 6))
 
         if w <= 8192:
             if self._waveform_pixmap_cache is not None and self._waveform_pixmap_cache[0] == cache_key:
@@ -2614,7 +2994,9 @@ class EditorTimeline(QGraphicsView):
             left = kwargs.get("left", max(0, x))
             right = kwargs.get("right", min(view_w, x + w))
 
-        thumbnails = self._video_thumbnails
+        thumbnails = kwargs.get("thumbnails")
+        if thumbnails is None:
+            thumbnails = self._video_thumbnails
         if not thumbnails or self._duration <= 0.0 or h <= 8:
             return
 
@@ -2624,23 +3006,30 @@ class EditorTimeline(QGraphicsView):
             return
 
         source_start = kwargs.get("source_start")
+        raw_speed = kwargs.get("speed", 1.0)
+        clip_speed = 1.0 if source_start is None or raw_speed is None else float(raw_speed)
+        if clip_speed <= 0.0:
+            return
         pps_val = float(self.pixels_per_second)
         start_s = source_start if source_start is not None else 0.0
         source_plan = kwargs.get("source_plan", ())
         media_start = kwargs.get("media_start", 0.0) if source_plan else 0.0
         draw_start = kwargs.get("draw_start", 0.0)
-        end_s = start_s + w / pps_val if source_start is not None else self._duration
         if source_plan:
-            end_s = start_s + TimeWarpService.timeline_to_media_time(draw_start + w / pps_val, source_plan) - media_start
+            end_s = start_s + (TimeWarpService.timeline_to_media_time(draw_start + w / pps_val, source_plan) - media_start) * clip_speed
+        elif source_start is not None:
+            end_s = start_s + (w / pps_val) * clip_speed
+        else:
+            end_s = self._duration
 
         def _source_pixel(timestamp: float) -> int:
-            offset = timestamp - start_s
+            offset = (timestamp - start_s) / clip_speed
             if source_plan:
                 offset = TimeWarpService.media_to_timeline_time(media_start + offset, source_plan) - draw_start
             return int(offset * pps_val)
 
         cache_key = (int(w), int(h), round(pps_val, 3), len(thumbnails), id(thumbnails),
-                     start_s, end_s, source_plan, media_start)
+                     start_s, end_s, source_plan, media_start, round(clip_speed, 6))
 
         if w <= 8192:
             if self._thumbnails_pixmap_cache is not None and self._thumbnails_pixmap_cache[0] == cache_key:
@@ -3337,6 +3726,11 @@ class EditorTimeline(QGraphicsView):
                 if source_track:
                     _, lx, lw = self._source_bar_geometry(layer.start, layer.duration, source_plan)
                     if lx <= pos.x() + scroll_x < lx + lw:
+                        dx = pos.x() + scroll_x - lx
+                        if dx <= self.HANDLE_W:
+                            return "left", layer.id
+                        if 0 <= lw - dx <= self.HANDLE_W:
+                            return "right", layer.id
                         return "body", layer.id
                     continue
                 lx = self.CONTENT_LEFT_PAD + int(round(layer.start * pps)) - scroll_x
@@ -3463,6 +3857,21 @@ class EditorTimeline(QGraphicsView):
                 if track.name in self.SOURCE_TRACK_NAMES:
                     self.select_layer(lid)
                     self.layerSelected.emit(lid)
+                    if edge in ("left", "right"):
+                        if not layer.locked:
+                            self._drag_state = {
+                                "type": f"source_resize_{edge}",
+                                "layer_id": lid,
+                                "track_id": track.id,
+                                "layer": layer,
+                                "edge": edge,
+                                "anchor_x": pos.x() + scroll_x,
+                                "start_time": layer.start,
+                                "end_time": layer.end,
+                                "preview_time": layer.start if edge == "left" else layer.end,
+                            }
+                        event.accept()
+                        return
                     if not layer.locked:
                         self._drag_state = {
                             "type": "source_move",
@@ -3620,6 +4029,19 @@ class EditorTimeline(QGraphicsView):
                     self.sourceMoveRequested.emit(lid, start)
                 event.accept()
                 return
+            if drag["type"] in ("source_resize_left", "source_resize_right"):
+                self._invalidate_viewport_cache()
+                self.viewport().update()
+                edge = drag.get("edge") or ("left" if drag["type"].endswith("left") else "right")
+                orig_edge = drag.get("start_time") if edge == "left" else drag.get("end_time")
+                new_time = drag.get("preview_time", orig_edge)
+                if (new_time is not None and orig_edge is not None and not self._playing
+                        and layer is not None and layer is drag["layer"]
+                        and track is not None and not track.locked and not layer.locked
+                        and abs(float(new_time) - float(orig_edge)) > 0.001):
+                    self.sourceTrimRequested.emit(lid, edge, float(new_time))
+                event.accept()
+                return
             if layer and str(getattr(track, "id", "") or "") == str(drag.get("track_id", "") or ""):
                 start = float(layer.start)
                 end = float(self._get_effective_layer_end(layer))
@@ -3703,6 +4125,17 @@ class EditorTimeline(QGraphicsView):
             if drag["type"] == "source_move":
                 drag["preview_start"] = self._source_drag_start(drag, pos.x(), scroll_x)
                 self._set_cursor_if_changed(Qt.SizeAllCursor)
+                self.viewport().update()
+                event.accept()
+                return
+            if drag["type"] in ("source_resize_left", "source_resize_right"):
+                target_time = self._pos_to_time(pos.x(), scroll_x)
+                if self._video_time_warps:
+                    target_time = TimeWarpService.timeline_to_media_time(
+                        target_time, self._video_time_warps
+                    )
+                drag["preview_time"] = float(target_time)
+                self._set_cursor_if_changed(Qt.SizeHorCursor)
                 self.viewport().update()
                 event.accept()
                 return
