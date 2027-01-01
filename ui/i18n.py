@@ -3107,6 +3107,20 @@ VI_TRANSLATIONS: dict[str, str] = {
     "No entries yet. Click '+ Add Row' to customize how a word is pronounced in TTS.": "Chưa có mục nào. Nhấn '+ Thêm dòng' để tùy chỉnh cách phát âm của từ trong TTS.",
     "No series selected. Choose an existing series above or click 'Create new series' to share character names, voices, and rules across episodes.": "Chưa chọn series nào. Hãy chọn series có sẵn ở trên hoặc nhấn 'Tạo series mới' để dùng chung tên nhân vật, giọng đọc và quy tắc giữa các tập.",
     "Scope: cleans temporary caches across all projects; source videos and exported files are never deleted.": "Phạm vi: dọn bộ nhớ đệm tạm trên tất cả dự án; video gốc và file đã xuất không bao giờ bị xóa.",
+    "AI for analysis & advanced tasks:": "AI cho phân tích & tác vụ nâng cao:",
+    "Same as translator (Default)": "Giống như trình dịch (Mặc định)",
+    "Used for Context & Characters, Video Summary, Trailer, and Subtitle QA. Leave on 'Same as translator' unless your translator is Local AI, CapCap AI, Google, or Bing.": "Được dùng cho Ngữ cảnh & Nhân vật, Tóm tắt video, Trailer và Kiểm tra chất lượng phụ đề. Hãy để 'Giống như trình dịch' trừ khi trình dịch của bạn là Local AI, CapCap AI, Google hoặc Bing.",
+    "Selected translator only translates subtitles. Pick an Analysis AI provider above to use Context, Summary, and QA.": "Trình dịch đã chọn chỉ dịch phụ đề. Hãy chọn nhà cung cấp AI phân tích ở trên để dùng Ngữ cảnh, Tóm tắt và Kiểm tra chất lượng.",
+    "Local AI (Index-Translate-2B) only translates subtitles. Choose an Analysis AI provider in Settings → AI Translation.": "Local AI (Index-Translate-2B) chỉ dịch phụ đề. Hãy chọn nhà cung cấp AI phân tích trong Cài đặt → Dịch AI.",
+    "CapCap AI (Supporter) only translates subtitles. Choose an Analysis AI provider in Settings → AI Translation.": "CapCap AI (Supporter) chỉ dịch phụ đề. Hãy chọn nhà cung cấp AI phân tích trong Cài đặt → Dịch AI.",
+    "Select an Analysis AI provider in Settings → AI Translation to run context & character analysis.": "Chọn nhà cung cấp AI phân tích trong Cài đặt → Dịch AI để chạy phân tích ngữ cảnh & nhân vật.",
+    "Context, Summary, and QA will use {provider}.": "Ngữ cảnh, Tóm tắt và Kiểm tra chất lượng sẽ dùng {provider}.",
+    "API key for {provider} is not set yet. Select it in Translator Provider once to enter its key, then switch back.": "Chưa đặt API key cho {provider}. Hãy chọn nó ở Trình dịch một lần để nhập key, rồi chuyển lại.",
+    "Custom OpenAI-Compatible": "Tương thích OpenAI tùy chỉnh",
+    "Use a DeepSeek API key: https://platform.deepseek.com/api_keys": "Dùng API key DeepSeek: https://platform.deepseek.com/api_keys",
+    "Use an xAI (Grok) API key: https://console.x.ai/": "Dùng API key xAI (Grok): https://console.x.ai/",
+    "Use an OpenRouter API key: https://openrouter.ai/keys": "Dùng API key OpenRouter: https://openrouter.ai/keys",
+    "Use any OpenAI-compatible endpoint (LM Studio, proxy, relay, vLLM). Enter its API key, model name, and base URL.": "Dùng bất kỳ điểm cuối tương thích OpenAI nào (LM Studio, proxy, relay, vLLM). Nhập API key, tên mô hình và URL gốc.",
 }
 
 

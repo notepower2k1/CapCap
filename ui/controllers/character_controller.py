@@ -7,6 +7,10 @@ from PySide6.QtCore import QObject, QThread, Signal, Qt
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from i18n import t, qt_label
+try:
+    from translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
+except ImportError:
+    from app.translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
 from services.character_workspace import analyze_characters, cue_key, load_workspace, save_workspace, speaker_of, with_speakers
 from services.project_service import ProjectService
 from widgets.translation_progress_dialog import TranslationProgressDialog
@@ -527,6 +531,30 @@ class CharacterController(QObject):
         if not self.transcript_ready():
             QMessageBox.information(self.gui, t("Characters & context"), t("Create or import a transcript first."))
             return
+        provider = str(getattr(self.gui, "_last_translation_provider", "") or "").strip().lower()
+        if context:
+            effective_provider = resolve_analysis_provider(
+                provider, settings=getattr(self.gui, "settings", None)
+            )
+            if effective_provider in TRANSLATION_ONLY_PROVIDERS:
+                if effective_provider == "local_ai":
+                    message = t(
+                        "Local AI (Index-Translate-2B) only translates subtitles. "
+                        "Choose an Analysis AI provider in Settings → AI Translation."
+                    )
+                elif effective_provider == "supporter_ai":
+                    message = t(
+                        "CapCap AI (Supporter) only translates subtitles. "
+                        "Choose an Analysis AI provider in Settings → AI Translation."
+                    )
+                else:
+                    message = t(
+                        "Select an Analysis AI provider in Settings → AI Translation "
+                        "to run context & character analysis."
+                    )
+                QMessageBox.information(self.gui, t("Characters & context"), message)
+                return
+            provider = effective_provider
         root = self.root()
         diarization_mode = self._selected_diarization_mode()
         audio = str(state.artifacts.get("extracted_audio") or state.artifacts.get("audio_extracted")
@@ -542,23 +570,12 @@ class CharacterController(QObject):
         if self.processing_running():
             QMessageBox.information(self.gui, t("Characters & context"), t("Wait for the current workflow to finish."))
             return
-        provider = str(getattr(self.gui, "_last_translation_provider", "") or "").strip().lower()
-        configured_provider = str(os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "").strip().lower()
-        if provider == "supporter_ai" or (not provider and configured_provider == "supporter_ai"):
-            QMessageBox.information(
-                self.gui,
-                t("Characters & context"),
-                t("CapCap AI (Supporter) only translates subtitles. Select another AI provider in Settings."),
-            )
-            return
         self.busy = True
         self.refresh()
         progress = TranslationProgressDialog(self.gui, video_task="characters")
         progress.canceled.connect(self.cancel)
         progress.show()
         self.dialog = progress
-        if provider in ("google", "bing", "supporter_ai"):
-            provider = ""
         worker = CharacterAnalysisWorker(
             cues, self.gui.video_path_edit.text().strip(), audio, speakers, context,
             self.gui.get_source_language_code(), self.gui.get_target_language_code(), provider, self.gui,
@@ -621,6 +638,26 @@ class CharacterController(QObject):
                         profile["name"] = default_name
                     if not profile.get("gender"):
                         profile["gender"] = gender
+            detected_ids = {
+                str(turn.get("speaker") or "").strip()
+                for turn in (result.get("turns") or [])
+                if turn.get("speaker")
+            } | {
+                speaker_of(cue) for cue in (cues or []) if speaker_of(cue)
+            }
+            if detected_ids and isinstance(data.get("profiles"), dict):
+                data["profiles"] = {
+                    speaker_id: profile
+                    for speaker_id, profile in data["profiles"].items()
+                    if speaker_id in detected_ids
+                }
+                for profile in data["profiles"].values():
+                    if isinstance(profile, dict) and isinstance(profile.get("relations"), dict):
+                        profile["relations"] = {
+                            other: rule
+                            for other, rule in profile["relations"].items()
+                            if other in detected_ids
+                        }
             if not result["workspace"]:
                 data["stale"] = bool(data.get("context"))
         self.busy = False

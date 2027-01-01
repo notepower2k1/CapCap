@@ -31,8 +31,9 @@ ExportMode = Literal["subtitle", "voice", "both"]
 OcrBackend = Literal["rapidocr", "winocr"]
 CapCutBackend = Literal["web", "pc"]
 TranslationProvider = Literal[
-    "google", "bing", "google_ai_studio", "gemini", "openai", "ollama",
-    "browser_ai", "gemini_web", "chatgpt_web", "supporter_ai",
+    "google", "bing", "google_ai_studio", "gemini", "openai", "deepseek", "grok",
+    "openrouter", "custom_openai", "ollama", "browser_ai", "gemini_web",
+    "chatgpt_web", "supporter_ai",
 ]
 
 

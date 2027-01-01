@@ -24,6 +24,22 @@ from .editor_stylesheet import CHECKMARK_SVG_URL
 from .translation_settings import build_translation_settings
 
 
+_OPENAI_COMPATIBLE_SAVE_SPECS = {
+    "google_ai_studio": (
+        "GOOGLE_AI_STUDIO", "google_ai_studio",
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+    ),
+    "openai": ("OPENAI", "openai", "https://api.openai.com/v1/"),
+    "deepseek": ("DEEPSEEK", "deepseek", "https://api.deepseek.com/v1"),
+    "grok": ("GROK", "grok", "https://api.x.ai/v1"),
+    "openrouter": ("OPENROUTER", "openrouter", "https://openrouter.ai/api/v1"),
+    "custom_openai": ("CUSTOM_OPENAI", "custom_openai", ""),
+}
+_ANALYSIS_PROVIDER_IDS = {
+    "browser_ai", "ollama", *_OPENAI_COMPATIBLE_SAVE_SPECS,
+}
+
+
 def _update_workers_combo_state(combo, tier: str = "free") -> None:
     """Enable or disable worker options based on ElevenLabs subscription tier.
     Options 3 and 4 (indices 2 and 3) are restricted to paid tiers.
@@ -841,6 +857,26 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     new_model = translation_fields.model.text().strip()
     new_provider = str(translation_fields.provider.currentData()).strip()
     new_base_url = translation_fields.base_url.text().strip()
+    analysis_widget = getattr(translation_fields, "analysis_provider", None)
+    raw_analysis_provider = (
+        str(analysis_widget.currentData() or "same").strip().lower()
+        if analysis_widget is not None else "same"
+    )
+    if raw_analysis_provider == "gemini":
+        raw_analysis_provider = "google_ai_studio"
+    elif raw_analysis_provider == "chatgpt":
+        raw_analysis_provider = "openai"
+    elif raw_analysis_provider == "xai":
+        raw_analysis_provider = "grok"
+    elif raw_analysis_provider in ("gemini_web", "chatgpt_web"):
+        raw_analysis_provider = "browser_ai"
+    new_analysis_provider = (
+        raw_analysis_provider
+        if raw_analysis_provider in _ANALYSIS_PROVIDER_IDS
+        else ""
+    )
+    gui.settings.setValue("analysis_provider", new_analysis_provider or "same")
+    os.environ["CAPCAP_ANALYSIS_PROVIDER"] = new_analysis_provider
 
     gui.selected_whisper_model_name = new_whisper
     gui.settings.setValue("default_transcription_engine", new_engine)
@@ -1049,16 +1085,18 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 "CAPCAP_LOCAL_AI_BATCH_SIZE": new_local_ai_batch_size,
                 "CAPCAP_LOCAL_AI_SLOTS": new_local_ai_slots,
             }
-        elif new_provider == "google_ai_studio":
-            gui.settings.setValue("google_ai_studio_api_key", new_key)
-            gui.settings.setValue("google_ai_studio_model", new_model or "gemini-3.7-flash")
-            gui.settings.setValue("google_ai_studio_base_url", new_base_url or "https://generativelanguage.googleapis.com/v1beta/openai/")
+        elif new_provider in _OPENAI_COMPATIBLE_SAVE_SPECS:
+            env_prefix, settings_prefix, default_base_url = _OPENAI_COMPATIBLE_SAVE_SPECS[new_provider]
+            saved_base_url = new_base_url or default_base_url
+            gui.settings.setValue(f"{settings_prefix}_api_key", new_key)
+            gui.settings.setValue(f"{settings_prefix}_model", new_model)
+            gui.settings.setValue(f"{settings_prefix}_base_url", saved_base_url)
             updates = {
-                "AI_POLISHER_PROVIDER": "google_ai_studio",
-                "OPENAI_PROVIDER": "google_ai_studio",
-                "GOOGLE_AI_STUDIO_API_KEY": new_key,
-                "GOOGLE_AI_STUDIO_MODEL": new_model or "gemini-3.7-flash",
-                "GOOGLE_AI_STUDIO_BASE_URL": new_base_url or "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "AI_POLISHER_PROVIDER": new_provider,
+                "OPENAI_PROVIDER": new_provider,
+                f"{env_prefix}_API_KEY": new_key,
+                f"{env_prefix}_MODEL": new_model,
+                f"{env_prefix}_BASE_URL": saved_base_url,
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
         elif new_provider == "ollama":
@@ -1070,18 +1108,22 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
                 "OPENAI_API_KEY": "ollama",
                 "OPENAI_MODEL": new_model,
                 "OPENAI_BASE_URL": new_base_url or "http://localhost:11434/v1",
+                "OLLAMA_MODEL": new_model,
+                "OLLAMA_BASE_URL": new_base_url or "http://localhost:11434/v1",
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
         else:
-            gui.settings.setValue("openai_api_key", new_key)
-            gui.settings.setValue("openai_model", new_model or "gpt-4o-mini")
-            gui.settings.setValue("openai_base_url", new_base_url or "https://api.openai.com/v1/")
+            env_prefix, settings_prefix, default_base_url = _OPENAI_COMPATIBLE_SAVE_SPECS["openai"]
+            saved_base_url = new_base_url or default_base_url
+            gui.settings.setValue(f"{settings_prefix}_api_key", new_key)
+            gui.settings.setValue(f"{settings_prefix}_model", new_model)
+            gui.settings.setValue(f"{settings_prefix}_base_url", saved_base_url)
             updates = {
-                "AI_POLISHER_PROVIDER": "openai",
-                "OPENAI_PROVIDER": "openai",
-                "OPENAI_API_KEY": new_key,
-                "OPENAI_MODEL": new_model or "gpt-4o-mini",
-                "OPENAI_BASE_URL": new_base_url or "https://api.openai.com/v1/",
+                "AI_POLISHER_PROVIDER": new_provider,
+                "OPENAI_PROVIDER": new_provider,
+                f"{env_prefix}_API_KEY": new_key,
+                f"{env_prefix}_MODEL": new_model,
+                f"{env_prefix}_BASE_URL": saved_base_url,
                 "CAPCAP_TRANSLATION_PRESET_ID": new_preset,
             }
 
@@ -1094,6 +1136,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
             os.environ["CAPCAP_TRANSLATION_FALLBACK"] = new_fallback
             updates["CAPCAP_TRANSLATION_FALLBACK"] = new_fallback
 
+    updates["CAPCAP_ANALYSIS_PROVIDER"] = new_analysis_provider
     updates.update(_engine_updates)
     updates.update(asr_env_updates)
 

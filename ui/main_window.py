@@ -7270,7 +7270,11 @@ class VideoTranslatorGUI(QMainWindow):
         # bypasses the AI branch.  Keeping the legacy checkbox fallback makes
         # older embedded UI layouts harmless.
         provider = str(os.getenv("OPENAI_PROVIDER") or "google").strip().lower()
-        if provider in {"gemini", "google_ai_studio", "openai", "ollama", "browser_ai", "gemini_web", "chatgpt_web", "supporter_ai", "local_ai"}:
+        if provider in {
+            "gemini", "google_ai_studio", "openai", "chatgpt", "deepseek", "grok",
+            "xai", "openrouter", "custom_openai", "ollama", "browser_ai",
+            "gemini_web", "chatgpt_web", "supporter_ai", "local_ai",
+        }:
             return True
         legacy_checkbox = getattr(self, "translator_ai_cb", None)
         return bool(legacy_checkbox and legacy_checkbox.isChecked())
@@ -7672,9 +7676,15 @@ class VideoTranslatorGUI(QMainWindow):
             "bing-web": "Bing Translator",
             "bing": "Bing Translator",
             "bing_web": "Bing Translator",
-            "gemini": "Google AI Studio",
-            "google_ai_studio": "Google AI Studio",
-            "openai": "OpenAI",
+            "gemini": "Google AI Studio (Gemini)",
+            "google_ai_studio": "Google AI Studio (Gemini)",
+            "openai": "OpenAI (ChatGPT)",
+            "chatgpt": "OpenAI (ChatGPT)",
+            "deepseek": "DeepSeek",
+            "grok": "xAI (Grok)",
+            "xai": "xAI (Grok)",
+            "openrouter": "OpenRouter",
+            "custom_openai": "Custom OpenAI-Compatible",
             "ollama": "Ollama",
             "supporter_ai": "CapCap AI (Supporter)",
             "local_ai": "Local AI (Index-Translate-2B)",

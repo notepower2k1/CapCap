@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 from app.services.time_warp_service import TimeWarpService
 from i18n import current_language
 from translation import TranslationOrchestrator
+from translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
 from translation.video_summary import transcript_snapshot
 from translation.video_trailer import generate_video_trailer
 from ui.widgets.sequence_controls import SourceEditor
@@ -360,13 +361,23 @@ class TrailerEditor(QWidget):
         if not rows:
             self.status.setText(_label("Timed dialogue required.", "Cần lời thoại có mốc thời gian."))
             return
-        provider = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER")
-                    or str(self.gui.settings.value("translation_provider", "google_ai_studio"))).strip().lower()
-        if provider == "supporter_ai":
-            self.status.setText(_label(
-                "CapCap AI (Supporter) only translates subtitles. Select another AI provider in Settings.",
-                "CapCap AI (Supporter) chỉ dịch phụ đề. Hãy chọn nhà cung cấp AI khác trong Cài đặt.",
-            ))
+        provider = resolve_analysis_provider(settings=self.gui.settings)
+        if provider in TRANSLATION_ONLY_PROVIDERS:
+            if provider == "local_ai":
+                self.status.setText(_label(
+                    "Local AI (Index-Translate-2B) only translates subtitles. Select an Analysis AI provider in Settings.",
+                    "Local AI (Index-Translate-2B) chỉ dịch phụ đề. Hãy chọn nhà cung cấp AI phân tích trong Cài đặt.",
+                ))
+            elif provider == "supporter_ai":
+                self.status.setText(_label(
+                    "CapCap AI (Supporter) only translates subtitles. Select another AI provider in Settings.",
+                    "CapCap AI (Supporter) chỉ dịch phụ đề. Hãy chọn nhà cung cấp AI khác trong Cài đặt.",
+                ))
+            else:
+                self.status.setText(_label(
+                    "Select an Analysis AI provider in Settings to suggest trailer scenes.",
+                    "Chọn nhà cung cấp AI phân tích trong Cài đặt để gợi ý cảnh trailer.",
+                ))
             return
         overview = _summary_overview(getattr(self.gui, "video_summary_controller", None), digest)
         question = _label(f"Send timed dialogue and any available summary to {provider}?",

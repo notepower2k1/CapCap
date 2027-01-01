@@ -13,6 +13,10 @@ from app.services.project_service import ProjectService
 from app.services.result_review import cue_key
 from app.subtitle_speakers import speaker_of
 from i18n import t
+try:
+    from translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
+except ImportError:
+    from app.translation.orchestrator import TRANSLATION_ONLY_PROVIDERS, resolve_analysis_provider
 from ui.widgets.ai_subtitle_qa_dialog import AiSubtitleQaDialog
 
 
@@ -87,8 +91,7 @@ class AiSubtitleQaController(QObject):
         return "current_translated_segments" if self.gui.current_translated_segments else "current_segments"
 
     def selected_provider(self):
-        return (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or
-                str(self.gui.settings.value("translation_provider", "google_ai_studio"))).strip().lower()
+        return resolve_analysis_provider(settings=self.gui.settings)
 
     def configuration(self):
         gui = self.gui
@@ -256,7 +259,7 @@ class AiSubtitleQaController(QObject):
             self.dialog.status.setText(
                 t("Pause playback and wait for the current workflow to finish before running AI content check."))
             return
-        if self.provider in {"google", "bing", "supporter_ai"}:
+        if self.provider in TRANSLATION_ONLY_PROVIDERS:
             self.dialog.status.setText(t("Select an AI provider in Settings to run AI content check."))
             return
         check_translation = self.dialog.check_translation_cb.isChecked()

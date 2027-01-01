@@ -35,6 +35,73 @@ from .providers import (
 from .srt_utils import clone_with_texts, parse_srt, split_text_batches, to_srt, validate_texts
 
 
+TRANSLATION_ONLY_PROVIDERS = frozenset({"google", "bing", "supporter_ai", "local_ai"})
+OPENAI_COMPATIBLE_API_PROVIDERS = {
+    "google_ai_studio": (
+        "Google AI Studio (Gemini)",
+        "GOOGLE_AI_STUDIO",
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "gemini-3.8-flash",
+    ),
+    "openai": ("OpenAI (ChatGPT)", "OPENAI", "https://api.openai.com/v1/", "gpt-4o-mini"),
+    "deepseek": ("DeepSeek", "DEEPSEEK", "https://api.deepseek.com/v1", "deepseek-chat"),
+    "grok": ("xAI (Grok)", "GROK", "https://api.x.ai/v1", "grok-3-mini"),
+    "openrouter": (
+        "OpenRouter",
+        "OPENROUTER",
+        "https://openrouter.ai/api/v1",
+        "google/gemini-2.5-flash",
+    ),
+    "custom_openai": ("Custom OpenAI-Compatible", "CUSTOM_OPENAI", "", ""),
+}
+ANALYSIS_CAPABLE_PROVIDERS = (
+    "browser_ai",
+    "google_ai_studio",
+    "openai",
+    "deepseek",
+    "grok",
+    "openrouter",
+    "custom_openai",
+    "ollama",
+)
+
+
+def _normalize_provider_id(value: str) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized == "gemini":
+        return "google_ai_studio"
+    if normalized == "chatgpt":
+        return "openai"
+    if normalized == "xai":
+        return "grok"
+    if normalized in {"gemini_web", "chatgpt_web"}:
+        return "browser_ai"
+    return normalized
+
+
+def resolve_analysis_provider(override_provider: str = "", settings=None) -> str:
+    override = _normalize_provider_id(override_provider)
+    if override and override not in TRANSLATION_ONLY_PROVIDERS and override != "same":
+        return override
+    dedicated_value = os.getenv("CAPCAP_ANALYSIS_PROVIDER") or (
+        settings.value("analysis_provider", "") if settings is not None else ""
+    ) or ""
+    dedicated = _normalize_provider_id(dedicated_value)
+    if dedicated == "same":
+        dedicated = ""
+    if dedicated in ANALYSIS_CAPABLE_PROVIDERS:
+        return dedicated
+    if override and override != "same":
+        return override
+    fallback = (
+        os.getenv("OPENAI_PROVIDER")
+        or os.getenv("AI_POLISHER_PROVIDER")
+        or (settings.value("translation_provider", "") if settings is not None else "")
+        or "google_ai_studio"
+    )
+    return _normalize_provider_id(fallback)
+
+
 class AIBatchTranslationError(Exception):
     """The full-context recovery batches could not be completed."""
 
@@ -942,16 +1009,19 @@ class TranslationOrchestrator:
 
     def _run_video_analysis(self, generate, source, override_provider, progress, is_canceled, *, json_reply_key,
                             reuse_conversation=False):
-        if override_provider in {"google", "bing"}:
+        effective_provider = resolve_analysis_provider(override_provider)
+        if effective_provider in {"google", "bing"}:
             raise TranslationConfigError("Select an AI provider in Settings.")
-        provider_type, provider = self._resolve_ai_provider(override_provider)
+        provider_type, provider = self._resolve_ai_provider(effective_provider)
         if provider_type == "supporter_ai":
             raise TranslationConfigError(
-                "CapCap AI (Supporter) only supports subtitle translation."
+                "CapCap AI (Supporter) only supports subtitle translation. "
+                "Select an AI provider for analysis in Settings."
             )
         if provider_type == "local_ai":
             raise TranslationConfigError(
-                "Local AI (Index-Translate-2B) only supports subtitle translation."
+                "Local AI (Index-Translate-2B) only supports subtitle translation. "
+                "Select an AI provider for analysis in Settings."
             )
         if not provider.is_configured():
             raise TranslationConfigError(f"AI provider '{provider_type}' is not configured. Check Settings.")
@@ -974,14 +1044,19 @@ class TranslationOrchestrator:
         """Analyze dialogue context and character address rules without translating."""
         if not segments:
             return ""
-        provider_type, polisher = self._resolve_ai_provider(override_provider)
+        effective_provider = resolve_analysis_provider(override_provider)
+        if effective_provider in {"google", "bing"}:
+            raise TranslationConfigError("Select an AI provider in Settings.")
+        provider_type, polisher = self._resolve_ai_provider(effective_provider)
         if provider_type == "supporter_ai":
             raise TranslationConfigError(
-                "CapCap AI (Supporter) only supports subtitle translation; dialogue context extraction is unavailable."
+                "CapCap AI (Supporter) only supports subtitle translation. "
+                "Select an AI provider for analysis in Settings."
             )
         if provider_type == "local_ai":
             raise TranslationConfigError(
-                "Local AI (Index-Translate-2B) only supports subtitle translation."
+                "Local AI (Index-Translate-2B) only supports subtitle translation. "
+                "Select an AI provider for analysis in Settings."
             )
         if not polisher or not getattr(polisher, "is_configured", lambda: False)():
             raise TranslationConfigError(
@@ -1020,49 +1095,58 @@ class TranslationOrchestrator:
         configured_provider = (
             override_provider or os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "gemini"
         ).strip().lower()
-        provider_type = configured_provider
-        if provider_type in ("browser_ai", "gemini_web", "chatgpt_web"):
-            if provider_type == "gemini_web":
+        if configured_provider in ("browser_ai", "gemini_web", "chatgpt_web"):
+            if configured_provider == "gemini_web":
                 platform = "gemini"
-            elif provider_type == "chatgpt_web":
+            elif configured_provider == "chatgpt_web":
                 platform = "chatgpt"
             else:
                 platform = os.getenv("CAPCAP_BROWSER_AI_PLATFORM", "gemini").strip().lower()
             return "browser_ai", BrowserBridgePolisherProvider(provider_id="browser_ai", platform=platform)
-        if provider_type == "supporter_ai":
+        if configured_provider == "supporter_ai":
             return "supporter_ai", SupporterTranslationProvider()
-        if provider_type == "local_ai":
+        if configured_provider == "local_ai":
             return "local_ai", LocalAITranslationProvider()
 
-        if provider_type == "gemini":  # backward compatibility for saved settings
-            provider_type = "google_ai_studio"
-        definitions = {
-            "google_ai_studio": ("Google AI Studio", "GOOGLE_AI_STUDIO", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.8-flash"),
-            "openai": ("OpenAI", "OPENAI", "https://api.openai.com/v1/", "gpt-4o-mini"),
-            "ollama": ("Ollama", "OPENAI", "http://localhost:11434/v1", "gemma4:31b-cloud"),
-        }
+        provider_type = _normalize_provider_id(configured_provider)
+        definitions = dict(OPENAI_COMPATIBLE_API_PROVIDERS)
+        definitions["ollama"] = ("Ollama", "OPENAI", "http://localhost:11434/v1", "gemma4:31b-cloud")
         if provider_type not in definitions:
             provider_type = "google_ai_studio"
         display_name, env_prefix, base_url, default_model = definitions[provider_type]
-        if configured_provider == "gemini":
-            env_prefix = "OPENAI"
-        return provider_type, OpenAICompatiblePolisherProvider(
+        provider = OpenAICompatiblePolisherProvider(
             provider_id=provider_type,
             display_name=display_name,
             env_prefix=env_prefix,
             default_base_url=base_url,
             default_model=default_model,
         )
+        if provider_type == "ollama":
+            ollama_model = os.getenv("OLLAMA_MODEL", "").strip()
+            if not ollama_model:
+                ollama_model = os.getenv("OPENAI_MODEL", "").strip()
+            if ollama_model:
+                provider.model_name = ollama_model
+            ollama_base_url = os.getenv("OLLAMA_BASE_URL", "").strip()
+            if not ollama_base_url:
+                ollama_base_url = os.getenv("OPENAI_BASE_URL", "").strip()
+            if ollama_base_url:
+                provider.base_url = ollama_base_url
+            if not provider.api_key:
+                provider.api_key = os.getenv("OLLAMA_API_KEY", "").strip() or "ollama"
+        return provider_type, provider
 
     def _describe_ai_provider(self, provider_type: str) -> str:
         names = {
-            "google_ai_studio": "Google AI Studio",
-            "openai": "OpenAI",
+            provider_id: spec[0]
+            for provider_id, spec in OPENAI_COMPATIBLE_API_PROVIDERS.items()
+        }
+        names.update({
             "ollama": "Ollama",
             "browser_ai": "Web Browser AI",
             "supporter_ai": "CapCap AI (Supporter)",
             "local_ai": "Local AI",
-        }
+        })
         name = names.get(provider_type, "AI")
         try:
             model = getattr(self._resolve_ai_provider(provider_type)[1], "model_name", "")

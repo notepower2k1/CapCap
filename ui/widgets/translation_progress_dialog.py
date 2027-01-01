@@ -9,7 +9,16 @@ from i18n import t
 
 def provider_label(provider):
     return {
-        "google_ai_studio": "Google AI Studio", "openai": "OpenAI", "ollama": "Ollama",
+        "google_ai_studio": "Google AI Studio (Gemini)",
+        "gemini": "Google AI Studio (Gemini)",
+        "openai": "OpenAI (ChatGPT)",
+        "chatgpt": "OpenAI (ChatGPT)",
+        "deepseek": "DeepSeek",
+        "grok": "xAI (Grok)",
+        "xai": "xAI (Grok)",
+        "openrouter": "OpenRouter",
+        "custom_openai": "Custom OpenAI-Compatible",
+        "ollama": "Ollama",
         "google": "Google Translate", "google-web": "Google Translate",
         "bing": "Bing Translator", "bing-web": "Bing Translator",
         "browser_ai": "ChatGPT Web" if os.getenv("CAPCAP_BROWSER_AI_PLATFORM", "gemini").lower() == "chatgpt" else "Gemini Web",

@@ -134,7 +134,11 @@ class TranslationPromptDialog(QDialog):
 
         self.provider_combo = QComboBox()
         self.provider_combo.addItem("Google AI Studio (Gemini)", "google_ai_studio")
-        self.provider_combo.addItem("OpenAI", "openai")
+        self.provider_combo.addItem("OpenAI (ChatGPT)", "openai")
+        self.provider_combo.addItem("DeepSeek", "deepseek")
+        self.provider_combo.addItem("xAI (Grok)", "grok")
+        self.provider_combo.addItem("OpenRouter", "openrouter")
+        self.provider_combo.addItem(t("Custom OpenAI-Compatible"), "custom_openai")
         self.provider_combo.addItem("Ollama (Local)", "ollama")
         self.provider_combo.addItem(t("Direct Browser AI (Gemini / ChatGPT Web)"), "browser_ai")
         self.provider_combo.addItem(t("CapCap AI (Supporter)"), "supporter_ai")
@@ -143,14 +147,27 @@ class TranslationPromptDialog(QDialog):
         self.provider_combo.addItem("Bing Translator (free, no key)", "bing")
 
         # Resolve active provider from Settings:
-        current_env = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "").strip().lower()
-        if current_env == "gemini":
-            current_env = "google_ai_studio"
-        if current_env not in ("google_ai_studio", "openai", "ollama", "browser_ai", "supporter_ai", "local_ai", "google", "bing"):
-            current_env = str(self.settings.value("translation_provider", "")).strip().lower()
-            if current_env == "gemini":
-                current_env = "google_ai_studio"
-        if current_env not in ("google_ai_studio", "openai", "ollama", "browser_ai", "supporter_ai", "local_ai", "google", "bing"):
+        def _normalize_provider(value):
+            normalized = str(value or "").strip().lower()
+            if normalized == "gemini":
+                return "google_ai_studio"
+            if normalized == "chatgpt":
+                return "openai"
+            if normalized == "xai":
+                return "grok"
+            if normalized in ("gemini_web", "chatgpt_web"):
+                return "browser_ai"
+            return normalized
+
+        valid_providers = (
+            "google_ai_studio", "openai", "deepseek", "grok", "openrouter",
+            "custom_openai", "ollama", "browser_ai", "supporter_ai", "local_ai",
+            "google", "bing",
+        )
+        current_env = _normalize_provider(os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "")
+        if current_env not in valid_providers:
+            current_env = _normalize_provider(self.settings.value("translation_provider", ""))
+        if current_env not in valid_providers:
             current_env = "google_ai_studio"
 
         self.selected_provider = current_env
@@ -1254,7 +1271,11 @@ class SubtitleController:
 
         model_path = None
         enable_polish = False if chosen_provider in ("google", "bing") else (
-            True if chosen_provider in ("browser_ai", "gemini_web", "chatgpt_web", "google_ai_studio", "openai", "ollama", "supporter_ai", "local_ai")
+            True if chosen_provider in (
+                "browser_ai", "gemini_web", "chatgpt_web", "google_ai_studio", "openai",
+                "deepseek", "grok", "openrouter", "custom_openai", "ollama",
+                "supporter_ai", "local_ai",
+            )
             else bool(self.gui.is_ai_polish_enabled())
         )
         is_retranslation = bool(

@@ -156,6 +156,7 @@ def save_user_settings(gui):
     if hasattr(gui, "toggle_advanced_btn"):
         s.setValue("advanced_section_open", gui.toggle_advanced_btn.isChecked())
     s.setValue("translation_provider", os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or "google")
+    s.setValue("analysis_provider", os.getenv("CAPCAP_ANALYSIS_PROVIDER") or "same")
     env_batch = str(os.getenv("CAPCAP_AI_TRANSLATION_MAX_SEGMENTS", "")).strip()
     if env_batch.isdigit() and int(env_batch) > 0:
         s.setValue("translation_batch_size", int(env_batch))
@@ -244,9 +245,52 @@ def load_user_settings(gui):
     active_provider = (os.getenv("OPENAI_PROVIDER") or os.getenv("AI_POLISHER_PROVIDER") or s.value("translation_provider", "google")).strip().lower()
     if active_provider == "gemini":
         active_provider = "google_ai_studio"
+    elif active_provider == "chatgpt":
+        active_provider = "openai"
+    elif active_provider == "xai":
+        active_provider = "grok"
+    elif active_provider in ("gemini_web", "chatgpt_web"):
+        active_provider = "browser_ai"
     os.environ["OPENAI_PROVIDER"] = active_provider
     os.environ["AI_POLISHER_PROVIDER"] = active_provider
     s.setValue("translation_provider", active_provider)
+    raw_analysis_provider = str(
+        os.getenv("CAPCAP_ANALYSIS_PROVIDER") or s.value("analysis_provider", "same") or "same"
+    ).strip().lower()
+    if raw_analysis_provider == "gemini":
+        raw_analysis_provider = "google_ai_studio"
+    elif raw_analysis_provider == "chatgpt":
+        raw_analysis_provider = "openai"
+    elif raw_analysis_provider == "xai":
+        raw_analysis_provider = "grok"
+    elif raw_analysis_provider in ("gemini_web", "chatgpt_web"):
+        raw_analysis_provider = "browser_ai"
+    if raw_analysis_provider == "same":
+        raw_analysis_provider = ""
+    os.environ["CAPCAP_ANALYSIS_PROVIDER"] = raw_analysis_provider
+    s.setValue("analysis_provider", raw_analysis_provider or "same")
+    provider_credentials = []
+    for env_prefix in (
+        "GOOGLE_AI_STUDIO", "OPENAI", "DEEPSEEK", "GROK",
+        "OPENROUTER", "CUSTOM_OPENAI",
+    ):
+        settings_prefix = env_prefix.lower()
+        provider_credentials.extend((
+            (f"{env_prefix}_API_KEY", f"{settings_prefix}_api_key"),
+            (f"{env_prefix}_MODEL", f"{settings_prefix}_model"),
+            (f"{env_prefix}_BASE_URL", f"{settings_prefix}_base_url"),
+        ))
+    provider_credentials.extend((
+        ("OLLAMA_API_KEY", "ollama_api_key"),
+        ("OLLAMA_MODEL", "ollama_model"),
+        ("OLLAMA_BASE_URL", "ollama_base_url"),
+    ))
+    for env_key, settings_key in provider_credentials:
+        if str(os.getenv(env_key, "") or "").strip():
+            continue
+        saved_value = str(s.value(settings_key, "") or "").strip()
+        if saved_value:
+            os.environ[env_key] = saved_value
     try:
         from translation.providers.browser_bridge_provider import ensure_bridge_server_running
         ensure_bridge_server_running()
