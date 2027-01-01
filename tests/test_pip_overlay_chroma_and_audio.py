@@ -773,6 +773,74 @@ class PipExportAudioAndCleanupTests(unittest.TestCase):
                         self.assertIn("[pip_composited]", filter_complex)
                         self.assertIn("[pip_src_0]", filter_complex)
 
+    def test_embed_ass_subtitles_composites_pip_after_scale_chain_in_canvas_coords(self):
+        import video_processor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "base.mp4")
+            pip_source = os.path.join(tmp, "pip.mp4")
+            ass_path = os.path.join(tmp, "sub.ass")
+            logo_source = os.path.join(tmp, "logo.png")
+            for path in (base, pip_source, ass_path, logo_source):
+                with open(path, "wb") as handle:
+                    handle.write(b"fake")
+            pip = {
+                "id": "pip_1",
+                "source": pip_source,
+                "start": 0.0,
+                "end": 2.0,
+                "source_start": 0.0,
+                "x": 0.1,
+                "y": 0.1,
+                "scale_x": 0.4,
+                "scale_y": 0.4,
+                "normalized": True,
+                "opacity": 1.0,
+                "chroma_key": {"enabled": False},
+                "volume": 1.0,
+                "muted": False,
+            }
+            logo_layer = {"source": logo_source, "x": 0, "y": 0, "opacity": 1.0, "rotation": 0}
+            captured = []
+
+            def fake_run(command, **kwargs):
+                captured.append(list(command))
+                return MagicMock(stderr="", returncode=0)
+
+            with patch.object(video_processor, "_run_ffmpeg_command_with_progress", side_effect=fake_run), \
+                 patch.object(video_processor, "get_video_duration", return_value=10.0), \
+                 patch.object(video_processor, "get_video_dimensions", return_value=(1280, 720)), \
+                 patch.object(video_processor, "_has_audio_stream", return_value=True):
+                for label, extra in (
+                    ("simple", {}),
+                    ("logo", {"logo_layers": [logo_layer]}),
+                ):
+                    with self.subTest(branch=label):
+                        captured.clear()
+                        ok = video_processor.embed_ass_subtitles(
+                            video_path=base,
+                            ass_path=ass_path,
+                            output_path=os.path.join(tmp, "out.mp4"),
+                            pip_layers=[pip],
+                            target_width=404,
+                            target_height=720,
+                            output_scale_mode="fit",
+                            **extra,
+                        )
+                        self.assertTrue(ok)
+                        filter_complex = captured[-1][
+                            captured[-1].index("-filter_complex") + 1
+                        ]
+                        self.assertLess(
+                            filter_complex.index("[scaled]"),
+                            filter_complex.index("[pip_composited]"),
+                        )
+                        self.assertIn("[scaled][pip_src_0]overlay=", filter_complex)
+                        # 0.4 * 404x720 = 161.6x288 -> even-rounded 162x288;
+                        # using the 1280x720 source would have produced 512x288.
+                        self.assertIn("scale=162:288", filter_complex)
+                        self.assertNotIn("scale=512:288", filter_complex)
+
 
 @unittest.skipUnless(FFMPEG_AVAILABLE, "Bundled FFmpeg required")
 class InlinePipEmbedIntegrationTests(unittest.TestCase):
@@ -848,6 +916,90 @@ class InlinePipEmbedIntegrationTests(unittest.TestCase):
             }
             self.assertIn("video", stream_types)
             self.assertIn("audio", stream_types)
+
+    def test_embed_ass_subtitles_9_16_fit_places_pip_in_output_canvas_space(self):
+        import video_processor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.join(tmp, "base.mp4")
+            pip_clip = os.path.join(tmp, "pip.mp4")
+            ass_path = os.path.join(tmp, "sub.ass")
+            output = os.path.join(tmp, "out.mp4")
+            _run_ffmpeg(
+                "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=24:d=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-an", base,
+            )
+            _run_ffmpeg(
+                "-f", "lavfi", "-i", "color=c=red:s=160x120:r=24:d=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-an", pip_clip,
+            )
+            with open(ass_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "[Script Info]\nScriptType: v4.00+\nPlayResX: 180\nPlayResY: 320\n"
+                    "[V4+ Styles]\n"
+                    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                    "Style: Default,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+                    "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                )
+            pip = {
+                "id": "pip_1",
+                "source": pip_clip,
+                "start": 0.0,
+                "end": 1.0,
+                "source_start": 0.0,
+                "x": 0.5,
+                "y": 0.75,
+                "scale_x": 0.4,
+                "scale_y": 0.2,
+                "normalized": True,
+                "opacity": 1.0,
+                "chroma_key": {"enabled": False},
+                "volume": 1.0,
+                "muted": False,
+            }
+            ok = video_processor.embed_ass_subtitles(
+                base,
+                ass_path,
+                output,
+                pip_layers=[pip],
+                target_width=180,
+                target_height=320,
+                output_scale_mode="fit",
+            )
+            self.assertTrue(ok)
+            self.assertTrue(os.path.isfile(output))
+            probe = subprocess.run(
+                [
+                    FFPROBE, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height", "-of", "json", output,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30,
+                **subprocess_hidden_kwargs(),
+            )
+            video_stream = json.loads(probe.stdout)["streams"][0]
+            self.assertEqual(
+                (int(video_stream["width"]), int(video_stream["height"])),
+                (180, 320),
+            )
+            frame = _frame_rgb(output, 0.5, width=180, height=320)
+            # PiP occupies x=90..162, y=240..304 in output-canvas space.
+            r, g, b = frame[272, 126]
+            self.assertGreater(r, 180, f"PiP center must be red: {(r, g, b)}")
+            self.assertLess(g, 60, f"PiP center must be red: {(r, g, b)}")
+            self.assertLess(b, 60, f"PiP center must be red: {(r, g, b)}")
+            # Left side at mid-height is inside the letterboxed source video.
+            r, g, b = frame[160, 30]
+            self.assertGreater(b, 180, f"Video slot must be blue: {(r, g, b)}")
+            self.assertLess(r, 60, f"Video slot must be blue: {(r, g, b)}")
+            # Lower-left corner is fit-mode padding outside both video and PiP.
+            r, g, b = frame[272, 30]
+            self.assertLess(r, 30, f"Letterbox padding must be black: {(r, g, b)}")
+            self.assertLess(g, 30, f"Letterbox padding must be black: {(r, g, b)}")
+            self.assertLess(b, 30, f"Letterbox padding must be black: {(r, g, b)}")
 
 
 if __name__ == "__main__":

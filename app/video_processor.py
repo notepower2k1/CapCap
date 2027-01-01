@@ -2600,22 +2600,6 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
                 filter_parts.append(warp_filter)
                 current_label = f"[{warp_v_pad.strip('[]')}]"
         
-        active_pips = filter_active_pip_layers(pip_layers) if (pip_layers and not video_time_warps) else []
-        pip_input_args = []
-        pip_audio_candidates = []
-        if active_pips:
-            pip_input_start = 1 + len(text_image_layers)
-            pip_input_args, pip_chains, pip_out_label, pip_audio_candidates = build_pip_video_filter_parts(
-                active_pips,
-                base_label=current_label,
-                base_w=source_w,
-                base_h=source_h,
-                input_start_index=pip_input_start,
-                final_pad_name="[pip_composited]",
-            )
-            filter_parts.extend(pip_chains)
-            current_label = pip_out_label
-
         filter_video_chain = _build_video_color_chain(video_filter_state)
         if filter_video_chain:
             filter_parts.append(f"{current_label}{filter_video_chain}[filtered]")
@@ -2643,6 +2627,23 @@ def embed_ass_subtitles(video_path, ass_path, output_path, ffmpeg_path=None, blu
         if scale_chain:
             filter_parts.append(f"{current_label}{scale_chain}[scaled]")
             current_label = "[scaled]"
+
+        active_pips = filter_active_pip_layers(pip_layers) if (pip_layers and not video_time_warps) else []
+        pip_input_args = []
+        pip_audio_candidates = []
+        if active_pips:
+            pip_input_start = 1 + len(text_image_layers)
+            pip_input_args, pip_chains, pip_out_label, pip_audio_candidates = build_pip_video_filter_parts(
+                active_pips,
+                base_label=current_label,
+                base_w=canvas_w,
+                base_h=canvas_h,
+                input_start_index=pip_input_start,
+                final_pad_name="[pip_composited]",
+            )
+            filter_parts.extend(pip_chains)
+            current_label = pip_out_label
+
         filter_parts.append(f"{current_label}{_ass_filter_expression(ass_path)}[subbed]")
         current_label = "subbed"
         if text_ass_path and os.path.exists(text_ass_path):
@@ -2912,22 +2913,6 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
             filter_parts.append(warp_filter)
             main_label = warp_v_pad.strip("[]")
     
-    active_pips = filter_active_pip_layers(pip_layers) if (pip_layers and not video_time_warps) else []
-    pip_audio_candidates = []
-    if active_pips:
-        pip_input_args, pip_chains, pip_out_label, pip_audio_candidates = build_pip_video_filter_parts(
-            active_pips,
-            base_label=f"[{main_label}]",
-            base_w=int(source_width or video_w),
-            base_h=int(source_height or video_h),
-            input_start_index=input_count,
-            final_pad_name="[pip_composited]",
-        )
-        command.extend(pip_input_args)
-        input_count += len(active_pips)
-        filter_parts.extend(pip_chains)
-        main_label = pip_out_label.strip("[]")
-
     # Apply video filter chain
     filter_video_chain = _build_video_color_chain(video_filter_state)
     if filter_video_chain:
@@ -2962,6 +2947,23 @@ def _build_logo_overlay_command(ffmpeg, video_path, ass_path, output_path, logo_
     if scale_chain:
         filter_parts.append(f"[{main_label}]{scale_chain}[scaled]")
         main_label = "scaled"
+
+    active_pips = filter_active_pip_layers(pip_layers) if (pip_layers and not video_time_warps) else []
+    pip_audio_candidates = []
+    if active_pips:
+        pip_input_args, pip_chains, pip_out_label, pip_audio_candidates = build_pip_video_filter_parts(
+            active_pips,
+            base_label=f"[{main_label}]",
+            base_w=int(video_w),
+            base_h=int(video_h),
+            input_start_index=input_count,
+            final_pad_name="[pip_composited]",
+        )
+        command.extend(pip_input_args)
+        input_count += len(active_pips)
+        filter_parts.extend(pip_chains)
+        main_label = pip_out_label.strip("[]")
+
     current_label = main_label
     text_input = 1 + sum(1 for logo in logo_layers if os.path.isfile(logo.get("source", "")))
 

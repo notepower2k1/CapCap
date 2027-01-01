@@ -875,6 +875,14 @@ class VideoTranslatorGUI(QMainWindow):
         overlay = getattr(self, "_loading_overlay", None)
         if overlay is not None:
             overlay.dismiss(fade=fade)
+        if was_loading:
+            self._timed_layer_preview_signature = None
+            self._timed_layer_preview_interval = None
+            if hasattr(self, "refresh_timed_layer_preview"):
+                try:
+                    self.refresh_timed_layer_preview()
+                except Exception:
+                    pass
         if was_loading and not getattr(self, "performance_mode", False):
             if hasattr(self, "schedule_viewport_thumbnail_refresh"):
                 self.schedule_viewport_thumbnail_refresh(delay_ms=20)
@@ -9589,10 +9597,12 @@ class VideoTranslatorGUI(QMainWindow):
             len(tracks),
             tuple((getattr(t, "id", None), getattr(t, "name", None), len(t.layers)) for t in tracks),
         )
+        loading_in_progress = bool(getattr(self, "_project_loading_in_progress", False))
         prev_sig = getattr(self, "_timed_layer_preview_signature", None)
         interval_cache = getattr(self, "_timed_layer_preview_interval", None)
         if (
-            prev_sig is not None
+            not loading_in_progress
+            and prev_sig is not None
             and isinstance(interval_cache, dict)
             and interval_cache.get("signature") == prev_sig
             and interval_cache.get("tracks_key") == tracks_key
@@ -9650,7 +9660,7 @@ class VideoTranslatorGUI(QMainWindow):
         }
         if layout_controller:
             layout_controller.refresh_preview_background(time_seconds, in_video_gap)
-        if signature == prev_sig:
+        if signature == prev_sig and not loading_in_progress:
             self._update_animated_logo_preview(time_seconds)
             update_text_fn = getattr(self, "_update_animated_text_preview", None)
             if callable(update_text_fn):
@@ -9658,8 +9668,14 @@ class VideoTranslatorGUI(QMainWindow):
             self._update_live_pip_preview(time_seconds)
             self._timed_layer_preview_interval = interval_entry
             return
-        self._timed_layer_preview_signature = signature
-        self._timed_layer_preview_interval = interval_entry
+        if loading_in_progress:
+            # An incomplete render (e.g. text preview skipped while loading)
+            # must never poison the interval/signature cache.
+            self._timed_layer_preview_signature = None
+            self._timed_layer_preview_interval = None
+        else:
+            self._timed_layer_preview_signature = signature
+            self._timed_layer_preview_interval = interval_entry
         selected_id = str(getattr(self.timeline, "_selected_layer_id", "") or "")
 
         # A layout reset can remove L1 entirely. The track loop below cannot
@@ -23762,6 +23778,14 @@ class VideoTranslatorGUI(QMainWindow):
                         ):
                             try:
                                 self.video_view.video_surface.show()
+                            except Exception:
+                                pass
+                            try:
+                                sync_stack = getattr(
+                                    self.video_view, "_sync_overlay_stack_order", None
+                                )
+                                if callable(sync_stack):
+                                    sync_stack()
                             except Exception:
                                 pass
                         if hasattr(self, "media_player") and not self.media_player.is_playing():
