@@ -78,7 +78,7 @@ class Track:
     locked: bool = False
     muted: bool = False
     solo: bool = False
-    height: int = 80
+    height: int = 48
     clips: list[Clip] = field(default_factory=list)
     layers: list[BaseLayer] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -108,7 +108,7 @@ class Track:
             locked=bool(data.get("locked", False)),
             muted=bool(data.get("muted", False)),
             solo=bool(data.get("solo", False)),
-            height=int(data.get("height", 80)),
+            height=int(data.get("height", 48)),
             clips=[Clip.from_dict(c) for c in data.get("clips", [])],
             layers=[layer_from_dict(l) for l in data.get("layers", [])],
         )

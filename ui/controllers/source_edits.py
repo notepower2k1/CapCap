@@ -1578,7 +1578,7 @@ class SourceEdits(QObject):
 
         pip_track_created = existing_pip_track is None
         if existing_pip_track is None:
-            pip_track = Track(name=PIP_TRACK_NAME, type=LayerType.VIDEO)
+            pip_track = Track(name=PIP_TRACK_NAME, type=LayerType.VIDEO, height=44)
             v1_index = next(
                 (i for i, tr in enumerate(model.tracks) if tr.name == "V1 Video"), None
             )

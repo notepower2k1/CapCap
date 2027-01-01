@@ -9,29 +9,27 @@ ISSUES_URL = "https://github.com/notepower2k1/CapCap/issues"
 COMMUNITY_URL = "https://capcap-3al.pages.dev/vi/community/"
 
 
-def _link_label(url, parent):
-    label = QLabel(f'<a style="color: #60a5fa; text-decoration: underline;" href="{url}">{url}</a>', parent)
-    label.setOpenExternalLinks(True)
-    return label
-
-
-def show_feedback_dialog(gui):
-    """Open the Feedback & Bug Report dialog."""
-    from PySide6.QtGui import QDesktopServices
-    from PySide6.QtCore import QUrl
-    from runtime_paths import workspace_root
-
+def _checkmark_svg_url() -> str:
     try:
-        dialog = QDialog(gui)
-    except (RuntimeError, TypeError):
-        dialog = QDialog()
-    if hasattr(gui, "light_window_icon") and gui.light_window_icon and not gui.light_window_icon.isNull():
-        dialog.setWindowIcon(gui.light_window_icon)
-    dialog.setWindowTitle(t("Feedback & Bug Report"))
-    dialog.setModal(True)
-    dialog.setMinimumWidth(580)
-    dialog.setStyleSheet(
-        """
+        from ui.views.editor_stylesheet import CHECKMARK_SVG_URL
+    except Exception:
+        try:
+            from views.editor_stylesheet import CHECKMARK_SVG_URL
+        except Exception:
+            CHECKMARK_SVG_URL = ""
+    if CHECKMARK_SVG_URL:
+        return CHECKMARK_SVG_URL
+    candidate = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "assets",
+        "icons",
+        "checkbox_check.svg",
+    )
+    return candidate.replace("\\", "/")
+
+
+def _feedback_stylesheet() -> str:
+    return """
             QDialog {
                 background-color: #0f1724;
             }
@@ -81,8 +79,78 @@ def show_feedback_dialog(gui):
             QPushButton#primaryActionBtn:hover {
                 background-color: #1d4ed8;
             }
-            """
-    )
+            QLineEdit, QPlainTextEdit, QTextEdit, QComboBox {
+                background-color: #0c121c;
+                color: #eef4fc;
+                border: 1px solid #3c5678;
+                border-radius: 6px;
+                padding: 6px 8px;
+                selection-background-color: #325173;
+            }
+            QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus {
+                border: 1px solid #8ad7ff;
+            }
+            QCheckBox, QRadioButton {
+                background: transparent;
+                color: #dbe5f3;
+                spacing: 7px;
+            }
+            QCheckBox::indicator {
+                width: 15px;
+                height: 15px;
+                border-radius: 4px;
+                border: 1.5px solid #3c5678;
+                background-color: #0f1826;
+            }
+            QCheckBox::indicator:hover {
+                border-color: #6ee7d6;
+                background-color: #162436;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #1e8f7f;
+                border-color: #4ed0b3;
+                image: url(__CHECK_SVG_URL__);
+            }
+            QCheckBox::indicator:disabled {
+                border-color: #2b3b50;
+                background-color: #0d1420;
+            }
+            QRadioButton::indicator {
+                width: 15px;
+                height: 15px;
+                border-radius: 8px;
+                border: 1.5px solid #3c5678;
+                background-color: #0f1826;
+            }
+            QRadioButton::indicator:checked {
+                border: 1.5px solid #4ed0b3;
+                background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.44, fx:0.5, fy:0.5, stop:0 #6ee7d6, stop:0.62 #6ee7d6, stop:0.72 #0f1826, stop:1 #0f1826);
+            }
+            """.replace("__CHECK_SVG_URL__", _checkmark_svg_url())
+
+
+def _link_label(url, parent):
+    label = QLabel(f'<a style="color: #60a5fa; text-decoration: underline;" href="{url}">{url}</a>', parent)
+    label.setOpenExternalLinks(True)
+    return label
+
+
+def show_feedback_dialog(gui):
+    """Open the Feedback & Bug Report dialog."""
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtCore import QUrl
+    from runtime_paths import workspace_root
+
+    try:
+        dialog = QDialog(gui)
+    except (RuntimeError, TypeError):
+        dialog = QDialog()
+    if hasattr(gui, "light_window_icon") and gui.light_window_icon and not gui.light_window_icon.isNull():
+        dialog.setWindowIcon(gui.light_window_icon)
+    dialog.setWindowTitle(t("Feedback & Bug Report"))
+    dialog.setModal(True)
+    dialog.setMinimumWidth(580)
+    dialog.setStyleSheet(_feedback_stylesheet())
     layout = QVBoxLayout(dialog)
     layout.setContentsMargins(20, 20, 20, 20)
     layout.setSpacing(14)

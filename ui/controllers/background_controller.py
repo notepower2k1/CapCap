@@ -35,8 +35,11 @@ class BackgroundController:
         self.card.setMaximumWidth(reference.maximumWidth())
         self.gui.background_inspector_card=self.card
         layout=QVBoxLayout(self.card)
-        layout.setContentsMargins(12,10,12,10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(8,6,8,6)
+        layout.setSpacing(6)
+        header=QLabel(t('Background'))
+        header.setObjectName('sectionTitle')
+        layout.addWidget(header)
         summary=QLabel(t('Background fills the canvas behind the video. A video covering the canvas hides it.'))
         summary.setObjectName('helperLabel')
         summary.setWordWrap(True)
@@ -44,9 +47,9 @@ class BackgroundController:
         self.controls=QWidget()
         controls=QVBoxLayout(self.controls)
         controls.setContentsMargins(0,0,0,0)
-        controls.setSpacing(8)
+        controls.setSpacing(6)
 
-        mode_label=QLabel(t('Background'))
+        mode_label=QLabel(t('Mode'))
         mode_label.setObjectName('sectionTitle')
         controls.addWidget(mode_label)
         self.mode=QComboBox()
@@ -69,7 +72,7 @@ class BackgroundController:
         self.image_section=QWidget()
         image_layout=QVBoxLayout(self.image_section)
         image_layout.setContentsMargins(0,0,0,0)
-        image_layout.setSpacing(8)
+        image_layout.setSpacing(6)
         image_label=QLabel(t('Background image'))
         image_label.setObjectName('sectionTitle')
         image_layout.addWidget(image_label)
@@ -85,7 +88,7 @@ class BackgroundController:
         self.blur_section=QWidget()
         blur_layout=QVBoxLayout(self.blur_section)
         blur_layout.setContentsMargins(0,0,0,0)
-        blur_layout.setSpacing(8)
+        blur_layout.setSpacing(6)
         blur_header=QHBoxLayout()
         blur_label=QLabel(t('Blur strength'))
         blur_label.setObjectName('sectionTitle')
@@ -107,7 +110,7 @@ class BackgroundController:
         layout.addWidget(self.controls)
         self.apply_btn=QPushButton(t('Apply'));self.delete_btn=QPushButton(t('Delete'))
         row=QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(6)
         row.addWidget(self.apply_btn);row.addWidget(self.delete_btn)
         layout.addLayout(row);layout.addStretch(1)
         self.scroll=QScrollArea()
@@ -165,7 +168,7 @@ class BackgroundController:
 
     def add(self):
         model=self.gui.timeline._timeline
-        track=find_or_create_track(model,'Background',LayerType.BACKGROUND,55)
+        track=find_or_create_track(model,'Background',LayerType.BACKGROUND,38)
         if track.locked:
             QMessageBox.information(self.gui,t('Layer Locked'),t('Unlock the background track before adding a background.'));return
         layer=BackgroundLayer(name=t('Background'),start=0,end=max(1,float(model.duration)),metadata={'manual_background':True})

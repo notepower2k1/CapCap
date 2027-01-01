@@ -93,16 +93,24 @@ class CharacterController(QObject):
         self.gui.speaker_diarization_cb.setChecked(False)
         self.gui.speaker_diarization_cb.toggled.connect(self.options_changed)
         layout.addWidget(self.gui.speaker_diarization_cb)
-        mode_row = QHBoxLayout()
+        mode_row = QVBoxLayout()
         mode_row.setContentsMargins(18, 0, 0, 0)
+        mode_row.setSpacing(3)
         self.diarization_mode_label = QLabel(t("Mode:"))
         self.gui.speaker_diarization_mode_combo = QComboBox()
-        self.gui.speaker_diarization_mode_combo.addItem(t("Standard (≤4 speakers, fast)"), "standard")
-        self.gui.speaker_diarization_mode_combo.addItem(t("Many speakers (>4 speakers)"), "multi")
-        self.gui.speaker_diarization_mode_combo.addItem(t("2 voices: Male / Female"), "gender_2")
-        self.gui.speaker_diarization_mode_combo.currentIndexChanged.connect(self.options_changed)
+        combo = self.gui.speaker_diarization_mode_combo
+        combo.addItem(t("Standard (≤4 speakers, fast)"), "standard")
+        combo.addItem(t("Many speakers (>4 speakers)"), "multi")
+        combo.addItem(t("2 voices: Male / Female"), "gender_2")
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(10)
+        for index in range(combo.count()):
+            combo.setItemData(index, combo.itemText(index), Qt.ToolTipRole)
+        combo.currentIndexChanged.connect(self._sync_diarization_mode_tooltip)
+        combo.currentIndexChanged.connect(self.options_changed)
+        self._sync_diarization_mode_tooltip()
         mode_row.addWidget(self.diarization_mode_label)
-        mode_row.addWidget(self.gui.speaker_diarization_mode_combo, 1)
+        mode_row.addWidget(combo)
         layout.addLayout(mode_row)
         self.gui.character_context_cb = QCheckBox(qt_label("Context & addressing analysis"))
         self.gui.character_context_cb.setChecked(False)
@@ -444,9 +452,15 @@ class CharacterController(QObject):
         mode_enabled = not self.busy and self.gui.speaker_diarization_cb.isChecked()
         self.gui.speaker_diarization_mode_combo.setEnabled(mode_enabled)
         self.diarization_mode_label.setEnabled(mode_enabled)
-        self.gui.speaker_diarization_mode_combo.setToolTip(t(
+        self.diarization_mode_label.setToolTip(t(
             "Standard: fast offline detection up to 4 speakers. Many speakers: chunks long audio and clusters 5+ voices with 3D-Speaker. 2 voices: groups all speakers into 1 Male and 1 Female voice using voice embeddings + pitch."
         ))
+        self._sync_diarization_mode_tooltip()
+
+    def _sync_diarization_mode_tooltip(self, _index: int = -1) -> None:
+        combo = getattr(self.gui, "speaker_diarization_mode_combo", None)
+        if combo is not None:
+            combo.setToolTip(combo.currentText())
 
     def _selected_diarization_mode(self) -> str:
         combo = getattr(self.gui, "speaker_diarization_mode_combo", None)

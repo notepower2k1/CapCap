@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -1170,8 +1171,12 @@ def apply_workspace_layout_mode(gui, mode: str):
             if actions_row is not None and voice_row is not None and import_btn is not None and regen_btn is not None:
                 actions_row.removeWidget(import_btn)
                 actions_row.removeWidget(regen_btn)
-                voice_row.insertWidget(0, import_btn)
-                voice_row.insertWidget(1, regen_btn)
+                if isinstance(voice_row, QGridLayout):
+                    voice_row.addWidget(import_btn, 2, 0)
+                    voice_row.addWidget(regen_btn, 1, 0)
+                else:
+                    voice_row.insertWidget(0, import_btn)
+                    voice_row.insertWidget(1, regen_btn)
 
         if hasattr(gui, "_sync_subtitle_inspector_shell_width"):
             try:
@@ -1326,8 +1331,8 @@ def build_preview_panel(gui):
     preview_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
     gui.preview_card = preview_card
     preview_card_layout = QVBoxLayout(preview_card)
-    preview_card_layout.setContentsMargins(12, 12, 12, 10)
-    preview_card_layout.setSpacing(8)
+    preview_card_layout.setContentsMargins(8, 6, 8, 6)
+    preview_card_layout.setSpacing(4)
     preview_card_layout.addWidget(gui.preview_context_label)
     preview_card_layout.addWidget(gui.frame_preview_status_label)
     preview_card_layout.addWidget(gui.frame_preview_image_label, 1)
@@ -1364,7 +1369,7 @@ def build_preview_panel(gui):
     _set_preview_icon_button(gui.blur_area_btn, os.path.join(icons_dir, "blur.svg"), "Turn blur effect on or off")
     gui.blur_add_btn.setText("Blur")
     gui.blur_add_btn.setToolTip("Add a blur region")
-    gui.blur_add_btn.setFixedSize(50, 38)
+    gui.blur_add_btn.setFixedSize(50, 34)
     gui.blur_add_btn.setEnabled(False)
     gui.blur_add_btn.setStyleSheet(
         "QPushButton { color: #ffc15e; font-weight: bold; font-size: 13px; padding: 0; }"
@@ -1372,15 +1377,15 @@ def build_preview_panel(gui):
     gui.ocr_region_btn.setText("OCR")
     gui.ocr_region_btn.setContextMenuPolicy(Qt.CustomContextMenu)
     gui.ocr_region_btn.setToolTip(t("Show or hide OCR region. Right-click to detect again."))
-    gui.ocr_region_btn.setFixedSize(38, 38)
+    gui.ocr_region_btn.setFixedSize(38, 34)
     gui.ocr_region_btn.setStyleSheet("QPushButton { color: #6ee7d6; font-weight: bold; font-size: 10px; padding: 0; }")
     gui.ocr_detect_btn = QPushButton(t("Find region"))
-    gui.ocr_detect_btn.setFixedHeight(38)
+    gui.ocr_detect_btn.setFixedHeight(34)
     gui.ocr_detect_btn.setMinimumWidth(68)
     gui.ocr_detect_btn.setToolTip(t("Detect subtitle regions automatically (supports multiple regions)"))
     gui.ocr_detect_btn.setStyleSheet("QPushButton { color: #93c5fd; font-weight: bold; font-size: 10px; padding: 0 6px; }")
     gui.ocr_detect_btn.setVisible(False)
-    gui.ocr_translator_btn.setFixedSize(92, 38)
+    gui.ocr_translator_btn.setFixedSize(92, 34)
     gui.ocr_translator_btn.setToolTip("Capture and translate visual text from the current video frame")
     gui.ocr_translator_btn.setStyleSheet(
         "QPushButton { color: #d8b4fe; font-weight: bold; font-size: 11px; padding: 0 6px; }"
@@ -1412,7 +1417,7 @@ def build_preview_panel(gui):
     gui.blur_area_btn.setVisible(False)
     # Dedicated Logo / Watermark button (beside the Blur button)
     gui.add_logo_btn = QPushButton("Logo")
-    gui.add_logo_btn.setFixedSize(50, 38)
+    gui.add_logo_btn.setFixedSize(50, 34)
     gui.add_logo_btn.setEnabled(False)
     gui.add_logo_btn.setStyleSheet(
         "QPushButton { color: #6ee7d6; font-weight: bold; font-size: 13px; padding: 0; }"
@@ -1422,7 +1427,7 @@ def build_preview_panel(gui):
         lambda: gui.on_add_timeline_layer("logo") if hasattr(gui, "on_add_timeline_layer") else None
     )
     gui.add_pip_btn = QPushButton("PiP")
-    gui.add_pip_btn.setFixedSize(50, 38)
+    gui.add_pip_btn.setFixedSize(50, 34)
     gui.add_pip_btn.setEnabled(False)
     gui.add_pip_btn.setStyleSheet(
         "QPushButton { color: #38bdf8; font-weight: bold; font-size: 13px; padding: 0; }"
@@ -1434,7 +1439,7 @@ def build_preview_panel(gui):
     # Dedicated Mask button (beside the Logo button). Adds a new
     # rectangular mask to the M1 track.
     gui.add_mask_btn = QPushButton("Mask")
-    gui.add_mask_btn.setFixedSize(50, 38)
+    gui.add_mask_btn.setFixedSize(50, 34)
     gui.add_mask_btn.setEnabled(False)
     gui.add_mask_btn.setStyleSheet(
         "QPushButton { color: #c98c5a; font-weight: bold; font-size: 13px; padding: 0; }"
@@ -1444,7 +1449,7 @@ def build_preview_panel(gui):
         lambda: gui.on_add_timeline_layer("mask") if hasattr(gui, "on_add_timeline_layer") else None
     )
     gui.add_text_btn = QPushButton("Text")
-    gui.add_text_btn.setFixedSize(50, 38)
+    gui.add_text_btn.setFixedSize(50, 34)
     gui.add_text_btn.setEnabled(False)
     gui.add_text_btn.setStyleSheet(
         "QPushButton { color: #c084fc; font-weight: bold; font-size: 13px; padding: 0; }"
@@ -1454,7 +1459,7 @@ def build_preview_panel(gui):
         lambda: gui.on_add_timeline_layer("text") if hasattr(gui, "on_add_timeline_layer") else None
     )
     gui.add_background_btn = QPushButton(t('Background'))
-    gui.add_background_btn.setFixedSize(84,38)
+    gui.add_background_btn.setFixedSize(84, 34)
     gui.add_background_btn.setEnabled(False)
     gui.add_background_btn.setStyleSheet('QPushButton { color: #9ec9ef; font-weight: bold; font-size: 11px; padding: 0; }')
     gui.add_background_btn.setToolTip(t('Add a background behind the video'))
@@ -1621,11 +1626,11 @@ def build_preview_panel(gui):
     timeline_card = QFrame()
     timeline_card.setObjectName("statusCard")
     timeline_layout = QVBoxLayout(timeline_card)
-    timeline_layout.setContentsMargins(12, 10, 12, 10)
-    timeline_layout.setSpacing(8)
+    timeline_layout.setContentsMargins(8, 6, 8, 6)
+    timeline_layout.setSpacing(4)
 
     timeline_header_layout = QHBoxLayout()
-    timeline_header_layout.setSpacing(10)
+    timeline_header_layout.setSpacing(6)
     timeline_copy_layout = QVBoxLayout()
     timeline_copy_layout.setSpacing(1)
     timeline_title = QLabel("Timeline")
@@ -1732,15 +1737,15 @@ def build_preview_panel(gui):
         "QMenu::item:disabled { color: #71839a; }"
     )
     gui.add_subtitle_segment_action = gui._layer_menu.addAction(
-        "Subtitle Segment", lambda: gui.on_add_timeline_layer("subtitle")
+        t("Subtitle Segment"), lambda: gui.on_add_timeline_layer("subtitle")
     )
-    gui._layer_menu.addAction("Text", lambda: gui.on_add_timeline_layer("text"))
-    gui._layer_menu.addAction("Logo / Watermark", lambda: gui.on_add_timeline_layer("logo"))
+    gui._layer_menu.addAction(t("Text"), lambda: gui.on_add_timeline_layer("text"))
+    gui._layer_menu.addAction(t("Logo / Watermark"), lambda: gui.on_add_timeline_layer("logo"))
     gui._layer_menu.addAction(
         t("Video Overlay (PiP)"), lambda: gui.on_add_timeline_layer("pip")
     )
-    gui._layer_menu.addAction("Blur", lambda: gui.on_add_timeline_layer("blur"))
-    gui._layer_menu.addAction("Mask", lambda: gui.on_add_timeline_layer("mask"))
+    gui._layer_menu.addAction(t("Blur"), lambda: gui.on_add_timeline_layer("blur"))
+    gui._layer_menu.addAction(t("Mask"), lambda: gui.on_add_timeline_layer("mask"))
     gui._layer_menu.addAction(t('Background'),lambda:gui.on_add_timeline_layer('background'))
     gui.add_layer_btn.setMenu(gui._layer_menu)
     edit_group.addWidget(_make_sep())
@@ -1782,7 +1787,10 @@ def build_preview_panel(gui):
         if hasattr(gui, "timeline") and gui.timeline._timeline:
             tracks = [t for t in gui.timeline._timeline.tracks if gui.timeline.is_track_shown_on_timeline(t)]
             names = [t.name for t in tracks]
-            heights = [gui.timeline._track_heights.get(t.id, 80) for t in tracks]
+            heights = [
+                gui.timeline._track_heights.get(t.id, gui.timeline.TRACK_DEFAULT_H)
+                for t in tracks
+            ]
             locked = [t.locked for t in tracks]
             muted = [t.muted for t in tracks]
             gui.track_label_bar.set_tracks(names, heights, locked, muted)
@@ -1848,20 +1856,20 @@ def build_preview_panel(gui):
     inspector_tabs_qss = """
         QTabWidget#%(name)s::pane {
             border: 1px solid #243247;
-            border-radius: 10px;
+            border-radius: 7px;
             background: #101724;
             top: -1px;
         }
         QTabWidget#%(name)s QTabBar::tab {
             background: #141e2e;
             color: #9fb3ca;
-            padding: 6px 12px;
+            padding: 4px 10px;
             border: 1px solid #243247;
             border-bottom: none;
-            border-top-left-radius: 8px;
-            border-top-right-radius: 8px;
-            min-width: 74px;
-            font-size: 12px;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
+            min-width: 64px;
+            font-size: 11px;
             font-weight: 600;
             margin-right: 2px;
         }
@@ -1888,8 +1896,8 @@ def build_preview_panel(gui):
     def _new_tab_page(tabs):
         page = QWidget(tabs)
         page_layout = QVBoxLayout(page)
-        page_layout.setContentsMargins(10, 10, 10, 10)
-        page_layout.setSpacing(8)
+        page_layout.setContentsMargins(8, 6, 8, 6)
+        page_layout.setSpacing(6)
         return page, page_layout
 
     gui.subtitle_inspector_tabs = _new_inspector_tabs(inspector_card, "subtitleInspectorTabs")
@@ -1906,10 +1914,10 @@ def build_preview_panel(gui):
     gui.subtitle_list_search_edit = QLineEdit(list_tab)
     gui.subtitle_list_search_edit.setPlaceholderText(t("Search subtitles..."))
     gui.subtitle_list_search_edit.setClearButtonEnabled(True)
-    gui.subtitle_list_search_edit.setMinimumHeight(34)
+    gui.subtitle_list_search_edit.setMinimumHeight(28)
     subtitle_list_filter_row.addWidget(gui.subtitle_list_search_edit, 1)
     gui.subtitle_list_filter_combo = QComboBox(list_tab)
-    gui.subtitle_list_filter_combo.setMinimumHeight(34)
+    gui.subtitle_list_filter_combo.setMinimumHeight(28)
     gui.subtitle_list_filter_combo.setMinimumWidth(112)
     gui.subtitle_list_filter_combo.addItem(t("All"), "all")
     gui.subtitle_list_filter_combo.addItem("⚡ " + t("Needs TTS"), "needs_tts")
@@ -1946,7 +1954,7 @@ def build_preview_panel(gui):
     gui.subtitle_edit_tab = edit_scroll
     edit_page_content = QWidget()
     edit_page_layout = QVBoxLayout(edit_page_content)
-    edit_page_layout.setContentsMargins(8, 8, 8, 8)
+    edit_page_layout.setContentsMargins(6, 6, 6, 6)
     edit_page_layout.setSpacing(6)
 
     inspector_header = QHBoxLayout()
@@ -2013,8 +2021,10 @@ def build_preview_panel(gui):
     inspector_header.addStretch(1)
     edit_page_layout.addLayout(inspector_header)
 
-    inspector_voice_actions_row = QHBoxLayout()
-    inspector_voice_actions_row.setSpacing(8)
+    inspector_voice_actions_row = QGridLayout()
+    inspector_voice_actions_row.setContentsMargins(0, 0, 0, 0)
+    inspector_voice_actions_row.setHorizontalSpacing(6)
+    inspector_voice_actions_row.setVerticalSpacing(4)
     gui.restore_subtitle_timing_btn = QPushButton(t("Restore timing"), edit_page_content)
     gui.restore_subtitle_timing_btn.setToolTip(t("Restore start and end from the last completed processing run."))
     gui.restore_subtitle_timing_btn.setEnabled(False)
@@ -2023,7 +2033,7 @@ def build_preview_panel(gui):
     gui.subtitle_merge_next_btn.setToolTip(t("Merge this subtitle with the next cue"))
     gui.subtitle_merge_next_btn.setEnabled(False)
     gui.subtitle_merge_next_btn.clicked.connect(gui.merge_selected_timeline_segment)
-    gui.audio_inspector_regenerate_voice_btn = QPushButton("Regenerate voice", edit_page_content)
+    gui.audio_inspector_regenerate_voice_btn = QPushButton(t("Regenerate voice"), edit_page_content)
     gui.audio_inspector_regenerate_voice_btn.setToolTip(
         t("Re-generate the dubbed voice for this segment and patch audio in-place")
     )
@@ -2044,11 +2054,12 @@ def build_preview_panel(gui):
         gui.subtitle_lock_cue_btn.clicked.connect(
             lambda checked=False: gui.toggle_selected_subtitle_lock(bool(checked))
         )
-    inspector_voice_actions_row.addWidget(gui.restore_subtitle_timing_btn)
-    inspector_voice_actions_row.addWidget(gui.subtitle_merge_next_btn)
-    inspector_voice_actions_row.addWidget(gui.audio_inspector_regenerate_voice_btn)
-    inspector_voice_actions_row.addWidget(gui.subtitle_lock_cue_btn)
-    inspector_voice_actions_row.addStretch(1)
+    inspector_voice_actions_row.addWidget(gui.restore_subtitle_timing_btn, 0, 0)
+    inspector_voice_actions_row.addWidget(gui.subtitle_merge_next_btn, 0, 1)
+    inspector_voice_actions_row.addWidget(gui.audio_inspector_regenerate_voice_btn, 1, 0)
+    inspector_voice_actions_row.addWidget(gui.subtitle_lock_cue_btn, 1, 1)
+    inspector_voice_actions_row.setColumnStretch(0, 1)
+    inspector_voice_actions_row.setColumnStretch(1, 1)
     gui.inspector_voice_actions_row = inspector_voice_actions_row
     edit_page_layout.addLayout(inspector_voice_actions_row)
 
@@ -2071,13 +2082,13 @@ def build_preview_panel(gui):
     gui.subtitle_tools_tab = tools_scroll
     tools_page_content = QWidget()
     tools_page_layout = QVBoxLayout(tools_page_content)
-    tools_page_layout.setContentsMargins(10, 10, 10, 10)
-    tools_page_layout.setSpacing(10)
+    tools_page_layout.setContentsMargins(8, 6, 8, 6)
+    tools_page_layout.setSpacing(6)
 
     find_replace_frame = QFrame(tools_page_content)
     find_replace_frame.setObjectName("statusCard")
     find_replace_layout = QVBoxLayout(find_replace_frame)
-    find_replace_layout.setContentsMargins(10, 8, 10, 8)
+    find_replace_layout.setContentsMargins(8, 6, 8, 6)
     find_replace_layout.setSpacing(6)
     find_replace_title = QLabel(t("Find & Replace"), find_replace_frame)
     find_replace_title.setObjectName("sectionTitle")
@@ -2209,7 +2220,7 @@ def build_preview_panel(gui):
     audio_inspector_card.setMaximumWidth(560)
     gui.audio_inspector_card = audio_inspector_card
     audio_layout = QVBoxLayout(audio_inspector_card)
-    audio_layout.setContentsMargins(12, 10, 12, 10)
+    audio_layout.setContentsMargins(8, 6, 8, 6)
     audio_layout.setSpacing(6)
 
     audio_header = QHBoxLayout()
@@ -2317,8 +2328,8 @@ def build_preview_panel(gui):
     blur_inspector_card.setMaximumWidth(560)
     gui.blur_inspector_card = blur_inspector_card
     blur_layout = QVBoxLayout(blur_inspector_card)
-    blur_layout.setContentsMargins(12, 10, 12, 10)
-    blur_layout.setSpacing(8)
+    blur_layout.setContentsMargins(8, 6, 8, 6)
+    blur_layout.setSpacing(6)
 
     gui.blur_inspector_track_name_label = QLabel("-")
     gui.blur_inspector_track_name_label.setObjectName("helperLabel")
@@ -2460,8 +2471,8 @@ def build_preview_panel(gui):
     logo_inspector_card.setMaximumWidth(560)
     gui.logo_inspector_card = logo_inspector_card
     logo_layout = QVBoxLayout(logo_inspector_card)
-    logo_layout.setContentsMargins(12, 10, 12, 10)
-    logo_layout.setSpacing(8)
+    logo_layout.setContentsMargins(8, 6, 8, 6)
+    logo_layout.setSpacing(6)
 
     gui.logo_inspector_summary_label = QLabel(
         "Adjust the watermark image on the video. Drag the logo on the "
@@ -2583,8 +2594,12 @@ def build_preview_panel(gui):
     mask_inspector_card.setMaximumWidth(560)
     gui.mask_inspector_card = mask_inspector_card
     mask_layout = QVBoxLayout(mask_inspector_card)
-    mask_layout.setContentsMargins(12, 10, 12, 10)
-    mask_layout.setSpacing(8)
+    mask_layout.setContentsMargins(8, 6, 8, 6)
+    mask_layout.setSpacing(6)
+
+    mask_inspector_title = QLabel(t("Mask"))
+    mask_inspector_title.setObjectName("sectionTitle")
+    mask_layout.addWidget(mask_inspector_title)
 
     gui.mask_inspector_summary_label = QLabel(
         "Drag the mask on the video to move it. Drag a corner to "
@@ -2659,8 +2674,8 @@ def build_preview_panel(gui):
     text_inspector_card.setMaximumWidth(560)
     gui.text_inspector_card = text_inspector_card
     text_layout = QVBoxLayout(text_inspector_card)
-    text_layout.setContentsMargins(12, 10, 12, 10)
-    text_layout.setSpacing(8)
+    text_layout.setContentsMargins(8, 6, 8, 6)
+    text_layout.setSpacing(6)
     gui.text_inspector_tabs = _new_inspector_tabs(text_inspector_card, "textInspectorTabs")
     text_style_page, text_style_layout = _new_tab_page(gui.text_inspector_tabs)
     text_motion_page, text_motion_layout = _new_tab_page(gui.text_inspector_tabs)
@@ -2770,10 +2785,13 @@ def build_preview_panel(gui):
     default_inspector_card.setMaximumWidth(560)
     gui.default_inspector_card = default_inspector_card
     default_layout = QVBoxLayout(default_inspector_card)
-    default_layout.setContentsMargins(14, 14, 14, 14)
-    default_layout.setSpacing(10)
+    default_layout.setContentsMargins(8, 6, 8, 6)
+    default_layout.setSpacing(6)
+    default_inspector_title = QLabel(t("No layer selected"))
+    default_inspector_title.setObjectName("sectionTitle")
+    default_layout.addWidget(default_inspector_title)
     gui.default_inspector_summary_label = QLabel(
-        "Click a layer on a track to view its settings."
+        t("Click a layer on a track to view its settings.")
     )
     gui.default_inspector_summary_label.setObjectName("helperLabel")
     gui.default_inspector_summary_label.setWordWrap(True)
@@ -2787,16 +2805,18 @@ def build_preview_panel(gui):
     video_inspector_card.setMaximumWidth(560)
     gui.video_inspector_card = video_inspector_card
     video_layout = QVBoxLayout(video_inspector_card)
-    video_layout.setContentsMargins(12, 10, 12, 10)
-    video_layout.setSpacing(8)
+    video_layout.setContentsMargins(8, 6, 8, 6)
+    video_layout.setSpacing(6)
     gui.video_inspector_tabs = _new_inspector_tabs(video_inspector_card, "videoInspectorTabs")
     video_layout_page, video_frame_layout = _new_tab_page(gui.video_inspector_tabs)
     video_transform_page, video_transform_layout = _new_tab_page(gui.video_inspector_tabs)
     video_color_page, video_color_layout = _new_tab_page(gui.video_inspector_tabs)
 
     gui.video_inspector_summary_label = QLabel(
-        "Adjust the look of the original video. The filter is applied to the "
-        "export and the live preview."
+        t(
+            "Adjust the look of the original video. The filter is applied to the "
+            "export and the live preview."
+        )
     )
     gui.video_inspector_summary_label.setObjectName("helperLabel")
     gui.video_inspector_summary_label.setWordWrap(True)
@@ -2804,10 +2824,10 @@ def build_preview_panel(gui):
     gui.video_layout_controller.build_video_inspector(video_frame_layout)
     video_frame_layout.addStretch(1)
 
-    gui.video_inspector_mirror_cb = QCheckBox("Mirror horizontally")
+    gui.video_inspector_mirror_cb = QCheckBox(t("Mirror horizontally"))
     gui.video_inspector_mirror_cb.setObjectName("videoInspectorMirrorCheckBox")
     gui.video_inspector_mirror_cb.setToolTip(
-        "Flip the source video left to right. Added subtitles, text and logos keep their direction."
+        t("Flip the source video left to right. Added subtitles, text and logos keep their direction.")
     )
     video_transform_layout.addWidget(gui.video_inspector_mirror_cb)
 
@@ -2815,7 +2835,7 @@ def build_preview_panel(gui):
     transform_box = QFrame()
     transform_box.setObjectName("statusCard")
     transform_layout = QVBoxLayout(transform_box)
-    transform_layout.setContentsMargins(10, 8, 10, 8)
+    transform_layout.setContentsMargins(8, 6, 8, 6)
     transform_layout.setSpacing(6)
 
     tx_title = QLabel(t("Crop & framing"))
@@ -2899,23 +2919,23 @@ def build_preview_panel(gui):
 
     # --- Preset ---
     preset_row = QHBoxLayout()
-    preset_label = QLabel("Preset")
+    preset_label = QLabel(t("Preset"))
     preset_label.setObjectName("sectionTitle")
     preset_row.addWidget(preset_label)
     gui.video_inspector_preset_combo = QComboBox()
-    gui.video_inspector_preset_combo.setToolTip("Choose a video filter preset.")
+    gui.video_inspector_preset_combo.setToolTip(t("Choose a video filter preset."))
     preset_row.addWidget(gui.video_inspector_preset_combo, 1)
     video_color_layout.addLayout(preset_row)
 
     # --- Intensity ---
     intensity_row = QHBoxLayout()
-    intensity_label = QLabel("Intensity")
+    intensity_label = QLabel(t("Intensity"))
     intensity_label.setObjectName("sectionTitle")
     intensity_row.addWidget(intensity_label)
     gui.video_inspector_intensity_slider = QSlider(Qt.Horizontal)
     gui.video_inspector_intensity_slider.setRange(0, 100)
     gui.video_inspector_intensity_slider.setToolTip(
-        "How strongly the preset is applied (0 = off, 100 = full)."
+        t("How strongly the preset is applied (0 = off, 100 = full).")
     )
     intensity_row.addWidget(gui.video_inspector_intensity_slider, 1)
     gui.video_inspector_intensity_value_label = QLabel("0")
@@ -2935,7 +2955,7 @@ def build_preview_panel(gui):
     ]
     for field_key, field_label in adjust_fields:
         row = QHBoxLayout()
-        lbl = QLabel(field_label)
+        lbl = QLabel(t(field_label))
         lbl.setObjectName("sectionTitle")
         lbl.setMinimumWidth(115)
         row.addWidget(lbl)
@@ -2955,8 +2975,8 @@ def build_preview_panel(gui):
     gui.video_inspector_status_label.setWordWrap(True)
     video_color_layout.addWidget(gui.video_inspector_status_label)
     action_row = QHBoxLayout()
-    gui.video_inspector_reset_btn = QPushButton("Reset")
-    gui.video_inspector_reset_btn.setToolTip("Reset all video filters to their defaults.")
+    gui.video_inspector_reset_btn = QPushButton(t("Reset"))
+    gui.video_inspector_reset_btn.setToolTip(t("Reset all video filters to their defaults."))
     action_row.addWidget(gui.video_inspector_reset_btn)
     action_row.addStretch(1)
     video_color_layout.addLayout(action_row)
@@ -3026,7 +3046,7 @@ def build_preview_panel(gui):
     inspector_shell.setMaximumWidth(800)
 
     workspace_row = QHBoxLayout()
-    workspace_row.setSpacing(10)
+    workspace_row.setSpacing(6)
     # Inspector takes more horizontal space than the preview so the
     # audio/subtitle controls and segment editor are comfortable.
     workspace_row.addWidget(preview_card, 2)
@@ -3047,17 +3067,17 @@ def build_preview_panel(gui):
     # 270 px preview + transport row + card margins/spacing.  This prevents
     # the native MPV surface from extending over the transport controls when
     # the splitter is dragged upward on a smaller window.
-    workspace_widget.setMinimumHeight(350)
-    # Keep the original practical minimum for the editor timeline.
-    timeline_card.setMinimumHeight(360)
-    gui._responsive_workspace_minimum_height = 350
-    gui._responsive_timeline_minimum_height = 360
+    workspace_widget.setMinimumHeight(280)
+    # Keep a compact practical minimum for the editor timeline.
+    timeline_card.setMinimumHeight(280)
+    gui._responsive_workspace_minimum_height = 280
+    gui._responsive_timeline_minimum_height = 280
 
     gui.preview_timeline_splitter = QSplitter(Qt.Vertical)
     gui.preview_timeline_splitter.setObjectName("previewTimelineSplitter")
     gui.preview_timeline_splitter.setChildrenCollapsible(False)
     gui.preview_timeline_splitter.setOpaqueResize(True)
-    gui.preview_timeline_splitter.setHandleWidth(7)
+    gui.preview_timeline_splitter.setHandleWidth(5)
     gui.preview_timeline_splitter.setStyleSheet(
         "QSplitter::handle { background: #1b2a3d; margin: 2px 0; }"
         "QSplitter::handle:hover { background: #3a6289; }"
@@ -3066,8 +3086,8 @@ def build_preview_panel(gui):
     gui.preview_timeline_splitter.addWidget(timeline_card)
     gui.preview_timeline_splitter.handle(1).setEnabled(True)
     gui.preview_timeline_splitter.handle(1).setCursor(Qt.SplitVCursor)
-    gui.preview_timeline_splitter.setStretchFactor(0, 60)
-    gui.preview_timeline_splitter.setStretchFactor(1, 40)
+    gui.preview_timeline_splitter.setStretchFactor(0, 52)
+    gui.preview_timeline_splitter.setStretchFactor(1, 48)
 
     # Do not permit an extreme Preview expansion to clip the Timeline card
     # below a usable viewport.
@@ -3081,7 +3101,7 @@ def build_preview_panel(gui):
         if len(sizes) != 2:
             return
         min_timeline_height = int(
-            getattr(gui, "_responsive_timeline_minimum_height", 360) or 360
+            getattr(gui, "_responsive_timeline_minimum_height", 280) or 280
         )
         if sizes[1] >= min_timeline_height:
             return
@@ -3148,7 +3168,7 @@ def build_preview_panel(gui):
         if parent is not None and parent.layout() is not None:
             parent.layout().activate()
         min_timeline = int(
-            getattr(gui, "_responsive_timeline_minimum_height", 360) or 360
+            getattr(gui, "_responsive_timeline_minimum_height", 280) or 280
         )
         if mode == "portrait":
             port_splitter = getattr(gui, "portrait_workspace_splitter", None)
@@ -3175,7 +3195,7 @@ def build_preview_panel(gui):
         else:
             available = sum(splitter.sizes()) or splitter.height()
             if available > 0:
-                timeline_height = max(min_timeline, int(round(available * 0.45)))
+                timeline_height = max(min_timeline, int(round(available * 0.48)))
                 preview_height = max(1, available - timeline_height)
                 splitter.setSizes([preview_height, timeline_height])
                 w0 = splitter.widget(0)

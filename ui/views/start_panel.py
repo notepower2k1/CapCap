@@ -55,7 +55,7 @@ def _build_collapsible_section(title: str, start_expanded: bool = True):
     wrapper_layout.setSpacing(8)
 
     toggle_btn = QToolButton()
-    toggle_btn.setText(("▼ " if start_expanded else "▶ ") + title)
+    toggle_btn.setText(("▼ " if start_expanded else "▶ ") + t(title))
     toggle_btn.setCheckable(True)
     toggle_btn.setChecked(start_expanded)
     toggle_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
@@ -197,7 +197,7 @@ def _update_device_label(gui):
         gui.device_mode_label.setStyleSheet("font-size: 11px; color: #4ecdc4;")
 
 
-def build_start_group(gui, left_layout):
+def build_start_group(gui, left_layout, pinned_header_layout=None):
     _build_hidden_status_widgets(gui)
 
     gui.video_path_edit = QLineEdit()
@@ -350,6 +350,7 @@ def build_start_group(gui, left_layout):
     _add_tab("Media", 0, "media", checked=True)
     gui.audio_tab_btn = _add_tab("Audio", 1, "audio")
     gui.audio_tab_btn.setEnabled(False)
+    gui.audio_tab_btn.setToolTip(t("Available after loading a video project"))
     _add_tab("Language", 2, "language")
     _add_tab(t("Context"), 3, "characters")
     _add_tab("Voice", 4, "voice")
@@ -382,7 +383,7 @@ def build_start_group(gui, left_layout):
     tab_bar_layout.addWidget(gui.show_progress_btn, 6, 0, 1, 2)
     workflow_shell_layout.addWidget(tab_bar)
 
-    upload_card, upload_layout = _build_collapsible_section("Video")
+    upload_card, upload_layout = _build_collapsible_section(t("Video"))
     upload_card.hide()
 
     output_layout = media_layout
@@ -497,12 +498,12 @@ def build_start_group(gui, left_layout):
     gui.lang_target_combo.currentIndexChanged.connect(gui.on_target_language_changed)
 
     presentation_card, presentation_layout = _section_card()
-    presentation_layout.addWidget(_section_title("Subtitles"))
+    presentation_layout.addWidget(_section_title(t("Subtitles")))
     gui.subtitle_presentation_card = presentation_card
     language_layout.addWidget(presentation_card)
 
     hybrid_card, hybrid_layout = _section_card()
-    hybrid_layout.addWidget(_section_title("Hybrid OCR + STT"))
+    hybrid_layout.addWidget(_section_title(t("Hybrid OCR + STT")))
     hybrid_hint = QLabel(t("Compare OCR and speech recognition side by side to recover missed dialogue and filter out on-screen text."))
     hybrid_hint.setObjectName("helperLabel")
     hybrid_hint.setWordWrap(True)
@@ -738,7 +739,7 @@ def build_start_group(gui, left_layout):
     subtitle_layout.addWidget(highlight_card)
     gui.highlight_card = highlight_card
 
-    position_card, position_layout = _build_collapsible_section("Text Position", start_expanded=False)
+    position_card, position_layout = _build_collapsible_section(t("Text Position"), start_expanded=False)
     position_wrapper = QFrame()
     position_wrapper.setObjectName("statusCard")
     position_wrapper_layout = QVBoxLayout(position_wrapper)
@@ -753,27 +754,27 @@ def build_start_group(gui, left_layout):
     gui.subtitle_position_mode_combo = QComboBox()
     gui.subtitle_position_mode_combo.addItem("Quick placement", "anchor")
     gui.subtitle_position_mode_combo.addItem("Custom X/Y", "custom")
-    gui.subtitle_align_label = QLabel("Placement:")
+    gui.subtitle_align_label = QLabel(t("Placement:"))
     gui.subtitle_align_combo = QComboBox()
     gui.subtitle_align_combo.addItems(["Bottom", "Bottom Left", "Bottom Right", "Center", "Top"])
     gui.subtitle_align_combo.setCurrentText("Bottom")
-    gui.subtitle_custom_x_label = QLabel("Custom X:")
+    gui.subtitle_custom_x_label = QLabel(t("Custom X:"))
     gui.subtitle_custom_x_spin = ReliableSpinBox()
     gui.subtitle_custom_x_spin.setRange(0, 100)
     gui.subtitle_custom_x_spin.setValue(50)
     gui.subtitle_custom_x_spin.setSuffix(" %")
-    gui.subtitle_custom_y_label = QLabel("Custom Y:")
+    gui.subtitle_custom_y_label = QLabel(t("Custom Y:"))
     gui.subtitle_custom_y_spin = ReliableSpinBox()
     gui.subtitle_custom_y_spin.setRange(0, 100)
     gui.subtitle_custom_y_spin.setValue(86)
     gui.subtitle_custom_y_spin.setSuffix(" %")
-    gui.subtitle_bottom_offset_label = QLabel("Vertical Offset:")
+    gui.subtitle_bottom_offset_label = QLabel(t("Vertical Offset:"))
     gui.subtitle_bottom_offset_spin = ReliableSpinBox()
     gui.subtitle_bottom_offset_spin.setRange(0, 300)
     gui.subtitle_bottom_offset_spin.setValue(30)
     gui.subtitle_bottom_offset_spin.setSuffix(" px")
 
-    position_grid.addWidget(QLabel("Placement mode:"), 0, 0)
+    position_grid.addWidget(QLabel(t("Placement mode:")), 0, 0)
     position_grid.addWidget(gui.subtitle_position_mode_combo, 0, 1)
     position_grid.addWidget(gui.subtitle_align_label, 1, 0)
     position_grid.addWidget(gui.subtitle_align_combo, 1, 1)
@@ -789,7 +790,7 @@ def build_start_group(gui, left_layout):
     subtitle_layout.addWidget(position_card)
     gui.subtitle_position_card = position_card
 
-    timing_card, timing_layout = _build_collapsible_section("Animation", start_expanded=False)
+    timing_card, timing_layout = _build_collapsible_section(t("Animation"), start_expanded=False)
     timing_wrapper = QFrame()
     timing_wrapper.setObjectName("statusCard")
     timing_wrapper_layout = QVBoxLayout(timing_wrapper)
@@ -801,14 +802,14 @@ def build_start_group(gui, left_layout):
     timing_grid.setHorizontalSpacing(10)
     timing_grid.setVerticalSpacing(8)
 
-    custom_title_card, custom_title_layout = _build_collapsible_section("Text Style", start_expanded=False)
+    custom_title_card, custom_title_layout = _build_collapsible_section(t("Text Style"), start_expanded=False)
     custom_wrapper = QFrame()
     custom_wrapper.setObjectName("statusCard")
     custom_wrapper_layout = QVBoxLayout(custom_wrapper)
     custom_wrapper_layout.setContentsMargins(12, 12, 12, 12)
     custom_wrapper_layout.setSpacing(10)
     gui.custom_settings_toggle_btn = QToolButton()
-    gui.custom_settings_toggle_btn.setText("▼ Style Details")
+    gui.custom_settings_toggle_btn.setText(t("▼ Style Details"))
     gui.custom_settings_toggle_btn.setCheckable(True)
     gui.custom_settings_toggle_btn.setChecked(True)
     gui.custom_settings_toggle_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
@@ -838,17 +839,17 @@ def build_start_group(gui, left_layout):
     gui.subtitle_background_color_btn = QPushButton("#000000")
     gui.subtitle_background_color_hex = "#000000"
     gui.subtitle_background_color_btn.clicked.connect(gui.choose_subtitle_background_color)
-    gui.subtitle_background_cb = QCheckBox("Background Box")
+    gui.subtitle_background_cb = QCheckBox(t("Background Box"))
     gui.subtitle_background_cb.setChecked(False)
-    gui.subtitle_outline_cb = QCheckBox("Text Outline")
+    gui.subtitle_outline_cb = QCheckBox(t("Text Outline"))
     gui.subtitle_outline_cb.setChecked(True)
-    gui.subtitle_bold_cb = QCheckBox("Bold")
+    gui.subtitle_bold_cb = QCheckBox(t("Bold"))
     gui.subtitle_bold_cb.setChecked(True)
-    gui.subtitle_speaker_colors_cb = QCheckBox("Use speaker colors")
+    gui.subtitle_speaker_colors_cb = QCheckBox(t("Use speaker colors"))
     gui.subtitle_speaker_colors_cb.setToolTip(
         "Use each diarized speaker's TS1 color for their subtitle text."
     )
-    gui.subtitle_single_line_cb = QCheckBox("Single-line subtitle (Netflix)")
+    gui.subtitle_single_line_cb = QCheckBox(t("Single-line subtitle (Netflix)"))
     gui.subtitle_single_line_cb.setChecked(False)
     gui.subtitle_animation_combo = QComboBox()
     gui.subtitle_animation_combo.addItems(
@@ -862,14 +863,14 @@ def build_start_group(gui, left_layout):
     gui.subtitle_animation_time_spin.setDecimals(2)
     gui.subtitle_animation_time_spin.setValue(0.22)
     gui.subtitle_animation_time_spin.setSuffix(" s")
-    gui.subtitle_animation_time_label = QLabel("Duration")
+    gui.subtitle_animation_time_label = QLabel(t("Duration"))
     gui.subtitle_bg_alpha_spin = ReliableDoubleSpinBox()
     gui.subtitle_bg_alpha_spin.setRange(0.0, 1.0)
     gui.subtitle_bg_alpha_spin.setSingleStep(0.05)
     gui.subtitle_bg_alpha_spin.setDecimals(2)
     gui.subtitle_bg_alpha_spin.setValue(0.6)
     gui.subtitle_bg_alpha_spin.setSuffix(" alpha")
-    gui.subtitle_karaoke_timing_label = QLabel("Text Timing")
+    gui.subtitle_karaoke_timing_label = QLabel(t("Text Timing"))
     gui.subtitle_karaoke_timing_combo = QComboBox()
     gui.subtitle_karaoke_timing_combo.addItem("Vietnamese pacing", "vietnamese")
     gui.subtitle_karaoke_timing_combo.addItem("Source speech timing", "source")
@@ -984,7 +985,7 @@ def build_start_group(gui, left_layout):
     gui.subtitle_x_offset_spin.hide()
 
     def _toggle_custom_section(checked: bool):
-        gui.custom_settings_toggle_btn.setText(("▼ " if checked else "▶ ") + t("Style Details"))
+        gui.custom_settings_toggle_btn.setText(t("▼ Style Details") if checked else t("▶ Style Details"))
         gui.custom_settings_content.setVisible(checked)
 
     gui.custom_settings_toggle_btn.toggled.connect(_toggle_custom_section)
@@ -1272,8 +1273,21 @@ def build_start_group(gui, left_layout):
             page.layout().addStretch()
         gui.left_panel_stack.addWidget(page)
 
-    workflow_shell_layout.addWidget(gui.left_panel_stack, 1)
-    left_layout.addWidget(workflow_shell)
+    if pinned_header_layout is not None:
+        pages_shell = QFrame()
+        pages_shell.setObjectName("statusCard")
+        pages_layout = QVBoxLayout(pages_shell)
+        pages_layout.setContentsMargins(12, 12, 12, 12)
+        pages_layout.setSpacing(12)
+        pages_layout.addWidget(gui.left_panel_stack, 1)
+        gui.workflow_pages_shell = pages_shell
+        left_layout.addWidget(pages_shell)
+        pinned_header_layout.addWidget(workflow_shell)
+    else:
+        workflow_shell_layout.addWidget(gui.left_panel_stack, 1)
+        left_layout.addWidget(workflow_shell)
+    gui.workflow_shell = workflow_shell
+    gui.workflow_tab_shell = workflow_shell
 
 
 def build_workflow_group(left_layout):

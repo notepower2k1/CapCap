@@ -36,12 +36,22 @@ _STATUS_LABELS = {
 }
 
 
+class _SystemDoctorDialog(QDialog):
+    """Dialog that re-measures wrapped table rows whenever it is resized."""
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        table = getattr(self, "_doctor_table", None)
+        if table is not None:
+            table.resizeRowsToContents()
+
+
 def build_system_doctor_dialog(workspace_root: str, parent=None) -> QDialog:
     """Create the System Doctor dialog populated with live diagnostic checks."""
-    dialog = QDialog(parent)
+    dialog = _SystemDoctorDialog(parent)
     dialog.setWindowTitle(t("System Doctor"))
-    dialog.setMinimumSize(680, 440)
-    dialog.resize(780, 480)
+    dialog.setMinimumSize(760, 460)
+    dialog.resize(900, 520)
     dialog.setStyleSheet(
         "QDialog { background: #0b0f17; color: #dde6f4; }"
         "QLabel#doctorTitle { font-size: 16px; font-weight: 700; color: #f1f5fb; }"
@@ -49,6 +59,9 @@ def build_system_doctor_dialog(workspace_root: str, parent=None) -> QDialog:
         "QTableWidget { background: #131b29; color: #dde6f4; border: 1px solid #243247; border-radius: 6px; gridline-color: #1d293b; font-size: 12px; }"
         "QHeaderView::section { background: #182233; color: #b7c9e0; padding: 7px 10px; border: none; border-bottom: 1px solid #243247; font-weight: 600; }"
         "QTableWidget::item { padding: 6px 8px; }"
+        "QPushButton { background-color: #1a2536; color: #eef4fc; border: 1px solid #2c3e57; border-radius: 7px; padding: 5px 11px; font-weight: 600; font-size: 11px; }"
+        "QPushButton:hover { background-color: #24354d; border-color: #466e99; }"
+        "QPushButton:disabled { background-color: #121a27; color: #647b96; border-color: #1e2c40; }"
     )
 
     layout = QVBoxLayout(dialog)
@@ -66,12 +79,16 @@ def build_system_doctor_dialog(workspace_root: str, parent=None) -> QDialog:
 
     table = QTableWidget(0, 4, dialog)
     table.setObjectName("doctorTable")
+    dialog._doctor_table = table
     table.setHorizontalHeaderLabels([t("Check"), t("Status"), t("Detail"), t("Suggestion")])
     table.verticalHeader().setVisible(False)
     table.setEditTriggers(QTableWidget.NoEditTriggers)
     table.setSelectionMode(QTableWidget.NoSelection)
     table.setFocusPolicy(Qt.NoFocus)
+    table.setWordWrap(True)
+    table.setTextElideMode(Qt.ElideNone)
     header = table.horizontalHeader()
+    header.setStretchLastSection(False)
     header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
     header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
     header.setSectionResizeMode(2, QHeaderView.Stretch)
@@ -98,7 +115,9 @@ def build_system_doctor_dialog(workspace_root: str, parent=None) -> QDialog:
             status_item.setFont(font)
             status_item.setForeground(_STATUS_COLORS.get(item.status, QColor("#dbe5f3")))
             detail_item = QTableWidgetItem(item.detail)
+            detail_item.setToolTip(item.detail)
             hint_item = QTableWidgetItem(item.hint)
+            hint_item.setToolTip(item.hint)
             table.setItem(row_idx, 0, lbl_item)
             table.setItem(row_idx, 1, status_item)
             table.setItem(row_idx, 2, detail_item)

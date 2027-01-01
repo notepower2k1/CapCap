@@ -710,6 +710,9 @@ class AssistantDialog(QDialog):
         open_help_fn=None,
     ):
         super().__init__(parent)
+        # Keep the styled in-panel close button as the single visible close
+        # affordance instead of rendering a competing native titlebar button.
+        self.setWindowFlag(Qt.WindowCloseButtonHint, False)
         self.controller = controller
         self._anchor_window = (
             anchor_window

@@ -62,15 +62,15 @@ class EditorTimeline(QGraphicsView):
     # width.
     CONTENT_LEFT_PAD = 8
     TRACK_LABEL_H = 24
-    TRACK_MIN_H = 32
-    TRACK_DEFAULT_H = 56
-    CHILD_TRACK_H = 48
+    TRACK_MIN_H = 28
+    TRACK_DEFAULT_H = 42
+    CHILD_TRACK_H = 38
     CHROME_H = 24
     HANDLE_W = 8
     MIN_DUR = 0.1
     SNAP_THRESHOLD = 0.05
     DEFAULT_PPS = 100
-    MIN_PPS = 30
+    MIN_PPS = 10
     MAX_PPS = 500
     _CONTEXT_MENU_STYLESHEET = (
         "QMenu { background-color: #131b29; color: #e6eef9; border: 1px solid #30425b; padding: 5px; }"
@@ -220,8 +220,8 @@ class EditorTimeline(QGraphicsView):
     def _init_default_tracks(self) -> None:
         self._timeline = Timeline(duration=self._duration)
         self._timeline.tracks = [
-            Track(name="V1 Video", type=LayerType.VIDEO, height=80),
-            Track(name="A1 Audio", type=LayerType.AUDIO, height=80),
+            Track(name="V1 Video", type=LayerType.VIDEO, height=54),
+            Track(name="A1 Audio", type=LayerType.AUDIO, height=44),
         ]
         for t in self._timeline.tracks:
             self._track_heights[t.id] = t.height

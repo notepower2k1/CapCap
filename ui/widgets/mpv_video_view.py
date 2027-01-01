@@ -329,7 +329,7 @@ def _overlay_host_for(widget) -> _PreviewOverlayHost | None:
     return parent if isinstance(parent, _PreviewOverlayHost) else None
 
 
-def _draw_layer_badge(painter: QPainter, rect: QRectF, label: str, accent_color: QColor, active: bool = False) -> None:
+def _draw_layer_badge(painter: QPainter, rect: QRectF, label: str, accent_color: QColor, active: bool = False, *, above: bool = False) -> None:
     if not label or rect.width() < 24 or rect.height() < 16:
         return
     painter.save()
@@ -341,7 +341,11 @@ def _draw_layer_badge(painter: QPainter, rect: QRectF, label: str, accent_color:
     badge_h = 16.0
     badge_w = min(float(rect.width() - 4.0), float(text_w + 12.0))
     bx = float(rect.left() + 3.0)
-    by = float(rect.top() + 3.0)
+    if above and float(rect.top()) >= 22.0:
+        # Place the badge just outside the top edge so it never covers text.
+        by = float(rect.top() - badge_h - 3.0)
+    else:
+        by = float(rect.top() + 3.0)
     badge_rect = QRectF(bx, by, max(16.0, badge_w), badge_h)
     bg = QColor(accent_color.red(), accent_color.green(), accent_color.blue(), 230 if active else 175)
     painter.setPen(Qt.NoPen)
@@ -2339,8 +2343,11 @@ class _TextLayerOverlayWindow(QWidget):
         oy = getattr(self, "_offset_y", 0.0)
         for item in self._items:
             rect, *_ = self._rect_for(item)
-            region |= QRegion(rect.translated(ox, oy).adjusted(-4, -4, 4, 4).toAlignedRect())
+            region |= QRegion(rect.translated(ox, oy).adjusted(-4, -24, 4, 4).toAlignedRect())
         self.setMask(region)
+
+    def _update_mask(self):
+        self._update_input_mask()
 
     def _has_animated_items(self) -> bool:
         from app.layers.logo_motion import is_logo_motion_active
@@ -2416,7 +2423,9 @@ class _TextLayerOverlayWindow(QWidget):
                 painter.setPen(QPen(QColor("#6ee7d6"), 1.5, Qt.DashLine))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRect(rect)
-                _draw_layer_badge(painter, rect, "Text", QColor("#6ee7d6"), active=True)
+                _draw_layer_badge(
+                    painter, rect, "Text", QColor("#6ee7d6"), active=True, above=True
+                )
         if self._drag_id and (getattr(self, "_snap_x", False) or getattr(self, "_snap_y", False)):
             painter.save()
             painter.setPen(QPen(QColor("#6ee7d6"), 1, Qt.DashLine))

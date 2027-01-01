@@ -1,5 +1,35 @@
 """Qt stylesheet for the main video editor."""
 
+import os
+
+
+def _resolve_checkmark_svg() -> str:
+    """Locate the bundled white checkmark SVG and return a QSS-friendly path."""
+    path = ""
+    try:
+        from runtime_paths import asset_path as _asset_path
+    except ImportError:
+        try:
+            from app.runtime_paths import asset_path as _asset_path
+        except ImportError:
+            _asset_path = None
+    if _asset_path is not None:
+        try:
+            path = str(_asset_path("icons", "checkbox_check.svg") or "")
+        except Exception:
+            path = ""
+    if not path or not os.path.exists(path):
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "assets",
+            "icons",
+            "checkbox_check.svg",
+        )
+    return path.replace("\\", "/")
+
+
+CHECKMARK_SVG_URL = _resolve_checkmark_svg()
+
 EDITOR_STYLESHEET = """
             QMainWindow {
                 background-color: #0b0f17;
@@ -38,17 +68,17 @@ EDITOR_STYLESHEET = """
             QFrame#heroCard, QFrame#statusCard, QFrame#sideInfoCard {
                 background-color: #131b29;
                 border: 1px solid #243247;
-                border-radius: 12px;
+                border-radius: 8px;
             }
             QFrame#audioSourcePanel {
                 background-color: #101a28;
                 border: 1px solid #293d56;
-                border-radius: 10px;
+                border-radius: 7px;
             }
             QFrame#workflowStageBox {
                 background-color: #192438;
                 border: 1px solid #314866;
-                border-radius: 10px;
+                border-radius: 7px;
             }
             QLabel#audioSourceTitle {
                 color: #edf7ff;
@@ -78,7 +108,28 @@ EDITOR_STYLESHEET = """
                 background-color: #1d3047;
                 border-color: #4d82b5;
             }
-            QPushButton#sidebarCollapseTab, QPushButton#inspectorCollapseTab {
+            QPushButton#sidebarCollapseTab {
+                background-color: #193149;
+                color: #6ee7d6;
+                border: 1px solid #32577a;
+                border-radius: 5px;
+                font-size: 13px;
+                font-weight: 900;
+                padding: 0px;
+                min-width: 20px;
+                max-width: 20px;
+            }
+            QPushButton#sidebarCollapseTab:hover {
+                background-color: #214563;
+                color: #ffffff;
+                border-color: #4ed0b3;
+            }
+            QPushButton#sidebarCollapseTab:!checked {
+                background-color: #1b3d4f;
+                color: #6ee7d6;
+                border: 1px solid #4ed0b3;
+            }
+            QPushButton#inspectorCollapseTab {
                 background-color: #162638;
                 color: #8ad7ff;
                 border: 1px solid #24384f;
@@ -89,12 +140,12 @@ EDITOR_STYLESHEET = """
                 min-width: 16px;
                 max-width: 16px;
             }
-            QPushButton#sidebarCollapseTab:hover, QPushButton#inspectorCollapseTab:hover {
+            QPushButton#inspectorCollapseTab:hover {
                 background-color: #1d3047;
                 border-color: #4d82b5;
             }
             QLabel#heroTitle {
-                font-size: 20px;
+                font-size: 18px;
                 font-weight: 700;
                 color: #f8fbff;
             }
@@ -107,7 +158,7 @@ EDITOR_STYLESHEET = """
                 font-weight: 700;
             }
             QLabel#sectionTitle {
-                font-size: 13px;
+                font-size: 12px;
                 font-weight: 700;
                 color: #8ad7ff;
             }
@@ -116,12 +167,12 @@ EDITOR_STYLESHEET = """
                 color: #9fe5ff;
                 border: 1px solid #356081;
                 border-radius: 999px;
-                padding: 4px 10px;
+                padding: 2px 8px;
                 font-size: 11px;
                 font-weight: 700;
             }
             QLabel#statusHeadline {
-                font-size: 16px;
+                font-size: 14px;
                 font-weight: 700;
                 color: #f8fbff;
             }
@@ -130,7 +181,7 @@ EDITOR_STYLESHEET = """
                 color: #9fe5ff;
                 border: 1px solid #336180;
                 border-radius: 999px;
-                padding: 4px 10px;
+                padding: 2px 8px;
                 font-size: 11px;
                 font-weight: 700;
             }
@@ -157,7 +208,7 @@ EDITOR_STYLESHEET = """
                 color: #dbe5f3;
                 border: 1px solid #2e4764;
                 border-radius: 999px;
-                padding: 4px 10px;
+                padding: 2px 8px;
                 font-size: 11px;
                 font-weight: 600;
             }
@@ -185,8 +236,8 @@ EDITOR_STYLESHEET = """
                 background-color: #1a2536;
                 color: #eef4fc;
                 border: 1px solid #2c3e57;
-                border-radius: 9px;
-                padding: 8px 14px;
+                border-radius: 7px;
+                padding: 5px 11px;
                 font-weight: 600;
                 font-size: 11px;
             }
@@ -194,15 +245,20 @@ EDITOR_STYLESHEET = """
                 background-color: #24354d;
                 border-color: #466e99;
             }
+            QPushButton:disabled {
+                background-color: #121a27;
+                color: #647b96;
+                border-color: #1e2c40;
+            }
             QPushButton#mainActionBtn, QToolButton#mainActionBtn {
                 background-color: #4ed0b3;
                 color: #0b1620;
                 border: none;
-                border-radius: 10px;
-                font-size: 13px;
+                border-radius: 8px;
+                font-size: 12px;
                 font-weight: bold;
                 border-bottom: 2px solid #258971;
-                padding: 8px 14px;
+                padding: 6px 12px;
             }
             QPushButton#mainActionBtn:hover, QToolButton#mainActionBtn:hover {
                 background-color: #66ddc2;
@@ -215,9 +271,9 @@ EDITOR_STYLESHEET = """
                 background-color: #18314a;
                 color: #dff4ff;
                 border: 1px solid #4f88b4;
-                font-size: 13px;
+                font-size: 12px;
                 font-weight: 700;
-                padding: 8px 14px;
+                padding: 6px 12px;
             }
             QPushButton#secondaryActionBtn:hover {
                 background-color: #21405f;
@@ -236,8 +292,8 @@ EDITOR_STYLESHEET = """
             QMenu#headerMoreMenu::item, QMenu#generateMenu::item, QMenu#generateStepMenu::item {
                 background-color: transparent;
                 color: #e6eef9;
-                padding: 8px 14px;
-                border-radius: 8px;
+                padding: 6px 12px;
+                border-radius: 6px;
             }
             QMenu#generateStepMenu::item:enabled {
                 background-color: #17324a;
@@ -315,9 +371,9 @@ EDITOR_STYLESHEET = """
             QLineEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
                 background-color: #0c121c;
                 border: 1px solid #28384e;
-                border-radius: 9px;
+                border-radius: 6px;
                 color: #eef4fc;
-                padding: 8px;
+                padding: 5px 7px;
             }
             QScrollArea#segmentEditorScroll {
                 background-color: transparent;
@@ -344,8 +400,8 @@ EDITOR_STYLESHEET = """
             QTextEdit#segmentInspectorEditor {
                 background-color: #111b2b;
                 border: 1px solid #35506f;
-                border-radius: 10px;
-                padding: 10px 12px;
+                border-radius: 7px;
+                padding: 7px 9px;
             }
             QTextEdit#segmentInspectorEditor:focus {
                 border: 1px solid #5fb9ff;
@@ -381,10 +437,46 @@ EDITOR_STYLESHEET = """
             QCheckBox {
                 background: transparent;
                 color: #dbe5f3;
+                spacing: 7px;
+            }
+            QCheckBox::indicator {
+                width: 15px;
+                height: 15px;
+                border-radius: 4px;
+                border: 1.5px solid #537396;
+                background-color: #0f1826;
+            }
+            QCheckBox::indicator:hover {
+                border-color: #6ee7d6;
+                background-color: #162436;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #1e8f7f;
+                border-color: #4ed0b3;
+                image: url(__CHECKMARK_SVG_URL__);
+            }
+            QCheckBox::indicator:disabled {
+                border-color: #2b3b50;
+                background-color: #0d1420;
             }
             QRadioButton {
                 background: transparent;
                 color: #dbe5f3;
+                spacing: 7px;
+            }
+            QRadioButton::indicator {
+                width: 15px;
+                height: 15px;
+                border-radius: 8px;
+                border: 1.5px solid #537396;
+                background-color: #0f1826;
+            }
+            QRadioButton::indicator:hover {
+                border-color: #6ee7d6;
+            }
+            QRadioButton::indicator:checked {
+                border: 1.5px solid #4ed0b3;
+                background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.44, fx:0.5, fy:0.5, stop:0 #6ee7d6, stop:0.62 #6ee7d6, stop:0.72 #0f1826, stop:1 #0f1826);
             }
             QScrollArea {
                 border: none;
@@ -393,13 +485,13 @@ EDITOR_STYLESHEET = """
             QScrollBar:vertical {
                 border: none;
                 background: #142030;
-                width: 12px;
+                width: 8px;
                 margin: 0px;
             }
             QScrollBar::handle:vertical {
                 background: #35506f;
                 min-height: 20px;
-                border-radius: 6px;
+                border-radius: 4px;
             }
             QScrollBar::handle:vertical:hover {
                 background: #416287;
@@ -445,4 +537,4 @@ EDITOR_STYLESHEET = """
                 background: #111927;
                 color: #8ad7ff;
             }
-        """
+        """.replace("__CHECKMARK_SVG_URL__", CHECKMARK_SVG_URL)

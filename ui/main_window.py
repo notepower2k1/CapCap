@@ -304,6 +304,42 @@ def _queue_is_busy() -> bool:
         return False
 
 
+def _install_dark_dialog_titlebar_filter():
+    """Apply the dark Windows titlebar to every QDialog as it is shown.
+
+    Idempotent: a single event filter is attached to the QApplication instance
+    and stored on the ``_capcap_dark_dialog_filter`` property.
+    """
+    try:
+        app = QApplication.instance()
+    except Exception:
+        return None
+    if app is None:
+        return None
+    existing = getattr(app, "_capcap_dark_dialog_filter", None)
+    if existing is not None:
+        return existing
+    from PySide6.QtCore import QObject
+
+    class _DarkDialogTitleBarFilter(QObject):
+        def eventFilter(self, watched, event):
+            try:
+                if (
+                    event.type() == QEvent.Show
+                    and isinstance(watched, QDialog)
+                    and not isinstance(watched, QFileDialog)
+                ):
+                    apply_windows_dark_title_bar_impl(watched)
+            except Exception:
+                pass
+            return False
+
+    filter_obj = _DarkDialogTitleBarFilter(app)
+    app._capcap_dark_dialog_filter = filter_obj
+    app.installEventFilter(filter_obj)
+    return filter_obj
+
+
 def _edit_only_action_states(gui, *, has_video: bool | None = None) -> dict:
     """Return live-state enabled flags for edit-only export and preview actions."""
     if has_video is None:
@@ -358,6 +394,7 @@ class VideoTranslatorGUI(QMainWindow):
         self.setWindowState(Qt.WindowMaximized)
         self.setMinimumSize(1024, 640)
         apply_windows_dark_title_bar_impl(self)
+        _install_dark_dialog_titlebar_filter()
         self._responsive_layout_pending = False
         self._responsive_layout_mode = "desktop"
         self._initial_layout_finalized = False
@@ -563,6 +600,48 @@ class VideoTranslatorGUI(QMainWindow):
         self._timeline_visual_refresh_timer.timeout.connect(self._run_pending_timeline_visual_refresh)
         QTimer.singleShot(0, self._run_deferred_startup_stage1)
         QTimer.singleShot(600, self._run_deferred_startup_stage2)
+
+    def _sync_assistant_action_language(self) -> None:
+        sync_assistant = getattr(self, "_sync_assistant_action", None)
+        if callable(sync_assistant):
+            status = None
+            try:
+                try:
+                    from ui.controllers.supporter_controller import application_supporter_controller
+                except ImportError:
+                    from controllers.supporter_controller import application_supporter_controller
+                status = application_supporter_controller().status
+            except Exception:
+                status = None
+            try:
+                sync_assistant(status)
+            except TypeError:
+                try:
+                    sync_assistant()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            return
+        action = getattr(self, "assistant_action", None)
+        if action is not None and hasattr(action, "setText"):
+            try:
+                action.setText(t("Ask CapCap Assistant"))
+            except Exception:
+                pass
+
+    def retranslate_ui(self) -> None:
+        try:
+            localize_widget_tree(self)
+        except Exception:
+            pass
+        self._sync_assistant_action_language()
+
+    def apply_language(self) -> None:
+        self.retranslate_ui()
+
+    def _retranslate_ui(self) -> None:
+        self.retranslate_ui()
 
     def get_selected_subtitle_preset(self) -> str:
         if getattr(self, "subtitle_preset_custom_radio", None) and self.subtitle_preset_custom_radio.isChecked():
@@ -845,6 +924,10 @@ class VideoTranslatorGUI(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        sidebar_btn = getattr(self, "sidebar_collapse_tab", None)
+        if sidebar_btn is not None:
+            sidebar_btn.ensurePolished()
+            sidebar_btn.setFixedWidth(20)
         apply_windows_dark_title_bar_impl(self)
         overlay = getattr(self, "_loading_overlay", None)
         if overlay is not None and overlay.isVisible():
@@ -893,22 +976,29 @@ class VideoTranslatorGUI(QMainWindow):
         content_layout = getattr(self, "content_layout", None)
         header_layout = getattr(self, "header_layout", None)
         if root_layout is not None:
-            margin = 8 if compact_height else 15
+            margin = 6
             root_layout.setContentsMargins(margin, margin, margin, margin)
-            root_layout.setSpacing(8 if compact_height else 15)
+            root_layout.setSpacing(6)
         if content_layout is not None:
-            content_layout.setSpacing(8 if compact_width else 15)
+            content_layout.setSpacing(6)
         if header_layout is not None:
-            header_layout.setContentsMargins(10 if compact_width else 18, 8 if compact_height else 14,
-                                             10 if compact_width else 18, 8 if compact_height else 14)
-            header_layout.setSpacing(6 if compact_width else 12)
+            header_layout.setContentsMargins(
+                8 if compact_width else 12,
+                5 if compact_height else 6,
+                8 if compact_width else 12,
+                5 if compact_height else 6,
+            )
+            header_layout.setSpacing(6 if compact_width else 8)
 
         # Narrower side panels leave a meaningful preview width on 1366/1280
         # laptops while the cards themselves remain scrollable.
         left_panel = getattr(self, "left_panel_scroll_area", None)
         if left_panel is not None:
-            left_panel.setFixedWidth(320 if compact_width else 420)
-        inspector_width = 320 if compact_width else 400
+            left_panel.setFixedWidth(320 if compact_width else 360)
+        header_widget = getattr(self, "left_panel_header_widget", None)
+        if header_widget is not None:
+            header_widget.setFixedWidth(320 if compact_width else 360)
+        inspector_width = 320 if compact_width else 360
         inspector_max = (
             16777215 if getattr(self, "_workspace_layout_mode", "landscape") == "portrait"
             else 440 if compact_width else 560
@@ -917,7 +1007,7 @@ class VideoTranslatorGUI(QMainWindow):
         for attr in (
             "subtitle_inspector_card", "secondary_subtitle_inspector_card", "audio_inspector_card", "blur_inspector_card",
             "logo_inspector_card", "mask_inspector_card", "text_inspector_card", "background_inspector_card",
-            "default_inspector_card", "video_inspector_card",
+            "default_inspector_card", "video_inspector_card", "pip_inspector_card",
         ):
             card = getattr(self, attr, None)
             if card is not None:
@@ -935,13 +1025,13 @@ class VideoTranslatorGUI(QMainWindow):
 
         # The fixed minimums are intentionally reduced only on short displays.
         # Timeline tracks remain available through their own scrollbars.
-        workspace_min = 350
-        timeline_min = 360
-        video_min = 270
+        workspace_min = 280
+        timeline_min = 280
+        video_min = 210
         if compact_height:
-            workspace_min, timeline_min, video_min = 260, 255, 190
+            workspace_min, timeline_min, video_min = 240, 235, 180
         if tight_height:
-            workspace_min, timeline_min, video_min = 220, 210, 170
+            workspace_min, timeline_min, video_min = 210, 200, 160
         self._responsive_workspace_minimum_height = workspace_min
         self._responsive_timeline_minimum_height = timeline_min
         workspace = getattr(self, "preview_workspace_widget", None)
@@ -958,7 +1048,7 @@ class VideoTranslatorGUI(QMainWindow):
         for button in (getattr(self, "run_all_btn", None), getattr(self, "export_btn", None),
                        getattr(self, "more_actions_btn", None)):
             if button is not None:
-                button.setMinimumHeight(34 if compact_height else 42)
+                button.setMinimumHeight(32 if compact_height else 34)
         preview_button = getattr(self, "preview_5s_btn", None)
         if preview_button is not None:
             preview_button.setVisible(not compact_width)
@@ -2998,7 +3088,7 @@ class VideoTranslatorGUI(QMainWindow):
         from app.layers.sync_bridge import find_or_create_track
 
         duration = max(0.1, float(getattr(model, "duration", 0.0) or 0.0))
-        track = find_or_create_track(model, "A2 Music", LayerType.AUDIO, 80)
+        track = find_or_create_track(model, "A2 Music", LayerType.AUDIO, 40)
         if not isinstance(track.metadata, dict):
             track.metadata = {}
         track.metadata["_audio_role"] = "music"
@@ -3015,7 +3105,7 @@ class VideoTranslatorGUI(QMainWindow):
         layer.metadata["_audio_role"] = "music"
         track.layers.append(layer)
         if hasattr(timeline, "_track_heights"):
-            timeline._track_heights[track.id] = int(track.height or 80)
+            timeline._track_heights[track.id] = int(track.height or 40)
         try:
             self.bg_music_edit.setText(normalized)
         except Exception:
@@ -5902,10 +5992,13 @@ class VideoTranslatorGUI(QMainWindow):
                 float(getattr(timeline, "_duration", 0.0) or 0.0),
                 float(getattr(loaded, "duration", 0.0) or 0.0),
             )
-            timeline._track_heights = {
-                str(track.id): int(getattr(track, "height", timeline.TRACK_DEFAULT_H))
-                for track in loaded.tracks
-            }
+            track_heights = {}
+            for track in loaded.tracks:
+                normalized = self._normalize_compact_track_height(track)
+                if normalized != int(getattr(track, "height", normalized) or 0):
+                    track.height = normalized
+                track_heights[str(track.id)] = normalized
+            timeline._track_heights = track_heights
             timeline._segment_indices.clear()
             timeline._overlap_layout_cache.clear()
             timeline._overlap_row_assignments.clear()
@@ -7370,11 +7463,12 @@ class VideoTranslatorGUI(QMainWindow):
     def toggle_sidebar_panel(self):
         """Show or hide the left sidebar panel. Disabled when video is playing."""
         if getattr(self, "_review_mode_active", False):
+            scroll = getattr(self, "left_panel_scroll_area", None)
+            visible = scroll.isVisible() if scroll else True
             btn = getattr(self, "sidebar_collapse_tab", None)
             if btn is not None:
                 btn.blockSignals(True)
-                scroll = getattr(self, "left_panel_scroll_area", None)
-                btn.setChecked(scroll.isVisible() if scroll else True)
+                btn.setChecked(visible)
                 btn.blockSignals(False)
             return
         scroll = getattr(self, "left_panel_scroll_area", None)
@@ -7382,6 +7476,9 @@ class VideoTranslatorGUI(QMainWindow):
             return
         visible = not scroll.isVisible()
         scroll.setVisible(visible)
+        header_widget = getattr(self, "left_panel_header_widget", None)
+        if header_widget is not None:
+            header_widget.setVisible(visible)
         btn = getattr(self, "sidebar_collapse_tab", None)
         if btn is not None:
             btn.setChecked(visible)
@@ -7418,6 +7515,9 @@ class VideoTranslatorGUI(QMainWindow):
         # The workflow panel is always visible. Hide-controls is disabled.
         if hasattr(self, "left_panel_scroll_area"):
             self.left_panel_scroll_area.setVisible(True)
+        header_widget = getattr(self, "left_panel_header_widget", None)
+        if header_widget is not None:
+            header_widget.setVisible(True)
         QTimer.singleShot(0, self._resync_preview_region_overlays)
 
     def toggle_workspace_layout_mode(self):
@@ -8574,6 +8674,34 @@ class VideoTranslatorGUI(QMainWindow):
 
     MAX_TIMELINE_HISTORY_DEPTH = 50
     _VISUAL_UNDO_TRACK_NAMES = ("L1 Logo", "M1", "B1", "T1 Text")
+
+    @staticmethod
+    def _normalize_compact_track_height(track) -> int:
+        """Migrate legacy default track heights to compact values.
+
+        Custom user-resized heights are preserved untouched.
+        """
+        try:
+            height = int(getattr(track, "height", 48) or 48)
+        except (TypeError, ValueError):
+            height = 48
+        name = str(getattr(track, "name", "") or "")
+        prefix = name.split(" ", 1)[0] if name else ""
+        if prefix == "V1" or name == "V1":
+            return 54 if height == 80 else height
+        if name == "A1 Audio" or prefix == "A1":
+            return 44 if height == 80 else height
+        if prefix in {"TS1", "TS2"}:
+            return 52 if height == 100 else height
+        if name == "A2 Music":
+            return 40 if height == 80 else height
+        if name == "P1 PiP" or prefix == "P1":
+            return 44 if height == 80 else height
+        if prefix in {"B1", "M1", "L1", "I1", "T1"}:
+            return 38 if height in (60, 80) else height
+        if name == "Background":
+            return 38 if height in (55, 80) else height
+        return height
 
     def _capture_visual_layers_snapshot(self) -> dict:
         timeline = getattr(self, "timeline", None)
@@ -9816,8 +9944,7 @@ class VideoTranslatorGUI(QMainWindow):
         elif layer_type == "dub_subtitle":
             self._show_dub_subtitle_inspector_for_layer(layer_id, layer)
         elif layer_type == "audio":
-            if str(getattr(track, "name", "")) != "A1 Audio":
-                self._show_audio_inspector_for_track(track, layer)
+            self._show_audio_inspector_for_track(track, layer)
         elif layer_type == "blur":
             self._show_blur_inspector_for_track(track, layer)
         elif str(getattr(track, "name", "")) == "P1 PiP":
@@ -11320,7 +11447,7 @@ class VideoTranslatorGUI(QMainWindow):
             }
             for key in preset_keys:
                 label = preset_labels.get(str(key), str(key).title())
-                self.video_inspector_preset_combo.addItem(label, str(key))
+                self.video_inspector_preset_combo.addItem(t(label), str(key))
             self.video_inspector_preset_combo.currentIndexChanged.connect(
                 self._on_video_inspector_preset_changed
             )
@@ -12651,7 +12778,7 @@ class VideoTranslatorGUI(QMainWindow):
 
         elif layer_type == "text":
             from app.layers.text import TextLayer
-            text_track = find_or_create_track(tl, "T1 Text", LayerType.TEXT, 80)
+            text_track = find_or_create_track(tl, "T1 Text", LayerType.TEXT, 38)
             idx = len(text_track.layers)
             layer = TextLayer(
                 name=f"Text {idx + 1}",
@@ -12669,7 +12796,7 @@ class VideoTranslatorGUI(QMainWindow):
             layer.z_index = idx
             text_track.layers.append(layer)
             if hasattr(self.timeline, "_track_heights"):
-                self.timeline._track_heights[text_track.id] = text_track.height or 80
+                self.timeline._track_heights[text_track.id] = text_track.height or 38
             if tl.overlay_order:
                 self.timeline._redraw()
             else:
@@ -12680,7 +12807,7 @@ class VideoTranslatorGUI(QMainWindow):
 
         elif layer_type == "image":
             from app.layers.image import ImageLayer
-            img_track = find_or_create_track(tl, "I1 Image", LayerType.IMAGE, 80)
+            img_track = find_or_create_track(tl, "I1 Image", LayerType.IMAGE, 38)
             idx = len(img_track.layers)
             layer = ImageLayer(
                 name=f"Image {idx + 1}",
@@ -12701,7 +12828,7 @@ class VideoTranslatorGUI(QMainWindow):
             )
             if not path:
                 return
-            img_track = find_or_create_track(tl, "L1 Logo", LayerType.IMAGE, 80)
+            img_track = find_or_create_track(tl, "L1 Logo", LayerType.IMAGE, 38)
             # L1 supports multiple independent logo layers.  Keep existing
             # layers intact; selecting a timeline layer determines which
             # logo is currently editable in the preview overlay.
@@ -12721,7 +12848,7 @@ class VideoTranslatorGUI(QMainWindow):
             # a real draw slot.
             if hasattr(self.timeline, "_track_heights"):
                 self.timeline._track_heights[img_track.id] = (
-                    img_track.height or 80
+                    img_track.height or 38
                 )
             self.timeline._redraw()
             # Show the logo overlay immediately (no need to click the
@@ -12733,13 +12860,13 @@ class VideoTranslatorGUI(QMainWindow):
 
         elif layer_type == "blur":
             from app.layers.blur import BlurLayer
-            blur_track = find_or_create_track(tl, "B1", LayerType.BLUR, 60)
+            blur_track = find_or_create_track(tl, "B1", LayerType.BLUR, 38)
             # Register the new track's height in the timeline so it gets a
             # real draw slot (otherwise the track silently uses the default
             # height and may not be visible).
             if hasattr(self.timeline, "_track_heights"):
                 self.timeline._track_heights[blur_track.id] = (
-                    blur_track.height or 60
+                    blur_track.height or 38
                 )
             idx = len(blur_track.layers)
             # Stagger each new blur layer slightly so all layers are
@@ -12858,10 +12985,10 @@ class VideoTranslatorGUI(QMainWindow):
 
         elif layer_type == "mask":
             from app.layers.mask import MaskLayer
-            mask_track = find_or_create_track(tl, "M1", LayerType.MASK, 60)
+            mask_track = find_or_create_track(tl, "M1", LayerType.MASK, 38)
             if hasattr(self.timeline, "_track_heights"):
                 self.timeline._track_heights[mask_track.id] = (
-                    mask_track.height or 60
+                    mask_track.height or 38
                 )
             idx = len(mask_track.layers)
             # Offset new regions slightly so their draggable overlays do
@@ -12930,7 +13057,7 @@ class VideoTranslatorGUI(QMainWindow):
         from app.layers.sync_bridge import find_or_create_track
         from app.layers.text import TextLayer
 
-        text_track = find_or_create_track(tl, "T1 Text", LayerType.TEXT, 80)
+        text_track = find_or_create_track(tl, "T1 Text", LayerType.TEXT, 38)
         existing_keys = {
             (
                 round(float(getattr(layer, "start", 0.0) or 0.0), 2),
@@ -12990,7 +13117,7 @@ class VideoTranslatorGUI(QMainWindow):
             if select_last and last_layer is not None:
                 self.timeline._selected_layer_id = last_layer.id
             if hasattr(self.timeline, "_track_heights"):
-                self.timeline._track_heights[text_track.id] = text_track.height or 80
+                self.timeline._track_heights[text_track.id] = text_track.height or 38
             if getattr(tl, "overlay_order", None) or not hasattr(self.timeline, "redraw_track"):
                 if hasattr(self.timeline, "_redraw"):
                     self.timeline._redraw()
@@ -13683,7 +13810,8 @@ class VideoTranslatorGUI(QMainWindow):
         spin.setObjectName("sourceClipSpeedSpin")
         spin.setRange(0.1, 8.0)
         spin.setSingleStep(0.1)
-        spin.setDecimals(4)
+        spin.setDecimals(2)
+        spin.setSuffix("×")
         try:
             current_speed = float(getattr(layer, "speed", 1.0) or 1.0)
         except (TypeError, ValueError):
@@ -13691,6 +13819,9 @@ class VideoTranslatorGUI(QMainWindow):
         spin.setValue(max(0.1, min(8.0, current_speed)))
         row.addWidget(spin)
         layout.addLayout(row)
+        speed_helper = QLabel(t("1.00× = original speed"), dialog)
+        speed_helper.setObjectName("helperLabel")
+        layout.addWidget(speed_helper)
         self._add_source_edit_dialog_buttons(dialog, layout)
         if dialog.exec() != QDialog.Accepted:
             return False
@@ -13709,7 +13840,8 @@ class VideoTranslatorGUI(QMainWindow):
         spin.setObjectName("sourceClipVolumeSpin")
         spin.setRange(0.0, 4.0)
         spin.setSingleStep(0.1)
-        spin.setDecimals(4)
+        spin.setDecimals(2)
+        spin.setSuffix("×")
         try:
             current_volume = float(getattr(layer, "volume", 1.0) or 0.0)
         except (TypeError, ValueError):
@@ -13717,6 +13849,9 @@ class VideoTranslatorGUI(QMainWindow):
         spin.setValue(max(0.0, min(4.0, current_volume)))
         row.addWidget(spin)
         layout.addLayout(row)
+        volume_helper = QLabel(t("1.00× = original volume"), dialog)
+        volume_helper.setObjectName("helperLabel")
+        layout.addWidget(volume_helper)
         muted = QCheckBox(t("Muted"), dialog)
         muted.setObjectName("sourceClipMutedCheck")
         muted.setChecked(bool(getattr(layer, "muted", False)))
@@ -13752,6 +13887,13 @@ class VideoTranslatorGUI(QMainWindow):
             ("Rotation (°)", "rotation", transform_value("rotation", 0.0), -360.0, 360.0, 1.0),
         )
         spins = {}
+        suffixes = {
+            "x": " px",
+            "y": " px",
+            "scale_x": "×",
+            "scale_y": "×",
+            "rotation": "°",
+        }
         for label, key, value, minimum, maximum, step in fields:
             row = QHBoxLayout()
             row.addWidget(QLabel(t(label), dialog))
@@ -13759,7 +13901,10 @@ class VideoTranslatorGUI(QMainWindow):
             spin.setObjectName(f"sourceClipTransform{key.title().replace('_', '')}Spin")
             spin.setRange(minimum, maximum)
             spin.setSingleStep(step)
-            spin.setDecimals(4)
+            spin.setDecimals(2)
+            suffix = suffixes.get(key, "")
+            if suffix:
+                spin.setSuffix(suffix)
             spin.setValue(max(minimum, min(maximum, value)))
             row.addWidget(spin)
             layout.addLayout(row)
@@ -18097,7 +18242,7 @@ class VideoTranslatorGUI(QMainWindow):
                 from app.layers.sync_bridge import find_or_create_track
                 from app.layers.base import LayerType
                 tl = self.timeline._timeline
-                track = find_or_create_track(tl, "M1", LayerType.MASK, 60)
+                track = find_or_create_track(tl, "M1", LayerType.MASK, 38)
                 track.layers.clear()
                 # Mask layers span the full video duration (like the
                 # audio track) so the M1 row matches the video length
@@ -18125,7 +18270,7 @@ class VideoTranslatorGUI(QMainWindow):
                     layer.z_index = i
                     track.layers.append(layer)
                 if hasattr(self.timeline, "_track_heights"):
-                    self.timeline._track_heights[track.id] = 60
+                    self.timeline._track_heights[track.id] = 38
                 self.timeline._redraw()
                 # Keep the restored mask available for preview/editing. The
                 # caller selects V1 after all tracks are restored, so this

@@ -126,26 +126,40 @@ class PipInspectorController:
             pass
 
         layout = QVBoxLayout(self.card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(6)
 
         header = QLabel(t("Video Overlay (PiP)"))
         header.setObjectName("sectionTitle")
+        self.header_label = header
         layout.addWidget(header)
 
+        self.inner_scroll = QScrollArea()
+        self.inner_scroll.setObjectName("pipInspectorFormScroll")
+        self.inner_scroll.setWidgetResizable(True)
+        self.inner_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.inner_scroll.setFrameShape(QFrame.NoFrame)
+        self.form_content = QWidget()
+        form_layout = QVBoxLayout(self.form_content)
+        form_layout.setContentsMargins(0, 0, 0, 0)
+        form_layout.setSpacing(6)
+        self.inner_scroll.setWidget(self.form_content)
+        layout.addWidget(self.inner_scroll, 1)
+        self.form_scroll = self.inner_scroll
+
         file_row = QHBoxLayout()
-        file_row.setSpacing(8)
+        file_row.setSpacing(6)
         self.file_label = QLabel("")
         self.file_label.setObjectName("helperLabel")
         self.file_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         file_row.addWidget(self.file_label, 1)
         self.replace_btn = QPushButton(t("Replace Video…"))
         file_row.addWidget(self.replace_btn)
-        layout.addLayout(file_row)
+        form_layout.addLayout(file_row)
 
         # Timing
         timing_row = QHBoxLayout()
-        timing_row.setSpacing(8)
+        timing_row.setSpacing(6)
         start_label = QLabel(t("Start (s)"))
         timing_row.addWidget(start_label)
         self.start_spin = QDoubleSpinBox()
@@ -160,12 +174,12 @@ class PipInspectorController:
         self.end_spin.setSingleStep(0.1)
         self.end_spin.setDecimals(2)
         timing_row.addWidget(self.end_spin, 1)
-        layout.addLayout(timing_row)
+        form_layout.addLayout(timing_row)
 
         # Presets (2x2 compact grid)
-        preset_label = QLabel("Presets")
+        preset_label = QLabel(t("Presets"))
         preset_label.setObjectName("sectionTitle")
-        layout.addWidget(preset_label)
+        form_layout.addWidget(preset_label)
         self.preset_grid = QGridLayout()
         self.preset_grid.setContentsMargins(0, 0, 0, 0)
         self.preset_grid.setHorizontalSpacing(6)
@@ -178,7 +192,7 @@ class PipInspectorController:
             )
             self.preset_grid.addWidget(button, index // 2, index % 2)
             self.preset_buttons[name] = button
-        layout.addLayout(self.preset_grid)
+        form_layout.addLayout(self.preset_grid)
 
         # Position & size (%)
         transform_grid = QGridLayout()
@@ -197,7 +211,7 @@ class PipInspectorController:
         transform_grid.addWidget(self.w_spin, 1, 1)
         transform_grid.addWidget(QLabel(t("Height (%)")), 1, 2)
         transform_grid.addWidget(self.h_spin, 1, 3)
-        layout.addLayout(transform_grid)
+        form_layout.addLayout(transform_grid)
 
         # Opacity
         opacity_header = QHBoxLayout()
@@ -209,34 +223,42 @@ class PipInspectorController:
         self.opacity_value_label.setMinimumWidth(42)
         self.opacity_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         opacity_header.addWidget(self.opacity_value_label)
-        layout.addLayout(opacity_header)
+        form_layout.addLayout(opacity_header)
         self.opacity_slider = QSlider(Qt.Horizontal)
         self.opacity_slider.setRange(0, 100)
         self.opacity_slider.setValue(100)
-        layout.addWidget(self.opacity_slider)
+        form_layout.addWidget(self.opacity_slider)
 
-        # Chroma key
-        chroma_title = QLabel("Chroma Key")
-        chroma_title.setObjectName("sectionTitle")
-        layout.addWidget(chroma_title)
+        # Chroma key (collapsible)
+        chroma_label = t("Chroma Key")
+        self.chroma_toggle_btn = QPushButton(f"▶ {chroma_label}")
+        self.chroma_toggle_btn.setObjectName("inspectorSectionToggle")
+        self.chroma_toggle_btn.setCheckable(True)
+        self.chroma_toggle_btn.setChecked(False)
+        self.chroma_toggle_btn.setToolTip(chroma_label)
+        form_layout.addWidget(self.chroma_toggle_btn)
+        self.chroma_section = QWidget()
+        chroma_layout = QVBoxLayout(self.chroma_section)
+        chroma_layout.setContentsMargins(0, 0, 0, 0)
+        chroma_layout.setSpacing(6)
         self.chroma_enabled_cb = QCheckBox(t("Chroma Key (Remove Background)"))
-        layout.addWidget(self.chroma_enabled_cb)
+        chroma_layout.addWidget(self.chroma_enabled_cb)
 
         self.chroma_mode_combo = QComboBox()
         self.chroma_mode_combo.addItem(t("Green Screen"), "green")
         self.chroma_mode_combo.addItem(t("Black Screen"), "black")
         self.chroma_mode_combo.addItem(t("Custom Color"), "custom")
-        layout.addWidget(self.chroma_mode_combo)
+        chroma_layout.addWidget(self.chroma_mode_combo)
 
         color_row = QHBoxLayout()
-        color_row.setSpacing(8)
+        color_row.setSpacing(6)
         self.chroma_color_label = QLabel(t("Key Color"))
         color_row.addWidget(self.chroma_color_label)
         self.chroma_color_btn = QPushButton("#00ff00")
         self.chroma_color_btn.setFixedWidth(110)
         color_row.addWidget(self.chroma_color_btn)
         color_row.addStretch(1)
-        layout.addLayout(color_row)
+        chroma_layout.addLayout(color_row)
 
         similarity_header = QHBoxLayout()
         similarity_header.addWidget(QLabel(t("Similarity")))
@@ -245,11 +267,11 @@ class PipInspectorController:
         self.chroma_similarity_value_label.setMinimumWidth(42)
         self.chroma_similarity_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         similarity_header.addWidget(self.chroma_similarity_value_label)
-        layout.addLayout(similarity_header)
+        chroma_layout.addLayout(similarity_header)
         self.chroma_similarity_slider = QSlider(Qt.Horizontal)
         self.chroma_similarity_slider.setRange(1, 50)
         self.chroma_similarity_slider.setValue(18)
-        layout.addWidget(self.chroma_similarity_slider)
+        chroma_layout.addWidget(self.chroma_similarity_slider)
 
         blend_header = QHBoxLayout()
         blend_header.addWidget(QLabel(t("Smoothness")))
@@ -258,16 +280,27 @@ class PipInspectorController:
         self.chroma_blend_value_label.setMinimumWidth(42)
         self.chroma_blend_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         blend_header.addWidget(self.chroma_blend_value_label)
-        layout.addLayout(blend_header)
+        chroma_layout.addLayout(blend_header)
         self.chroma_blend_slider = QSlider(Qt.Horizontal)
         self.chroma_blend_slider.setRange(0, 30)
         self.chroma_blend_slider.setValue(8)
-        layout.addWidget(self.chroma_blend_slider)
+        chroma_layout.addWidget(self.chroma_blend_slider)
+        self.chroma_section.setVisible(False)
+        self.chroma_content = self.chroma_section
+        form_layout.addWidget(self.chroma_section)
 
-        # Audio
-        audio_title = QLabel(t("PiP Audio"))
-        audio_title.setObjectName("sectionTitle")
-        layout.addWidget(audio_title)
+        # Audio (collapsible)
+        audio_label = t("PiP Audio")
+        self.audio_toggle_btn = QPushButton(f"▶ {audio_label}")
+        self.audio_toggle_btn.setObjectName("inspectorSectionToggle")
+        self.audio_toggle_btn.setCheckable(True)
+        self.audio_toggle_btn.setChecked(False)
+        self.audio_toggle_btn.setToolTip(audio_label)
+        form_layout.addWidget(self.audio_toggle_btn)
+        self.audio_section = QWidget()
+        audio_layout = QVBoxLayout(self.audio_section)
+        audio_layout.setContentsMargins(0, 0, 0, 0)
+        audio_layout.setSpacing(6)
         volume_header = QHBoxLayout()
         volume_header.addWidget(QLabel(t("Volume")))
         volume_header.addStretch(1)
@@ -275,17 +308,20 @@ class PipInspectorController:
         self.volume_value_label.setMinimumWidth(42)
         self.volume_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         volume_header.addWidget(self.volume_value_label)
-        layout.addLayout(volume_header)
+        audio_layout.addLayout(volume_header)
         self.volume_slider = QSlider(Qt.Horizontal)
         self.volume_slider.setRange(0, 200)
         self.volume_slider.setValue(100)
-        layout.addWidget(self.volume_slider)
+        audio_layout.addWidget(self.volume_slider)
         self.mute_cb = QCheckBox(t("Mute PiP Audio"))
-        layout.addWidget(self.mute_cb)
+        audio_layout.addWidget(self.mute_cb)
+        self.audio_section.setVisible(False)
+        self.audio_content = self.audio_section
+        form_layout.addWidget(self.audio_section)
 
         self.delete_btn = QPushButton(t("Delete Video Overlay"))
-        layout.addWidget(self.delete_btn)
-        layout.addStretch(1)
+        form_layout.addWidget(self.delete_btn)
+        form_layout.addStretch(1)
 
         self.scroll = QScrollArea()
         self.scroll.setObjectName("inspectorCardScroll")
@@ -298,6 +334,16 @@ class PipInspectorController:
         if stack is not None and hasattr(stack, "addWidget"):
             stack.addWidget(self.scroll)
 
+        self.chroma_toggle_btn.toggled.connect(
+            lambda checked: self._set_toggle_expanded(
+                self.chroma_toggle_btn, self.chroma_section, t("Chroma Key"), checked
+            )
+        )
+        self.audio_toggle_btn.toggled.connect(
+            lambda checked: self._set_toggle_expanded(
+                self.audio_toggle_btn, self.audio_section, t("PiP Audio"), checked
+            )
+        )
         self.start_spin.valueChanged.connect(self._on_timing_changed)
         self.end_spin.valueChanged.connect(self._on_timing_changed)
         for spin in (self.x_spin, self.y_spin, self.w_spin, self.h_spin):
@@ -313,6 +359,44 @@ class PipInspectorController:
         self.replace_btn.clicked.connect(self._replace_video)
         self.delete_btn.clicked.connect(lambda _checked=False: self.delete_layer())
         self._refresh_chroma_controls()
+
+    def _set_toggle_expanded(self, button, section, label, expanded: bool) -> None:
+        expanded = bool(expanded)
+        if button.isChecked() != expanded:
+            blocked = button.blockSignals(True)
+            try:
+                button.setChecked(expanded)
+            finally:
+                button.blockSignals(blocked)
+        section.setVisible(expanded)
+        arrow = "▼" if expanded else "▶"
+        button.setText(f"{arrow} {label}")
+
+    def sync_from_layer(self, layer=None) -> None:
+        """Auto-expand Chroma Key when the layer uses a chroma mode."""
+        if layer is None:
+            _track, layer = self.target()
+        if layer is None:
+            return
+        filters = getattr(layer, "filters", None)
+        if not isinstance(filters, dict):
+            filters = {}
+        raw_ck = filters.get("chroma_key")
+        if not isinstance(raw_ck, dict):
+            metadata = getattr(layer, "metadata", None)
+            raw_ck = metadata.get("chroma_key") if isinstance(metadata, dict) else None
+        if not isinstance(raw_ck, dict):
+            raw_ck = {}
+        raw_mode = str(raw_ck.get("mode") or "").strip().lower()
+        enabled = bool(raw_ck.get("enabled", False))
+        active = enabled or raw_mode not in {"", "off", "none", "disabled"}
+        if hasattr(self, "chroma_toggle_btn") and hasattr(self, "chroma_section"):
+            self._set_toggle_expanded(
+                self.chroma_toggle_btn,
+                self.chroma_section,
+                t("Chroma Key"),
+                active,
+            )
 
     @staticmethod
     def _make_percent_spin(minimum: float, maximum: float) -> QDoubleSpinBox:
@@ -421,6 +505,7 @@ class PipInspectorController:
         self.volume_value_label.setText(f"{self.volume_slider.value()}%")
         self._set_file_label(str(getattr(current, "source", "") or ""))
         self._refresh_chroma_controls()
+        self.sync_from_layer(current)
         self._refresh_enabled(track, current)
 
         stack = getattr(self.gui, "inspector_stack", None)

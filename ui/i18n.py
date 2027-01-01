@@ -3063,6 +3063,30 @@ VI_TRANSLATIONS: dict[str, str] = {
     "Replace Video…": "Đổi file video…",
     "Delete Video Overlay": "Xóa video phủ",
     "Add a video overlay (PiP) on top of the video": "Thêm video phủ (PiP) đè lên video",
+    "Hide/show AI panel": "Ẩn/hiện bảng AI",
+    "Text Style": "Kiểu chữ",
+    "▶ Style Details": "▶ Chi tiết kiểu",
+    "Subtitle Segment": "Đoạn phụ đề",
+    "1.00× = original speed": "1.00× = tốc độ gốc",
+    "1.00× = original volume": "1.00× = âm lượng gốc",
+    "Available after loading a video project": "Khả dụng sau khi tải dự án video",
+    "Loading…": "Đang tải…",
+    "Chroma Key": "Khóa màu (Chroma Key)",
+    "Ask CapCap Assistant": "Hỏi trợ lý CapCap",
+    "Brightness": "Độ sáng",
+    "Contrast": "Độ tương phản",
+    "Saturation": "Độ bão hòa",
+    "Temperature": "Nhiệt độ màu",
+    "Gamma": "Gamma",
+    "Hue": "Sắc thái",
+    "Bright": "Tươi sáng",
+    "Warm": "Ấm",
+    "Vivid": "Rực rỡ",
+    "Cool": "Lạnh",
+    "Soft": "Dịu nhẹ",
+    "Image": "Hình ảnh",
+    "X": "X",
+    "Y": "Y",
 }
 
 
@@ -3265,6 +3289,9 @@ def _apply_language(language: str) -> str:
                     if not isValid(window):
                         continue
                     localize_widget_tree(window)
+                    retranslate = getattr(window, "retranslate_ui", None)
+                    if callable(retranslate):
+                        retranslate()
                 except Exception:
                     pass
     except ImportError:

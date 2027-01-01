@@ -10,9 +10,10 @@ import subprocess
 
 import threading
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal, QThread
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal, QThread
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QFrame,
@@ -67,6 +68,65 @@ except ImportError:
         summarize_core_resources,
     )
 
+
+
+_ABOUT_DIALOG_BUTTON_STYLE = (
+    "QDialogButtonBox QPushButton {"
+    " background-color: #1a2536; color: #eef4fc; border: 1px solid #2c3e57;"
+    " border-radius: 7px; padding: 5px 14px; font-weight: 600;"
+    " }"
+    "QDialogButtonBox QPushButton:hover {"
+    " background-color: #24354d; border-color: #466e99;"
+    " }"
+)
+
+
+def _apply_dark_title_bar(dialog) -> None:
+    try:
+        from utils.display_utils import apply_windows_dark_title_bar
+    except ImportError:
+        try:
+            from ui.utils.display_utils import apply_windows_dark_title_bar
+        except ImportError:
+            return
+    try:
+        apply_windows_dark_title_bar(dialog)
+    except Exception:
+        pass
+
+
+class _DarkDialogEventFilter(QObject):
+    """Apply the dark Windows titlebar to every non-file dialog on show."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show and isinstance(obj, QDialog) and not isinstance(obj, QFileDialog):
+            _apply_dark_title_bar(obj)
+            try:
+                title = str(obj.windowTitle() or "")
+                if obj.property("_capcap_manage_resources") or title in {
+                    "Manage Resources",
+                    t("Manage Resources"),
+                }:
+                    obj.resize(max(obj.width(), 760), max(obj.height(), 640))
+            except Exception:
+                pass
+        return False
+
+
+def _install_dark_dialog_filter(app=None):
+    app = app or QApplication.instance()
+    if app is None:
+        return None
+    existing = getattr(app, "_capcap_dark_dialog_filter", None)
+    if existing is not None:
+        return existing
+    dialog_filter = _DarkDialogEventFilter(app)
+    app._capcap_dark_dialog_filter = dialog_filter
+    app.installEventFilter(dialog_filter)
+    return dialog_filter
+
+
+install_dark_dialog_filter = _install_dark_dialog_filter
 
 
 def _recent_projects_path():
@@ -579,6 +639,7 @@ class VisualCacheWorker(QThread):
 class LauncherWindow(QDialog):
     def __init__(self):
         super().__init__()
+        _install_dark_dialog_filter(QApplication.instance())
         restore_language()
         self.selected_video = ""
         self.selected_device = "cuda"
@@ -709,15 +770,20 @@ class LauncherWindow(QDialog):
 
         btn_style = """
             QPushButton {
-                color: #8ea3bb; border: 1px solid #2f4868; padding: 3px 10px;
-                font-size: 11px; font-weight: 600; border-radius: 0;
-                background-color: transparent;
+                color: #9fb5ce; background-color: #111a28;
+                border: 1px solid #355273; padding: 5px 12px;
+                font-size: 12px; font-weight: 600; border-radius: 0;
+            }
+            QPushButton:hover {
+                border-color: #6ee7d6;
             }
             QPushButton:checked {
-                background-color: #1a3a5c; color: #8ad7ff; border-color: #4ecdc4;
+                background-color: #184a63; color: #ffffff;
+                border: 1.5px solid #4ed0b3;
             }
             QPushButton:disabled {
-                color: #445566; border-color: #1e3045;
+                color: #445566; background-color: #0d1420;
+                border-color: #1e3045;
             }
         """
         self.cpu_btn.setStyleSheet(btn_style + "QPushButton { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }")
@@ -1675,7 +1741,45 @@ class LauncherWindow(QDialog):
 
     def _on_manage_resources(self):
         from views.resource_manager import open_resource_manager
-        open_resource_manager(parent=self)
+
+        button = getattr(self, "resource_btn", None)
+        previous_text = button.text() if button is not None else ""
+        if button is not None:
+            button.setEnabled(False)
+            button.setText(t("Loading…"))
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        restored = {"done": False}
+
+        def _restore():
+            if restored["done"]:
+                return
+            restored["done"] = True
+            QApplication.restoreOverrideCursor()
+            if button is not None:
+                try:
+                    button.setText(previous_text or t("Manage Resources"))
+                    button.setEnabled(True)
+                except RuntimeError:
+                    pass
+
+        def _ensure_dialog_size():
+            dialog = QApplication.activeModalWidget()
+            if dialog is None or dialog is self:
+                return
+            try:
+                if dialog.windowTitle() in {"Manage Resources", t("Manage Resources")}:
+                    dialog.setProperty("_capcap_manage_resources", True)
+                    dialog.resize(max(dialog.width(), 760), max(dialog.height(), 640))
+            except Exception:
+                pass
+
+        QApplication.processEvents()
+        QTimer.singleShot(0, _restore)
+        QTimer.singleShot(0, _ensure_dialog_size)
+        try:
+            open_resource_manager(parent=self)
+        finally:
+            _restore()
         self._validate_resources_for_device()
         if hasattr(self, "onboarding_tour") and self.onboarding_tour.is_active():
             self._refresh_launcher_onboarding_status()
@@ -1956,6 +2060,7 @@ class LauncherWindow(QDialog):
             open_help("quickstart", context_widget=self)
         guide_btn.clicked.connect(_open_interactive_guide)
         buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.setStyleSheet(_ABOUT_DIALOG_BUTTON_STYLE)
         buttons.rejected.connect(dialog.reject)
         about_footer_row = QHBoxLayout()
         about_footer_row.addWidget(guide_btn)

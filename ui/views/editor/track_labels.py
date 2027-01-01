@@ -86,7 +86,7 @@ class TrackLabelBar(QFrame):
     stackMoved = Signal(str, str, bool)  # dragged track, target track, before target
     sourceLinkToggled = Signal(bool)
 
-    TRACK_HEADER_W = 188
+    TRACK_HEADER_W = 146
     RULER_HEIGHT = 30
 
     def __init__(self, parent=None):
@@ -192,13 +192,13 @@ class TrackLabelBar(QFrame):
             bot_mid = self.RULER_HEIGHT + sum(heights[:second]) + heights[second] / 2.0 - scroll
             if bot_mid < self.RULER_HEIGHT or top_mid > self.height():
                 return QRectF(), None, None
-            rect = QRectF(self.TRACK_HEADER_W - 52, boundary - 10, 24, 20)
-            if boundary - 10 < self.RULER_HEIGHT or boundary + 10 > self.height():
+            rect = QRectF(self.TRACK_HEADER_W - 40, boundary - 9, 22, 18)
+            if boundary - 9 < self.RULER_HEIGHT or boundary + 9 > self.height():
                 rect = QRectF()
             return rect, max(float(self.RULER_HEIGHT), top_mid), min(float(self.height()), bot_mid)
-        if boundary - 10 < self.RULER_HEIGHT or boundary + 10 > self.height():
+        if boundary - 9 < self.RULER_HEIGHT or boundary + 9 > self.height():
             return QRectF(), None, None
-        return QRectF(self.TRACK_HEADER_W - 52, boundary - 10, 24, 20), None, None
+        return QRectF(self.TRACK_HEADER_W - 40, boundary - 9, 22, 18), None, None
 
     def _source_link_rect(self) -> QRectF:
         return self._source_link_geometry()[0]
@@ -206,51 +206,51 @@ class TrackLabelBar(QFrame):
     @staticmethod
     def _draw_visibility_icon(painter, x: float, y: float, h: float, hidden: bool, color: QColor):
         """Draw a font-independent eye icon for the visibility control."""
-        cx, cy = x + 14.0, y + h / 2.0
+        cx, cy = x + 11.0, y + h / 2.0
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
         asset = _asset_icon("preview.svg")
         if not asset.isNull():
-            painter.drawPixmap(int(x + 5), int(y + max(0, (h - 18) / 2)), asset.pixmap(18, 18))
+            painter.drawPixmap(int(x + 3), int(y + max(0, (h - 15) / 2)), asset.pixmap(15, 15))
             if hidden:
                 painter.setPen(QPen(color, 1.5))
-                painter.drawLine(QPointF(cx - 7, cy - 6), QPointF(cx + 7, cy + 6))
+                painter.drawLine(QPointF(cx - 6, cy - 5), QPointF(cx + 6, cy + 5))
             painter.restore()
             return
         painter.setPen(QPen(color, 1.4))
         painter.setBrush(Qt.NoBrush)
-        painter.drawEllipse(int(cx - 8), int(cy - 4), 16, 8)
+        painter.drawEllipse(int(cx - 7), int(cy - 3.5), 14, 7)
         if not hidden:
             painter.setBrush(color)
-            painter.drawEllipse(int(cx - 2.5), int(cy - 2.5), 5, 5)
+            painter.drawEllipse(int(cx - 2), int(cy - 2), 4, 4)
         else:
-            painter.drawLine(QPointF(cx - 7, cy - 6), QPointF(cx + 7, cy + 6))
+            painter.drawLine(QPointF(cx - 6, cy - 5), QPointF(cx + 6, cy + 5))
         painter.restore()
 
     @staticmethod
     def _draw_mute_icon(painter, x: float, y: float, h: float, muted: bool, color: QColor):
         """Draw a compact speaker/mute icon without relying on emoji fonts."""
-        cx, cy = x + 14.0, y + h / 2.0
+        cx, cy = x + 11.0, y + h / 2.0
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
         asset = _asset_icon("volume_mute.svg" if muted else "volume_up.svg")
         if not asset.isNull():
-            painter.drawPixmap(int(x + 5), int(y + max(0, (h - 18) / 2)), asset.pixmap(18, 18))
+            painter.drawPixmap(int(x + 3), int(y + max(0, (h - 15) / 2)), asset.pixmap(15, 15))
             painter.restore()
             return
         painter.setPen(QPen(color, 1.4))
         painter.setBrush(color)
         painter.drawPolygon(QPolygonF([
-            QPointF(cx - 7, cy - 2.5), QPointF(cx - 3, cy - 2.5),
-            QPointF(cx + 2, cy - 7), QPointF(cx + 2, cy + 7),
-            QPointF(cx - 3, cy + 2.5), QPointF(cx - 7, cy + 2.5),
+            QPointF(cx - 6, cy - 2.5), QPointF(cx - 3, cy - 2.5),
+            QPointF(cx + 1.5, cy - 6), QPointF(cx + 1.5, cy + 6),
+            QPointF(cx - 3, cy + 2.5), QPointF(cx - 6, cy + 2.5),
         ]))
         painter.setBrush(Qt.NoBrush)
         if muted:
-            painter.drawLine(QPointF(cx + 4, cy - 5), QPointF(cx + 10, cy + 5))
-            painter.drawLine(QPointF(cx + 10, cy - 5), QPointF(cx + 4, cy + 5))
+            painter.drawLine(QPointF(cx + 3, cy - 4), QPointF(cx + 8, cy + 4))
+            painter.drawLine(QPointF(cx + 8, cy - 4), QPointF(cx + 3, cy + 4))
         else:
-            painter.drawArc(int(cx + 1), int(cy - 6), 12, 12, -50 * 16, 100 * 16)
+            painter.drawArc(int(cx + 1), int(cy - 5), 10, 10, -50 * 16, 100 * 16)
         painter.restore()
 
     @staticmethod
@@ -260,11 +260,11 @@ class TrackLabelBar(QFrame):
         if asset.isNull():
             painter.save()
             painter.setPen(QPen(color, 1.5))
-            painter.drawRect(int(x + 8), int(y + h / 2), 12, 9)
-            painter.drawArc(int(x + 10), int(y + h / 2 - 8), 8, 12, 0, 180 * 16)
+            painter.drawRect(int(x + 7), int(y + h / 2), 10, 8)
+            painter.drawArc(int(x + 9), int(y + h / 2 - 7), 6, 10, 0, 180 * 16)
             painter.restore()
             return
-        painter.drawPixmap(int(x + 5), int(y + max(0, (h - 18) / 2)), asset.pixmap(18, 18))
+        painter.drawPixmap(int(x + 3), int(y + max(0, (h - 15) / 2)), asset.pixmap(15, 15))
 
     def _get_track_heights(self) -> list:
         """Return the current track heights, preferring the timeline's
@@ -335,21 +335,23 @@ class TrackLabelBar(QFrame):
                 name = self._track_names[idx]
                 prefix = name.split(" ")[0] if name else ""
                 x = event.position().x()
-                if x < 22 and name in TRACK_GROUPS:
+                if x < 18 and name in TRACK_GROUPS:
                     if self._controls_enabled and not self._track_locked[idx]:
                         self._drag_stack = name
                         self._stack_target = -1
                         self.setCursor(Qt.ClosedHandCursor)
                     event.accept()
                     return
-                if x >= self.TRACK_HEADER_W - 84 and not self._controls_enabled:
+                if x >= self.TRACK_HEADER_W - 66 and not self._controls_enabled:
                     event.accept()
                     return
-                if x < self.TRACK_HEADER_W - 84:
+                if x < self.TRACK_HEADER_W - 66:
                     self.trackSelected.emit(name)
                     event.accept()
                     return
-                mute_boundary = self.TRACK_HEADER_W - (36 if prefix in AUDIO_PREFIXES else 56)
+                mute_boundary = self.TRACK_HEADER_W - (
+                    26 if prefix in AUDIO_PREFIXES else 44
+                )
                 if x < mute_boundary:
                     if prefix in MUTE_PREFIXES:
                         new_muted = not self._track_muted[idx]
@@ -358,7 +360,7 @@ class TrackLabelBar(QFrame):
                         self.muteToggled.emit(name, new_muted)
                     event.accept()
                     return
-                if x < self.TRACK_HEADER_W - 28:
+                if x < self.TRACK_HEADER_W - 22:
                     if prefix in SUBTITLE_PREFIXES:
                         new_state = not self._track_subtitle_shown[idx]
                         self._track_subtitle_shown[idx] = new_state
@@ -388,7 +390,7 @@ class TrackLabelBar(QFrame):
                         self.textToggled.emit(name, new_state)
                     event.accept()
                     return
-                if event.position().x() >= self.TRACK_HEADER_W - 28:
+                if event.position().x() >= self.TRACK_HEADER_W - 22:
                     new_locked = not bool(self._track_locked[idx] if idx < len(self._track_locked) else False)
                     if idx < len(self._track_locked):
                         self._track_locked[idx] = new_locked
@@ -461,7 +463,7 @@ class TrackLabelBar(QFrame):
             prefix = self._track_names[idx].split(" ")[0] if self._track_names[idx] else ""
             is_clickable = bool(prefix)
         x = event.position().x()
-        if is_clickable and x < 22:
+        if is_clickable and x < 18:
             name = self._track_names[idx]
             draggable = name in TRACK_GROUPS and self._controls_enabled and not self._track_locked[idx]
             if name in BLUR_PREFIXES:
@@ -470,37 +472,34 @@ class TrackLabelBar(QFrame):
                 self.setToolTip(t("Drag to change overlay order") if draggable else t("Fixed layer order"))
             self.setCursor(Qt.OpenHandCursor if draggable else Qt.ArrowCursor)
             return
-        if is_clickable and x >= self.TRACK_HEADER_W - 84 and not self._controls_enabled:
+        if is_clickable and x >= self.TRACK_HEADER_W - 66 and not self._controls_enabled:
             self.setToolTip(t("Pause playback to edit layer controls"))
             self.setCursor(Qt.ForbiddenCursor)
             return
-        if is_clickable and x >= self.TRACK_HEADER_W - 28:
-            self.setToolTip(t("Unlock layer") if self._track_locked[idx] else t("Lock layer"))
-        elif is_clickable and x >= self.TRACK_HEADER_W - 56 and prefix in SUBTITLE_PREFIXES:
-            self.setToolTip(t("Hide subtitle track") if self._track_subtitle_shown[idx] else t("Show subtitle track"))
-        elif is_clickable and x >= self.TRACK_HEADER_W - 56 and (prefix in BLUR_PREFIXES or prefix in LOGO_PREFIXES or prefix in MASK_PREFIXES or prefix in TEXT_PREFIXES):
-            hidden = False
-            if prefix in BLUR_PREFIXES:
-                hidden = not self._track_blur_on[idx]
-            elif prefix in LOGO_PREFIXES:
-                hidden = not self._track_logo_shown[idx]
-            elif prefix in MASK_PREFIXES:
-                hidden = not self._track_mask_shown[idx]
-            elif prefix in TEXT_PREFIXES:
-                hidden = not self._track_text_shown[idx]
-            self.setToolTip(t("Show layer") if hidden else t("Hide layer"))
-        elif is_clickable and x >= self.TRACK_HEADER_W - 84 and prefix in MUTE_PREFIXES:
-            self.setToolTip(t("Unmute track") if self._track_muted[idx] else t("Mute track"))
+        if is_clickable and x >= self.TRACK_HEADER_W - 66:
+            if x >= self.TRACK_HEADER_W - 22:
+                self.setToolTip(t("Unlock layer") if self._track_locked[idx] else t("Lock layer"))
+            elif x >= self.TRACK_HEADER_W - 44 and (prefix in SUBTITLE_PREFIXES or prefix in BLUR_PREFIXES or prefix in LOGO_PREFIXES or prefix in MASK_PREFIXES or prefix in TEXT_PREFIXES):
+                if prefix in SUBTITLE_PREFIXES:
+                    self.setToolTip(t("Hide subtitle track") if self._track_subtitle_shown[idx] else t("Show subtitle track"))
+                else:
+                    hidden = False
+                    if prefix in BLUR_PREFIXES:
+                        hidden = not self._track_blur_on[idx]
+                    elif prefix in LOGO_PREFIXES:
+                        hidden = not self._track_logo_shown[idx]
+                    elif prefix in MASK_PREFIXES:
+                        hidden = not self._track_mask_shown[idx]
+                    elif prefix in TEXT_PREFIXES:
+                        hidden = not self._track_text_shown[idx]
+                    self.setToolTip(t("Show layer") if hidden else t("Hide layer"))
+            elif prefix in MUTE_PREFIXES:
+                self.setToolTip(t("Unmute track") if self._track_muted[idx] else t("Mute track"))
+            else:
+                self.setToolTip("")
             self.setCursor(Qt.PointingHandCursor)
             return
-        if is_clickable and x >= self.TRACK_HEADER_W - 84:
-            self.setToolTip("")
-            self.setCursor(Qt.PointingHandCursor)
-            return
-        if is_clickable and event.position().x() >= self.TRACK_HEADER_W - 32:
-            self.setToolTip(t("Unlock layer") if self._track_locked[idx] else t("Lock layer"))
-        else:
-            self.setToolTip("")
+        self.setToolTip("")
         self.setCursor(Qt.PointingHandCursor if is_clickable else Qt.ArrowCursor)
 
     def leaveEvent(self, event):
@@ -619,20 +618,21 @@ class TrackLabelBar(QFrame):
                        "TS1": QColor("#c96b2a"),
                        "TS2": QColor(SECONDARY_SUBTITLE_FILL),
                        "S1": QColor("#c96b2a"),
-                       "M1": QColor("#8c5a2a")}
+                       "M1": QColor("#8c5a2a"),
+                       "P1": QColor("#38bdf8")}
             return palette.get(prefix, QColor("#6b8cb8"))
 
-        font = QFont("Segoe UI", 9, QFont.Bold)
+        font = QFont("Segoe UI", 8, QFont.Bold)
         painter.setFont(font)
         fm = QFontMetrics(font)
         # Reserve compact cells on every track. Audio uses mute + lock;
         # subtitles use mute + visibility + lock; overlays use visibility + lock.
-        icon_col_w = 84
-        text_x = 24
-        text_w = self.TRACK_HEADER_W - text_x - icon_col_w - 4
+        icon_col_w = 66
+        text_x = 18
+        text_w = self.TRACK_HEADER_W - text_x - icon_col_w - 2
 
         for i, name in enumerate(self._track_names):
-            h = track_heights[i] if i < len(track_heights) else 60
+            h = track_heights[i] if i < len(track_heights) else 42
             c = _color(name)
             muted = self._track_muted[i] if i < len(self._track_muted) else False
             blur_on = self._track_blur_on[i] if i < len(self._track_blur_on) else False
@@ -669,10 +669,10 @@ class TrackLabelBar(QFrame):
             center = y + h / 2
             if name in TRACK_GROUPS:
                 for dy in (-4, 0, 4):
-                    painter.drawLine(QPointF(8, center + dy), QPointF(16, center + dy))
+                    painter.drawLine(QPointF(5, center + dy), QPointF(12, center + dy))
             else:
-                painter.drawEllipse(QRectF(9, center - 5, 6, 6))
-                painter.drawLine(QPointF(12, center + 1), QPointF(12, center + 6))
+                painter.drawEllipse(QRectF(6, center - 5, 6, 6))
+                painter.drawLine(QPointF(9, center + 1), QPointF(9, center + 6))
 
             dim_text = (muted or logo_hidden or mask_hidden or text_hidden or subtitle_hidden
                         or (prefix in BLUR_PREFIXES and not blur_on))
@@ -703,7 +703,7 @@ class TrackLabelBar(QFrame):
                 icon_color = QColor("#5a2525") if hidden else QColor("#4f5c6e")
                 if not self._controls_enabled:
                     icon_color = QColor("#36404d")
-                self._draw_visibility_icon(painter, self.TRACK_HEADER_W - 56, y + 4, h - 8, hidden, icon_color)
+                self._draw_visibility_icon(painter, self.TRACK_HEADER_W - 44, y + 4, h - 8, hidden, icon_color)
             # Audio/subtitle mute control occupies the left control cell.
             if prefix in MUTE_PREFIXES:
                 icon_color = QColor("#5a2525") if muted else QColor("#4f5c6e")
@@ -711,7 +711,7 @@ class TrackLabelBar(QFrame):
                     icon_color = QColor("#36404d")
                 # Keep A1's two controls visually grouped. TS1 retains the
                 # left column for mute so its three controls stay ordered.
-                mute_x = self.TRACK_HEADER_W - 70 if prefix in AUDIO_PREFIXES else self.TRACK_HEADER_W - 84
+                mute_x = self.TRACK_HEADER_W - 48 if prefix in AUDIO_PREFIXES else self.TRACK_HEADER_W - 66
                 self._draw_mute_icon(painter, mute_x, y + 4, h - 8, muted, icon_color)
 
             # Per-track lock control. It affects only this editable track,
@@ -719,11 +719,11 @@ class TrackLabelBar(QFrame):
             if prefix:
                 locked = bool(self._track_locked[i] if i < len(self._track_locked) else False)
                 if locked:
-                    painter.fillRect(QRectF(self.TRACK_HEADER_W - 27, y + h / 2 - 12, 25, 24), QColor("#71531d"))
+                    painter.fillRect(QRectF(self.TRACK_HEADER_W - 21, y + h / 2 - 11, 20, 22), QColor("#71531d"))
                 icon_color = QColor(LOCK_ACCENT) if locked else QColor("#8394aa")
                 if not self._controls_enabled:
                     icon_color = QColor("#4a5563")
-                self._draw_lock_icon(painter, self.TRACK_HEADER_W - 28, y + 4, h - 8, locked, icon_color)
+                self._draw_lock_icon(painter, self.TRACK_HEADER_W - 22, y + 4, h - 8, locked, icon_color)
 
             y += h
 
